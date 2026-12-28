@@ -1025,6 +1025,63 @@ pub(crate) fn validate_canonical_history(
     validate_continuation_input(history, &[])
 }
 
+fn resolved_call_ids_in_history(history: &[serde_json::Value]) -> HashSet<&str> {
+    let mut call_counts = HashMap::<&str, usize>::new();
+    let mut output_counts = HashMap::<&str, usize>::new();
+    for item in history {
+        match response_item_kind(item) {
+            "function_call" => {
+                if let Some(id) = call_id(item) {
+                    *call_counts.entry(id).or_insert(0) += 1;
+                }
+            }
+            "function_call_output" => {
+                if let Some(id) = call_id(item) {
+                    *output_counts.entry(id).or_insert(0) += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    call_counts
+        .into_iter()
+        .filter(|(id, calls)| {
+            output_counts
+                .get(id)
+                .is_some_and(|outputs| outputs >= calls)
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Drop `function_call` / `function_call_output` items whose `call_id` is
+/// already resolved in canonical history so a stale replay boundary can never
+/// re-emit committed tool pairs (#3588).
+fn filter_resolved_tool_items(
+    history: &[serde_json::Value],
+    pending_input: &[serde_json::Value],
+) -> (Vec<serde_json::Value>, usize) {
+    let resolved = resolved_call_ids_in_history(history);
+    if resolved.is_empty() {
+        return (pending_input.to_vec(), 0);
+    }
+    let mut filtered = Vec::with_capacity(pending_input.len());
+    let mut dropped_outputs = 0;
+    for item in pending_input {
+        let kind = response_item_kind(item);
+        if matches!(kind, "function_call" | "function_call_output")
+            && call_id(item).is_some_and(|id| resolved.contains(id))
+        {
+            if kind == "function_call_output" {
+                dropped_outputs += 1;
+            }
+            continue;
+        }
+        filtered.push(item.clone());
+    }
+    (filtered, dropped_outputs)
+}
+
 /// Replayed Messages history is display state, not a second canonical
 /// transcript. A continuation carries the current developer instruction in
 /// place of the historical one plus its complete pending message suffix.
@@ -1053,7 +1110,8 @@ fn history_aware_input(
         return (input.clone(), input, 0);
     }
 
-    let recovered = recover_pending_outputs(history, translated_input, pending_input);
+    let (pending_input, _) = filter_resolved_tool_items(history, pending_input);
+    let recovered = recover_pending_outputs(history, translated_input, &pending_input);
     let pending_outputs_recovered = recovered.len();
     let mut turn_input = translated_input
         .iter()
@@ -1061,7 +1119,7 @@ fn history_aware_input(
         .cloned()
         .collect::<Vec<_>>();
     append_pending_input(&mut turn_input, &recovered);
-    append_pending_input(&mut turn_input, pending_input);
+    append_pending_input(&mut turn_input, &pending_input);
     let prior = history
         .iter()
         .filter(|item| !is_developer_item(item))
@@ -1708,11 +1766,12 @@ impl<C: CredentialSource> Pipeline<C> {
                 // to the raw upstream call_id stored in canonical history.
                 history.remap_sanitized_call_ids(&mut translated_input);
                 history.remap_sanitized_call_ids(&mut replay.pending_input);
-                let assembled = history_aware_input(
-                    &history.snapshot(),
-                    &translated_input,
-                    &replay.pending_input,
-                );
+                let snapshot = history.snapshot();
+                let (filtered_pending, dropped_outputs) =
+                    filter_resolved_tool_items(&snapshot, &replay.pending_input);
+                replay.recovered_outputs = replay.recovered_outputs.saturating_sub(dropped_outputs);
+                let assembled =
+                    history_aware_input(&snapshot, &translated_input, &filtered_pending);
                 let assembled = match validate_continuation_input(&assembled.0, &translated_input) {
                     Ok(()) => assembled,
                     Err(PipelineError::ContinuationInvariant(failure))
@@ -1735,7 +1794,7 @@ impl<C: CredentialSource> Pipeline<C> {
                 };
                 // Arm before upstream; only a successful canonical append clears
                 // this marker, including for in-band and transport failures.
-                history.begin_turn(replay.pending_start, replay.replay_end);
+                history.begin_turn(replay.anchor, replay.replay_end);
                 assembled
             }
             None => (translated_input.clone(), translated_input, 0),
@@ -2843,6 +2902,327 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
                     history_aware_input(&history.snapshot(), &translated, &pending);
                 validate_continuation_input(&upstream_input, &translated)
                     .expect("sanitized call_id must remap back to raw call_id without HTTP 400");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn seed_multi_turn_tool_history(
+        history: &mut crate::codex_history::ConversationHistory,
+    ) -> Vec<serde_json::Value> {
+        // 5 committed turns = 10 messages (indices 0..10):
+        // - index 3 (`S = 3`) is a real historical plain assistant message
+        // - indices 5..9 hold two resolved (function_call, function_call_output) pairs
+        //   so a stale anchor at `pending_start = 2, assistant_positions = [3]`
+        //   replays balanced pairs that silently pass `validate_continuation_input`.
+        let committed_turns: Vec<(Vec<serde_json::Value>, Vec<serde_json::Value>)> = vec![
+            (
+                vec![
+                    json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "turn 0"}]}),
+                ],
+                vec![
+                    json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "reply 0"}]}),
+                ],
+            ),
+            (
+                vec![
+                    json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "start tools"}]}),
+                ],
+                vec![
+                    json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "real assistant at index 3"}]}),
+                ],
+            ),
+            (
+                vec![
+                    json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "run tool 1"}]}),
+                ],
+                vec![call_item("call_hist_1")],
+            ),
+            (
+                vec![output_item("call_hist_1", json!("out_1"))],
+                vec![call_item("call_hist_2")],
+            ),
+            (
+                vec![output_item("call_hist_2", json!("out_2"))],
+                vec![
+                    json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "tools done"}]}),
+                ],
+            ),
+        ];
+        for (input, output) in committed_turns {
+            history.append_successful_turn(&input, &output).unwrap();
+        }
+        vec![
+            json!({"role": "user", "content": "turn 0"}),
+            json!({"role": "assistant", "content": "reply 0"}),
+            json!({"role": "user", "content": "start tools"}),
+            json!({"role": "assistant", "content": "real assistant at index 3"}),
+            json!({"role": "user", "content": "run tool 1"}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "call_hist_1", "name": "Bash", "input": {}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_hist_1", "content": "out_1"}]}),
+            json!({"role": "assistant", "content": [{"type": "tool_use", "id": "call_hist_2", "name": "Bash", "input": {}}]}),
+            json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_hist_2", "content": "out_2"}]}),
+            json!({"role": "assistant", "content": "tools done"}),
+        ]
+    }
+
+    fn messages_body(messages: &[serde_json::Value]) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "model": "claude-x",
+            "messages": messages,
+        }))
+        .unwrap()
+    }
+
+    fn count_call_items(items: &[serde_json::Value], kind: &str, id: &str) -> usize {
+        items
+            .iter()
+            .filter(|item| response_item_kind(item) == kind && call_id(item) == Some(id))
+            .count()
+    }
+
+    /// #3588: Reproduce 19856__1797739089:5142-5150 — a shorter stripped-messages
+    /// failure (len = S < L) after a full-length failure (len = L) must not
+    /// duplicate committed history or strip the real assistant at index S when
+    /// the next full-length turn (len = L + 2) arrives.
+    #[test]
+    fn shorter_variant_failure_followed_by_full_length_replay_does_not_duplicate_history() {
+        let store = crate::codex_history::ConversationStore::default();
+        let pipeline = pipeline("http://127.0.0.1:1");
+        store
+            .with_history("cyber-policy-burst-3588", |history| {
+                let committed_messages = seed_multi_turn_tool_history(history);
+                // Attempt 1..3: full-length turn (L = 11) fails upstream.
+                let mut full_failed = committed_messages.clone();
+                full_failed.push(json!({"role": "user", "content": "next task"}));
+                assert_eq!(full_failed.len(), 11);
+                let _ = pipeline
+                    .prepare_turn(&messages_body(&full_failed), Some(history))
+                    .unwrap();
+
+                // Attempt 4: Claude Code sends a shorter stripped-messages variant
+                // (S = 3 < L) which also fails upstream.
+                let short_failed = vec![
+                    committed_messages[0].clone(),
+                    committed_messages[9].clone(),
+                    json!({"role": "user", "content": "next task"}),
+                ];
+                assert_eq!(short_failed.len(), 3);
+                let _ = pipeline
+                    .prepare_turn(&messages_body(&short_failed), Some(history))
+                    .unwrap();
+
+                // Next turn: full-length transcript returns (L + 2 = 13) and succeeds.
+                let mut next_full = full_failed;
+                next_full.push(json!({"role": "assistant", "content": "API Error: cyber_policy"}));
+                next_full.push(json!({"role": "user", "content": "please continue"}));
+                assert_eq!(next_full.len(), 13);
+                let prepared = pipeline
+                    .prepare_turn(&messages_body(&next_full), Some(history))
+                    .unwrap();
+
+                assert_eq!(
+                    prepared.pending_outputs_recovered, 0,
+                    "committed tool outputs must not be counted as recovered"
+                );
+                for id in ["call_hist_1", "call_hist_2"] {
+                    assert_eq!(
+                        count_call_items(&prepared.upstream_input, "function_call", id),
+                        1,
+                        "duplicate function_call {id} in upstream_input"
+                    );
+                    assert_eq!(
+                        count_call_items(&prepared.upstream_input, "function_call_output", id),
+                        1,
+                        "duplicate function_call_output {id} in upstream_input"
+                    );
+                    assert_eq!(
+                        count_call_items(&prepared.turn_input, "function_call", id),
+                        0,
+                        "historical function_call {id} leaked into turn_input"
+                    );
+                    assert_eq!(
+                        count_call_items(&prepared.turn_input, "function_call_output", id),
+                        0,
+                        "historical function_call_output {id} leaked into turn_input"
+                    );
+                }
+                // The real assistant message at index S = 3 must not be stripped,
+                // while the failed turn's user prompt is recovered and its
+                // synthetic error reply is stripped.
+                let translated_json = serde_json::to_string(&prepared.request.input).unwrap();
+                assert!(
+                    translated_json.contains("real assistant at index 3"),
+                    "real historical assistant at index S=3 was stripped: {translated_json}"
+                );
+                assert!(
+                    !translated_json.contains("API Error: cyber_policy"),
+                    "synthetic failed assistant should be stripped: {translated_json}"
+                );
+                let turn_json = serde_json::to_string(&prepared.turn_input).unwrap();
+                assert!(
+                    turn_json.contains("next task"),
+                    "legitimate failed prompt must be recovered: {turn_json}"
+                );
+                assert!(
+                    turn_json.contains("please continue"),
+                    "latest user prompt must be present: {turn_json}"
+                );
+
+                // Commit the successful turn and verify ConversationHistory has zero duplicates.
+                let reply = vec![json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]})];
+                assert!(!record_successful_turn(history, &prepared.turn_input, &reply).unwrap());
+                let snapshot = history.snapshot();
+                for id in ["call_hist_1", "call_hist_2"] {
+                    assert_eq!(count_call_items(&snapshot, "function_call", id), 1);
+                    assert_eq!(count_call_items(&snapshot, "function_call_output", id), 1);
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// #3588: Even without a prior full-length failure, failing a shorter stripped
+    /// variant (len = S) directly must not match a later full-length transcript
+    /// whose prefix digest differs.
+    #[test]
+    fn direct_shorter_variant_failure_digest_mismatch_does_not_duplicate_history() {
+        let store = crate::codex_history::ConversationStore::default();
+        let pipeline = pipeline("http://127.0.0.1:1");
+        store
+            .with_history("direct-short-3588", |history| {
+                let committed_messages = seed_multi_turn_tool_history(history);
+                let short_failed = vec![
+                    committed_messages[0].clone(),
+                    committed_messages[9].clone(),
+                    json!({"role": "user", "content": "stripped prompt"}),
+                ];
+                let _ = pipeline
+                    .prepare_turn(&messages_body(&short_failed), Some(history))
+                    .unwrap();
+
+                let mut next_full = committed_messages;
+                next_full.push(json!({"role": "user", "content": "next task"}));
+                next_full.push(json!({"role": "assistant", "content": "API Error: transient"}));
+                next_full.push(json!({"role": "user", "content": "retry full"}));
+                let prepared = pipeline
+                    .prepare_turn(&messages_body(&next_full), Some(history))
+                    .unwrap();
+
+                assert_eq!(prepared.pending_outputs_recovered, 0);
+                for id in ["call_hist_1", "call_hist_2"] {
+                    assert_eq!(
+                        count_call_items(&prepared.upstream_input, "function_call", id),
+                        1
+                    );
+                    assert_eq!(
+                        count_call_items(&prepared.upstream_input, "function_call_output", id),
+                        1
+                    );
+                }
+                let translated_json = serde_json::to_string(&prepared.request.input).unwrap();
+                assert!(
+                    translated_json.contains("real assistant at index 3"),
+                    "real historical assistant at index S=3 was stripped: {translated_json}"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// #3588: Defense-in-depth guard in `history_aware_input` drops already-resolved
+    /// tool call/output pairs while preserving genuinely unresolved outputs.
+    #[test]
+    fn history_aware_input_drops_already_resolved_call_ids_from_pending_input() {
+        let history = vec![
+            call_item("call_resolved"),
+            output_item("call_resolved", json!("already_done")),
+            call_item("call_open"),
+        ];
+        let pending = vec![
+            call_item("call_resolved"),
+            output_item("call_resolved", json!("already_done")),
+            output_item("call_open", json!("fresh_output")),
+            json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next"}]}),
+        ];
+
+        let (upstream_input, turn_input, recovered) = history_aware_input(&history, &[], &pending);
+
+        assert_eq!(recovered, 0);
+        assert_eq!(
+            count_call_items(&upstream_input, "function_call", "call_resolved"),
+            1
+        );
+        assert_eq!(
+            count_call_items(&upstream_input, "function_call_output", "call_resolved"),
+            1
+        );
+        assert_eq!(
+            count_call_items(&turn_input, "function_call", "call_resolved"),
+            0
+        );
+        assert_eq!(
+            count_call_items(&turn_input, "function_call_output", "call_resolved"),
+            0
+        );
+        assert_eq!(
+            count_call_items(&turn_input, "function_call_output", "call_open"),
+            1
+        );
+        validate_continuation_input(&upstream_input, &[])
+            .expect("deduplicated continuation must stay balanced");
+    }
+
+    /// #3588: a mismatched `proxy_replay_start` anchor does not replay committed
+    /// historical turns when a longer transcript arrives at `prepare_turn`.
+    #[test]
+    fn proxy_replay_start_mismatch_in_prepare_turn_does_not_duplicate_history() {
+        let store = crate::codex_history::ConversationStore::default();
+        let pipeline = pipeline("http://127.0.0.1:1");
+        store
+            .with_history("proxy-mismatch-3588", |history| {
+                let committed_messages = seed_multi_turn_tool_history(history);
+                let short_proxy = vec![
+                    committed_messages[0].clone(),
+                    committed_messages[9].clone(),
+                    json!({"role": "user", "content": "short proxy turn"}),
+                ];
+                let proxy_replay = crate::codex_translate::history_replay(
+                    &messages_body(&short_proxy),
+                    history.failed_turn(),
+                    history.proxy_replay_start(),
+                )
+                .unwrap();
+                history.record_proxy_turn(proxy_replay.anchor, proxy_replay.replay_end);
+
+                let mut next_full = committed_messages;
+                next_full.push(json!({"role": "user", "content": "full continuation"}));
+                let prepared = pipeline
+                    .prepare_turn(&messages_body(&next_full), Some(history))
+                    .unwrap();
+
+                assert_eq!(prepared.pending_outputs_recovered, 0);
+                for id in ["call_hist_1", "call_hist_2"] {
+                    assert_eq!(
+                        count_call_items(&prepared.upstream_input, "function_call", id),
+                        1
+                    );
+                    assert_eq!(
+                        count_call_items(&prepared.upstream_input, "function_call_output", id),
+                        1
+                    );
+                    assert_eq!(
+                        count_call_items(&prepared.turn_input, "function_call", id),
+                        0
+                    );
+                    assert_eq!(
+                        count_call_items(&prepared.turn_input, "function_call_output", id),
+                        0
+                    );
+                }
+                let turn_json = serde_json::to_string(&prepared.turn_input).unwrap();
+                assert!(turn_json.contains("full continuation"));
+                assert!(!turn_json.contains("start tools"));
                 Ok(())
             })
             .unwrap();

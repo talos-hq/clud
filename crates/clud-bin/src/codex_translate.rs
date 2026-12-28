@@ -72,20 +72,182 @@ pub fn pending_input_items_as_values(
     input_items_as_values(&items)
 }
 
+/// Domain separator for content-anchored replay boundaries (#3588).
+const REPLAY_ANCHOR_DOMAIN: &[u8] = b"clud-codex-replay-anchor-v1\0";
+
 /// A replay with only bridge-recorded failed assistants removed. Positions
 /// remain in the original harness transcript, including across repeated failures.
 pub(crate) struct HistoryReplay {
     pub body: Vec<u8>,
     pub pending_input: Vec<serde_json::Value>,
-    pub pending_start: usize,
+    pub anchor: crate::codex_history::ReplayAnchor,
     pub replay_end: usize,
     pub recovered_outputs: usize,
+}
+
+fn hash_len(hasher: &mut Sha256, len: usize) {
+    hasher.update((len as u64).to_le_bytes());
+}
+
+fn hash_str(hasher: &mut Sha256, text: &str) {
+    hash_len(hasher, text.len());
+    hasher.update(text.as_bytes());
+}
+
+fn hash_json_value(hasher: &mut Sha256, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => hasher.update([0]),
+        serde_json::Value::Bool(flag) => {
+            hasher.update([1, u8::from(*flag)]);
+        }
+        serde_json::Value::Number(num) => {
+            hasher.update([2]);
+            hash_str(hasher, &num.to_string());
+        }
+        serde_json::Value::String(text) => {
+            hasher.update([3]);
+            hash_str(hasher, text);
+        }
+        serde_json::Value::Array(items) => {
+            hasher.update([4]);
+            hash_len(hasher, items.len());
+            for item in items {
+                hash_json_value(hasher, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            hasher.update([5]);
+            hash_len(hasher, map.len());
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by_key(|(key, _)| *key);
+            for (key, val) in entries {
+                hash_str(hasher, key);
+                hash_json_value(hasher, val);
+            }
+        }
+    }
+}
+
+fn hash_content_block(hasher: &mut Sha256, block: &ContentBlock) {
+    match block {
+        ContentBlock::Text { text } => {
+            hasher.update([1]);
+            hash_str(hasher, text);
+        }
+        ContentBlock::Image { source } => {
+            hasher.update([2]);
+            match source {
+                ImageSource::Base64 { media_type, data } => {
+                    hasher.update([1]);
+                    hash_str(hasher, media_type);
+                    hash_str(hasher, data);
+                }
+                ImageSource::Url { url } => {
+                    hasher.update([2]);
+                    hash_str(hasher, url);
+                }
+                ImageSource::Other => hasher.update([3]),
+            }
+        }
+        ContentBlock::ToolUse { id, name, input } => {
+            hasher.update([3]);
+            hash_str(hasher, id);
+            hash_str(hasher, name);
+            hash_json_value(hasher, input);
+        }
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } => {
+            hasher.update([4]);
+            hash_str(hasher, tool_use_id);
+            hasher.update([u8::from(*is_error)]);
+            match content {
+                None => hasher.update([0]),
+                Some(ToolResultContent::Text(text)) => {
+                    hasher.update([1]);
+                    hash_str(hasher, text);
+                }
+                Some(ToolResultContent::Blocks(blocks)) => {
+                    hasher.update([2]);
+                    hash_len(hasher, blocks.len());
+                    for nested in blocks {
+                        hash_content_block(hasher, nested);
+                    }
+                }
+            }
+        }
+        ContentBlock::Thinking { signature } => {
+            hasher.update([5]);
+            match signature {
+                Some(sig) => {
+                    hasher.update([1]);
+                    hash_str(hasher, sig);
+                }
+                None => hasher.update([0]),
+            }
+        }
+        ContentBlock::RedactedThinking {} => hasher.update([6]),
+        ContentBlock::Other => hasher.update([7]),
+    }
+}
+
+fn hash_message(hasher: &mut Sha256, message: &Message) {
+    hash_str(hasher, &message.role);
+    match &message.content {
+        Content::Text(text) => {
+            hasher.update([1]);
+            hash_str(hasher, text);
+        }
+        Content::Blocks(blocks) => {
+            hasher.update([2]);
+            hash_len(hasher, blocks.len());
+            for block in blocks {
+                hash_content_block(hasher, block);
+            }
+        }
+    }
+}
+
+fn messages_prefix_digest(
+    messages: &[Message],
+    pending_start: usize,
+    anchor_end: usize,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(REPLAY_ANCHOR_DOMAIN);
+    hash_len(&mut hasher, pending_start);
+    hash_len(&mut hasher, anchor_end);
+    for message in &messages[..anchor_end] {
+        hash_message(&mut hasher, message);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn make_replay_anchor(
+    messages: &[Message],
+    pending_start: usize,
+    anchor_end: usize,
+) -> crate::codex_history::ReplayAnchor {
+    crate::codex_history::ReplayAnchor {
+        pending_start,
+        anchor_end,
+        prefix_digest: messages_prefix_digest(messages, pending_start, anchor_end),
+    }
+}
+
+fn anchor_matches(anchor: &crate::codex_history::ReplayAnchor, messages: &[Message]) -> bool {
+    anchor.pending_start < anchor.anchor_end
+        && anchor.anchor_end <= messages.len()
+        && messages_prefix_digest(messages, anchor.pending_start, anchor.anchor_end)
+            == anchor.prefix_digest
 }
 
 pub(crate) fn history_replay(
     body: &[u8],
     failed: Option<&crate::codex_history::FailedTurn>,
-    proxy_start: Option<usize>,
+    proxy_start: Option<crate::codex_history::ReplayAnchor>,
 ) -> Result<HistoryReplay, TranslateError> {
     let request: MessagesRequest = serde_json::from_slice(body)
         .map_err(|error| invalid(format!("could not decode request: {error}")))?;
@@ -98,26 +260,31 @@ pub(crate) fn history_replay(
         .iter()
         .rposition(|message| message.role == "assistant")
         .map_or(last, |assistant| (assistant + 1).min(last));
-    // Compatibility clients may send only a new independent turn rather than
-    // the failed transcript. Positional recovery applies only to a replay that
-    // still reaches the recorded boundary.
+    // Compatibility clients or stripped retry variants may send an independent
+    // or truncated transcript rather than the recorded failed/proxy replay.
+    // Positional recovery applies only when the incoming transcript reaches the
+    // recorded boundary AND its canonical prefix digest matches (#3588).
     let failed = failed.filter(|failed| {
         failed
             .assistant_positions
             .last()
             .is_some_and(|end| *end <= replay_end)
+            && anchor_matches(&failed.anchor, &request.messages)
     });
     let proxy = proxy_start
-        .filter(|start| *start < replay_end)
-        .map(|pending_start| crate::codex_history::FailedTurn {
-            pending_start,
+        .filter(|anchor| {
+            anchor.pending_start < replay_end && anchor_matches(anchor, &request.messages)
+        })
+        .map(|anchor| crate::codex_history::FailedTurn {
+            anchor,
             assistant_positions: Vec::new(),
         });
     let Some(failed) = failed.or(proxy.as_ref()) else {
+        let anchor = make_replay_anchor(&request.messages, normal_start, replay_end);
         return Ok(HistoryReplay {
             body: body.to_vec(),
             pending_input: pending_input_items_as_values(body)?,
-            pending_start: normal_start,
+            anchor,
             replay_end,
             recovered_outputs: 0,
         });
@@ -129,7 +296,7 @@ pub(crate) fn history_replay(
         .messages
         .iter()
         .enumerate()
-        .skip(failed.pending_start)
+        .skip(failed.anchor.pending_start)
     {
         if message.role == "assistant" && failed.assistant_positions.contains(&index) {
             continue;
@@ -144,10 +311,15 @@ pub(crate) fn history_replay(
         }
         pending_input.extend(items);
     }
+    let body = if failed.assistant_positions.is_empty() {
+        body.to_vec()
+    } else {
+        strip_failed_assistants(body, failed)?
+    };
     Ok(HistoryReplay {
-        body: strip_failed_assistants(body, failed)?,
+        body,
         pending_input: input_items_as_values(&pending_input)?,
-        pending_start: failed.pending_start,
+        anchor: failed.anchor,
         replay_end,
         recovered_outputs,
     })
@@ -2530,6 +2702,118 @@ mod tests {
         )
         .unwrap();
         assert!(empty_tools.request.tool_choice.is_none());
+    }
+
+    /// #3588: an unmatching prefix digest on `proxy_replay_start` must not
+    /// replay committed historical messages when a longer transcript arrives.
+    #[test]
+    fn proxy_replay_start_digest_mismatch_does_not_replay_committed_history() {
+        let short_proxy_body = serde_json::to_vec(&json!({
+            "messages": [
+                {"role": "user", "content": "turn 0"},
+                {"role": "assistant", "content": "stripped proxy reply"},
+                {"role": "user", "content": "short prompt"}
+            ]
+        }))
+        .unwrap();
+        let proxy_seed = history_replay(&short_proxy_body, None, None).unwrap();
+        assert_eq!(proxy_seed.anchor.pending_start, 2);
+
+        let longer_full_body = serde_json::to_vec(&json!({
+            "messages": [
+                {"role": "user", "content": "turn 0"},
+                {"role": "assistant", "content": "real reply 0"},
+                {"role": "user", "content": "historical prompt 1"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "Bash", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}]},
+                {"role": "assistant", "content": "historical reply 2"},
+                {"role": "user", "content": "latest user prompt"}
+            ]
+        }))
+        .unwrap();
+        let replay = history_replay(&longer_full_body, None, Some(proxy_seed.anchor)).unwrap();
+
+        assert_eq!(replay.anchor.pending_start, 6);
+        assert_eq!(replay.recovered_outputs, 0);
+        assert_eq!(replay.pending_input.len(), 1);
+        let serialized = serde_json::to_string(&replay.pending_input).unwrap();
+        assert!(serialized.contains("latest user prompt"));
+        assert!(!serialized.contains("historical prompt 1"));
+        assert!(!serialized.contains("call_1"));
+    }
+
+    /// #3588: a matching prefix digest on `proxy_replay_start` continues to
+    /// replay the visible proxy turn when Codex resumes.
+    #[test]
+    fn proxy_replay_start_matching_digest_replays_proxy_turn() {
+        let proxy_turn_body = serde_json::to_vec(&json!({
+            "messages": [
+                {"role": "user", "content": "turn 0"},
+                {"role": "assistant", "content": "codex reply 0"},
+                {"role": "user", "content": "proxy prompt"}
+            ]
+        }))
+        .unwrap();
+        let proxy_seed = history_replay(&proxy_turn_body, None, None).unwrap();
+
+        let next_codex_body = serde_json::to_vec(&json!({
+            "messages": [
+                {"role": "user", "content": "turn 0"},
+                {"role": "assistant", "content": "codex reply 0"},
+                {"role": "user", "content": "proxy prompt"},
+                {"role": "assistant", "content": "proxy answer"},
+                {"role": "user", "content": "back to codex"}
+            ]
+        }))
+        .unwrap();
+        let replay = history_replay(&next_codex_body, None, Some(proxy_seed.anchor)).unwrap();
+
+        assert_eq!(replay.anchor, proxy_seed.anchor);
+        assert_eq!(replay.pending_input.len(), 3);
+        let serialized = serde_json::to_string(&replay.pending_input).unwrap();
+        assert!(serialized.contains("proxy prompt"));
+        assert!(serialized.contains("proxy answer"));
+        assert!(serialized.contains("back to codex"));
+    }
+
+    /// #3588: a mismatched `FailedTurn` digest must neither replay committed
+    /// turns nor strip a real assistant message sitting at `assistant_positions`.
+    #[test]
+    fn failed_turn_digest_mismatch_preserves_real_assistant_and_skips_stale_replay() {
+        let short_failed_body = serde_json::to_vec(&json!({
+            "messages": [
+                {"role": "user", "content": "turn 0"},
+                {"role": "assistant", "content": "stripped"},
+                {"role": "user", "content": "retry"}
+            ]
+        }))
+        .unwrap();
+        let seed = history_replay(&short_failed_body, None, None).unwrap();
+        let stale_failed = crate::codex_history::FailedTurn {
+            anchor: seed.anchor,
+            assistant_positions: vec![seed.replay_end],
+        };
+
+        let full_body = serde_json::to_vec(&json!({
+            "messages": [
+                {"role": "user", "content": "turn 0"},
+                {"role": "assistant", "content": "reply 0"},
+                {"role": "user", "content": "historical prompt"},
+                {"role": "assistant", "content": "real assistant at index 3"},
+                {"role": "user", "content": "latest prompt"}
+            ]
+        }))
+        .unwrap();
+        let replay = history_replay(&full_body, Some(&stale_failed), None).unwrap();
+
+        assert_eq!(replay.anchor.pending_start, 4);
+        assert_eq!(replay.recovered_outputs, 0);
+        assert_eq!(replay.pending_input.len(), 1);
+        let body_text = String::from_utf8(replay.body).unwrap();
+        assert!(
+            body_text.contains("real assistant at index 3"),
+            "real assistant at index 3 must not be stripped: {body_text}"
+        );
     }
 }
 
