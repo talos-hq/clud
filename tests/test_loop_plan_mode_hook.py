@@ -7,25 +7,20 @@ import os
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 from tests import process
 from tests.metered_consent import consent
 
-SESSION = "loop-plan-mode-1844"
 DENIED = "loop-plan-mode"
+_LoopWorld = tuple[str, dict[str, str], Path, str]
 
 
-@pytest.fixture
-def loop_world(tmp_path: Path) -> Iterator[tuple[str, dict[str, str], Path]]:
+def _isolated_env(home: Path, state_dir: Path) -> tuple[str, dict[str, str]]:
     binary = os.environ.get("CLUD_TEST_BINARY") or shutil.which("clud")
     assert binary, "build the clud test binary first"
-    home = tmp_path / "home"
-    home.mkdir()
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    (repo / ".git").mkdir()
     env = os.environ.copy()
     for name in tuple(env):
         if name.startswith("CLUD_"):
@@ -35,7 +30,7 @@ def loop_world(tmp_path: Path) -> Iterator[tuple[str, dict[str, str], Path]]:
             "HOME": str(home),
             "USERPROFILE": str(home),
             "CLUD_HOOK_HOME": str(home),
-            "CLUD_DAEMON_STATE_DIR": str(tmp_path / "state"),
+            "CLUD_DAEMON_STATE_DIR": str(state_dir),
             "CLUD_DAEMON_TEST_MODE": "1",
             "CLUD_INTEGRATION_TESTS": "1",
             "CLUD_NO_UNLOCK": "1",
@@ -43,6 +38,15 @@ def loop_world(tmp_path: Path) -> Iterator[tuple[str, dict[str, str], Path]]:
             "SOLDR_BROKER_AUTOSPAWN": "0",
         }
     )
+    return binary, env
+
+
+@pytest.fixture(scope="module")
+def loop_daemon(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[str, dict[str, str]]]:
+    root = tmp_path_factory.mktemp("loop-plan-mode-daemon")
+    home = root / "home"
+    home.mkdir()
+    binary, env = _isolated_env(home, root / "state")
     try:
         started = process.run(
             [binary, "daemon", "api-info", "--json"],
@@ -52,7 +56,7 @@ def loop_world(tmp_path: Path) -> Iterator[tuple[str, dict[str, str], Path]]:
             timeout=60,
         )
         assert started.returncode == 0, started.stdout + started.stderr
-        yield binary, env, repo
+        yield binary, env
     finally:
         process.run(
             [binary, "daemon", "stop"],
@@ -63,14 +67,21 @@ def loop_world(tmp_path: Path) -> Iterator[tuple[str, dict[str, str], Path]]:
         )
 
 
-def _hook(
-    world: tuple[str, dict[str, str], Path], event: str, **fields: object
-) -> process.CompletedProcess[str]:
-    binary, env, repo = world
+@pytest.fixture
+def loop_world(loop_daemon: tuple[str, dict[str, str]], tmp_path: Path) -> _LoopWorld:
+    binary, base_env = loop_daemon
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    return binary, dict(base_env), repo, f"loop-plan-mode-{uuid4().hex[:12]}"
+
+
+def _hook(world: _LoopWorld, event: str, **fields: object) -> process.CompletedProcess[str]:
+    binary, env, repo, session_id = world
     return process.run(
         [binary, "__cmd-scan", "--event", event],
         input=json.dumps(
-            {"session_id": SESSION, "cwd": str(repo), "hook_event_name": event, **fields}
+            {"session_id": session_id, "cwd": str(repo), "hook_event_name": event, **fields}
         ),
         env=env,
         cwd=repo,
@@ -80,7 +91,7 @@ def _hook(
     )
 
 
-def test_loop_prompt_denies_plan_mode(loop_world: tuple[str, dict[str, str], Path]) -> None:
+def test_loop_prompt_denies_plan_mode(loop_world: _LoopWorld) -> None:
     prompt = _hook(loop_world, "UserPromptSubmit", prompt="/loop 20m fix the next issue")
     assert prompt.returncode == 0, prompt.stderr
     result = _hook(loop_world, "PreToolUse", tool_name="EnterPlanMode", tool_input={})
@@ -90,21 +101,17 @@ def test_loop_prompt_denies_plan_mode(loop_world: tuple[str, dict[str, str], Pat
     assert DENIED in decision["permissionDecisionReason"]
 
 
-def _plan(world: tuple[str, dict[str, str], Path], **fields: object) -> int:
+def _plan(world: _LoopWorld, **fields: object) -> int:
     return _hook(world, "PreToolUse", tool_name="EnterPlanMode", tool_input={}, **fields).returncode
 
 
 @pytest.mark.parametrize("prompt", ["fix this", "explain /loop", "/loophole", "don't use /loop"])
-def test_plain_interactive_prompts_keep_plan_mode(
-    loop_world: tuple[str, dict[str, str], Path], prompt: str
-) -> None:
+def test_plain_interactive_prompts_keep_plan_mode(loop_world: _LoopWorld, prompt: str) -> None:
     assert _hook(loop_world, "UserPromptSubmit", prompt=prompt).returncode == 0
     assert _plan(loop_world) == 0
 
 
-def test_loop_state_is_session_scoped_and_opt_out_wins(
-    loop_world: tuple[str, dict[str, str], Path],
-) -> None:
+def test_loop_state_is_session_scoped_and_opt_out_wins(loop_world: _LoopWorld) -> None:
     _hook(loop_world, "UserPromptSubmit", prompt="/loop fix it")
     assert _plan(loop_world, session_id="other-session") == 0
     assert _plan(loop_world) == 2
@@ -112,16 +119,14 @@ def test_loop_state_is_session_scoped_and_opt_out_wins(
     assert _plan(loop_world) == 0
 
 
-def _scheduled(world: tuple[str, dict[str, str], Path], tool: str, job: str) -> None:
+def _scheduled(world: _LoopWorld, tool: str, job: str) -> None:
     result = _hook(
         world, "PostToolUse", tool_name=tool, tool_input={"id": job}, tool_response={"id": job}
     )
     assert result.returncode == 0, result.stderr
 
 
-def test_only_the_last_cron_delete_restores_plan_mode(
-    loop_world: tuple[str, dict[str, str], Path],
-) -> None:
+def test_only_the_last_cron_delete_restores_plan_mode(loop_world: _LoopWorld) -> None:
     _scheduled(loop_world, "CronCreate", "first")
     _scheduled(loop_world, "CronCreate", "second")
     assert _plan(loop_world) == 2
@@ -131,9 +136,7 @@ def test_only_the_last_cron_delete_restores_plan_mode(
     assert _plan(loop_world) == 0
 
 
-def test_failed_schedule_and_unrelated_tools_do_not_start_a_loop(
-    loop_world: tuple[str, dict[str, str], Path],
-) -> None:
+def test_failed_schedule_and_unrelated_tools_do_not_start_a_loop(loop_world: _LoopWorld) -> None:
     _hook(
         loop_world,
         "PostToolUseFailure",
@@ -145,9 +148,7 @@ def test_failed_schedule_and_unrelated_tools_do_not_start_a_loop(
     assert _plan(loop_world) == 0
 
 
-def test_native_inventory_and_dynamic_stop_clear_scheduling_state(
-    loop_world: tuple[str, dict[str, str], Path],
-) -> None:
+def test_native_inventory_and_dynamic_stop_clear_scheduling_state(loop_world: _LoopWorld) -> None:
     _hook(
         loop_world,
         "PostToolUse",
@@ -169,9 +170,7 @@ def test_native_inventory_and_dynamic_stop_clear_scheduling_state(
     assert _plan(loop_world) == 0
 
 
-def test_an_existing_manual_plan_gets_recovery_context(
-    loop_world: tuple[str, dict[str, str], Path],
-) -> None:
+def test_an_existing_manual_plan_gets_recovery_context(loop_world: _LoopWorld) -> None:
     result = _hook(loop_world, "UserPromptSubmit", prompt="/loop fix it", permission_mode="plan")
     assert result.returncode == 0
     context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
@@ -179,17 +178,20 @@ def test_an_existing_manual_plan_gets_recovery_context(
     assert "cannot force" in context
 
 
-def test_session_end_releases_the_loop_marker(loop_world: tuple[str, dict[str, str], Path]) -> None:
+def test_session_end_releases_the_loop_marker(loop_world: _LoopWorld) -> None:
     _hook(loop_world, "UserPromptSubmit", prompt="/loop fix it")
     _hook(loop_world, "SessionEnd", reason="prompt_input_exit")
     assert _plan(loop_world) == 0
 
 
 @pytest.mark.parametrize("allowed", [False, True])
-def test_openrouter_launch_carries_explicit_plan_mode_choice(
-    loop_world: tuple[str, dict[str, str], Path], allowed: bool
-) -> None:
-    binary, env, repo = loop_world
+def test_openrouter_launch_carries_explicit_plan_mode_choice(tmp_path: Path, allowed: bool) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    binary, env = _isolated_env(home, tmp_path / "state")
     result = process.run(
         [
             binary,

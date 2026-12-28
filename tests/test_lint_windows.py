@@ -76,6 +76,22 @@ TOOLS = [
 ]
 
 
+REPO_GUARDS = (
+    "ci.banned_untyped_json",
+    "ci.banned_imports",
+    "ci.banned_legacy_deletion",
+    "ci.banned_cross_tools",
+    "ci.banned_skill_sources",
+    "ci.banned_python3",
+    "ci.banned_home_dir",
+    "ci.banned_hook_paths",
+    "ci.banned_wheel_writes",
+    "ci.fetch_fallbacks",
+    "ci.banned_empty_harnesses",
+    "ci.harness_budget",
+)
+
+
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
@@ -93,13 +109,17 @@ def test_every_mode_runs_the_tools_through_soldr_lint(
 ) -> None:
     ran: list[list[str]] = []
     direct: list[list[str]] = []
+    guards: list[str] = []
     monkeypatch.setattr("ci.env.activate", lambda: None)
     monkeypatch.setattr("ci.env.soldr_path", lambda: "soldr")
     monkeypatch.setattr(lint, "run", lambda argv: direct.append(argv[1:]) or 0)
     monkeypatch.setattr(lint, "run_soldr_lint", lambda argv: ran.append(argv[1:]) or 0)
+    for guard in REPO_GUARDS:
+        monkeypatch.setattr(f"{guard}.main", lambda g=guard: guards.append(g) or 0)
     assert lint.main(args) == 0
     assert ran == expected
     assert direct == [["-m", "basedpyright"]]
+    assert guards == list(REPO_GUARDS)
     monkeypatch.setattr(lint, "run_soldr_lint", lambda _argv: 1)
     assert lint.main(args) == (1 if expected else 0)
 
