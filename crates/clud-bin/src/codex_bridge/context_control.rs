@@ -147,6 +147,7 @@ pub(super) fn serve_context_compact(
     conversation_key: ConversationKey,
     cache_health: &SharedCacheHealth,
 ) {
+    let trace = RequestTrace::new(log, Operation::ContextCompact);
     let operation = with_conversation_history(
         conversations,
         cache_health,
@@ -187,7 +188,7 @@ pub(super) fn serve_context_compact(
             }
             let result = validation
                 .and_then(|()| {
-                    build_pipeline(config, log, &conversation_key, codex_redactor(config))
+                    build_pipeline(config, &trace, &conversation_key, codex_redactor(config))
                         .map_err(PipelineError::Upstream)
                 })
                 .and_then(|pipeline| pipeline.compact_canonical_history(snapshot, shutdown))
@@ -218,7 +219,7 @@ pub(super) fn serve_context_compact(
             let _ = write_response(stream, 204, "application/json", b"", false);
         }
         Ok(Err(error)) => {
-            let _ = write_pipeline_error(stream, &error, log, Some(&config.status_usage));
+            let _ = write_pipeline_error(stream, &error, &trace, Some(&config.status_usage));
         }
         Err(error) => {
             write_history_error(stream, error, log);

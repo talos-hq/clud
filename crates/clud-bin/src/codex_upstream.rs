@@ -748,6 +748,7 @@ pub struct UpstreamClient<C: CredentialSource> {
     /// Stable upstream cache/session identity.
     session_id: String,
     retry_observer: Option<RetryObserver>,
+    pub(crate) response_attempts: std::sync::Arc<std::sync::atomic::AtomicU32>,
     shutdown_sockets: Option<std::sync::Arc<crate::serve_transport::SocketRegistry>>,
     /// The bearer actually sent on the last attempt may differ from the
     /// source's initial bearer after a guarded 401 refresh.
@@ -818,6 +819,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             compatibility_version: subscription_client_version,
             session_id: new_session_id(),
             retry_observer: None,
+            response_attempts: Default::default(),
             shutdown_sockets: None,
             last_target: Mutex::new(None),
             redaction: None,
@@ -1070,6 +1072,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                 return Err(UpstreamError::Cancelled);
             }
             *self.lock_target()? = Some(target.clone());
+            self.response_attempts.fetch_add(1, Ordering::Relaxed);
             match self.attempt(&target, body, cancel, deadline, sink, delivered) {
                 Ok(bytes) => {
                     return Ok(StreamOutcome {

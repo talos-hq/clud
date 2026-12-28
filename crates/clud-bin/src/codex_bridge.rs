@@ -8,7 +8,7 @@ use crate::cache_health::{CacheHealth, CacheHealthTracker, TokenUsage, UsageTota
 use crate::codex_history::{ConversationKey, ConversationRoute, ConversationStore, HistoryLimits};
 use crate::codex_model::ModelSpec;
 use crate::codex_pipeline::{Pipeline, PipelineError, ProviderFailure};
-use crate::codex_sse::InBandFailure;
+use crate::codex_sse::{InBandFailure, ProviderKind};
 use crate::codex_upstream::{
     ApiKeyCredentials, CredentialSource, FailureClass, ImagesStreamOutcome, ResolvedCredentials,
     UpstreamClient, UpstreamConfig, UpstreamError, UpstreamFailure, UpstreamTarget,
@@ -23,6 +23,8 @@ use crate::sync::{self, Deadline, JoinError, Mutex, MutexGuard, WaitError};
 
 mod cache_notices;
 mod context_control;
+mod diagnostics;
+use diagnostics::{Operation, RequestTrace};
 mod proxy;
 mod socket;
 use base64::Engine as _;
@@ -43,12 +45,6 @@ use std::time::{Duration, Instant};
 /// that API accepts turns a legitimate request into a bridge-only `413` that
 /// looks like a client bug. A single base64 screenshot already exceeds the
 /// fixture-era 1 MiB; see `a_representative_request_fits_the_body_cap`.
-/// What the operator log and the stderr banner say when the exhaustion
-/// arrived in-band. The client already received the translator's own
-/// synthesized `error` frame; this is the copy for the human watching the
-/// terminal.
-const IN_BAND_QUOTA_MESSAGE: &str = "upstream account quota exhausted mid-stream -- check your plan usage, or switch providers with --claude";
-
 const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MAX_HEADER_BYTES: usize = 32 * 1024;
 /// Header reads stay on a short absolute deadline: it is the slowloris
@@ -1871,8 +1867,12 @@ fn route_responses_compact(
             return;
         }
     };
-    let client = match codex_upstream_client(config, log, conversation_key, codex_redactor(config))
-    {
+    let client = match codex_upstream_client(
+        config,
+        &RequestTrace::new(log, Operation::ResponsesCompact),
+        conversation_key,
+        codex_redactor(config),
+    ) {
         Ok(client) => client,
         Err(error) => {
             let (status, message) = compact_failure(&error);
@@ -2250,8 +2250,12 @@ fn serve_images(
             return;
         }
     };
-    let client = match codex_upstream_client(config, log, conversation_key, codex_redactor(config))
-    {
+    let client = match codex_upstream_client(
+        config,
+        &RequestTrace::new(log, Operation::Images),
+        conversation_key,
+        codex_redactor(config),
+    ) {
         Ok(client) => client,
         Err(error) => {
             let (status, message) = images_failure(&error);
@@ -2447,8 +2451,12 @@ fn route_alpha_search(
         return;
     }
     let prepared = crate::alpha_search_ingress::prepare_search(&body);
-    let client = match codex_upstream_client(config, log, conversation_key, codex_redactor(config))
-    {
+    let client = match codex_upstream_client(
+        config,
+        &RequestTrace::new(log, Operation::Search),
+        conversation_key,
+        codex_redactor(config),
+    ) {
         Ok(client) => client,
         Err(error) => {
             let (status, message) = search_failure(&error);
@@ -2958,11 +2966,11 @@ fn sessionless_conversation_key(
 /// end-to-end tests proved transport and auth but nothing about translation.
 fn build_pipeline(
     config: &BridgeConfig,
-    log: Option<&SharedBridgeLog>,
+    trace: &RequestTrace,
     conversation_key: &ConversationKey,
     redaction: Option<&SharedSession>,
 ) -> Result<Pipeline<ResolvedCredentials>, UpstreamError> {
-    let client = codex_upstream_client(config, log, conversation_key, redaction)?;
+    let client = codex_upstream_client(config, trace, conversation_key, redaction)?;
     let mut pipeline = Pipeline::new(client);
     if let Some(model) = config.default_model.clone() {
         pipeline = pipeline.with_default_model(model);
@@ -2978,7 +2986,7 @@ fn build_pipeline(
 /// credentials their own way.
 fn codex_upstream_client(
     config: &BridgeConfig,
-    log: Option<&SharedBridgeLog>,
+    trace: &RequestTrace,
     conversation_key: &ConversationKey,
     redaction: Option<&SharedSession>,
 ) -> Result<UpstreamClient<ResolvedCredentials>, UpstreamError> {
@@ -3008,9 +3016,11 @@ fn codex_upstream_client(
     if config.standalone_client_auth {
         client = client.with_shutdown_sockets(Arc::clone(&config.standalone_upstreams));
     }
-    if let Some(log) = log.cloned() {
-        client = client.with_retry_observer(move |error, attempt, budget, backoff| {
-            record_retry(&log, error, attempt, budget, backoff);
+    if trace.log.is_some() {
+        client.response_attempts = Arc::clone(&trace.attempts);
+        let trace = trace.clone();
+        client = client.with_retry_observer(move |error, _attempt, budget, backoff| {
+            record_retry(&trace, error, budget, backoff);
         });
     }
     Ok(client)
@@ -3895,7 +3905,15 @@ fn serve_messages(
         }
         None => (conversations, conversation_key),
     };
-    let pipeline = match build_pipeline(config, log, conversation_key, redaction) {
+    let trace = RequestTrace::new(
+        log,
+        if streaming {
+            Operation::MessagesStream
+        } else {
+            Operation::MessagesComplete
+        },
+    );
+    let pipeline = match build_pipeline(config, &trace, conversation_key, redaction) {
         Ok(pipeline) => pipeline,
         Err(error) => {
             let failure = PipelineError::Upstream(error);
@@ -3905,11 +3923,10 @@ fn serve_messages(
                 }
             }
             let status = failure.http_status();
-            let _ = write_pipeline_error(stream, &failure, log, Some(&config.status_usage));
+            let _ = write_pipeline_error(stream, &failure, &trace, Some(&config.status_usage));
             return ProxyOutcome::local(status);
         }
     };
-    let message_id = new_message_id();
     let turn = MessagesTurn {
         config,
         shutdown,
@@ -3920,7 +3937,7 @@ fn serve_messages(
         log,
         cache_health,
         pipeline: &pipeline,
-        message_id: &message_id,
+        trace: &trace,
         redaction,
         probe,
     };
@@ -3983,7 +4000,7 @@ struct MessagesTurn<'a> {
     log: Option<&'a SharedBridgeLog>,
     cache_health: &'a SharedCacheHealth,
     pipeline: &'a Pipeline<ResolvedCredentials>,
-    message_id: &'a str,
+    trace: &'a RequestTrace,
     redaction: Option<&'a SharedSession>,
     probe: bool,
 }
@@ -4018,12 +4035,12 @@ fn codex_pre_commit_failover_verdict(error: &PipelineError) -> Option<RouteVerdi
                 Some(RouteVerdict::Unauthenticated)
             }
         }
-        PipelineError::Provider(failure) => match failure.kind.as_str() {
-            "billing_error" => Some(RouteVerdict::Drained),
-            "rate_limit_error" | "overloaded_error" | "api_error" => {
-                Some(RouteVerdict::ProviderFault)
-            }
-            "authentication_error" => Some(RouteVerdict::Unauthenticated),
+        PipelineError::Provider(failure) => match failure.kind {
+            ProviderKind::BillingError => Some(RouteVerdict::Drained),
+            ProviderKind::RateLimitError
+            | ProviderKind::OverloadedError
+            | ProviderKind::Generic => Some(RouteVerdict::ProviderFault),
+            ProviderKind::AuthenticationError => Some(RouteVerdict::Unauthenticated),
             _ => None,
         },
         _ => None,
@@ -4088,7 +4105,7 @@ fn stream_with_redaction(
         };
         turn.pipeline.stream_with_history(
             turn.body,
-            turn.message_id,
+            &turn.trace.id,
             turn.shutdown,
             &mut sink,
             history,
@@ -4171,7 +4188,7 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
             if writer.started() {
                 // Committed: the pipeline has already emitted a sanitized
                 // `error` event, so just close the body cleanly.
-                log_pipeline_error(&error, log);
+                log_pipeline_error(&error, turn.trace, true);
                 // ...but a drained account still deserves the banner. This
                 // is the same failure as the pre-commit case; the only
                 // difference is that a frame had already gone out, which
@@ -4181,12 +4198,12 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
                 ProxyOutcome::local(200)
             } else {
                 if let PipelineError::Provider(failure) = &error {
-                    if failure.kind == "authentication_error" {
+                    if failure.kind == ProviderKind::AuthenticationError {
                         mark_auth_recheck(&config.auth_recheck, turn.pipeline);
                     }
                     if let Some(diagnostic) = &failure.diagnostic {
                         log_in_band_failure(
-                            log,
+                            turn.trace,
                             &diagnostic.failure,
                             request_phase(turn.body),
                             diagnostic.request_shape.clone(),
@@ -4199,7 +4216,8 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
                     }
                 }
                 let status = error.http_status();
-                let _ = write_pipeline_error(stream, &error, log, Some(&config.status_usage));
+                let _ =
+                    write_pipeline_error(stream, &error, turn.trace, Some(&config.status_usage));
                 ProxyOutcome::local(status)
             }
         }
@@ -4230,26 +4248,20 @@ fn report_stream_summary(turn: &MessagesTurn<'_>, summary: &crate::codex_pipelin
     }
     if let Some(failure) = summary.in_band_failure.as_ref() {
         log_in_band_failure(
-            log,
+            turn.trace,
             failure,
             request_phase(turn.body),
             summary.request_shape.clone(),
         );
-    }
-    // A quota failure delivered inside a 200 SSE stream used to
-    // produce HTTP 200, no log line even under
-    // `CLUD_CODEX_BRIDGE_DEBUG=1`, and an abruptly truncated turn.
-    // The status is committed by now, but silence is not forced.
-    // The translator also marks authentication failures as
-    // account-level, but they are not quota exhaustion: the next
-    // turn may recover them under the credential lock.
-    if summary.terminal_account_failure && !summary.authentication_failure {
         let error = PipelineError::Provider(ProviderFailure {
-            kind: "billing_error".to_string(),
-            message: IN_BAND_QUOTA_MESSAGE.to_string(),
-            diagnostic: None,
+            kind: failure.kind,
+            message: failure.client_message().into(),
+            diagnostic: Some(Box::new(crate::codex_pipeline::InBandDiagnostic {
+                failure: failure.clone(),
+                request_shape: summary.request_shape.clone(),
+            })),
         });
-        log_pipeline_error(&error, log);
+        log_pipeline_error(&error, turn.trace, true);
         warn_once_on_terminal_failure(&error, Some(&turn.config.status_usage));
     }
 }
@@ -4269,7 +4281,7 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
             }
             let completed = turn.pipeline.complete_with_history(
                 turn.body,
-                turn.message_id,
+                &turn.trace.id,
                 turn.shutdown,
                 history,
             );
@@ -4330,12 +4342,12 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
         Ok(Some(Err(error))) => {
             log_continuation_invariant(&error, conversation_key, log);
             if let PipelineError::Provider(failure) = &error {
-                if failure.kind == "authentication_error" {
+                if failure.kind == ProviderKind::AuthenticationError {
                     mark_auth_recheck(&config.auth_recheck, turn.pipeline);
                 }
                 if let Some(diagnostic) = &failure.diagnostic {
                     log_in_band_failure(
-                        log,
+                        turn.trace,
                         &diagnostic.failure,
                         request_phase(turn.body),
                         diagnostic.request_shape.clone(),
@@ -4348,7 +4360,7 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
                 }
             }
             let status = error.http_status();
-            let _ = write_pipeline_error(stream, &error, log, Some(&config.status_usage));
+            let _ = write_pipeline_error(stream, &error, turn.trace, Some(&config.status_usage));
             ProxyOutcome::local(status)
         }
         Err(error) => ProxyOutcome::local(write_history_error(stream, error, log)),
@@ -4384,13 +4396,38 @@ fn record_model_substitution(log: Option<&SharedBridgeLog>, requested: &str, ser
 /// which is correct but leaves an operator with no way to tell a translation
 /// bug from an upstream outage. This prints the classification only -- never an
 /// upstream body, which can carry account identifiers.
-fn log_pipeline_error(error: &PipelineError, log: Option<&SharedBridgeLog>) {
-    if let Some(log) = log {
-        let mut event = serde_json::json!({
-            "ts_ms": unix_ms(),
-            "event": "pipeline_failure",
-            "downstream_status": error.http_status(),
-            "kind": pipeline_error_kind(error),
+fn log_pipeline_error(error: &PipelineError, trace: &RequestTrace, committed: bool) {
+    let downstream_status = if committed { 200 } else { error.http_status() };
+    if let Some(log) = &trace.log {
+        let mut outcome = diagnostics::Outcome {
+            trace: trace.fields(),
+            downstream_status,
+            committed,
+            upstream_status: None,
+            provider_kind: None,
+            model_not_found: None,
+            reason: None,
+        };
+        match error {
+            PipelineError::Upstream(UpstreamError::Status(failure)) => {
+                outcome.upstream_status = Some(failure.status());
+                outcome.model_not_found = Some(failure.is_model_not_found());
+            }
+            PipelineError::Upstream(error) => outcome.reason = diagnostics::reason(error),
+            PipelineError::Provider(failure) => {
+                outcome.provider_kind = Some(failure.kind);
+                outcome.upstream_status = Some(200);
+                outcome.model_not_found = failure
+                    .diagnostic
+                    .as_ref()
+                    .map(|d| d.failure.code == Some(crate::codex_sse::ErrorCode::ModelNotFound));
+            }
+            _ => {}
+        }
+        let mut event = serde_json::json!(diagnostics::Record {
+            ts_ms: unix_ms(),
+            kind: pipeline_error_kind(error),
+            event: diagnostics::Event::PipelineFailure { outcome },
         });
         if let PipelineError::Upstream(UpstreamError::Status(failure)) = error {
             add_failure_fields(&mut event, failure);
@@ -4401,7 +4438,7 @@ fn log_pipeline_error(error: &PipelineError, log: Option<&SharedBridgeLog>) {
         crate::loop_console::diagnostic!(
             "[clud] codex bridge: {} -> HTTP {}",
             error,
-            error.http_status()
+            downstream_status
         );
         // The classification, the correlation ids, and the scrubbed reason.
         // Without this an operator can see *that* a 502 happened but not
@@ -4484,22 +4521,22 @@ fn log_pending_outputs_recovered(
 }
 
 fn log_in_band_failure(
-    log: Option<&SharedBridgeLog>,
+    trace: &RequestTrace,
     failure: &InBandFailure,
-    phase: &'static str,
-    request_shape: serde_json::Value,
+    phase: diagnostics::Phase,
+    request_shape: crate::codex_pipeline::RequestShape,
 ) {
-    let event = serde_json::json!({
-        "ts_ms": unix_ms(),
-        "event": "in_band_upstream_failure",
-        "upstream_status": 400,
-        "category": failure.category,
-        "code": failure.code,
-        "request_id": failure.request_id,
-        "phase": phase,
-        "request_shape": request_shape,
+    let event = serde_json::json!(diagnostics::Event::InBandUpstreamFailure {
+        ts_ms: unix_ms(),
+        upstream_status: 200,
+        bridge_request_id: trace.id.clone(),
+        category: failure.category,
+        code: failure.code,
+        request_id: failure.request_id.clone(),
+        phase,
+        request_shape,
     });
-    if let Some(log) = log {
+    if let Some(log) = &trace.log {
         with_log(log, |log| log.record(event.clone()));
     }
     if std::env::var_os("CLUD_CODEX_BRIDGE_DEBUG").is_some_and(|value| value == "1") {
@@ -4507,22 +4544,34 @@ fn log_in_band_failure(
     }
 }
 
-fn request_phase(body: &[u8]) -> &'static str {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return "initial";
-    };
-    let messages = value
-        .get("messages")
-        .and_then(serde_json::Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if messages
-        .iter()
-        .any(|message| message.get("role").and_then(serde_json::Value::as_str) == Some("assistant"))
-    {
-        "continuation"
-    } else {
-        "initial"
+fn request_phase(body: &[u8]) -> diagnostics::Phase {
+    use diagnostics::Phase;
+    #[derive(serde::Deserialize)]
+    struct Request {
+        messages: Vec<Message>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Message {
+        role: Role,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Role {
+        Assistant,
+        #[serde(other)]
+        Other,
+    }
+    match serde_json::from_slice::<Request>(body) {
+        Ok(request)
+            if request
+                .messages
+                .iter()
+                .any(|m| matches!(m.role, Role::Assistant)) =>
+        {
+            Phase::Continuation
+        }
+        Ok(_) => Phase::Initial,
+        Err(_) => Phase::Unknown,
     }
 }
 
@@ -4542,17 +4591,22 @@ fn write_history_error(
         error.to_string(),
     ));
     let status = failure.http_status();
-    let _ = write_pipeline_error(stream, &failure, log, None);
+    let _ = write_pipeline_error(
+        stream,
+        &failure,
+        &RequestTrace::new(log, Operation::History),
+        None,
+    );
     status
 }
 
 fn write_pipeline_error(
     stream: &mut BridgeSocket,
     error: &PipelineError,
-    log: Option<&SharedBridgeLog>,
+    trace: &RequestTrace,
     status_usage: Option<&SharedStatusUsage>,
 ) -> io::Result<()> {
-    log_pipeline_error(error, log);
+    log_pipeline_error(error, trace, false);
     warn_once_on_terminal_failure(error, status_usage);
     let status = error.http_status();
     let body = serde_json::json!({
@@ -4761,20 +4815,28 @@ fn record_catalog_advertised(log: Option<&SharedBridgeLog>, model_ids: &[&str]) 
 }
 
 fn record_retry(
-    log: &SharedBridgeLog,
+    trace: &RequestTrace,
     error: &UpstreamError,
-    attempt: u32,
     budget: u32,
     backoff: Option<Duration>,
 ) {
-    let mut event = serde_json::json!({
-        "ts_ms": unix_ms(),
-        "event": "upstream_attempt",
-        "kind": upstream_error_kind(error),
-        "attempt": attempt,
-        "budget": budget,
-        "decision": if backoff.is_some() { "retry" } else { "stop" },
-        "backoff_ms": backoff.map(|value| value.as_millis() as u64),
+    let Some(log) = &trace.log else {
+        return;
+    };
+    let mut event = serde_json::json!(diagnostics::Record {
+        ts_ms: unix_ms(),
+        kind: upstream_error_kind(error),
+        event: diagnostics::Event::UpstreamAttempt {
+            trace: trace.fields(),
+            reason: diagnostics::reason(error),
+            budget,
+            decision: if backoff.is_some() {
+                diagnostics::Decision::Retry
+            } else {
+                diagnostics::Decision::Stop
+            },
+            backoff_ms: backoff.map(|value| value.as_millis() as u64),
+        },
     });
     if let UpstreamError::Status(failure) = error {
         add_failure_fields(&mut event, failure);

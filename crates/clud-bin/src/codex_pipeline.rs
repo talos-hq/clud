@@ -20,7 +20,7 @@ use crate::cache_health::TokenUsage;
 use crate::codex_auth::{REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY};
 use crate::codex_history::{ConversationHistory, HistoryError};
 use crate::codex_model::ModelSpec;
-use crate::codex_sse::{FrameDecoder, InBandFailure, StreamTranslator};
+use crate::codex_sse::{ErrorCode, FrameDecoder, InBandFailure, ProviderKind, StreamTranslator};
 use crate::codex_translate::{
     default_model_spec, translate_bytes, CompactResponse, CompactionError, ResponsesRequest,
     SystemPlacement, TranslateError, TranslateOptions,
@@ -67,7 +67,7 @@ pub struct StreamSummary {
     pub in_band_failure: Option<InBandFailure>,
     /// Field names, item kinds, and counts from the translated Responses
     /// request. It intentionally omits all user/model/tool values.
-    pub request_shape: serde_json::Value,
+    pub request_shape: RequestShape,
     /// How many orphaned tool results this turn had to rewrite into user
     /// messages (compaction wedge — see `repair_orphaned_outputs`). Non-zero
     /// means the session was about to be permanently 400ed by the Responses
@@ -118,14 +118,14 @@ impl Completion {
     }
 }
 
-/// Operator-only diagnostic paired with an in-band invalid request.
+/// Operator-only diagnostic paired with an in-band provider error.
 ///
 /// Boxing it keeps the hot `PipelineError` result compact while preserving the
 /// bounded, allowlisted failure metadata for the HTTP boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InBandDiagnostic {
     pub failure: InBandFailure,
-    pub request_shape: serde_json::Value,
+    pub request_shape: RequestShape,
 }
 
 /// A provider failure delivered *inside* an otherwise-successful stream.
@@ -136,9 +136,9 @@ pub struct InBandDiagnostic {
 /// type. No upstream byte is carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderFailure {
-    pub kind: String,
+    pub kind: ProviderKind,
     pub message: String,
-    /// Operator-only metadata retained from an in-band invalid request. This
+    /// Operator-only metadata retained from an in-band provider error. This
     /// cannot contain an upstream body; [`InBandFailure`] is allowlisted.
     pub diagnostic: Option<Box<InBandDiagnostic>>,
 }
@@ -186,7 +186,7 @@ impl PipelineError {
         match self {
             Self::Upstream(error) => error.is_context_length_exceeded(),
             Self::Provider(failure) => failure.diagnostic.as_ref().is_some_and(|diagnostic| {
-                diagnostic.failure.code == Some("context_length_exceeded")
+                diagnostic.failure.code == Some(ErrorCode::ContextLengthExceeded)
             }),
             Self::Translate(_) | Self::Compaction(_) | Self::ContinuationInvariant(_) => false,
         }
@@ -226,10 +226,9 @@ impl PipelineError {
             },
             // The classification decides the status, not the transport. A
             // quota failure that arrived inside a 200 is still a 429.
-            Self::Provider(failure) => match failure.kind.as_str() {
-                "billing_error" | "rate_limit_error" => 429,
-                "invalid_request_error" => 400,
-                "authentication_error" => 502,
+            Self::Provider(failure) => match failure.kind {
+                ProviderKind::BillingError | ProviderKind::RateLimitError => 429,
+                ProviderKind::InvalidRequestError => 400,
                 _ => 502,
             },
             Self::Upstream(UpstreamError::CompactMalformed) => 502,
@@ -253,7 +252,7 @@ impl PipelineError {
     pub fn failure_class(&self) -> Option<FailureClass> {
         match self {
             Self::Upstream(error) => error.failure().map(UpstreamFailure::class),
-            Self::Provider(failure) if failure.kind == "billing_error" => {
+            Self::Provider(failure) if failure.kind == ProviderKind::BillingError => {
                 Some(FailureClass::Exhausted)
             }
             Self::Translate(_)
@@ -283,7 +282,7 @@ impl PipelineError {
     pub fn is_terminal_account_failure(&self) -> bool {
         matches!(self.failure_class(), Some(FailureClass::Exhausted))
             || matches!(self, Self::Upstream(UpstreamError::Credentials(what)) if *what != REFRESH_TEMPORARY && *what != REFRESH_MALFORMED)
-            || matches!(self, Self::Provider(failure) if failure.kind == "authentication_error")
+            || matches!(self, Self::Provider(failure) if failure.kind == ProviderKind::AuthenticationError)
     }
 
     /// The classified upstream summary, for the operator log only.
@@ -492,7 +491,10 @@ impl MessageAggregator {
                 // 502 `api_error` -- the signal erased by the code holding it.
                 if let Some(error) = value.get("error") {
                     self.provider_error = Some(ProviderFailure {
-                        kind: string_at(error, "type"),
+                        kind: error
+                            .get("type")
+                            .and_then(|kind| serde::Deserialize::deserialize(kind).ok())
+                            .unwrap_or(ProviderKind::Generic),
                         message: string_at(error, "message"),
                         diagnostic: None,
                     });
@@ -725,7 +727,7 @@ fn response_is_incomplete(frame: &crate::codex_sse::SseFrame) -> bool {
 fn pre_output_provider_failure(
     deferred_frames: &[String],
     in_band_failure: Option<InBandFailure>,
-    request_shape: serde_json::Value,
+    request_shape: RequestShape,
 ) -> ProviderFailure {
     let mut aggregator = MessageAggregator::new();
     for frame in deferred_frames {
@@ -735,7 +737,7 @@ fn pre_output_provider_failure(
         .provider_error()
         .cloned()
         .unwrap_or(ProviderFailure {
-            kind: "api_error".to_string(),
+            kind: ProviderKind::Generic,
             message: "upstream stream failed".to_string(),
             diagnostic: None,
         });
@@ -1082,40 +1084,73 @@ fn history_aware_input(
     (upstream_input, turn_input, pending_outputs_recovered)
 }
 
-fn translated_request_shape(
-    request: &crate::codex_translate::ResponsesRequest,
-) -> serde_json::Value {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputKind {
+    Message,
+    FunctionCall,
+    FunctionCallOutput,
+    Reasoning,
+    Compaction,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RequestShape {
+    #[serde(skip_deserializing)]
+    top_level_fields: &'static [&'static str],
+    input_count: usize,
+    pub input_kinds: Vec<InputKind>,
+    tool_count: usize,
+    has_instructions: bool,
+    has_tool_choice: bool,
+    pub has_reasoning: bool,
+    has_prompt_cache_key: bool,
+    has_service_tier: bool,
+}
+
+fn translated_request_shape(request: &crate::codex_translate::ResponsesRequest) -> RequestShape {
+    use crate::codex_translate::InputItem;
     let input_kinds = request
         .input
         .iter()
         .map(|item| match item {
-            crate::codex_translate::InputItem::Message { .. } => "message",
-            crate::codex_translate::InputItem::FunctionCall { .. } => "function_call",
-            crate::codex_translate::InputItem::FunctionCallOutput { .. } => "function_call_output",
-            crate::codex_translate::InputItem::Reasoning { .. } => "reasoning",
-            crate::codex_translate::InputItem::Compaction { .. } => "compaction",
+            InputItem::Message { .. } => InputKind::Message,
+            InputItem::FunctionCall { .. } => InputKind::FunctionCall,
+            InputItem::FunctionCallOutput { .. } => InputKind::FunctionCallOutput,
+            InputItem::Reasoning { .. } => InputKind::Reasoning,
+            InputItem::Compaction { .. } => InputKind::Compaction,
         })
-        .collect::<Vec<_>>();
-    serde_json::json!({
-        "top_level_fields": [
-            "model", "input", "stream", "store", "include", "instructions", "tools",
-            "tool_choice", "parallel_tool_calls", "reasoning", "prompt_cache_key", "service_tier"
+        .collect();
+    RequestShape {
+        top_level_fields: &[
+            "model",
+            "input",
+            "stream",
+            "store",
+            "include",
+            "instructions",
+            "tools",
+            "tool_choice",
+            "parallel_tool_calls",
+            "reasoning",
+            "prompt_cache_key",
+            "service_tier",
         ],
-        "input_count": request.input.len(),
-        "input_kinds": input_kinds,
-        "tool_count": request.tools.as_ref().map_or(0, Vec::len),
-        "has_instructions": request.instructions.is_some(),
-        "has_tool_choice": request.tool_choice.is_some(),
-        "has_reasoning": request.reasoning.is_some(),
-        "has_prompt_cache_key": request.prompt_cache_key.is_some(),
-        "has_service_tier": request.service_tier.is_some(),
-    })
+        input_count: request.input.len(),
+        input_kinds,
+        tool_count: request.tools.as_ref().map_or(0, Vec::len),
+        has_instructions: request.instructions.is_some(),
+        has_tool_choice: request.tool_choice.is_some(),
+        has_reasoning: request.reasoning.is_some(),
+        has_prompt_cache_key: request.prompt_cache_key.is_some(),
+        has_service_tier: request.service_tier.is_some(),
+    }
 }
 
 struct PreparedTurn {
     request: ResponsesRequest,
     tool_names: HashMap<String, String>,
-    request_shape: serde_json::Value,
+    request_shape: RequestShape,
     upstream_input: Vec<serde_json::Value>,
     turn_input: Vec<serde_json::Value>,
     pending_outputs_recovered: usize,
@@ -1430,7 +1465,7 @@ impl<C: CredentialSource> Pipeline<C> {
                         .in_band_failure
                         .as_ref()
                         .and_then(|failure| failure.code),
-                    Some("context_length_exceeded")
+                    Some(ErrorCode::ContextLengthExceeded)
                 ))
             && history
                 .as_ref()
@@ -1625,18 +1660,16 @@ impl<C: CredentialSource> Pipeline<C> {
                 .provider_error()
                 .cloned()
                 .unwrap_or(ProviderFailure {
-                    kind: "api_error".to_string(),
+                    kind: ProviderKind::Generic,
                     message: "upstream stream failed".to_string(),
                     diagnostic: None,
                 });
-            if failure.kind == "invalid_request_error" {
-                failure.diagnostic = summary.in_band_failure.map(|failure| {
-                    Box::new(InBandDiagnostic {
-                        failure,
-                        request_shape: summary.request_shape,
-                    })
-                });
-            }
+            failure.diagnostic = summary.in_band_failure.map(|failure| {
+                Box::new(InBandDiagnostic {
+                    failure,
+                    request_shape: summary.request_shape,
+                })
+            });
             return Err(PipelineError::Provider(failure));
         }
         Ok(Completion {
@@ -1755,7 +1788,7 @@ impl<C: CredentialSource> Pipeline<C> {
         (
             ResponsesRequest,
             std::collections::HashMap<String, String>,
-            serde_json::Value,
+            RequestShape,
             Vec<serde_json::Value>,
         ),
         PipelineError,

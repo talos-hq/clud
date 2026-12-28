@@ -82,6 +82,27 @@ remains a defence for transport or upstream failures that reach the harness.
 The bridge does not set Claude retry environment variables to compensate for
 local admission contention.
 
+## Diagnosing failed Messages turns
+
+Match the transcript timestamp to `pipeline_failure` in the foreground session's
+`bridge.jsonl`. Check `bridge_version` on that record, not the version now on
+PATH. Group by `bridge_request_id`: another dispatch (including a repeated
+wakeup) gets a new ID; `upstream_attempt` records with the same ID describe
+attempts within that dispatch. `operation` distinguishes streaming and complete
+Messages. `attempt` counts Responses sends, starting at one; zero means none
+started. Old records without these fields cannot establish retry attribution.
+
+Count terminal `pipeline_failure` records, not the accompanying retry or
+`in_band_upstream_failure` details. Compare `upstream_status` with
+`downstream_status`: `committed: true` means the client already has a 200 stream
+and the failure cannot change those headers. Inspect `provider_kind` for an SSE
+failure and `reason` for transport or credential problems. A missing upstream
+status is unknown, not a provider 502. A generic 404 maps to 502; only an
+explicit model code sets `model_not_found: true`. Compare a normal turn and a
+scheduled turn on the same build. For unexplained upstream failures retain UTC
+timestamps and available provider/edge correlation IDs for escalation, not
+request bodies, URLs or credentials. Edge IDs alone do not identify the cause.
+
 ## Model discovery and context
 
 Claude Code 2.1.223 or newer discovers a Codex-only catalog from the bridge's
