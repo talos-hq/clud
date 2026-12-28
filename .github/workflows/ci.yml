@@ -121,6 +121,8 @@ jobs:
     name: CI mode
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 5
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
     permissions:
       contents: read
       actions: read
@@ -171,6 +173,24 @@ jobs:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.candidate_sha || github.sha }}
           fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            ci.toml
+            ci-attestations.yml
+            pyproject.toml
+            Cargo.toml
+            .github/workflows/ci.yml
+            ci/
+          sparse-checkout-cone-mode: false
+      - name: Cap git memory for forge-quick
+        run: |
+          git config --local core.packedGitWindowSize 1m
+          git config --local core.packedGitLimit 4m
+          git config --local pack.windowMemory 1m
+          git config --local core.deltaBaseCacheLimit 1m
+          git config --local grep.threads 1
+          git config --local gc.auto 0
+          git config --local maintenance.auto false
       - name: Verify source and workflow provenance
         id: source
         shell: bash
@@ -204,13 +224,8 @@ jobs:
             echo 'PROVENANCE_VERIFIED=true' >> "$GITHUB_ENV"
           fi
           echo "ref=$SOURCE_REF" >> "$GITHUB_OUTPUT"
-      - name: Set up uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: false
-          save-cache: "false"
       - name: Expose python on PATH
-        run: command -v python >/dev/null 2>&1 || { mkdir -p "$RUNNER_TEMP/bin" && ln -sf "$(uv python find '>=3.11')" "$RUNNER_TEMP/bin/python" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"; }
+        run: command -v python >/dev/null 2>&1 || { mkdir -p "$RUNNER_TEMP/bin" && ln -sf "$(command -v python3)" "$RUNNER_TEMP/bin/python" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"; }  # python-name-lint: allow
       # TEST-004 (#3402, DD-224): classify changed files on pull_request (OS +
       # Linux integration/harness suites) and merge_group (cheap Dell Linux
       # integration/harness suites so merge-skew regressions cannot land on main).
@@ -267,8 +282,17 @@ jobs:
           repository: forge-ci/ci.yml
           ref: cfced7d629b382ec25e6e65d8ff23f623fdbed39
           path: .ci-lint
+          filter: blob:none
           persist-credentials: false
           sparse-checkout: ci_lint
+      - name: Prune ci-lint tests
+        if: >-
+          !inputs.candidate_sha
+          && (github.event_name == 'merge_group'
+              || (github.event_name == 'pull_request'
+                  && github.event.pull_request.head.repo.full_name == github.repository)
+              || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        run: rm -rf .ci-lint/ci_lint/tests
       # Client-optional lint attestation verification (forge-ci/ci.yml#613, #621, #623):
       # reads `ci-attestations.yml` from the PR/queue base. Missing or stale
       # attestations exit 0 with `skip_lint=false` so CI cleanly runs `lint` on
@@ -436,6 +460,7 @@ jobs:
           repository: forge-ci/ci.yml
           ref: cfced7d629b382ec25e6e65d8ff23f623fdbed39
           path: .ci-lint
+          filter: blob:none
           persist-credentials: false
           sparse-checkout: ci_lint
       - name: Set up maintenance runtime
@@ -1306,7 +1331,7 @@ jobs:
       - test-windows-arm
       - build-macos-x64
       - test-macos-x64
-    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04  # ci-lint: allow RUN-006 ci-ok runs full-repo checkout and uvx ci-lint precheck --local which exceeds forge-quick 256 MiB memguard (run 52214531974)
     timeout-minutes: 5
     permissions:
       contents: read
@@ -1317,14 +1342,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: .ci-attempt
+          filter: blob:none
           sparse-checkout: ci
           persist-credentials: false
-      - name: Set up uv
+      - name: Expose python on PATH
         if: always()
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          enable-cache: false
-          save-cache: "false"
+        run: command -v python >/dev/null 2>&1 || { mkdir -p "$RUNNER_TEMP/bin" && ln -sf "$(command -v python3)" "$RUNNER_TEMP/bin/python" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"; }  # python-name-lint: allow
       # Inspect the entire current attempt, including jobs absent from needs.
       # Hard failures always fail even on a superseded run; cancelled jobs are
       # treated as no-evidence when a newer run of this workflow exists on the
@@ -1336,7 +1359,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           ALLOW_SUPERSEDED: ${{ !inputs.candidate_sha }}
           PYTHONPATH: .ci-attempt
-        run: uv run --no-project --python '>=3.11' python -m ci.ci_ok_attempt
+        run: python -m ci.ci_ok_attempt
       # cache-maint is NOT listed in this job's `needs:`. It is not a gate: it
       # runs only on a default-branch push, and its own step is skipped unless
       # a lockfile changed. Listing it would put a `skipped` result into the
@@ -1369,6 +1392,12 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - name: Set up uv
+        if: steps.superseded.outputs.superseded != 'true'
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+          save-cache: "false"
       - name: Default-branch reuse evidence
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
@@ -1562,6 +1591,7 @@ jobs:
           repository: forge-ci/ci.yml
           ref: cfced7d629b382ec25e6e65d8ff23f623fdbed39
           path: .ci-lint
+          filter: blob:none
           persist-credentials: false
           sparse-checkout: ci_lint
       - name: Sweep superseded and off-branch cache entries
