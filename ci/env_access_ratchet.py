@@ -353,6 +353,7 @@ def resolve_base(base_ref: str, base_sha: str | None = None, root: Path = REPO_R
             cwd=root,
             capture_output=True,
             text=True,
+            timeout=30,
         )
         return str(res.stdout or "").strip() if res.returncode == 0 else None
     res = process.run(
@@ -360,6 +361,7 @@ def resolve_base(base_ref: str, base_sha: str | None = None, root: Path = REPO_R
         cwd=root,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     sha = str(res.stdout or "").strip()
     return sha if res.returncode == 0 and sha else None
@@ -400,6 +402,7 @@ def changed_files(base: str, root: Path = REPO_ROOT) -> list[ChangedFile]:
         cwd=root,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     pairs = _parse_name_status_z(str(diff.stdout or "")) if diff.returncode == 0 else []
     seen = {pair.path for pair in pairs}
@@ -409,6 +412,7 @@ def changed_files(base: str, root: Path = REPO_ROOT) -> list[ChangedFile]:
         cwd=root,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     if untracked.returncode == 0:
         for path in str(untracked.stdout or "").split("\0"):
@@ -435,6 +439,7 @@ def read_at_ref(ref: str, path: str, root: Path = REPO_ROOT) -> str | None:
         cwd=root,
         capture_output=True,
         text=False,
+        timeout=30,
     )
     if res.returncode != 0 or not isinstance(res.stdout, (bytes, bytearray)):
         return None
@@ -466,6 +471,7 @@ def inventory(root: Path = REPO_ROOT) -> list[InventoryRow]:
         cwd=root,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     if res.returncode != 0:
         return []

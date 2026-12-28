@@ -107,6 +107,7 @@ def boundary_sources(root: Path = REPO_ROOT) -> list[str]:
         cwd=root,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     if result.returncode != 0:
         return []
@@ -272,6 +273,7 @@ def tracked_python_sources(root: Path = REPO_ROOT) -> list[str]:
         cwd=root,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     if result.returncode != 0:
         return []
