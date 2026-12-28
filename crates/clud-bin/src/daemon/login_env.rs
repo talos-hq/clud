@@ -38,10 +38,11 @@ pub(super) struct LoginEnvironment {
 }
 
 impl LoginEnvironment {
-    fn new() -> Self {
-        let initial = materialize().unwrap_or_else(|_| std::env::vars().collect());
+    /// Seed immediately with the inherited environment without spawning a
+    /// blocking login shell on the daemon readiness critical path.
+    fn seeded() -> Self {
         Self {
-            values: Arc::new(RwLock::new(Arc::new(initial))),
+            values: Arc::new(RwLock::new(Arc::new(std::env::vars().collect()))),
         }
     }
 
@@ -69,11 +70,31 @@ impl LoginEnvironment {
 /// Initialize the one daemon-local login environment and keep it converging
 /// while the daemon is alive. Calling this in the daemon entry, rather than the
 /// client, makes the baseline independent of the client that won auto-start.
-pub(super) fn start_refreshing(shutdown_requested: Arc<AtomicBool>) {
-    let environment = LOGIN_ENV.get_or_init(LoginEnvironment::new).clone();
-    let _ = thread::Builder::new()
+///
+/// The initial snapshot is seeded from inherited env immediately so daemon
+/// startup never blocks `daemon.json` publication on a login shell. In
+/// production (`defer_initial_refresh == false`), the background thread warms
+/// the login-shell snapshot asynchronously right away; in
+/// `CLUD_DAEMON_TEST_MODE=1` (`defer_initial_refresh == true`), materialization
+/// is deferred until `snapshot_for_new_session()` actually admits a worker.
+pub(super) fn start_refreshing(shutdown_requested: Arc<AtomicBool>, defer_initial_refresh: bool) {
+    let environment = LOGIN_ENV.get_or_init(LoginEnvironment::seeded).clone();
+    spawn_refresh_thread(shutdown_requested, defer_initial_refresh, move || {
+        let _ = environment.refresh_and_snapshot();
+    });
+}
+
+fn spawn_refresh_thread(
+    shutdown_requested: Arc<AtomicBool>,
+    defer_initial_refresh: bool,
+    mut refresh_once: impl FnMut() + Send + 'static,
+) -> Option<thread::JoinHandle<()>> {
+    thread::Builder::new()
         .name("clud-login-env-refresh".to_string())
         .spawn(move || {
+            if !defer_initial_refresh && !shutdown_requested.load(Ordering::SeqCst) {
+                refresh_once();
+            }
             while !shutdown_requested.load(Ordering::SeqCst) {
                 for _ in 0..REFRESH_INTERVAL.as_secs() {
                     if shutdown_requested.load(Ordering::SeqCst) {
@@ -81,9 +102,10 @@ pub(super) fn start_refreshing(shutdown_requested: Arc<AtomicBool>) {
                     }
                     thread::sleep(Duration::from_secs(1));
                 }
-                let _ = environment.refresh_and_snapshot();
+                refresh_once();
             }
-        });
+        })
+        .ok()
 }
 
 /// Refresh immediately at session admission, then return the immutable base to
@@ -404,5 +426,53 @@ mod tests {
         assert!(env.iter().any(|(key, _)| key == "HOME"));
         assert!(env.iter().any(|(key, _)| key == "PATH"));
         assert!(!env.iter().any(|(key, _)| key == "VIRTUAL_ENV"));
+    }
+
+    #[test]
+    fn refresh_thread_defers_initial_shell_in_test_mode_and_runs_async_in_production() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        // Test mode: never invokes refresh_once at startup.
+        let shutdown_test = Arc::new(AtomicBool::new(false));
+        let calls_test = Arc::new(AtomicUsize::new(0));
+        let calls_test_bg = Arc::clone(&calls_test);
+        let handle = spawn_refresh_thread(Arc::clone(&shutdown_test), true, move || {
+            calls_test_bg.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("spawn test-mode refresh thread");
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(calls_test.load(Ordering::SeqCst), 0);
+        shutdown_test.store(true, Ordering::SeqCst);
+        crate::sync::join(
+            handle,
+            Deadline::after(crate::test_env::scaled(Duration::from_secs(5))),
+        )
+        .unwrap();
+        assert_eq!(calls_test.load(Ordering::SeqCst), 0);
+
+        // Production mode: returns immediately while background thread runs initial refresh.
+        let shutdown_prod = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let handle = spawn_refresh_thread(Arc::clone(&shutdown_prod), false, move || {
+            let _ = entered_tx.send(());
+            assert!(
+                release_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+                "test must release background refresh closure"
+            );
+        })
+        .expect("spawn prod-mode refresh thread");
+        // Reaching here before releasing `release_tx` proves startup did not block.
+        entered_rx
+            .recv_timeout(crate::test_env::scaled(Duration::from_secs(5)))
+            .expect("background thread must run initial refresh");
+        shutdown_prod.store(true, Ordering::SeqCst);
+        let _ = release_tx.send(());
+        crate::sync::join(
+            handle,
+            Deadline::after(crate::test_env::scaled(Duration::from_secs(5))),
+        )
+        .unwrap();
     }
 }

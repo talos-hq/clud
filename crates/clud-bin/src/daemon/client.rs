@@ -295,13 +295,25 @@ fn spawn_and_await_daemon(state_dir: &Path) -> io::Result<()> {
     )
 }
 
-/// Poll `ready` every 25 ms until it holds or [`DAEMON_STARTUP_WAIT`] passes.
-/// The clock and the sleep are parameters so the bound is testable.
+/// Adaptive poll backoff (`2ms -> 5ms -> 10ms -> 25ms`) for daemon startup and
+/// shutdown transitions: catches fast daemons in single-digit milliseconds while
+/// capping steady-state waits at 25 ms so slow hosts never busy-spin.
+const DAEMON_POLL_STEPS_MS: [u64; 4] = [2, 5, 10, 25];
+
+fn daemon_poll_step(attempt: usize) -> Duration {
+    let idx = attempt.min(DAEMON_POLL_STEPS_MS.len() - 1);
+    Duration::from_millis(DAEMON_POLL_STEPS_MS[idx])
+}
+
+/// Poll `ready` with adaptive backoff (`2ms -> 5ms -> 10ms -> 25ms`) until it
+/// holds or [`DAEMON_STARTUP_WAIT`] passes. The clock and the sleep are
+/// parameters so the bound and cadence are testable.
 fn await_daemon_startup(
     mut ready: impl FnMut() -> bool,
     elapsed: impl Fn() -> Duration,
     mut sleep: impl FnMut(Duration),
 ) -> io::Result<()> {
+    let mut attempt = 0usize;
     loop {
         if ready() {
             return Ok(());
@@ -312,8 +324,21 @@ fn await_daemon_startup(
                 "timed out waiting for daemon startup",
             ));
         }
-        sleep(Duration::from_millis(25));
+        sleep(daemon_poll_step(attempt));
+        attempt = attempt.saturating_add(1);
     }
+}
+
+/// Choose the executable to launch `clud __daemon` from.
+///
+/// In `CLUD_DAEMON_TEST_MODE=1`, skip `version_dir::pinned_executable()` and
+/// run `exe` directly so throwaway test homes do not copy a 400–700 MiB debug
+/// binary across filesystems. Production launches retain full DD-204 pinning.
+fn resolve_daemon_spawn_image(exe: &Path, test_mode: bool, home: Option<&Path>) -> Option<PathBuf> {
+    if test_mode {
+        return None;
+    }
+    home.and_then(|home| crate::version_dir::pinned_executable(home, exe).ok())
 }
 
 /// Start `clud __daemon --state-dir <state_dir>` as a detached daemon (#1186).
@@ -339,8 +364,9 @@ fn await_daemon_startup(
 /// that session's tag for as long as it lives.
 fn spawn_detached_daemon(state_dir: &Path) -> io::Result<()> {
     let exe = std::env::current_exe()?;
-    let pinned = crate::home::user_home()
-        .and_then(|home| crate::version_dir::pinned_executable(&home, &exe).ok());
+    let test_mode = super::runtime_config::DaemonRuntimeConfig::from_env().test_mode;
+    let home = crate::home::user_home();
+    let pinned = resolve_daemon_spawn_image(&exe, test_mode, home.as_deref());
     spawn_preferring_image(pinned.as_deref(), &exe, &|program| {
         let mut command = Command::new(program); // running-process: command-builder
         command.arg("__daemon").arg("--state-dir").arg(state_dir);
@@ -489,14 +515,18 @@ fn replace_stale_daemon(state_dir: &Path, info: &DaemonInfo) -> io::Result<()> {
     let daemon = info.identity();
     signal_process_tree_as(&daemon, Signal::Term);
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut attempt = 0usize;
     while identity_is_alive(&daemon) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(daemon_poll_step(attempt));
+        attempt = attempt.saturating_add(1);
     }
     if identity_is_alive(&daemon) {
         signal_process_tree_as(&daemon, Signal::Kill);
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut kill_attempt = 0usize;
         while identity_is_alive(&daemon) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(daemon_poll_step(kill_attempt));
+            kill_attempt = kill_attempt.saturating_add(1);
         }
     }
     // Remove the stale info file so `probe_existing` doesn't return it
@@ -824,6 +854,7 @@ pub(super) fn request_daemon_shutdown(state_dir: &Path) -> io::Result<u32> {
     };
 
     let deadline = Instant::now() + Duration::from_secs(10);
+    let mut exit_attempt = 0usize;
     while identity_is_alive(&recorded) {
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -831,7 +862,8 @@ pub(super) fn request_daemon_shutdown(state_dir: &Path) -> io::Result<u32> {
                 format!("daemon pid {pid} did not exit within 10s after shutdown"),
             ));
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(daemon_poll_step(exit_attempt));
+        exit_attempt = exit_attempt.saturating_add(1);
     }
 
     // #1995: sysinfo stops reporting a process before macOS has released
@@ -839,6 +871,7 @@ pub(super) fn request_daemon_shutdown(state_dir: &Path) -> io::Result<u32> {
     // reader then still sees it alive. Stop reports success only once the
     // OS has let go of the PID (or handed it to another process).
     let release_deadline = Instant::now() + Duration::from_secs(5);
+    let mut release_attempt = 0usize;
     while !recorded.released() {
         if Instant::now() >= release_deadline {
             return Err(io::Error::new(
@@ -848,7 +881,8 @@ pub(super) fn request_daemon_shutdown(state_dir: &Path) -> io::Result<u32> {
                 ),
             ));
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(daemon_poll_step(release_attempt));
+        release_attempt = release_attempt.saturating_add(1);
     }
 
     match fs::remove_file(daemon_info_path(state_dir)) {

@@ -25,17 +25,22 @@ Design: docs/architecture/ci.md
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import os
 import re
 import shutil
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 from running_process import PseudoTerminalProcess, RunningProcess
 from running_process.pty import KEYBOARD_INTERRUPT_EXIT_CODES
@@ -221,6 +226,23 @@ TERMINAL_READ_TIMEOUT_SECS = 0.05
 TERMINAL_DRAIN_QUIET_SECS = 0.1
 # Bound on that drain, for a surviving descendant that keeps writing to the PTY.
 TERMINAL_DRAIN_LIMIT_SECS = 2.0
+# Optional env override for the POSIX split-harness worker pool size (#3567).
+SPLIT_HARNESS_WORKERS_ENV = "CLUD_SPLIT_HARNESS_WORKERS"
+MAX_SPLIT_HARNESS_WORKERS = 6
+_OUTPUT_LOCK = threading.Lock()
+
+
+def split_harness_workers(env: Mapping[str, str]) -> int:
+    """Bounded worker count for concurrent POSIX split-harness runs."""
+    raw = env.get(SPLIT_HARNESS_WORKERS_ENV, "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = 0
+        if parsed >= 1:
+            return parsed
+    return min(os.cpu_count() or 1, MAX_SPLIT_HARNESS_WORKERS)
 
 
 def timeout_scale(env: Mapping[str, str]) -> float:
@@ -260,40 +282,49 @@ def pytest_timeout_args(env: Mapping[str, str]) -> list[str]:
     ]
 
 
-def run_in_terminal(argv: list[str], env: dict[str, str], timeout: float | None = None) -> int:
+def run_in_terminal(
+    argv: list[str],
+    env: dict[str, str],
+    timeout: float | None = None,
+    *,
+    output_sink: TextIO | None = None,
+) -> int:
     """Run `argv` inside a pseudo-terminal, echoing its output as it arrives.
 
     Inside the pseudo-terminal the harness's stdin and stdout are a console on
     Windows and a TTY on POSIX, exactly as when a user launches clud, so the
     PTY canary is expected to pass and `CLUD_REQUIRE_PTY=1` turns any failure
-    into a red test instead of a skip.
+    into a red test instead of a skip. When `output_sink` is provided, output
+    is buffered there instead of writing live to `sys.stdout`.
     """
     effective_timeout = (
         TERMINAL_TEST_TIMEOUT_SECS * timeout_scale(env) if timeout is None else timeout
     )
     child_env = dict(env)
     child_env[REQUIRE_PTY_ENV] = "1"
+    sink = sys.stdout if output_sink is None else output_sink
     terminal = PseudoTerminalProcess(argv, cwd=ROOT, env=child_env, capture=True, rows=50, cols=200)
     deadline = time.monotonic() + effective_timeout
     try:
         while time.monotonic() < deadline:
             try:
-                sys.stdout.write(terminal.read_text(timeout=TERMINAL_READ_TIMEOUT_SECS))
-                sys.stdout.flush()
+                sink.write(terminal.read_text(timeout=TERMINAL_READ_TIMEOUT_SECS))
+                sink.flush()
             except TimeoutError:
                 # ConPTY keeps its output pipe open after the child exits, so
                 # EOF may never come on Windows: an exited child is the end.
                 if terminal.poll() is not None:
-                    _echo_remaining(terminal)
+                    _echo_remaining(terminal, output_sink=output_sink)
                     break
             except EOFError:
                 break
         else:
-            print(
+            message = (
                 f"::error::{' '.join(argv)} did not finish within "
-                f"{effective_timeout:.0f}s inside the pseudo-terminal",
-                file=sys.stderr,
+                f"{effective_timeout:.0f}s inside the pseudo-terminal"
             )
+            with _OUTPUT_LOCK:
+                print(message, file=sys.stderr, flush=True)
             terminal.kill()
             return 1
         return _exit_code(terminal)
@@ -315,8 +346,9 @@ def _exit_code(terminal: PseudoTerminalProcess) -> int:
     return code
 
 
-def _echo_remaining(terminal: PseudoTerminalProcess) -> None:
+def _echo_remaining(terminal: PseudoTerminalProcess, *, output_sink: TextIO | None = None) -> None:
     """Echo output still in transit after exit, until it goes quiet or EOF."""
+    sink = sys.stdout if output_sink is None else output_sink
     now = time.monotonic()
     limit = now + TERMINAL_DRAIN_LIMIT_SECS
     quiet_at = now + TERMINAL_DRAIN_QUIET_SECS
@@ -327,8 +359,8 @@ def _echo_remaining(terminal: PseudoTerminalProcess) -> None:
             continue
         except EOFError:
             return
-        sys.stdout.write(text)
-        sys.stdout.flush()
+        sink.write(text)
+        sink.flush()
         quiet_at = time.monotonic() + TERMINAL_DRAIN_QUIET_SECS
 
 
@@ -348,32 +380,62 @@ def list_tests(harness: Path, env: dict[str, str]) -> list[str]:
     ]
 
 
-def dump_traces(name: str, trace_dir: Path) -> None:
+def dump_traces(name: str, trace_dir: Path, *, stream: TextIO | None = None) -> None:
     """Print the mock-agent stage traces a failed or hung PTY test left (#1310)."""
+    out = sys.stdout if stream is None else stream
+    flush = stream is None
     logs = sorted(trace_dir.glob("*.log")) if trace_dir.is_dir() else []
     if not logs:
-        print(f"[pty-trace] {name}: no mock-agent trace (child never started?)", flush=True)
+        print(
+            f"[pty-trace] {name}: no mock-agent trace (child never started?)",
+            file=out,
+            flush=flush,
+        )
         return
     for log in logs:
-        print(f"[pty-trace] {name}: {log.name}", flush=True)
+        print(f"[pty-trace] {name}: {log.name}", file=out, flush=flush)
         for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
-            print(f"[pty-trace]   {line}", flush=True)
+            print(f"[pty-trace]   {line}", file=out, flush=flush)
 
 
-def run_terminal_test(argv: list[str], name: str, env: dict[str, str]) -> int:
+def run_terminal_test(
+    argv: list[str], name: str, env: dict[str, str], *, capture_output: bool = False
+) -> int:
     """Run one PTY test in its own pseudo-terminal, with mock-agent traces.
 
     #1310: one hung PTY test used to hold the whole harness until its
     timeout, and the kill discarded every earlier failure message. One test
     per terminal bounds each hang and keeps each verdict and message.
+    When `capture_output` is True (concurrent POSIX runs), output is captured
+    to a per-test log under `logs/` and flushed atomically on completion so
+    parallel PTY workers never interleave.
     """
-    trace_dir = LOG_DIR / "pty-trace" / name.replace("::", "__")
+    slug = name.replace("::", "__")
+    trace_dir = LOG_DIR / "pty-trace" / slug
     test_env = dict(env)
     test_env["MOCK_AGENT_TRACE_DIR"] = str(trace_dir)
     test_env["CLUD_PTY_PUMP_TRACE"] = "1"
-    rc = run_in_terminal([*argv, "--nocapture"], test_env)
+    if not capture_output:
+        rc = run_in_terminal([*argv, "--nocapture"], test_env)
+        if rc != 0:
+            dump_traces(name, trace_dir)
+        return rc
+
+    buf = io.StringIO()
+    started = time.monotonic()
+    rc = run_in_terminal([*argv, "--nocapture"], test_env, output_sink=buf)
+    elapsed = time.monotonic() - started
+    log_path = rust_harness_log_path(f"pty-{slug}")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(buf.getvalue(), encoding="utf-8", errors="replace")
     if rc != 0:
-        dump_traces(name, trace_dir)
+        dump_traces(name, trace_dir, stream=buf)
+    with _OUTPUT_LOCK:
+        if rc != 0:
+            sys.stdout.write(buf.getvalue())
+            sys.stdout.flush()
+        else:
+            print(f"test {name} ... ok ({elapsed:.2f}s)", flush=True)
     return rc
 
 
@@ -444,27 +506,114 @@ def _report_harness_failure(label: str, returncode: int, log_path: Path) -> str:
     return f"{label} ({detail}; see {log_path.name})"
 
 
+def _split_log_names(
+    harness_name: str, runs: list[harness_plan.HarnessRun]
+) -> dict[harness_plan.HarnessRun, str]:
+    counts = Counter(run.category for run in runs if not run.terminal)
+    seen: Counter[str] = Counter()
+    names: dict[harness_plan.HarnessRun, str] = {}
+    for run in runs:
+        if run.terminal:
+            continue
+        seen[run.category] += 1
+        suffix = f"-{seen[run.category]}" if counts[run.category] > 1 else ""
+        names[run] = f"{harness_name}-{run.category}{suffix}"
+    return names
+
+
+def _run_split_entry(
+    argv: list[str],
+    harness_name: str,
+    run: harness_plan.HarnessRun,
+    log_name: str | None,
+    env: dict[str, str],
+    *,
+    buffered: bool,
+) -> str | None:
+    run_argv = run.argv(argv)
+    if run.terminal:
+        rc = run_terminal_test(run_argv, run.tests[0], env, capture_output=buffered)
+        return run.tests[0] if rc != 0 else None
+
+    log_path = rust_harness_log_path(log_name or f"{harness_name}-{run.category}")
+    label = f"{harness_name}:{run.category}"
+    if not buffered:
+        print(f"+ {harness_name}: {run.category} ({len(run.tests)} tests)", flush=True)
+        rc = run_streamed(run_argv, env, log_path)
+        return _report_harness_failure(label, rc, log_path) if rc != 0 else None
+
+    started = time.monotonic()
+    rc = run_streamed(run_argv, env, log_path, echo=False)
+    elapsed = time.monotonic() - started
+    try:
+        output = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        output = ""
+    with _OUTPUT_LOCK:
+        print(
+            f"+ {harness_name}: {run.category} ({len(run.tests)} tests) [{elapsed:.2f}s]",
+            flush=True,
+        )
+        if output:
+            sys.stdout.write(output)
+            sys.stdout.flush()
+        return _report_harness_failure(label, rc, log_path) if rc != 0 else None
+
+
 def run_split_harness(argv: list[str], env: dict[str, str]) -> int:
-    """Run the integration harness one category per process (#1726)."""
+    """Run the integration harness one category per process (#1726, #3567).
+
+    Windows stays strictly serial (shared ConPTY/console state). On POSIX,
+    non-reaper categories (`api`, `cli`, `diagnostics`, `signals`, and each
+    per-test `pty` process) execute concurrently in a bounded worker pool with
+    buffered per-worker output, followed by a strictly serial `reaper` phase.
+    """
+    from ci.platforms import is_windows
+
     harness_name = Path(argv[0]).name
     names = list_tests(Path(argv[0]), env)
     if not names:
         print(f"::error::{argv[0]} listed no tests", file=sys.stderr)
         return 1
+
+    runs = harness_plan.split_runs(names)
+    log_names = _split_log_names(harness_name, runs)
+    workers = 1 if is_windows() else split_harness_workers(env)
     failed: list[str] = []
-    for run in harness_plan.split_runs(names):
-        run_argv = run.argv(argv)
-        if run.terminal:
-            rc = run_terminal_test(run_argv, run.tests[0], env)
-            if rc != 0:
-                failed.append(run.tests[0])
-        else:
-            print(f"+ {harness_name}: {run.category} ({len(run.tests)} tests)", flush=True)
-            log_path = rust_harness_log_path(f"{harness_name}-{run.category}")
-            rc = run_streamed(run_argv, env, log_path)
-            if rc != 0:
-                label = f"{harness_name}:{run.category}"
-                failed.append(_report_harness_failure(label, rc, log_path))
+
+    if workers <= 1:
+        for run in runs:
+            failure = _run_split_entry(
+                argv, harness_name, run, log_names.get(run), env, buffered=False
+            )
+            if failure is not None:
+                failed.append(failure)
+    else:
+        concurrent_runs, serial_runs = harness_plan.partition_runs(runs)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(
+                    _run_split_entry,
+                    argv,
+                    harness_name,
+                    run,
+                    log_names.get(run),
+                    env,
+                    buffered=True,
+                )
+                for run in concurrent_runs
+            ]
+            for future in futures:
+                failure = future.result()
+                if failure is not None:
+                    failed.append(failure)
+        for run in serial_runs:
+            failure = _run_split_entry(
+                argv, harness_name, run, log_names.get(run), env, buffered=False
+            )
+            if failure is not None:
+                failed.append(failure)
+
     if failed:
         print(f"::error::failing integration tests: {', '.join(failed)}", file=sys.stderr)
         return 1
@@ -530,7 +679,7 @@ def pytest_progress_path(suite: str) -> Path:
     return LOG_DIR / f"pytest-{suite}-progress.jsonl"
 
 
-def run_streamed(argv: list[str], env: dict[str, str], log_path: Path) -> int:
+def run_streamed(argv: list[str], env: dict[str, str], log_path: Path, *, echo: bool = True) -> int:
     """Run `argv`, echoing each output line as it arrives and teeing it to a file.
 
     #1168: when the Windows integration job wedged past the 20-minute ceiling,
@@ -552,7 +701,8 @@ def run_streamed(argv: list[str], env: dict[str, str], log_path: Path) -> int:
     proc = RunningProcess(argv, cwd=ROOT, env=child_env)
     with log_path.open("w", encoding="utf-8", errors="replace") as log:
         for line in proc.line_iter(timeout=None):
-            print(line, flush=True)
+            if echo:
+                print(line, flush=True)
             log.write(line + "\n")
             log.flush()
     code = proc.wait()

@@ -80,3 +80,29 @@ def test_a_large_category_is_batched_under_the_windows_command_line_limit() -> N
     assert all(r.category == "reaper" and not r.terminal for r in runs)
     assert [n for r in runs for n in r.tests] == names
     assert all(sum(len(n) + 1 for n in r.tests) <= plan.MAX_FILTER_CHARS for r in runs)
+
+
+def test_partition_runs_isolates_reaper_and_schedules_largest_non_terminal_first() -> None:
+    names = [
+        "api::a",
+        "cli::one",
+        "cli::two",
+        "cli::three",
+        "pty::first",
+        "pty::second",
+        "reaper::sweep",
+        "signals::ctrlc",
+    ]
+    runs = plan.split_runs(names)
+    concurrent, serial = plan.partition_runs(runs)
+    assert [r.category for r in serial] == ["reaper"]
+    assert all(r.category != "reaper" for r in concurrent)
+    # Non-terminal batches (largest first: cli with 3 tests) precede per-test PTY runs.
+    assert concurrent[0].category == "cli"
+    assert not concurrent[0].terminal
+    first_pty = next(i for i, r in enumerate(concurrent) if r.terminal)
+    assert all(not r.terminal for r in concurrent[:first_pty])
+    assert all(r.terminal for r in concurrent[first_pty:])
+    # Every test is preserved without loss or duplication.
+    all_tests = [t for r in (*concurrent, *serial) for t in r.tests]
+    assert sorted(all_tests) == sorted(names)

@@ -413,3 +413,173 @@ def test_run_bundle_base_timeouts_match_pyproject() -> None:
     ini = tomllib.loads(pyproject.read_text(encoding="utf-8"))["tool"]["pytest"]["ini_options"]
     assert run_bundle.BASE_PYTEST_TIMEOUT_SECS == ini["timeout"]
     assert run_bundle.BASE_FAULTHANDLER_TIMEOUT_SECS == ini["faulthandler_timeout"]
+
+
+def test_run_split_harness_parallelizes_posix_non_reaper_and_isolates_reaper(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#3567: POSIX runs overlap non-reaper categories + PTY pool and isolate reaper."""
+    import threading
+
+    monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(host_platform, "is_windows", lambda: False)
+    names = [
+        "api::fast",
+        "cli::one",
+        "cli::two",
+        "pty::first",
+        "pty::second",
+        "pty::third",
+        "reaper::sweep",
+    ]
+    monkeypatch.setattr(run_bundle, "list_tests", lambda _h, _e: list(names))
+
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+    concurrent_finished = 0
+    reaper_saw_active: int | None = None
+    reaper_saw_concurrent_done: int | None = None
+    pty_barrier = threading.Barrier(2, timeout=5.0)
+    pty_buffered_flags: list[bool] = []
+    streamed_echo_by_cat: dict[str, bool] = {}
+
+    def fake_terminal(
+        argv: list[str], name: str, env: dict[str, str], *, capture_output: bool = False
+    ) -> int:
+        nonlocal active, max_active, concurrent_finished
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            pty_buffered_flags.append(capture_output)
+        try:
+            if name in ("pty::first", "pty::second"):
+                # Both PTY tests must be executing at the same time to pass the barrier.
+                pty_barrier.wait()
+            return 0
+        finally:
+            with lock:
+                active -= 1
+                concurrent_finished += 1
+
+    def fake_streamed(
+        argv: list[str], env: dict[str, str], log_path: Path, *, echo: bool = True
+    ) -> int:
+        nonlocal active, max_active, concurrent_finished
+        nonlocal reaper_saw_active, reaper_saw_concurrent_done
+        is_reaper = any(arg.startswith("reaper::") for arg in argv)
+        is_cli = any(arg.startswith("cli::") for arg in argv)
+        cat = "reaper" if is_reaper else ("cli" if is_cli else "api")
+        with lock:
+            if is_reaper:
+                reaper_saw_active = active
+                reaper_saw_concurrent_done = concurrent_finished
+            active += 1
+            max_active = max(max_active, active)
+            streamed_echo_by_cat[cat] = echo
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text(f"ok {cat}\n", encoding="utf-8")
+            return 0
+        finally:
+            with lock:
+                active -= 1
+                if not is_reaper:
+                    concurrent_finished += 1
+
+    monkeypatch.setattr(run_bundle, "run_terminal_test", fake_terminal)
+    monkeypatch.setattr(run_bundle, "run_streamed", fake_streamed)
+
+    rc = run_bundle.run_split_harness(["integration-abc123"], {"CLUD_SPLIT_HARNESS_WORKERS": "4"})
+    assert rc == 0
+    assert max_active >= 2, "POSIX split harness must overlap non-reaper/PTY workers"
+    assert reaper_saw_active == 0, "reaper must never overlap active sibling workers"
+    assert reaper_saw_concurrent_done == 5, "all 5 non-reaper runs must finish before reaper starts"
+    assert all(pty_buffered_flags), "concurrent PTY workers must buffer output"
+    assert streamed_echo_by_cat == {"api": False, "cli": False, "reaper": True}
+
+
+def test_run_split_harness_stays_strictly_serial_on_windows(tmp_path: Path, monkeypatch) -> None:
+    """Windows keeps ConPTY/split-harness strictly serial and uses --test-threads=1."""
+    monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(host_platform, "is_windows", lambda: True)
+    names = ["api::fast", "pty::first", "pty::second", "reaper::sweep"]
+    monkeypatch.setattr(run_bundle, "list_tests", lambda _h, _e: list(names))
+
+    active = 0
+    max_active = 0
+    order: list[str] = []
+
+    def fake_terminal(
+        argv: list[str], name: str, env: dict[str, str], *, capture_output: bool = False
+    ) -> int:
+        nonlocal active, max_active
+        assert not capture_output, "serial Windows PTY runs must stream directly"
+        active += 1
+        max_active = max(max_active, active)
+        order.append(name)
+        active -= 1
+        return 0
+
+    def fake_streamed(
+        argv: list[str], env: dict[str, str], log_path: Path, *, echo: bool = True
+    ) -> int:
+        nonlocal active, max_active
+        assert echo, "serial Windows category runs must echo directly"
+        active += 1
+        max_active = max(max_active, active)
+        order.append(argv[-1])
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("ok\n", encoding="utf-8")
+        active -= 1
+        return 0
+
+    monkeypatch.setattr(run_bundle, "run_terminal_test", fake_terminal)
+    monkeypatch.setattr(run_bundle, "run_streamed", fake_streamed)
+
+    rc = run_bundle.run_split_harness(
+        ["integration-abc123.exe", "--test-threads=1"],
+        {"CLUD_SPLIT_HARNESS_WORKERS": "6"},
+    )
+    assert rc == 0
+    assert max_active == 1
+    assert order == names
+
+
+def test_run_split_harness_propagates_all_failures_under_concurrent_execution(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Concurrent POSIX split-harness runs report every failed category and PTY test."""
+    monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(host_platform, "is_windows", lambda: False)
+    names = ["api::ok", "cli::broken", "pty::hung", "reaper::bad"]
+    monkeypatch.setattr(run_bundle, "list_tests", lambda _h, _e: list(names))
+
+    def fake_terminal(
+        argv: list[str], name: str, env: dict[str, str], *, capture_output: bool = False
+    ) -> int:
+        return 101 if name == "pty::hung" else 0
+
+    def fake_streamed(
+        argv: list[str], env: dict[str, str], log_path: Path, *, echo: bool = True
+    ) -> int:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if "cli::broken" in argv:
+            log_path.write_text("test cli::broken ... FAILED\n", encoding="utf-8")
+            return 101
+        if "reaper::bad" in argv:
+            log_path.write_text("test reaper::bad ... FAILED\n", encoding="utf-8")
+            return 101
+        log_path.write_text("test api::ok ... ok\n", encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(run_bundle, "run_terminal_test", fake_terminal)
+    monkeypatch.setattr(run_bundle, "run_streamed", fake_streamed)
+
+    rc = run_bundle.run_split_harness(["integration-abc123"], {"CLUD_SPLIT_HARNESS_WORKERS": "4"})
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "cli::broken" in err
+    assert "pty::hung" in err
+    assert "reaper::bad" in err
+    assert "api::ok" not in err

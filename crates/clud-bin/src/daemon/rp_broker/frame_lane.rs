@@ -138,29 +138,29 @@ pub(in crate::daemon) fn spawn_frame_lane(
     if running_process_disabled() {
         return None;
     }
-    // Packaged `.servicedef` (soldr#722 pattern, #385 item 4): refresh
-    // clud's service definition on every daemon bringup so the broker's
-    // registry always points at the binary that is actually serving.
-    // Best-effort and independent of the frame lane. Skipped under
-    // `cfg!(test)` — unit tests spawn `run_daemon` in-process and must
-    // not register the throwaway test executable in the user's real
-    // service-definition directory; `install_service_definition` itself
-    // is covered by a dedicated test against a temp dir.
-    if !cfg!(test) {
-        if let Err(err) = install_service_definition() {
-            eprintln!("[clud] note: running-process servicedef install skipped: {err}");
-        }
-        if let Err(err) = register_this_build() {
-            eprintln!("[clud] note: running-process v2 servicedef install skipped: {err}");
-        }
-        // Publish clud's CacheManifest (runtime/lock/config/log roots) so
-        // peers can discover this daemon through the central registry
-        // (#436, consumer-adoption-clud.md step 9). Best-effort and
-        // independent of the frame lane; skipped under `cfg!(test)` for
-        // the same reason as the servicedef install.
-        if let Err(err) = publish_cache_manifest(state_dir) {
-            eprintln!("[clud] note: running-process cache manifest publish skipped: {err}");
-        }
+    // Packaged `.servicedef` (soldr#722 pattern, #385 item 4) and CacheManifest
+    // (#436): refresh clud's broker definitions asynchronously off the
+    // pre-`daemon.json` readiness critical path. Skipped under `cfg!(test)` and
+    // `CLUD_DAEMON_TEST_MODE=1` so throwaway test daemons do not pin copies or
+    // write global servicedef entries; the helpers themselves remain covered by
+    // dedicated unit tests against temp dirs.
+    if should_publish_broker_registrations(
+        super::super::runtime_config::DaemonRuntimeConfig::from_env().test_mode,
+    ) {
+        let register_state_dir = state_dir.to_path_buf();
+        let _ = thread::Builder::new()
+            .name("clud-rp-broker-register".to_string())
+            .spawn(move || {
+                if let Err(err) = install_service_definition() {
+                    eprintln!("[clud] note: running-process servicedef install skipped: {err}");
+                }
+                if let Err(err) = register_this_build() {
+                    eprintln!("[clud] note: running-process v2 servicedef install skipped: {err}");
+                }
+                if let Err(err) = publish_cache_manifest(&register_state_dir) {
+                    eprintln!("[clud] note: running-process cache manifest publish skipped: {err}");
+                }
+            });
     }
     match start_frame_lane(
         state_dir,
@@ -200,6 +200,12 @@ pub(in crate::daemon) fn install_service_definition() -> io::Result<PathBuf> {
     .label("consumer", "clud")
     .install()
     .map_err(|err| io::Error::other(err.to_string()))
+}
+
+/// Whether daemon startup should publish global broker service definitions and
+/// cache manifests. Skipped under `cfg!(test)` and `CLUD_DAEMON_TEST_MODE=1`.
+pub(super) fn should_publish_broker_registrations(test_mode: bool) -> bool {
+    !cfg!(test) && !test_mode
 }
 
 /// Register the running daemon's build with the v2 broker registry and hold
