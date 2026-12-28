@@ -454,12 +454,50 @@ def verify_wheel_modes(wheel: Path) -> int:
     return 1 if errors else 0
 
 
+def _package_prebuilt_wheel(
+    *,
+    target: str,
+    profile: str,
+    is_release: bool,
+    env: Mapping[str, str],
+    companion: Path,
+) -> int:
+    """Package an already-compiled binary directly without invoking `soldr wheel` (#3571)."""
+    from ci.build_wheel import build_wheel_from_binaries, verify_wheel_scripts
+    from ci.webterm_wheel import add_companion, desktop_target
+
+    target_dir = cargo_target_dir(dict(env), ROOT / "target")
+    compresslevel = None if is_release else DEV_WHEEL_COMPRESSLEVEL
+    try:
+        wheel = build_wheel_from_binaries(
+            target=target,
+            profile=profile,
+            target_dir=target_dir,
+            dist_dir=ROOT / "dist",
+            version=_project_version(),
+            compresslevel=compresslevel,
+        )
+    except RuntimeError as error:
+        print(error, file=sys.stderr)
+        return 1
+    if desktop_target(target):
+        add_companion(wheel, companion, target, compresslevel=compresslevel)
+    if verify_wheel_scripts(wheel) != 0 or verify_wheel_modes(wheel) != 0:
+        return 1
+    print(f"packaged soldr-built wheel: {wheel}")
+    if is_release:
+        collect_debuginfo(target, profile, env=env)
+    return 0
+
+
 def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
     """Build the wheel into dist/ for this triple.
 
-    Maturin normally reuses the same `target/<triple>/` directory the compile
-    step populated. Release GNU Linux wheels are the exception: their
-    manylinux link must not reuse a host-default glibc artifact.
+    Windows builds and all `--profile dev` soldr builds package the
+    already-compiled `target/<triple>/<profile>/clud` binary directly (#3571).
+    Non-Windows `--profile release` wheels go through `soldr wheel --release`
+    so shipped PyPI artifacts keep manylinux_2_17 verification, Generator
+    stamping, and post-link DWARF splitting.
     """
     from ci.env import soldr_wheel_argv
     from ci.webterm_wheel import (
@@ -530,28 +568,14 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
                         f"stored clud-webterm companion ({webterm_digest}) -> {stored}",
                         flush=True,
                     )
-    if _is_windows(args.target) and args.strategy == "soldr":
-        target_dir = cargo_target_dir(env, ROOT / "target")
-        from ci.build_wheel import build_windows_wheel_from_binaries, verify_wheel_scripts
-
-        try:
-            wheel = build_windows_wheel_from_binaries(
-                target=args.target,
-                profile=profile,
-                target_dir=target_dir,
-                dist_dir=ROOT / "dist",
-                version=_project_version(),
-            )
-        except RuntimeError as error:
-            print(error, file=sys.stderr)
-            return 1
-        add_companion(wheel, companion, args.target)
-        if verify_wheel_scripts(wheel) != 0 or verify_wheel_modes(wheel) != 0:
-            return 1
-        print(f"packaged soldr-built Windows wheel: {wheel}")
-        if args.profile == "release":
-            collect_debuginfo(args.target, profile, env=env)
-        return 0
+    if args.strategy == "soldr" and (_is_windows(args.target) or args.profile == "dev"):
+        return _package_prebuilt_wheel(
+            target=args.target,
+            profile=profile,
+            is_release=args.profile == "release",
+            env=env,
+            companion=companion,
+        )
     extra_args = ["--out", str(ROOT / "dist")]
     if args.profile == "dev":
         # Dev wheels are CI artifacts that ci.bundle re-compresses anyway;

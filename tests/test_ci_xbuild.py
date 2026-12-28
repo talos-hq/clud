@@ -304,7 +304,7 @@ def test_windows_wheel_resolves_cargo_target_dir_for_binaries_and_companion(
         seen["target_dir"] = kwargs["target_dir"]
         return wheel
 
-    monkeypatch.setattr(build_wheel, "build_windows_wheel_from_binaries", fake_build)
+    monkeypatch.setattr(build_wheel, "build_wheel_from_binaries", fake_build)
     monkeypatch.setattr(build_wheel, "verify_wheel_scripts", lambda _wheel: 0)
     monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
     from ci import webterm_wheel
@@ -312,7 +312,7 @@ def test_windows_wheel_resolves_cargo_target_dir_for_binaries_and_companion(
     monkeypatch.setattr(
         webterm_wheel,
         "add_companion",
-        lambda _wheel, companion, _target: seen.update(companion=companion),
+        lambda _wheel, companion, _target, **_kw: seen.update(companion=companion),
     )
 
     args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
@@ -364,10 +364,10 @@ def test_cmd_wheel_skips_webterm_compile_on_verified_cache_hit(monkeypatch, tmp_
     monkeypatch.setattr(xbuild, "_rustc_version_fingerprint", lambda _env: "rustc 1.98.1")
     monkeypatch.setattr(xbuild, "run", lambda argv, _env: commands.append(argv) or 0)
     monkeypatch.setattr(xbuild, "_project_version", lambda: "2.0.0")
-    monkeypatch.setattr(build_wheel, "build_windows_wheel_from_binaries", lambda **_kw: wheel)
+    monkeypatch.setattr(build_wheel, "build_wheel_from_binaries", lambda **_kw: wheel)
     monkeypatch.setattr(build_wheel, "verify_wheel_scripts", lambda _wheel: 0)
     monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
-    monkeypatch.setattr(webterm_wheel, "add_companion", lambda *_args: None)
+    monkeypatch.setattr(webterm_wheel, "add_companion", lambda *_args, **_kw: None)
 
     args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
     assert xbuild.cmd_wheel(args) == 0
@@ -399,13 +399,13 @@ def test_cmd_wheel_honors_webterm_target_dir_override(monkeypatch, tmp_path) -> 
 
     monkeypatch.setattr(xbuild, "run", fake_run)
     monkeypatch.setattr(xbuild, "_project_version", lambda: "2.0.0")
-    monkeypatch.setattr(build_wheel, "build_windows_wheel_from_binaries", lambda **_kw: wheel)
+    monkeypatch.setattr(build_wheel, "build_wheel_from_binaries", lambda **_kw: wheel)
     monkeypatch.setattr(build_wheel, "verify_wheel_scripts", lambda _wheel: 0)
     monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
     monkeypatch.setattr(
         webterm_wheel,
         "add_companion",
-        lambda _wheel, companion, _target: seen.update(companion=companion),
+        lambda _wheel, companion, _target, **_kw: seen.update(companion=companion),
     )
 
     args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
@@ -681,3 +681,86 @@ def test_bundle_leaves_non_elf_targets_untouched(monkeypatch, tmp_path: Path, ta
 
     monkeypatch.setattr(build_wheel, "resolve_elf_objcopy", unexpected)
     bundle._strip_debug(tmp_path, target)
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_tag", "needs_webterm"),
+    [
+        ("x86_64-unknown-linux-gnu", "linux_x86_64", False),
+        ("aarch64-unknown-linux-gnu", "linux_aarch64", False),
+        ("x86_64-apple-darwin", "macosx_10_15_x86_64", True),
+        ("aarch64-apple-darwin", "macosx_11_0_arm64", True),
+    ],
+)
+def test_cmd_wheel_dev_soldr_packages_prebuilt_binaries_without_soldr_wheel(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    target: str,
+    expected_tag: str,
+    needs_webterm: bool,
+) -> None:
+    """#3571: dev soldr builds pack prebuilt debug binaries without invoking soldr wheel."""
+    import base64
+    import hashlib
+    import stat
+    import zipfile
+
+    binary = tmp_path / "target" / target / "debug" / "clud"
+    binary.parent.mkdir(parents=True)
+    payload = b"\x7fELF-dev-clud" if "linux" in target else b"\xcf\xfa\xed\xfe-dev-clud"
+    binary.write_bytes(payload)
+
+    companion = tmp_path / "clud-webterm" / "target" / target / "debug" / "clud-webterm"
+    webterm_payload = b"\xcf\xfa\xed\xfe-dev-webterm"
+    commands: list[list[str]] = []
+
+    def fake_run(argv: list[str], _env: dict[str, str]) -> int:
+        commands.append(argv)
+        if argv[:2] == ["soldr", "build"] and "clud-webterm" in " ".join(argv):
+            companion.parent.mkdir(parents=True, exist_ok=True)
+            companion.write_bytes(webterm_payload)
+            return 0
+        pytest.fail(f"unexpected xbuild.run invocation during dev wheel packaging: {argv}")
+
+    monkeypatch.setattr(xbuild, "ROOT", tmp_path)
+    monkeypatch.setattr(xbuild, "build_env", lambda *_args: {})
+    monkeypatch.setattr(xbuild, "_project_version", lambda: "2.8.90")
+    monkeypatch.setattr(xbuild, "run", fake_run)
+
+    args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
+    assert xbuild.cmd_wheel(args) == 0
+
+    assert not any(len(argv) > 1 and argv[1] == "wheel" for argv in commands)
+    if not needs_webterm:
+        assert commands == []
+
+    wheel = tmp_path / "dist" / f"clud-2.8.90-py3-none-{expected_tag}.whl"
+    assert wheel.is_file()
+    assert build_wheel.verify_wheel_scripts(wheel) == 0
+    assert xbuild.verify_wheel_modes(wheel) == 0
+    with zipfile.ZipFile(wheel) as archive:
+        clud_entry = "clud-2.8.90.data/scripts/clud"
+        assert archive.read(clud_entry) == payload
+        assert archive.getinfo(clud_entry).external_attr >> 16 == (stat.S_IFREG | 0o755)
+        record = archive.read("clud-2.8.90.dist-info/RECORD").decode()
+        digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode()
+        assert f"{clud_entry},sha256={digest},{len(payload)}" in record
+        if needs_webterm:
+            wt_entry = "clud-2.8.90.data/scripts/clud-webterm"
+            assert archive.read(wt_entry) == webterm_payload
+            assert archive.getinfo(wt_entry).external_attr >> 16 == (stat.S_IFREG | 0o755)
+
+
+def test_cmd_wheel_dev_soldr_fails_closed_when_prebuilt_binary_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(xbuild, "ROOT", tmp_path)
+    monkeypatch.setattr(xbuild, "build_env", lambda *_args: {})
+    monkeypatch.setattr(xbuild, "_project_version", lambda: "2.8.90")
+    monkeypatch.setattr(xbuild, "run", lambda argv, _env: calls.append(argv) or 0)
+
+    args = argparse.Namespace(target="x86_64-unknown-linux-gnu", strategy="soldr", profile="dev")
+    assert xbuild.cmd_wheel(args) == 1
+    assert calls == []
+    assert not (tmp_path / "dist").exists()

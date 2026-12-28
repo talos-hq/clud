@@ -143,14 +143,24 @@ def store_cached_companion(
     return dest
 
 
-def add_companion(wheel: Path, companion: Path, target: str) -> None:
+def add_companion(
+    wheel: Path,
+    companion: Path,
+    target: str,
+    *,
+    compresslevel: int | None = None,
+) -> None:
     """Atomically add a companion script and regenerate the wheel RECORD."""
     if not companion.is_file():
         raise RuntimeError(f"web terminal binary is missing: {companion}")
     dist_info = wheel_dist_info_dir(wheel)
     script = f"{dist_info.removesuffix('.dist-info')}.data/scripts/{companion_name(target)}"
     # A same-named old companion is replaced by the added entry.
-    rewrite_wheel(wheel, add=[new_entry(script, companion.read_bytes())])
+    rewrite_wheel(
+        wheel,
+        add=[new_entry(script, companion.read_bytes())],
+        compresslevel=compresslevel,
+    )
 
 
 def wheel_has_companion(wheel: Path, target: str) -> bool:
