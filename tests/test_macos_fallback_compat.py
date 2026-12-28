@@ -19,16 +19,15 @@ import hashlib
 import io
 import json
 import os
-import platform
 import re
 import struct
-import sys
 import tarfile
 import urllib.request
 from pathlib import Path
 
 import pytest
 
+from ci.platforms import IS_MACOS, host_machine
 from tests import process
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -98,7 +97,7 @@ def test_pinned_node_and_claude_js_constants_preserve_macos_11_floor() -> None:
     assert "libicucore.A.dylib" not in allowlist_block
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="native macOS Mach-O check")
+@pytest.mark.skipif(not IS_MACOS, reason="native macOS Mach-O check")
 def test_built_clud_binary_honors_macos_deployment_target_without_libicucore() -> None:
     from test_hello import CLUD
 
@@ -121,7 +120,7 @@ def test_built_clud_binary_honors_macos_deployment_target_without_libicucore() -
     minos_match = re.search(r"minos\s+(\d+)\.(\d+)", otool_load.stdout)
     assert minos_match is not None, otool_load.stdout
     minos = (int(minos_match.group(1)), int(minos_match.group(2)))
-    max_floor = (11, 0) if platform.machine() == "arm64" else (10, 15)
+    max_floor = (11, 0) if host_machine() == "arm64" else (10, 15)
     assert minos <= max_floor, f"clud Mach-O minos {minos} exceeds floor {max_floor}"
 
 
