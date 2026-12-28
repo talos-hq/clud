@@ -3159,6 +3159,13 @@ fn build_pipeline(
     if let Some(model) = config.default_model.clone() {
         pipeline = pipeline.with_default_model(model);
     }
+    if trace.log.is_some() {
+        let trace = trace.clone();
+        let conversation_scope = conversation_key.scope();
+        pipeline = pipeline.with_compact_failure_observer(move |error| {
+            record_compact_recovery_failed(&trace, conversation_scope, error);
+        });
+    }
     Ok(pipeline)
 }
 
@@ -3203,8 +3210,8 @@ fn codex_upstream_client(
     if trace.log.is_some() {
         client.response_attempts = Arc::clone(&trace.attempts);
         let trace = trace.clone();
-        client = client.with_retry_observer(move |error, _attempt, budget, backoff| {
-            record_retry(&trace, error, budget, backoff);
+        client = client.with_retry_observer(move |endpoint, error, attempt, budget, backoff| {
+            record_retry(&trace, endpoint, error, attempt, budget, backoff);
         });
     }
     Ok(client)
@@ -5162,18 +5169,25 @@ fn record_catalog_advertised(log: Option<&SharedBridgeLog>, model_ids: &[&str]) 
 
 fn record_retry(
     trace: &RequestTrace,
+    endpoint: crate::codex_upstream::UpstreamEndpoint,
     error: &UpstreamError,
+    attempt: u32,
     budget: u32,
     backoff: Option<Duration>,
 ) {
     let Some(log) = &trace.log else {
         return;
     };
+    let mut fields = trace.fields();
+    if endpoint == crate::codex_upstream::UpstreamEndpoint::ResponsesCompact {
+        fields.attempt = attempt;
+    }
     let mut event = serde_json::json!(diagnostics::Record {
         ts_ms: unix_ms(),
         kind: upstream_error_kind(error),
         event: diagnostics::Event::UpstreamAttempt {
-            trace: trace.fields(),
+            trace: fields,
+            upstream_endpoint: endpoint,
             reason: diagnostics::reason(error),
             budget,
             decision: if backoff.is_some() {
@@ -5185,6 +5199,33 @@ fn record_retry(
         },
     });
     if let UpstreamError::Status(failure) = error {
+        add_failure_fields(&mut event, failure);
+    }
+    with_log(log, |log| log.record(event));
+}
+
+fn record_compact_recovery_failed(
+    trace: &RequestTrace,
+    conversation_scope: &'static str,
+    error: &PipelineError,
+) {
+    let Some(log) = &trace.log else {
+        return;
+    };
+    let reason = match error {
+        PipelineError::Upstream(upstream) => diagnostics::reason(upstream),
+        _ => None,
+    };
+    let mut event = serde_json::json!(diagnostics::Record {
+        ts_ms: unix_ms(),
+        kind: pipeline_error_kind(error),
+        event: diagnostics::Event::CompactRecoveryFailed {
+            trace: trace.fields(),
+            conversation_scope: conversation_scope.to_string(),
+            reason,
+        },
+    });
+    if let PipelineError::Upstream(UpstreamError::Status(failure)) = error {
         add_failure_fields(&mut event, failure);
     }
     with_log(log, |log| log.record(event));

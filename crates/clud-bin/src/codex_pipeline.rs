@@ -348,6 +348,10 @@ impl PipelineError {
                 // real exhaustion went unnoticed until the balance was gone.
                 let mut message = match failure.class() {
                     FailureClass::Exhausted => QUOTA_EXHAUSTED_MESSAGE.to_string(),
+                    _ if failure.is_context_length_exceeded() => {
+                        "upstream rejected this request because its context is too long"
+                            .to_string()
+                    }
                     _ if failure.is_model_not_found() => {
                         "upstream rejected the selected Codex model. Update clud or choose a model available to this account".to_string()
                     }
@@ -845,6 +849,20 @@ fn response_is_incomplete(frame: &crate::codex_sse::SseFrame) -> bool {
         .unwrap_or(false)
 }
 
+fn pre_output_context_length_error(
+    first: AttemptOutcome,
+    request_shape: RequestShape,
+) -> PipelineError {
+    if let Some(error) = first.pre_output_failure {
+        return PipelineError::Upstream(error);
+    }
+    PipelineError::Provider(pre_output_provider_failure(
+        &first.deferred_frames,
+        first.in_band_failure,
+        request_shape,
+    ))
+}
+
 fn pre_output_provider_failure(
     deferred_frames: &[String],
     in_band_failure: Option<InBandFailure>,
@@ -1337,9 +1355,12 @@ struct PreparedTurn {
     pending_outputs_recovered: usize,
 }
 
+type CompactFailureObserver = std::sync::Arc<dyn Fn(&PipelineError) + Send + Sync>;
+
 pub struct Pipeline<C: CredentialSource> {
     client: UpstreamClient<C>,
     default_model: ModelSpec,
+    compact_failure_observer: Option<CompactFailureObserver>,
 }
 
 impl<C: CredentialSource> std::fmt::Debug for Pipeline<C> {
@@ -1356,6 +1377,7 @@ impl<C: CredentialSource> Pipeline<C> {
         Self {
             client,
             default_model: default_model_spec(),
+            compact_failure_observer: None,
         }
     }
 
@@ -1367,6 +1389,16 @@ impl<C: CredentialSource> Pipeline<C> {
     /// This is how a launch-time `--model terra@high` reaches the wire.
     pub fn with_default_model(mut self, model: ModelSpec) -> Self {
         self.default_model = model;
+        self
+    }
+
+    /// Observe an in-pipeline `/responses/compact` failure before the bridge
+    /// surfaces the triggering `context_length_exceeded` error (#3590).
+    pub fn with_compact_failure_observer(
+        mut self,
+        observer: impl Fn(&PipelineError) + Send + Sync + 'static,
+    ) -> Self {
+        self.compact_failure_observer = Some(std::sync::Arc::new(observer));
         self
     }
 
@@ -1534,6 +1566,28 @@ impl<C: CredentialSource> Pipeline<C> {
         })
     }
 
+    fn compact_or_surface_context_overflow(
+        &self,
+        request: &ResponsesRequest,
+        history: Vec<serde_json::Value>,
+        cancel: &AtomicBool,
+        first: AttemptOutcome,
+        request_shape: RequestShape,
+    ) -> Result<Vec<serde_json::Value>, PipelineError> {
+        match self.compact_history(request, history, cancel) {
+            Ok(output) => Ok(output),
+            Err(PipelineError::Upstream(UpstreamError::Cancelled)) => {
+                Err(PipelineError::Upstream(UpstreamError::Cancelled))
+            }
+            Err(compact_error) => {
+                if let Some(observer) = &self.compact_failure_observer {
+                    observer(&compact_error);
+                }
+                Err(pre_output_context_length_error(first, request_shape))
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
@@ -1641,15 +1695,20 @@ impl<C: CredentialSource> Pipeline<C> {
         }
 
         // The request's first failure produced no Anthropic-visible output. Only
-        // this exact classified code earns one recovery cycle; every compact
-        // endpoint failure and every retry failure returns normally below.
-        let compact_output = self.compact_history(
+        // this exact classified code earns one recovery cycle. When compact
+        // itself fails (other than cancellation), preserve canonical history
+        // and surface the original context_length_exceeded error so the
+        // harness can trigger its own compaction instead of wedging on a
+        // synthetic 502 (#3590).
+        let compact_output = self.compact_or_surface_context_overflow(
             &request,
             history
                 .as_ref()
                 .expect("guarded by should_recover")
                 .snapshot(),
             cancel,
+            first,
+            request_shape.clone(),
         )?;
         let history = history.expect("canonical history requires a history store");
         history
@@ -3388,5 +3447,186 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
             .count();
         assert_eq!(message_starts, 1, "{frames:?}");
         assert!(frames.join("").contains("Hello "), "{frames:?}");
+    }
+
+    #[test]
+    fn client_message_for_http_400_context_length_exceeded_is_clear_and_sanitized() {
+        let failure = UpstreamFailure::from_parts(
+            400,
+            |name| match name {
+                "x-request-id" => Some("req_ctx_400".to_string()),
+                _ => None,
+            },
+            r#"{"error":{"type":"invalid_request","code":"context_length_exceeded","message":"secret prompt leak"}}"#,
+            Duration::from_secs(60),
+        );
+        let error = PipelineError::Upstream(UpstreamError::Status(failure));
+        assert_eq!(error.http_status(), 400);
+        let message = error.client_message();
+        assert!(
+            message.contains("context is too long"),
+            "expected clear context-too-long message, got: {message}"
+        );
+        assert!(
+            message.contains("(request-id req_ctx_400)"),
+            "expected request-id preserved, got: {message}"
+        );
+        assert!(
+            !message.contains("secret prompt leak"),
+            "must not leak upstream prose: {message}"
+        );
+        assert!(
+            !message.contains("returned status 400"),
+            "must not fall back to bare status message: {message}"
+        );
+    }
+
+    fn start_scripted_server(
+        replies: Vec<Vec<u8>>,
+        on_compact: Option<Arc<AtomicBool>>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut raw = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => raw.push(byte[0]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0_u8; length];
+                if length > 0 {
+                    let _ = stream.read_exact(&mut body);
+                }
+                if head.starts_with("POST /v1/responses/compact ") {
+                    if let Some(cancel) = &on_compact {
+                        cancel.store(true, Ordering::Release);
+                    }
+                }
+                let _ = stream.write_all(&reply);
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn compact_cancellation_during_context_recovery_propagates_cancelled_not_400() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sse_ctx = sse(&[
+            json!({"type": "response.created"}),
+            json!({"type": "response.failed", "response": {"error": {"type": "invalid_request", "code": "context_length_exceeded"}}}),
+        ]);
+        let compact_503 = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec();
+        let (base_url, handle) =
+            start_scripted_server(vec![sse_ctx, compact_503], Some(Arc::clone(&cancel)));
+        let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_obs = Arc::clone(&observed);
+        let pipeline = Pipeline::new(UpstreamClient::new(
+            ApiKeyCredentials::new("sk-test", Some(base_url)).unwrap(),
+            UpstreamConfig {
+                retry_delay: Duration::from_millis(200),
+                max_attempts: 3,
+                ..UpstreamConfig::default()
+            },
+        ))
+        .with_compact_failure_observer(move |error| {
+            sink_obs.lock().unwrap().push(error.to_string());
+        });
+
+        let store = crate::codex_history::ConversationStore::default();
+        store
+            .with_history("compact-cancel-3590", |history| {
+                let _ = seed_multi_turn_tool_history(history);
+                let before = history.snapshot();
+                let body = messages_body(&[json!({"role": "user", "content": "next turn"})]);
+                let mut frames = Vec::new();
+                let err = pipeline
+                    .stream_with_history(
+                        &body,
+                        "msg_cancel",
+                        &cancel,
+                        &mut |frame| {
+                            frames.push(frame.to_string());
+                            Ok(())
+                        },
+                        history,
+                    )
+                    .expect_err("cancellation during compact must stay cancelled");
+                assert!(
+                    matches!(err, PipelineError::Upstream(UpstreamError::Cancelled)),
+                    "expected Cancelled, got: {err:?}"
+                );
+                assert_eq!(err.http_status(), CLIENT_CLOSED_REQUEST);
+                assert!(frames.is_empty());
+                assert!(
+                    observed.lock().unwrap().is_empty(),
+                    "cancellation must not report compact recovery fallback"
+                );
+                assert_eq!(history.snapshot(), before);
+                Ok(())
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn compact_empty_output_during_context_recovery_preserves_context_length_exceeded() {
+        let sse_ctx = sse(&[
+            json!({"type": "response.created"}),
+            json!({"type": "response.failed", "response": {"error": {"type": "invalid_request", "code": "context_length_exceeded"}}}),
+        ]);
+        let empty_compact = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"output\":[]}".to_vec();
+        let (base_url, handle) = start_scripted_server(vec![sse_ctx, empty_compact], None);
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let sink_obs = Arc::clone(&observed);
+        let pipeline = pipeline(&base_url).with_compact_failure_observer(move |error| {
+            sink_obs
+                .lock()
+                .unwrap()
+                .push(matches!(error, PipelineError::Compaction(_)));
+        });
+
+        let store = crate::codex_history::ConversationStore::default();
+        store
+            .with_history("compact-empty-3590", |history| {
+                let _ = seed_multi_turn_tool_history(history);
+                let before = history.snapshot();
+                let body = messages_body(&[json!({"role": "user", "content": "next turn"})]);
+                let err = pipeline
+                    .stream_with_history(
+                        &body,
+                        "msg_empty",
+                        &AtomicBool::new(false),
+                        &mut |_| Ok(()),
+                        history,
+                    )
+                    .expect_err("empty compact output must surface original context overflow");
+                assert_eq!(err.http_status(), 400);
+                assert!(err.is_context_length_exceeded(), "{err:?}");
+                assert!(err.client_message().contains("context is too long"));
+                assert_eq!(*observed.lock().unwrap(), vec![true]);
+                assert_eq!(history.snapshot(), before);
+                Ok(())
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

@@ -83,9 +83,15 @@ Match the transcript timestamp to `pipeline_failure` in the foreground session's
 `bridge.jsonl`. Check `bridge_version` on that record, not the version now on
 PATH. Group by `bridge_request_id`: another dispatch (including a repeated
 wakeup) gets a new ID; `upstream_attempt` records with the same ID describe
-attempts within that dispatch. `operation` distinguishes streaming and complete
-Messages. `attempt` counts Responses sends, starting at one; zero means none
-started. Old records without these fields cannot establish retry attribution.
+attempts within that dispatch and include `upstream_endpoint` (`responses` vs
+`responses_compact`) to distinguish inference sends from compaction sends.
+`operation` distinguishes streaming, complete Messages, and lifecycle compact.
+`attempt` counts Responses sends on inference records (starting at one; zero
+means none started) and compact attempts on `responses_compact` records.
+When in-pipeline `/responses/compact` recovery fails, `compact_recovery_failed`
+records the sanitized compact failure under the same `bridge_request_id` while
+`pipeline_failure` preserves the triggering `context_length_exceeded` error.
+Old records without these fields cannot establish retry attribution.
 
 Count terminal `pipeline_failure` records, not the accompanying retry or
 `in_band_upstream_failure` details. Compare `upstream_status` with
@@ -340,9 +346,17 @@ appends the pending current input exactly once, and retries inference once.
 `response.created` is only a protocol envelope and does not count as visible
 output. No other error code recovers; a compact error, malformed compact
 output, cancellation, a second context-full response, or any output before
-failure stays terminal. Recovery suppresses every frame from the failed
-attempt, so the client receives only the retry's single valid response
-sequence.
+failure stays terminal. When `/responses/compact` itself fails (for any
+non-cancellation error such as 404, 5xx, timeout, or malformed/empty compact
+output), the bridge leaves canonical history unmodified, records the failed
+compact attempt (`upstream_attempt` with `upstream_endpoint: "responses_compact"`)
+and `compact_recovery_failed` under the same `bridge_request_id`, and surfaces
+the original triggering `context_length_exceeded` failure (HTTP 400
+`invalid_request_error`) rather than masking it behind the compact endpoint's
+status so Claude Code can run its own context recovery. Cancellation during
+compaction still propagates as `Cancelled` (499). Recovery suppresses every
+frame from the failed attempt, so the client receives only the retry's single
+valid response sequence.
 
 The authenticated loopback listener also exposes three launch-private lifecycle
 controls. Every bridged Claude launch registers session-local HTTP hooks through

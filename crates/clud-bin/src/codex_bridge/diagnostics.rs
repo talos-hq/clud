@@ -97,6 +97,10 @@ pub(super) struct Record {
     pub event: Event,
 }
 
+fn default_upstream_endpoint() -> crate::codex_upstream::UpstreamEndpoint {
+    crate::codex_upstream::UpstreamEndpoint::Responses
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(super) enum Event {
@@ -107,10 +111,18 @@ pub(super) enum Event {
     UpstreamAttempt {
         #[serde(flatten)]
         trace: TraceFields,
+        #[serde(default = "default_upstream_endpoint")]
+        upstream_endpoint: crate::codex_upstream::UpstreamEndpoint,
         reason: Option<Reason>,
         budget: u32,
         decision: Decision,
         backoff_ms: Option<u64>,
+    },
+    CompactRecoveryFailed {
+        #[serde(flatten)]
+        trace: TraceFields,
+        conversation_scope: String,
+        reason: Option<Reason>,
     },
     InBandUpstreamFailure {
         ts_ms: u64,

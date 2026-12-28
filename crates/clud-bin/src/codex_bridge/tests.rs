@@ -11660,3 +11660,317 @@ fn post_commit_premature_eof_stops_without_retrying_and_logs_premature_eof_3593(
         "expected typed UpstreamAttempt with Reason::PrematureEof and Decision::Stop: {text}"
     );
 }
+
+fn assert_in_band_compact_404_log(text: &str, secrets: &[&str]) {
+    for secret in secrets {
+        assert!(!text.contains(secret), "bridge log leaked {secret}: {text}");
+    }
+    let failures: Vec<_> = terminal_failures(text).collect();
+    assert_eq!(failures.len(), 1, "{text}");
+    let failure = &failures[0];
+    assert_eq!(failure.downstream_status, 400);
+    assert_eq!(failure.upstream_status, Some(200));
+    assert_eq!(
+        failure.provider_kind,
+        Some(ProviderKind::InvalidRequestError)
+    );
+    assert!(!failure.committed);
+    let request_id = failure.trace.bridge_request_id.as_str();
+
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::UpstreamAttempt {
+                ref trace,
+                upstream_endpoint: crate::codex_upstream::UpstreamEndpoint::ResponsesCompact,
+                budget: 1,
+                decision: diagnostics::Decision::Stop,
+                ..
+            } if trace.bridge_request_id == request_id
+                && trace.attempt == 1
+                && line.contains(r#""upstream_status":404"#)
+                && line.contains(r#""cf_ray":"ray_compact_404-SJC""#)
+                && line.contains(r#""x_request_id":null"#)
+                && line.contains(r#""detail":"upstream_not_found""#)
+        )),
+        "expected responses_compact upstream_attempt sharing bridge_request_id={request_id}: {text}"
+    );
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::CompactRecoveryFailed {
+                ref trace,
+                ref conversation_scope,
+                ..
+            } if trace.bridge_request_id == request_id
+                && conversation_scope == "main"
+                && line.contains(r#""upstream_status":404"#)
+                && line.contains(r#""cf_ray":"ray_compact_404-SJC""#)
+                && line.contains(r#""detail":"upstream_not_found""#)
+        )),
+        "expected compact_recovery_failed sharing bridge_request_id={request_id}: {text}"
+    );
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::InBandUpstreamFailure {
+                ref bridge_request_id,
+                code: Some(crate::codex_sse::ErrorCode::ContextLengthExceeded),
+                category: crate::codex_sse::Category::ContextLength,
+                request_id: Some(ref upstream_req_id),
+                upstream_status: 200,
+                ..
+            } if bridge_request_id == request_id && upstream_req_id == "req_ctx_sse_3590"
+        )),
+        "expected triggering in_band_upstream_failure sharing bridge_request_id={request_id}: {text}"
+    );
+}
+
+#[test]
+fn in_band_context_length_exceeded_with_compact_404_returns_400_and_traces_compact_attempt() {
+    let prompt_secret = "SECRET_PROMPT_3590";
+    let sse_secret = "SECRET_UPSTREAM_SSE_PROSE_3590";
+    let compact_secret = "SECRET_COMPACT_BODY_3590";
+    let sse_ctx_exceeded = response_with_events(&format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n\
+         event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"type\":\"invalid_request\",\"code\":\"context_length_exceeded\",\"message\":\"{sse_secret}\"}},\"request_id\":\"req_ctx_sse_3590\"}}}}\n\n"
+    ));
+    let compact_404_body = format!(r#"{{"detail":"Not Found {compact_secret}"}}"#);
+    let compact_404 = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\ncf-ray: ray_compact_404-SJC\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{compact_404_body}",
+        compact_404_body.len()
+    )
+    .into_bytes();
+    let upstream = FakeResponses::start_with_responses(vec![
+        Some(canonical_compaction_reply()),
+        Some(sse_ctx_exceeded),
+        Some(compact_404),
+        Some(recovery_success_response()),
+    ]);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let headers = [("X-Claude-Code-Session-Id", "session-compact-404-3590")];
+
+    let first = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_STREAM_BODY,
+            &headers,
+        ),
+    );
+    assert_eq!(status(&first), 200, "{first}");
+
+    let continuation = format!(
+        r#"{{"model":"claude-x","messages":[{{"role":"user","content":"{prompt_secret}"}},{{"role":"assistant","content":"bridged reply"}},{{"role":"user","content":"pending"}}],"stream":true}}"#
+    );
+    let second = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            &continuation,
+            &headers,
+        ),
+    );
+    assert_eq!(status(&second), 400, "{second}");
+    assert!(second.contains("invalid_request_error"), "{second}");
+    assert!(second.contains("context is too long"), "{second}");
+    for secret in [prompt_secret, sse_secret, compact_secret] {
+        assert!(!second.contains(secret), "leaked {secret}: {second}");
+    }
+
+    let third = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            r#"{"model":"claude-x","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"bridged reply"},{"role":"user","content":"after compact 404"}],"stream":true}"#,
+            &headers,
+        ),
+    );
+    assert_eq!(status(&third), 200, "{third}");
+    assert!(decode_chunked_body(&third).contains("recovered"), "{third}");
+    bridge.shutdown().unwrap();
+
+    let requests = upstream.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.starts_with("POST /v1/responses/compact HTTP/1.1"))
+            .count(),
+        1,
+        "{requests:#?}"
+    );
+    let last_request = requests.last().expect("third turn request");
+    assert!(
+        last_request.contains("rs_canonical"),
+        "canonical history must survive failed compact recovery: {last_request}"
+    );
+    let text = std::fs::read_to_string(log_path).unwrap();
+    assert_in_band_compact_404_log(&text, &[prompt_secret, sse_secret, compact_secret]);
+}
+
+fn assert_http_400_compact_failure_case(
+    label: &str,
+    compact_replies: Vec<Vec<u8>>,
+    expected_compact_attempts: u32,
+    expected_compact_marker: &str,
+) {
+    let ctx_400_body = r#"{"error":{"type":"invalid_request","code":"context_length_exceeded","message":"SECRET_HTTP_400_PROSE"}}"#;
+    let ctx_400 = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nx-request-id: req_ctx_http_400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ctx_400_body}",
+        ctx_400_body.len()
+    )
+    .into_bytes();
+    let mut responses = vec![Some(canonical_compaction_reply()), Some(ctx_400)];
+    responses.extend(compact_replies.into_iter().map(Some));
+    let upstream = FakeResponses::start_with_responses(responses);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let session = format!("session-http400-{label}");
+    let headers = [("X-Claude-Code-Session-Id", session.as_str())];
+
+    let first = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_BODY,
+            &headers,
+        ),
+    );
+    assert_eq!(status(&first), 200, "{label}: {first}");
+
+    let continuation = r#"{"model":"claude-x","messages":[{"role":"user","content":"first"},{"role":"assistant","content":"bridged reply"},{"role":"user","content":"pending"}],"stream":false}"#;
+    let second = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            continuation,
+            &headers,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&second), 400, "{label}: {second}");
+    assert!(
+        second.contains("invalid_request_error"),
+        "{label}: {second}"
+    );
+    assert!(second.contains("context is too long"), "{label}: {second}");
+    assert!(second.contains("req_ctx_http_400"), "{label}: {second}");
+    assert!(
+        !second.contains("SECRET_HTTP_400_PROSE"),
+        "{label}: {second}"
+    );
+
+    let text = std::fs::read_to_string(log_path).unwrap();
+    assert_http_400_compact_failure_log(
+        label,
+        &text,
+        expected_compact_attempts,
+        expected_compact_marker,
+    );
+}
+
+fn assert_http_400_compact_failure_log(
+    label: &str,
+    text: &str,
+    expected_compact_attempts: u32,
+    expected_compact_marker: &str,
+) {
+    assert!(!text.contains("SECRET_HTTP_400_PROSE"), "{label}: {text}");
+    let failures: Vec<_> = terminal_failures(text).collect();
+    assert_eq!(failures.len(), 1, "{label}: {text}");
+    assert_eq!(failures[0].downstream_status, 400, "{label}: {text}");
+    assert_eq!(failures[0].upstream_status, Some(400), "{label}: {text}");
+    let request_id = failures[0].trace.bridge_request_id.as_str();
+
+    let compact_attempts: Vec<_> = text
+        .lines()
+        .filter_map(|line| match serde_json::from_str::<Event>(line).unwrap() {
+            Event::UpstreamAttempt {
+                trace,
+                upstream_endpoint: crate::codex_upstream::UpstreamEndpoint::ResponsesCompact,
+                ..
+            } if trace.bridge_request_id == request_id => {
+                assert!(line.contains(expected_compact_marker), "{label}: {line}");
+                Some(trace.attempt)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        compact_attempts,
+        (1..=expected_compact_attempts).collect::<Vec<_>>(),
+        "{label}: {text}"
+    );
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::CompactRecoveryFailed { ref trace, .. }
+                if trace.bridge_request_id == request_id
+                    && line.contains(expected_compact_marker)
+        )),
+        "{label}: expected compact_recovery_failed: {text}"
+    );
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::UpstreamAttempt {
+                ref trace,
+                upstream_endpoint: crate::codex_upstream::UpstreamEndpoint::Responses,
+                ..
+            } if trace.bridge_request_id == request_id
+                && line.contains(r#""upstream_status":400"#)
+        )),
+        "{label}: expected triggering responses 400 attempt: {text}"
+    );
+}
+
+#[test]
+fn http_400_context_length_exceeded_with_compact_404_503_and_malformed_returns_400() {
+    let compact_404_body = r#"{"detail":"Not Found"}"#;
+    let compact_404 = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\ncf-ray: ray_http400_c404-SJC\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{compact_404_body}",
+        compact_404_body.len()
+    )
+    .into_bytes();
+    let compact_503 = || {
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec()
+    };
+    let compact_malformed = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\nnot valid json".to_vec();
+
+    assert_http_400_compact_failure_case(
+        "compact-404",
+        vec![compact_404],
+        1,
+        r#""upstream_status":404"#,
+    );
+    // #3591 classifies 503 as Transient, so `compact()` retries up to its
+    // clamped 3-attempt cap before surfacing the triggering 400.
+    assert_http_400_compact_failure_case(
+        "compact-503",
+        vec![compact_503(), compact_503(), compact_503()],
+        3,
+        r#""upstream_status":503"#,
+    );
+    assert_http_400_compact_failure_case(
+        "compact-malformed",
+        vec![compact_malformed],
+        1,
+        r#""kind":"compact_malformed""#,
+    );
+}
