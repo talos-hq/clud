@@ -114,7 +114,7 @@ def env(watcher, tmp_path, monkeypatch):
 def run(watcher, env, repo="zackees/clud", timeout=3600, on=None, **kwargs):
     cancel = opts(watcher, on=on) if on is not None else opts(watcher)
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(527, repo, 20, timeout, None, cancel, env["log"], **kwargs)
+        watcher.watch(watcher.WatchConfig(527, repo, 20, timeout, None, cancel, env["log"], **kwargs))
     return exc.value.code
 
 

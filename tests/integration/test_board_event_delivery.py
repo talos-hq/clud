@@ -38,6 +38,7 @@ import pytest
 
 from tests import process
 from tests.test_mcp_server import _FakeCtx
+from tests._timeouts import scaled_float, scaled_urlopen
 
 from ._daemon_helpers import daemon_env
 
@@ -63,7 +64,7 @@ def _post_message(state_dir: Path, sender: str, recipient: str, body: str) -> di
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with scaled_urlopen(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -312,7 +313,7 @@ def test_event_driven_wait_wakeup_and_session_wait_unread_hint(
         poster.start()
         page = json.loads(asyncio.run(bridge.board_read(wait_seconds=10)))
         wake_elapsed = time.monotonic() - post_time["at"]
-        poster.join(timeout=5)
+        poster.join(timeout=scaled_float(5))
         assert [m["body"] for m in page["messages"]] == ["instant wake"]
         assert wake_elapsed < 0.5, f"expected prompt event-driven wakeup, took {wake_elapsed:.3f}s"
 

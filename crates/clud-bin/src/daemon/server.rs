@@ -26,8 +26,8 @@ use super::gc_service::{
     spawn_registry_worker_for_state, GcRequestMsg, RegistryMsg, WORKER_REPLY_TIMEOUT,
 };
 use super::http::{
-    default_live_sessions_provider, spawn_dashboard_with_activity_and_lifecycle, TelemetryStore,
-    ToolTelemetryStore,
+    default_live_sessions_provider, spawn_dashboard_with_activity_and_lifecycle,
+    DashboardSpawnConfig, TelemetryStore, ToolTelemetryStore,
 };
 use super::io_helpers::{new_session_id, read_json_file, write_json_file};
 use super::paths::{
@@ -252,21 +252,21 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
     let dashboard_token = crate::dashboard_auth::generate_token();
     let api_token = crate::dashboard_auth::generate_token();
     let shutdown_requested = Arc::new(AtomicBool::new(false));
-    let dashboard_port = spawn_dashboard_with_activity_and_lifecycle(
-        state_dir.to_path_buf(),
-        gc_tx.clone(),
-        port,
+    let dashboard_port = spawn_dashboard_with_activity_and_lifecycle(DashboardSpawnConfig {
+        state_dir: state_dir.to_path_buf(),
+        gc_tx: gc_tx.clone(),
+        ipc_port: port,
         started_at_unix,
-        default_live_sessions_provider(),
+        live_sessions_provider: default_live_sessions_provider(),
         telemetry,
         tool_telemetry,
-        dashboard_token.clone(),
-        api_token.clone(),
-        test_activity.clone(),
-        Some(activity.clone()),
-        Arc::clone(&api_lifecycle),
-        Some(Arc::clone(&shutdown_requested)),
-    );
+        dashboard_token: dashboard_token.clone(),
+        api_token: api_token.clone(),
+        test_activity: test_activity.clone(),
+        activity: Some(activity.clone()),
+        api_lifecycle: Some(Arc::clone(&api_lifecycle)),
+        shutdown: Some(Arc::clone(&shutdown_requested)),
+    });
     phases.mark("dashboard_bind");
 
     // Workers inherit these private capability values and use them for their

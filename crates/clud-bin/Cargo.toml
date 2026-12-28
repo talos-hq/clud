@@ -204,6 +204,8 @@ protox = "0.9"
 [lib]
 name = "clud"
 path = "src/lib.rs"
+# RUST-043: doctests are disabled; tests live in unit/integration harnesses.
+doctest = false
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 cpal = "0.16"

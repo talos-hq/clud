@@ -195,6 +195,7 @@ jobs:
           s3-secret-key: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
           save-cache: ${{ fromJSON(steps.plan.outputs.plan).setup_save_cache }}
           save-cache-remote: ${{ inputs.save-cache }}
+          cache-key-suffix: build-${{ inputs.target }}
           cook: ${{ fromJSON(steps.plan.outputs.plan).setup_cook }}
           cook-all-targets: ${{ fromJSON(steps.plan.outputs.plan).setup_cook_all_targets }}
           local-uv-cache: ${{ fromJSON(steps.plan.outputs.plan).setup_local_uv_cache }}

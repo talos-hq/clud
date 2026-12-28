@@ -16,6 +16,7 @@ import pytest
 
 from ci.platforms import IS_WINDOWS
 from tests import process
+from tests._timeouts import poll_until, scaled_deadline
 
 pytestmark = [pytest.mark.integration]
 
@@ -98,7 +99,7 @@ def _pip_uninstall_after_run(venv_python: Path) -> process.CompletedProcess[str]
     how many attempts it took; any other failure is returned at once.
     """
     attempts = 0
-    deadline = time.monotonic() + 10
+    deadline = scaled_deadline(10)
     while True:
         attempts += 1
         result = _pip_uninstall(venv_python)
@@ -107,7 +108,7 @@ def _pip_uninstall_after_run(venv_python: Path) -> process.CompletedProcess[str]
             if attempts > 1:
                 print(f"uninstall needed {attempts} attempts (sharing violation)")
             return result
-        time.sleep(0.5)
+        time.sleep(0.1)
 
 
 def _clud_exe(venv_dir: Path) -> Path:
@@ -221,8 +222,9 @@ class TestPipInstallWhileRunning:
             env=env,
         )
 
-        # Give the trampoline time to rename+copy
-        time.sleep(0.5)
+        # Poll until the trampoline produces its .old copy or the child exits.
+        old_copy = clud.with_name(f"{clud.name}.old")
+        poll_until(lambda: proc.poll() is not None or old_copy.exists(), timeout=2.0)
 
         # Step 3: Reinstall WHILE clud process may still be alive
         result = _pip_install(python, prebuilt_wheel)

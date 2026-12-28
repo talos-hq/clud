@@ -20,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CI_MD = ROOT / "docs" / "architecture" / "ci.md"
+AGENTS_MD = ROOT / "AGENTS.md"
 CLAUDE_MD = ROOT / "CLAUDE.md"
 
 
@@ -47,7 +48,8 @@ def test_ci_doc_no_longer_requires_a_local_rerun_loop() -> None:
 
 
 def test_claude_md_points_agents_at_the_budget() -> None:
-    text = _flat(CLAUDE_MD)
+    assert CLAUDE_MD.read_text(encoding="utf-8").strip() == "@AGENTS.md"
+    text = _flat(AGENTS_MD)
     assert "docs/architecture/ci.md#local-ci-budget" in text
     assert "at most once per change" in text
     assert "pkill" in text
@@ -56,7 +58,7 @@ def test_claude_md_points_agents_at_the_budget() -> None:
 def test_docs_require_a_bosn_that_runs_act2() -> None:
     # bosn < 0.1.10: stock act or an act2 that rejects concurrency.queue (#1740).
     assert "bosn>=0.1.10" in _flat(CI_MD)
-    assert "bosn 0.1.10 or newer" in _flat(CLAUDE_MD)
+    assert "bosn 0.1.10 or newer" in _flat(AGENTS_MD)
 
 
 def test_the_private_act_wrapper_is_gone() -> None:

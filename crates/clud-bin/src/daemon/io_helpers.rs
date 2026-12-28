@@ -98,13 +98,14 @@ pub(super) fn child_env_from_login_base(
 /// process holds the target without `FILE_SHARE_DELETE`), fall back to the
 /// old delete-then-rename so the write still lands; that path is the
 /// exception, not the default.
-pub(super) fn write_json_file<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+/// Atomically replace `path` with `bytes` using a unique sibling temp file,
+/// `sync_all()`, and atomic rename (with Windows remove+rename fallback and
+/// temp cleanup on error).
+pub(super) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing parent"))?;
     fs::create_dir_all(parent)?;
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     // The temp name is unique per write. A fixed `<name>.tmp` was shared by
     // every writer of the file: the session worker and the daemon's Ctrl+C
     // thread both rewrite `sessions/<id>.json`. One writer's `O_TRUNC` open
@@ -115,7 +116,7 @@ pub(super) fn write_json_file<T: Serialize>(path: &Path, value: &T) -> io::Resul
     let temp_path = unique_temp_path(path);
     let result = (|| {
         let mut file = fs::File::create(&temp_path)?;
-        io::Write::write_all(&mut file, &bytes)?;
+        io::Write::write_all(&mut file, bytes)?;
         file.sync_all()?;
         drop(file);
         match fs::rename(&temp_path, path) {
@@ -130,6 +131,14 @@ pub(super) fn write_json_file<T: Serialize>(path: &Path, value: &T) -> io::Resul
         let _ = fs::remove_file(&temp_path);
     }
     result
+}
+
+/// Replace `path` with the JSON encoding of `value` without ever leaving the
+/// name unbound.
+pub(super) fn write_json_file<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    write_bytes_atomic(path, &bytes)
 }
 
 /// `<file name>.<pid>.<seq>.tmp` beside `path`: distinct across processes and
@@ -826,5 +835,82 @@ mod tests {
         let reads = reader.join().expect("reader must never see NotFound");
         assert!(reads > 0, "the reader never got a look at the record");
         assert_eq!(read_json_file::<u64>(&path).unwrap(), 500);
+    }
+
+    #[test]
+    fn concurrent_write_bytes_atomic_never_publishes_partial_content_or_leftover_tmps() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let path = tmp.path().join("state").join("cursor.txt");
+        let payload_a = "1234567890".repeat(512);
+        let payload_b = "9876543210".repeat(512);
+        write_bytes_atomic(&path, payload_a.as_bytes()).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|idx| {
+                let path = path.clone();
+                let payload = if idx % 2 == 0 {
+                    payload_a.clone()
+                } else {
+                    payload_b.clone()
+                };
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = write_bytes_atomic(&path, payload.as_bytes());
+                    }
+                })
+            })
+            .collect();
+
+        for _ in 0..500 {
+            if let Ok(text) = fs::read_to_string(&path) {
+                assert!(
+                    text == payload_a || text == payload_b,
+                    "observed partial write ({} bytes)",
+                    text.len()
+                );
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for w in writers {
+            w.join().unwrap();
+        }
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path() != path)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn atomic_sweep_sentinels_leave_no_temp_files() {
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let sentinel = tmp.path().join("state").join("sweep.sentinel");
+        let _ = super::super::session_state_sweep::maybe_sweep_at(
+            &sentinel,
+            &tmp.path().join("sessions"),
+            SystemTime::now(),
+        )
+        .unwrap();
+        let sentinel_text = fs::read_to_string(&sentinel).unwrap();
+        assert!(sentinel_text.trim().parse::<u64>().is_ok());
+
+        let leftovers: Vec<_> = fs::read_dir(tmp.path().join("state"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
     }
 }

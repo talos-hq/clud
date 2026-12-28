@@ -24,7 +24,7 @@ from running_process import (
     TimeoutExpired,
 )
 
-from tests._timeouts import scaled
+from tests._timeouts import scaled, scaled_float
 
 # Win32 constants accepted by running-process's ``creationflags`` argument.
 CREATE_NEW_CONSOLE = 0x00000010
@@ -203,10 +203,10 @@ class RunningChild:
         self._process.send_interrupt()
 
     def next_stdout(self, timeout: float) -> str | bytes | object:
-        return self._process.get_next_stdout_line(timeout=timeout)
+        return self._process.get_next_stdout_line(timeout=scaled_float(timeout))
 
     def next_stderr(self, timeout: float) -> str | bytes | object:
-        return self._process.get_next_stderr_line(timeout=timeout)
+        return self._process.get_next_stderr_line(timeout=scaled_float(timeout))
 
 
 # Preserve familiar test call sites without importing the banned stdlib module.

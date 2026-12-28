@@ -135,7 +135,7 @@ def target_env(target: str, env: dict[str, str]) -> EnvDict:
         encoded = [part for part in env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f") if part]
         encoded += shlex.split(target_rustflags)
         encoded += shlex.split(generic_rustflags)
-        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(encoded)
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(encoded)  # ci-lint: allow RUST-042 folds soldr-prepared MSVC link flags without mutating cooked CARGO_ENCODED_RUSTFLAGS
         # Drop the now-shadowed variable so nothing reads a stale value.
         env.pop(rustflags_key, None)
     elif generic_rustflags:
@@ -293,10 +293,22 @@ def cmd_compile(args: argparse.Namespace) -> int:
 
     executables = messages.harnesses
     out = ROOT / "target" / args.target / "test-harnesses.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(sorted(executables), indent=2), encoding="utf-8")
+    _write_text_atomic(out, json.dumps(sorted(executables), indent=2))
     print(f"recorded {len(executables)} test harnesses -> {out}")
     return 0
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def cmd_standalone(args: argparse.Namespace) -> int:
@@ -393,8 +405,9 @@ def cmd_candidate(args: argparse.Namespace) -> int:
         "size_bytes": len(payload),
         "sha256": hashlib.sha256(payload).hexdigest(),
     }
-    (destination_dir / "provenance.json").write_text(
-        json.dumps(metadata, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    _write_text_atomic(
+        destination_dir / "provenance.json",
+        json.dumps(metadata, sort_keys=True, indent=2) + "\n",
     )
     print(f"staged candidate {filename}: source={source_sha} sha256={metadata['sha256']}")
     return 0

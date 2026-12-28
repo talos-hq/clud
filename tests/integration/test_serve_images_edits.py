@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from tests import process
+from tests._timeouts import scaled_float, scaled_http_conn
 
 pytestmark = pytest.mark.integration
 
@@ -58,7 +59,7 @@ class _FakeImagesServer:
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
-        self._thread.join(timeout=5)
+        self._thread.join(timeout=scaled_float(5))
 
 
 def _multipart(fields: list[tuple[str, str]], files: list[tuple[str, bytes]]) -> tuple[bytes, str]:
@@ -84,7 +85,7 @@ def _multipart(fields: list[tuple[str, str]], files: list[tuple[str, bytes]]) ->
 def _post(address, path: str, body: bytes, content_type: str, token: str):
     import http.client
 
-    connection = http.client.HTTPConnection(address.hostname, address.port, timeout=30)
+    connection = scaled_http_conn(address.hostname, address.port, timeout=30)
     connection.request(
         "POST",
         path,

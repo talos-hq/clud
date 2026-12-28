@@ -101,7 +101,7 @@ def _watch(watcher, monkeypatch, origin: str | None) -> tuple[int, FakeProcesses
     fake = FakeProcesses(origin)
     monkeypatch.setattr(watcher, "RunningProcess", fake)
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(1, None, 1, 60, None, _opts(watcher), None)
+        watcher.watch(watcher.WatchConfig(1, None, 1, 60, None, _opts(watcher), None))
     return exc.value.code, fake
 
 

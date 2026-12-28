@@ -15,6 +15,7 @@ import pytest
 
 from ci.platforms import IS_WINDOWS
 from tests import process
+from tests._timeouts import scaled_deadline, scaled_urlopen
 
 from ._daemon_helpers import copy_launcher, daemon_env
 
@@ -47,12 +48,12 @@ def _daemon_request(state_dir: Path, path: str, payload: dict | None = None) -> 
         headers=headers,
         method=method,
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with scaled_urlopen(req, timeout=10) as resp:
         return json.loads(resp.read())
 
 
 def _wait_card_state(state_dir: Path, agent_id: str, expected: str, timeout: float = 15.0) -> dict:
-    deadline = time.monotonic() + timeout
+    deadline = scaled_deadline(timeout)
     last = None
     while time.monotonic() < deadline:
         listing = _daemon_request(state_dir, "/v1/board/agents")
@@ -66,7 +67,7 @@ def _wait_card_state(state_dir: Path, agent_id: str, expected: str, timeout: flo
 
 
 def _wait_file(path: Path, timeout: float = 20.0) -> None:
-    deadline = time.monotonic() + timeout
+    deadline = scaled_deadline(timeout)
     while time.monotonic() < deadline:
         if path.is_file():
             return

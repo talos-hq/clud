@@ -12,6 +12,7 @@ import pytest
 
 from ci.platforms import IS_WINDOWS
 from tests import process
+from tests._timeouts import scaled_deadline
 
 from ._daemon_helpers import kill_process_only, managed_env
 
@@ -110,7 +111,7 @@ def _wait_for_lease_event(
     On failure the assertion carries bounded diagnostics: event list, whether
     the client is alive, and the client/daemon log tails.
     """
-    deadline = time.monotonic() + timeout
+    deadline = scaled_deadline(timeout)
     event_error = None
     while time.monotonic() < deadline:
         try:

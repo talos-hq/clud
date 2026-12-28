@@ -13,7 +13,7 @@ import pytest
 
 from ci.platforms import IS_WINDOWS
 from tests import process
-from tests._timeouts import scale, scaled
+from tests._timeouts import scale, scaled, scaled_urlopen
 
 from ._daemon_helpers import (
     daemon_env,
@@ -127,7 +127,7 @@ def _poll_dashboard(info: dict[str, object], state_dir: Path) -> None:
     """One authenticated `/state.json` poll that reports the daemon's state on failure."""
     started = time.monotonic()
     try:
-        with urllib.request.urlopen(_dashboard_state_request(info), timeout=2) as response:
+        with scaled_urlopen(_dashboard_state_request(info), timeout=2) as response:
             assert response.status == 200
             response.read()
     except OSError as error:

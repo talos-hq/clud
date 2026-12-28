@@ -236,7 +236,17 @@ def drive(watcher, tmp_path, monkeypatch, polls: list, sub, *, max_queued=None, 
     opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
     with pytest.raises(SystemExit) as exc:
         watcher.watch(
-            527, "o/r", 20, 3600, None, opts, log, max_queued=max_queued, broker_wait=broker_wait
+            watcher.WatchConfig(
+                527,
+                "o/r",
+                20,
+                3600,
+                None,
+                opts,
+                log,
+                max_queued=max_queued,
+                broker_wait=broker_wait,
+            )
         )
     return exc.value.code, seen["polls"], sleeps
 

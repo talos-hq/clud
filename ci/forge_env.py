@@ -783,10 +783,21 @@ def _acquire_node_slot(
     print(f"forge_env: leased {slot} (owner={owner})")
     runner_temp.mkdir(parents=True, exist_ok=True)
     (runner_temp / DYLINT_ATTACHED).unlink(missing_ok=True)
-    (runner_temp / STATE_FILE).write_text(str(slot), encoding="utf-8")
-    (runner_temp / LEASE_OWNER_FILE).write_text(owner + "\n", encoding="utf-8")
+    _write_text_atomic(runner_temp / STATE_FILE, str(slot))
+    _write_text_atomic(runner_temp / LEASE_OWNER_FILE, owner + "\n")
     warm = _reuse_dylint(slot, runner_temp, workspace, env)
     return SlotAcquisition(slot=slot, reason=reason, warm=warm)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _prepare_domain_dir(domain: Path) -> None:

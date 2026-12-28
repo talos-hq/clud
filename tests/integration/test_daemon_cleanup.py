@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests import process
+from tests._timeouts import scaled_float
 
 from ._daemon_helpers import (
     DETACH_EXIT_TIMEOUT,
@@ -485,7 +486,7 @@ class TestDaemonSessionHardening:
             # `_wait_for_session_exit` here because that helper returns
             # early when root_pid dies but exit_code hasn't been written
             # yet — and that's exactly the race we need to wait through.
-            deadline = time.time() + 15.0
+            deadline = time.time() + scaled_float(15.0)
             metadata: dict | None = None
             while time.time() < deadline:
                 metadata = session_metadata(state_dir, session_id)

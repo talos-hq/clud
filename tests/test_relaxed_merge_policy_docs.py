@@ -26,7 +26,8 @@ def test_design_decisions_codifies_dd_256_relaxed_merge_rules() -> None:
 
 
 def test_claude_md_and_ci_md_cross_link_dd_256() -> None:
-    for rel_path in ("CLAUDE.md", "docs/architecture/ci.md"):
+    assert (ROOT / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
+    for rel_path in ("AGENTS.md", "docs/architecture/ci.md"):
         text = _flat(rel_path)
         assert "DD-256" in text, f"{rel_path} must cross-link DD-256"
         assert "Relaxed Merge Rules" in text, f"{rel_path} must mention Relaxed Merge Rules"

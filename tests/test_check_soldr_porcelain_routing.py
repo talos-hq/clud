@@ -131,6 +131,7 @@ def test_skills_route_rust_tests_through_porcelain(skill: Path) -> None:
 
 
 def test_repo_guidance_names_the_bounded_mode() -> None:
-    text = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+    assert (ROOT / "CLAUDE.md").read_text(encoding="utf-8").strip() == "@AGENTS.md"
+    text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
     assert PORCELAIN_ENV in text
     assert "log_path" in text

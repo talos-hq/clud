@@ -10,7 +10,7 @@ import pytest
 
 from ci.platforms import IS_WINDOWS
 from tests import process
-from tests._timeouts import scaled
+from tests._timeouts import poll_until, scaled, scaled_deadline
 
 from . import _daemon_helpers
 from ._daemon_helpers import (
@@ -35,7 +35,7 @@ def wait_for_ctrl_c_profile(
     read_metadata: Callable[[], dict], timeout: float = 10.0
 ) -> tuple[dict, dict] | None:
     """Poll one nonblocking metadata read per turn within a single deadline."""
-    deadline = time.monotonic() + timeout
+    deadline = scaled_deadline(timeout)
     while time.monotonic() < deadline:
         try:
             metadata = read_metadata()
@@ -535,7 +535,10 @@ class TestDaemonManagedSessionFlags:
 
         try:
             session_id = read_session_id(proc)
-            time.sleep(0.5)
+            assert poll_until(
+                lambda: session_metadata(state_dir, session_id).get("root_pid") is not None,
+                timeout=5.0,
+            ), "worker root_pid never recorded before detach signal"
             if IS_WINDOWS:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:
@@ -605,7 +608,10 @@ class TestDaemonManagedSessionFlags:
             session_id = ""
             try:
                 session_id = read_session_id(proc)
-                time.sleep(0.5)
+                assert poll_until(
+                    lambda: session_metadata(state_dir, session_id).get("root_pid") is not None,
+                    timeout=5.0,
+                ), "worker root_pid never recorded before Ctrl-C"
                 started = time.perf_counter()
                 if IS_WINDOWS:
                     proc.send_signal(signal.CTRL_BREAK_EVENT)
@@ -692,8 +698,8 @@ class TestDaemonManagedSessionFlags:
         assert result.returncode == 0, f"stderr: {result.stderr}"
         session_id = read_session_id_from_text(result.stderr)
 
-        deadline = time.time() + 10
-        while time.time() < deadline:
+        deadline = scaled_deadline(10)
+        while time.monotonic() < deadline:
             metadata = session_metadata(state_dir, session_id)
             if metadata["repeat_interval_secs"] == 1:
                 break
@@ -742,16 +748,27 @@ class TestDaemonManagedSessionFlags:
 
         try:
             wait_for_exit(proc, timeout=10)
-            time.sleep(1.0)
-            assert first_attach.poll() is None
+            second_attach: process.CompletedProcess[str] | None = None
 
-            second_attach = process.run(
-                [str(clud_binary), "attach", session_id],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                env=env,
-            )
+            def _second_attach_rejected() -> bool:
+                nonlocal second_attach
+                if first_attach.poll() is not None:
+                    return True
+                second_attach = process.run(
+                    [str(clud_binary), "attach", session_id],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env=env,
+                )
+                return (
+                    second_attach.returncode != 0
+                    and "session already has an attached client" in second_attach.stderr
+                )
+
+            assert poll_until(_second_attach_rejected, timeout=5.0, interval=0.1)
+            assert first_attach.poll() is None
+            assert second_attach is not None
             assert second_attach.returncode != 0
             assert "session already has an attached client" in second_attach.stderr
         finally:
@@ -793,7 +810,10 @@ class TestDaemonManagedSessionFlags:
 
         try:
             session_id = read_session_id(proc)
-            time.sleep(0.5)
+            assert poll_until(
+                lambda: session_metadata(state_dir, session_id).get("root_pid") is not None,
+                timeout=5.0,
+            ), "worker root_pid never recorded before detach signal"
             if IS_WINDOWS:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:

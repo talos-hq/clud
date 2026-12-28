@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from tests import process
+from tests._timeouts import scaled_urlopen
 
 from ._daemon_helpers import daemon_env
 
@@ -49,7 +50,7 @@ def _post_board_agent(state_dir: Path, payload: dict) -> dict:
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with scaled_urlopen(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -62,7 +63,7 @@ def _fetch_dashboard_state(state_dir: Path) -> dict:
         headers={"Cookie": f"clud_dashboard_token={token}"},
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with scaled_urlopen(req, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 

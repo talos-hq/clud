@@ -102,50 +102,35 @@ license-file = "LICENSE"
 repository = "https://github.com/talos-hq/clud"
 homepage = "https://github.com/talos-hq/clud"
 
-# `debug = "line-tables-only"` keeps file:line in panic stack traces (so
-# `bash test` failures resolve to source) without paying the full-DWARF
-# compile-time + wheel-size tax. Applied to dev AND release so a panic
-# in a production wheel still shows where it crashed.
+# Canonical fleet dev profile (RUST-035 / RUST-041, forge-ci/soldr#5300):
+# keeps `debug = "line-tables-only"` for workspace panic stack traces while
+# matching the exact third-party dependency flags across sister repositories
+# so zccache and soldrix bases share compilation units. `[profile.test]`
+# inherits `[profile.dev]`.
 [profile.dev]
+opt-level = 0
 debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
 
-# RUST-035 (forge-ci/ci.yml#585, #3413): canonical third-party dependency
-# profile so non-workspace crates share identical rustc cache keys across
-# sister repositories on zccache and soldrix read-only bases. Workspace
-# crates keep `[profile.dev] debug = "line-tables-only"`. Narrow per-crate
-# RUST-031 overrides may be added below only when backed by measurement.
+[profile.dev.build-override]
+opt-level = 3
+debug = false
+
 [profile.dev.package."*"]
-debug = false
 opt-level = 0
+debug = false
 codegen-units = 256
 
-[profile.test.package."*"]
-debug = false
-opt-level = 0
-codegen-units = 256
-
-# RUST-031 (#3413): narrow per-crate optimization for `kernal-api`, which
-# implements pure-Rust `Sha256Hasher::compress_block`. At opt-level = 0,
-# `test_upgrade_replaces_uv_launcher_and_preserves_package_target` (hashing a
-# 256 MiB debug binary) burns >30 s of pure user CPU and times out; at
-# opt-level = 3 it passes in 10.26 s while every other third-party crate stays
-# on the canonical RUST-035 profile for cross-repo zccache sharing.
-[profile.dev.package.kernal-api]
-opt-level = 3
-
-[profile.test.package.kernal-api]
-opt-level = 3
-
-# RUST-031 (running-process#1232, #3423): narrow per-crate optimization for
-# `blake3`, which `version_dir::place` uses on every cold daemon startup to hash
-# the full debug executable (~700 MiB). At opt-level = 0 on aarch64-unknown-linux-gnu
-# (run 51617146346, job 159573764331), `dashboard_bind -> daemon_info_write`
-# burned 17,545 ms per cold daemon bringup, timing out 5 daemon integration tests
-# and inflating linux-arm/windows-arm suites to 45-80m.
 [profile.dev.package.blake3]
 opt-level = 3
-
-[profile.test.package.blake3]
+[profile.dev.package.constant_time_eq]
+opt-level = 3
+[profile.dev.package.arrayvec]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.cpufeatures]
 opt-level = 3
 
 [profile.release]

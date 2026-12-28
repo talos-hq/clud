@@ -68,10 +68,11 @@ pub(super) fn ingest(source: &HintSource) -> BTreeMap<String, String> {
         collect_line(line, &mut repos);
     }
     let next = start + last_newline as u64 + 1;
-    if let Some(dir) = source.cursor.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    if let Err(err) =
+        crate::daemon::io_helpers::write_bytes_atomic(&source.cursor, next.to_string().as_bytes())
+    {
+        eprintln!("[clud] note: failed to persist shim hints cursor: {err}");
     }
-    let _ = std::fs::write(&source.cursor, next.to_string());
     repos
 }
 

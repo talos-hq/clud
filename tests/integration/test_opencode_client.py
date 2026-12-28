@@ -20,6 +20,7 @@ import pytest
 
 from tests import process
 from tests.metered_consent import consent_for
+from tests._timeouts import scaled_float, scaled_http_conn
 
 pytestmark = pytest.mark.integration
 
@@ -109,7 +110,7 @@ def opencode_mock(tmp_path: Path):
     finally:
         server.shutdown()
         server.server_close()
-        thread.join(timeout=5)
+        thread.join(timeout=scaled_float(5))
 
 
 def _environment(tmp_path: Path, upstream: str) -> dict[str, str]:
@@ -285,7 +286,7 @@ def test_real_opencode_completes_a_served_tool_cycle(
             base = stack.enter_context(_gateway(clud_binary, outer_env, provider))
             env["CLUD_SERVE_CLIENT_TOKEN"] = outer_env["CLUD_SERVE_CLIENT_TOKEN"]
         address = urlsplit(base)
-        connection = http.client.HTTPConnection(address.hostname, address.port, timeout=10)
+        connection = scaled_http_conn(address.hostname, address.port, timeout=10)
         connection.request("GET", "/v1/models", headers={"x-api-key": "invalid"})
         assert connection.getresponse().status == 401
         connection.close()

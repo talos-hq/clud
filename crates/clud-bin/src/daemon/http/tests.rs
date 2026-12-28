@@ -90,19 +90,21 @@ fn dashboard_access_requires_loopback_host_and_capability_token() {
 #[test]
 fn api_discovery_routes_require_bearer_and_return_json() {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    let port = spawn_dashboard_with_activity(
-        dir.path().to_path_buf(),
-        None,
-        9999,
-        100,
-        empty_live_provider(),
-        TelemetryStore::new(),
-        ToolTelemetryStore::new(),
-        "test-capability".to_string(),
-        "test-api-token".to_string(),
-        None,
-        None,
-    )
+    let port = spawn_dashboard_with_activity(DashboardSpawnConfig {
+        state_dir: dir.path().to_path_buf(),
+        gc_tx: None,
+        ipc_port: 9999,
+        started_at_unix: 100,
+        live_sessions_provider: empty_live_provider(),
+        telemetry: TelemetryStore::new(),
+        tool_telemetry: ToolTelemetryStore::new(),
+        dashboard_token: "test-capability".to_string(),
+        api_token: "test-api-token".to_string(),
+        test_activity: None,
+        activity: None,
+        api_lifecycle: None,
+        shutdown: None,
+    })
     .expect("dashboard spawned");
 
     let unauthorized: serde_json::Value =
@@ -171,19 +173,21 @@ fn api_discovery_routes_require_bearer_and_return_json() {
 )]
 fn api_create_list_get_and_auth_boundary_are_request_level_contracts() {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    let port = spawn_dashboard_with_activity(
-        dir.path().to_path_buf(),
-        None,
-        9999,
-        100,
-        empty_live_provider(),
-        TelemetryStore::new(),
-        ToolTelemetryStore::new(),
-        "dashboard-canary".to_string(),
-        "api-canary".to_string(),
-        None,
-        None,
-    )
+    let port = spawn_dashboard_with_activity(DashboardSpawnConfig {
+        state_dir: dir.path().to_path_buf(),
+        gc_tx: None,
+        ipc_port: 9999,
+        started_at_unix: 100,
+        live_sessions_provider: empty_live_provider(),
+        telemetry: TelemetryStore::new(),
+        tool_telemetry: ToolTelemetryStore::new(),
+        dashboard_token: "dashboard-canary".to_string(),
+        api_token: "api-canary".to_string(),
+        test_activity: None,
+        activity: None,
+        api_lifecycle: None,
+        shutdown: None,
+    })
     .unwrap();
     let cwd = dir.path().to_string_lossy().replace('\\', "\\\\");
     let create = format!(r#"{{"backend":"claude","cwd":"{cwd}","name":"request-level"}}"#);
@@ -662,21 +666,21 @@ fn tier1_authenticated_http_claude_turn_captures_identity_resumes_and_holds_acti
             activity.clone(),
         ),
     );
-    let port = spawn_dashboard_with_activity_and_lifecycle(
-        temp.path().to_path_buf(),
-        None,
-        9999,
-        100,
-        empty_live_provider(),
-        TelemetryStore::new(),
-        ToolTelemetryStore::new(),
-        "dashboard-token".to_string(),
-        "api-token".to_string(),
-        None,
-        Some(activity.clone()),
-        lifecycle,
-        None,
-    );
+    let port = spawn_dashboard_with_activity_and_lifecycle(DashboardSpawnConfig {
+        state_dir: temp.path().to_path_buf(),
+        gc_tx: None,
+        ipc_port: 9999,
+        started_at_unix: 100,
+        live_sessions_provider: empty_live_provider(),
+        telemetry: TelemetryStore::new(),
+        tool_telemetry: ToolTelemetryStore::new(),
+        dashboard_token: "dashboard-token".to_string(),
+        api_token: "api-token".to_string(),
+        test_activity: None,
+        activity: Some(activity.clone()),
+        api_lifecycle: Some(lifecycle),
+        shutdown: None,
+    });
     let port = port.expect("dashboard spawned");
     let create = format!(
         r#"{{"backend":"claude","cwd":"{}","safe":true}}"#,
@@ -777,21 +781,21 @@ fn tier1_authenticated_http_codex_turn_captures_thread_identity_and_resumes() {
     let lifecycle = std::sync::Arc::new(
         super::super::api_session_lifecycle::ApiSessionLifecycle::new(store.clone()),
     );
-    let port = spawn_dashboard_with_activity_and_lifecycle(
-        temp.path().to_path_buf(),
-        None,
-        9999,
-        100,
-        empty_live_provider(),
-        TelemetryStore::new(),
-        ToolTelemetryStore::new(),
-        "dashboard-token".to_string(),
-        "api-token".to_string(),
-        None,
-        None,
-        lifecycle,
-        None,
-    )
+    let port = spawn_dashboard_with_activity_and_lifecycle(DashboardSpawnConfig {
+        state_dir: temp.path().to_path_buf(),
+        gc_tx: None,
+        ipc_port: 9999,
+        started_at_unix: 100,
+        live_sessions_provider: empty_live_provider(),
+        telemetry: TelemetryStore::new(),
+        tool_telemetry: ToolTelemetryStore::new(),
+        dashboard_token: "dashboard-token".to_string(),
+        api_token: "api-token".to_string(),
+        test_activity: None,
+        activity: None,
+        api_lifecycle: Some(lifecycle),
+        shutdown: None,
+    })
     .unwrap();
     let create = format!(
         r#"{{"backend":"codex","cwd":"{}"}}"#,
@@ -882,21 +886,21 @@ fn tier1_authenticated_http_turn_idempotency_replay_conflict_replace_and_interru
     let lifecycle = std::sync::Arc::new(
         super::super::api_session_lifecycle::ApiSessionLifecycle::new(store.clone()),
     );
-    let port = spawn_dashboard_with_activity_and_lifecycle(
-        temp.path().to_path_buf(),
-        None,
-        9999,
-        100,
-        empty_live_provider(),
-        TelemetryStore::new(),
-        ToolTelemetryStore::new(),
-        "dashboard-token".to_string(),
-        "api-token".to_string(),
-        None,
-        None,
-        lifecycle,
-        None,
-    )
+    let port = spawn_dashboard_with_activity_and_lifecycle(DashboardSpawnConfig {
+        state_dir: temp.path().to_path_buf(),
+        gc_tx: None,
+        ipc_port: 9999,
+        started_at_unix: 100,
+        live_sessions_provider: empty_live_provider(),
+        telemetry: TelemetryStore::new(),
+        tool_telemetry: ToolTelemetryStore::new(),
+        dashboard_token: "dashboard-token".to_string(),
+        api_token: "api-token".to_string(),
+        test_activity: None,
+        activity: None,
+        api_lifecycle: Some(lifecycle),
+        shutdown: None,
+    })
     .unwrap();
     let create = format!(
         r#"{{"backend":"claude","cwd":"{}"}}"#,
@@ -1815,21 +1819,21 @@ fn spawn_inject_daemon(
     let lifecycle = std::sync::Arc::new(
         super::super::api_session_lifecycle::ApiSessionLifecycle::new(store.clone()),
     );
-    let port = spawn_dashboard_with_activity_and_lifecycle(
-        temp.to_path_buf(),
-        None,
-        9999,
-        100,
-        empty_live_provider(),
-        TelemetryStore::new(),
-        ToolTelemetryStore::new(),
-        "dashboard-token".to_string(),
-        "api-token".to_string(),
-        None,
-        None,
-        lifecycle,
-        None,
-    )
+    let port = spawn_dashboard_with_activity_and_lifecycle(DashboardSpawnConfig {
+        state_dir: temp.to_path_buf(),
+        gc_tx: None,
+        ipc_port: 9999,
+        started_at_unix: 100,
+        live_sessions_provider: empty_live_provider(),
+        telemetry: TelemetryStore::new(),
+        tool_telemetry: ToolTelemetryStore::new(),
+        dashboard_token: "dashboard-token".to_string(),
+        api_token: "api-token".to_string(),
+        test_activity: None,
+        activity: None,
+        api_lifecycle: Some(lifecycle),
+        shutdown: None,
+    })
     .unwrap();
     (port, store)
 }
@@ -2027,19 +2031,21 @@ fn dashboard_state_serializes_board_repos_and_deserializes_legacy_json() {
 #[test]
 fn a_stalled_client_does_not_block_a_later_health_request() {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    let port = spawn_dashboard_with_activity(
-        dir.path().to_path_buf(),
-        None,
-        9999,
-        100,
-        empty_live_provider(),
-        TelemetryStore::new(),
-        ToolTelemetryStore::new(),
-        "stall-capability".to_string(),
-        "stall-token".to_string(),
-        None,
-        None,
-    )
+    let port = spawn_dashboard_with_activity(DashboardSpawnConfig {
+        state_dir: dir.path().to_path_buf(),
+        gc_tx: None,
+        ipc_port: 9999,
+        started_at_unix: 100,
+        live_sessions_provider: empty_live_provider(),
+        telemetry: TelemetryStore::new(),
+        tool_telemetry: ToolTelemetryStore::new(),
+        dashboard_token: "stall-capability".to_string(),
+        api_token: "stall-token".to_string(),
+        test_activity: None,
+        activity: None,
+        api_lifecycle: None,
+        shutdown: None,
+    })
     .expect("dashboard spawned");
     // Headers promise a body that never arrives; the socket stays open.
     let mut stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -2120,19 +2126,21 @@ fn many_dropped_clients_leave_the_fd_count_bounded() {
         return;
     }
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    let port = spawn_dashboard_with_activity(
-        dir.path().to_path_buf(),
-        None,
-        9999,
-        100,
-        empty_live_provider(),
-        TelemetryStore::new(),
-        ToolTelemetryStore::new(),
-        "soak-capability".to_string(),
-        "soak-token".to_string(),
-        None,
-        None,
-    )
+    let port = spawn_dashboard_with_activity(DashboardSpawnConfig {
+        state_dir: dir.path().to_path_buf(),
+        gc_tx: None,
+        ipc_port: 9999,
+        started_at_unix: 100,
+        live_sessions_provider: empty_live_provider(),
+        telemetry: TelemetryStore::new(),
+        tool_telemetry: ToolTelemetryStore::new(),
+        dashboard_token: "soak-capability".to_string(),
+        api_token: "soak-token".to_string(),
+        test_activity: None,
+        activity: None,
+        api_lifecycle: None,
+        shutdown: None,
+    })
     .expect("dashboard spawned");
     let fds = || crate::platform::host::open_fd_count().unwrap();
     // Warm up so lazily opened handles are in the baseline.

@@ -669,7 +669,7 @@ jobs:
           for manifest in dylints/*/Cargo.toml; do
             (
               cd "$(dirname "$manifest")"
-              soldr cargo test --locked
+              soldr cargo test --locked --lib --bins --tests
             )
           done
       - name: Release Forge node cache

@@ -10,6 +10,8 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 # No tests: skip the empty harness (#1714, ci/banned_empty_harnesses.py).
 test = false
+# RUST-043: disable doctests on the cdylib probe fixture.
+doctest = false
 
 [lints]
 workspace = true

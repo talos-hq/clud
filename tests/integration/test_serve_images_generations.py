@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from tests import process
+from tests._timeouts import scaled_float, scaled_http_conn
 
 pytestmark = pytest.mark.integration
 
@@ -56,13 +57,13 @@ class _FakeImagesServer:
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
-        self._thread.join(timeout=5)
+        self._thread.join(timeout=scaled_float(5))
 
 
 def _call(address, path: str, payload: dict, token: str):
     import http.client
 
-    connection = http.client.HTTPConnection(address.hostname, address.port, timeout=30)
+    connection = scaled_http_conn(address.hostname, address.port, timeout=30)
     connection.request(
         "POST",
         path,
@@ -244,7 +245,7 @@ class _FakeStreamingImagesServer:
     def close(self) -> None:
         self._server.shutdown()
         self._server.server_close()
-        self._thread.join(timeout=5)
+        self._thread.join(timeout=scaled_float(5))
 
 
 def test_serve_codex_relays_a_streaming_image_request(
@@ -282,7 +283,7 @@ def test_serve_codex_relays_a_streaming_image_request(
         assert isinstance(line, str), (line, child.poll())
         assert "listening at " in line, (line, child.poll())
         address = urlsplit(line.strip().split("listening at ", 1)[1])
-        connection = http.client.HTTPConnection(
+        connection = scaled_http_conn(
             address.hostname or "127.0.0.1", address.port or 0, timeout=30
         )
         connection.request(

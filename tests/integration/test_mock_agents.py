@@ -20,7 +20,7 @@ import pytest
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._subprocess_helpers import is_ctrl_c_exit
-from tests._timeouts import scaled
+from tests._timeouts import scaled, scaled_float
 from tests.metered_consent import consent_for
 
 from ._daemon_helpers import (
@@ -117,7 +117,7 @@ def _parse_agent_report(result: process.CompletedProcess[str]) -> dict:
 
 
 def _wait_for_pid_log(path: Path, minimum: int, timeout: float = 10.0) -> list[int]:
-    deadline = time.time() + timeout
+    deadline = time.time() + scaled_float(timeout)
     while time.time() < deadline:
         if path.is_file():
             pids = [
@@ -391,7 +391,7 @@ class _FakeResponsesServer:
 
     def close(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=5)
+        self._thread.join(timeout=scaled_float(5))
         self._listener.close()
 
 
@@ -469,7 +469,7 @@ class _FakeAnthropicServer:
 
     def close(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=5)
+        self._thread.join(timeout=scaled_float(5))
         self._listener.close()
 
 
@@ -500,7 +500,7 @@ class _ModelDocumentServer:
 
     def close(self) -> None:
         self.server.shutdown()
-        self.thread.join(timeout=5)
+        self.thread.join(timeout=scaled_float(5))
         self.server.server_close()
 
 
@@ -1107,7 +1107,7 @@ class TestCodexBridgeForeground:
         assert "ambient-secret-that-must-not-leak" not in result.stderr
         address = ("127.0.0.1", probe["port"])
         try:
-            connection = socket.create_connection(address, timeout=0.2)
+            connection = socket.create_connection(address, timeout=scaled_float(0.2))
         except ConnectionRefusedError:
             pass
         except TimeoutError:

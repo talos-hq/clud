@@ -471,7 +471,7 @@ def test_required_red_logs_then_cancels_without_another_poll(
     )
 
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(527, "zackees/clud", 60, 3600, None, opts, log)
+        watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts, log))
 
     assert exc.value.code == watcher.EXIT_REQUIRED_FAIL
     assert polls == 1
@@ -537,7 +537,7 @@ def test_empty_required_set_fails_fast_instead_of_waiting_for_the_matrix(
     )
 
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(527, "zackees/clud", 20, 3600, None, opts, log)
+        watcher.watch(watcher.WatchConfig(527, "zackees/clud", 20, 3600, None, opts, log))
 
     assert exc.value.code == watcher.EXIT_REQUIRED_FAIL
     assert polls == 1
@@ -588,7 +588,7 @@ def test_empty_rollup_on_a_fresh_push_is_not_green(
     )
 
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(527, "zackees/clud", 20, 3600, None, opts, log)
+        watcher.watch(watcher.WatchConfig(527, "zackees/clud", 20, 3600, None, opts, log))
 
     assert exc.value.code == watcher.EXIT_GREEN
     assert polls == 2
@@ -650,7 +650,7 @@ def test_required_red_diagnoses_before_cancelling(
     opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
 
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(527, "zackees/clud", 60, 3600, None, opts, log)
+        watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts, log))
 
     assert exc.value.code == watcher.EXIT_REQUIRED_FAIL
     # Diagnose first. Cancelling raced the failing job's log becoming
@@ -683,7 +683,7 @@ def test_check_api_failure_cannot_synthesize_green(
     opts = watcher.CancelOptions(set(), "runs", 30, False, False, True, False)
 
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(527, "zackees/clud", 60, 3600, None, opts, log)
+        watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts, log))
 
     assert exc.value.code == watcher.EXIT_GREEN
     assert sleeps == [pytest.approx(60, abs=0.1)]
@@ -731,7 +731,7 @@ def test_slow_advisory_work_is_bounded_by_poll_interval(
     opts = watcher.CancelOptions(set(), "runs", 30, False, False, True, False)
 
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(527, "zackees/clud", 60, 3600, None, opts)
+        watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts))
 
     assert exc.value.code == watcher.EXIT_GREEN
     assert include_flags == [True, False]
@@ -768,7 +768,7 @@ def test_advisory_failure_does_not_terminate_viable_required_checks(
     opts = watcher.CancelOptions(set(), "runs", 30, False, False, True, False)
 
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(527, "zackees/clud", 60, 3600, None, opts, log)
+        watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts, log))
 
     assert exc.value.code == watcher.EXIT_GREEN
 
@@ -799,7 +799,7 @@ def test_green_ci_with_actionable_coderabbit_feedback_exits_two(
     opts = watcher.CancelOptions(set(), "runs", 30, False, False, True, False)
 
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(527, "zackees/clud", 60, 3600, None, opts, log)
+        watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts, log))
 
     assert exc.value.code == watcher.EXIT_REVIEW_ACTIVITY
 
@@ -928,7 +928,7 @@ def test_initially_merged_pr_is_success(
     opts = watcher.CancelOptions(set(), "runs", 30, False, False, True, False)
 
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(527, "zackees/clud", 60, 3600, None, opts, log)
+        watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts, log))
 
     assert exc.value.code == watcher.EXIT_GREEN
 
@@ -1326,7 +1326,7 @@ def run_watch(
     )
     opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(527, "zackees/clud", 20, 3600, None, opts, log)
+        watcher.watch(watcher.WatchConfig(527, "zackees/clud", 20, 3600, None, opts, log))
     return exc.value.code, seen["polls"], cancels
 
 
@@ -2153,7 +2153,9 @@ def coderabbit_watch(
     )
     wait = {} if coderabbit_wait is None else {"coderabbit_wait": coderabbit_wait}
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(527, "zackees/clud", 20, timeout, None, opts, log, **wait)
+        watcher.watch(
+            watcher.WatchConfig(527, "zackees/clud", 20, timeout, None, opts, log, **wait)
+        )
     state["code"] = exc.value.code
     state["elapsed"] = clock["now"] - 1000.0
     state["cancels"] = cancels

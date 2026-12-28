@@ -625,7 +625,7 @@ def api_get(path: str) -> object | None:
     sends its own `If-None-Match`, and an unchanged resource is a `304`,
     which GitHub does not count against the rate limit."""
     if shared_reads():
-        r = gh("api", path)  # ci-lint: allow GHAPI-001 brokered: the session read broker or ghd revalidates it by ETag
+        r = gh("api", path)
         return _parse_json(r)
     cached = _CONDITIONAL_CACHE.get(path)
     noted = LAST_GH_ERROR
@@ -1307,7 +1307,7 @@ def paginate(path: str, key: str) -> list[dict] | None:
     sep = "&" if "?" in path else "?"
     items: list[dict] = []
     for page in range(1, MAX_PAGES + 1):
-        data = gh_json("api", f"{path}{sep}per_page={PER_PAGE}&page={page}")  # ci-lint: allow GHAPI-001 conditional: gh_json sends REST GETs through api_get (session broker ETag, else If-None-Match)
+        data = gh_json("api", f"{path}{sep}per_page={PER_PAGE}&page={page}")
         if not isinstance(data, dict) or not isinstance(data.get(key), list):
             return None
         batch = [item for item in data[key] if isinstance(item, dict)]
@@ -1597,7 +1597,7 @@ def classify_failure_explained(
     repo: str, run_id: str | None, job_id: str | None
 ) -> tuple[str, str | None, str]:
     """`classify_failure` plus why the log was unavailable (`""` if read)."""
-    sample, unavailable = fetch_failure_log_explained(repo, run_id, job_id)  # ci-lint: allow GHAPI-001 on exit only: the failing job's log for the report
+    sample, unavailable = fetch_failure_log_explained(repo, run_id, job_id)
     if not sample:
         return "", None, unavailable
     first_err = first_error_line(sample)
@@ -1858,7 +1858,7 @@ def _all_rollup_contexts(
         cursor = page_info.get("endCursor")
         if has_next is not True or not isinstance(cursor, str) or not cursor or not head_sha:
             return None
-        data = gh_json(  # ci-lint: allow GHAPI-001 GraphQL (no ETag; own budget): one gate snapshot per poll, and polls wait on the broker subscription in a session
+        data = gh_json(
             "api",
             "graphql",
             "-f",
@@ -1947,7 +1947,7 @@ def _all_node_connection(
             or not node_id
         ):
             return None
-        data = gh_json(  # ci-lint: allow GHAPI-001 GraphQL (no ETag; own budget): one gate snapshot per poll, and polls wait on the broker subscription in a session
+        data = gh_json(
             "api", "graphql", "-f", f"query={query}", "-f", f"id={node_id}", "-f", f"after={cursor}"
         )
         node = ((data or {}).get("data") or {}).get("node") if isinstance(data, dict) else None
@@ -2001,7 +2001,7 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
   }
 }
 """
-    data = gh_json(  # ci-lint: allow GHAPI-001 GraphQL (no ETag; own budget): one gate snapshot per poll, and polls wait on the broker subscription in a session
+    data = gh_json(
         "api",
         "graphql",
         "-f",
@@ -2153,7 +2153,7 @@ query($owner:String!,$name:String!,$number:Int!){
   }
 }
 """
-    thread_data = gh_json(  # ci-lint: allow GHAPI-001 GraphQL (no ETag; own budget): one gate snapshot per poll, and polls wait on the broker subscription in a session
+    thread_data = gh_json(
         "api",
         "graphql",
         "-f",
@@ -2165,7 +2165,7 @@ query($owner:String!,$name:String!,$number:Int!){
         "-F",
         f"number={pr}",
     )
-    comments = gh_json("api", f"repos/{repo}/issues/{pr}/comments?per_page=100")  # ci-lint: allow GHAPI-001 conditional: gh_json sends REST GETs through api_get (session broker ETag, else If-None-Match)
+    comments = gh_json("api", f"repos/{repo}/issues/{pr}/comments?per_page=100")
     if not isinstance(thread_data, dict) or not isinstance(comments, list):
         return CodeRabbitObservation("degraded", reason="api_error")
     threads = (
@@ -2195,7 +2195,7 @@ def newest_coderabbit_status(statuses: list[dict]) -> dict | None:
 
 def fetch_coderabbit_status(repo: str, sha: str) -> tuple[bool, dict | None]:
     """(read ok, newest `CodeRabbit` status) on one commit (#1332)."""
-    data = gh_json("api", f"repos/{repo}/commits/{sha}/statuses?per_page=100")  # ci-lint: allow GHAPI-001 conditional: gh_json sends REST GETs through api_get (session broker ETag, else If-None-Match)
+    data = gh_json("api", f"repos/{repo}/commits/{sha}/statuses?per_page=100")
     if not isinstance(data, list):
         return False, None
     return True, newest_coderabbit_status(data)
@@ -2303,7 +2303,7 @@ def fetch_coderabbit_suppressed(repo: str, ref: str) -> bool:
     no-wait policy that still never stalls green.
     """
     for name in CODERABBIT_CONFIG_FILES:
-        data = gh_json("api", f"repos/{repo}/contents/{name}?ref={ref}")  # ci-lint: allow GHAPI-001 once per watch: the .coderabbit.yaml read is cached in coderabbit_suppressed
+        data = gh_json("api", f"repos/{repo}/contents/{name}?ref={ref}")
         if not isinstance(data, dict) or not isinstance(data.get("content"), str):
             continue
         try:
@@ -2332,7 +2332,7 @@ class ReviewState:
             if log:
                 log.emit("api_degraded", source="reviews", reason="repo_unresolved")
             return False
-        reviews = gh_json("api", f"repos/{repo_arg}/pulls/{pr}/reviews?per_page=100")  # ci-lint: allow GHAPI-001 conditional: gh_json sends REST GETs through api_get (session broker ETag, else If-None-Match)
+        reviews = gh_json("api", f"repos/{repo_arg}/pulls/{pr}/reviews?per_page=100")
         human_ids: set[int] = set()
         if isinstance(reviews, list):
             for review in reviews:
@@ -2483,7 +2483,7 @@ def cancel_pr_runs(  # noqa: C901
             cancel = gh("api", "-X", "POST", f"repos/{repo_arg}/actions/runs/{rid}/cancel")
             _report_cancel(rid, cancel, opts, log, "runs")
         elif opts.mode == "jobs":
-            jobs_resp = gh_json("api", f"repos/{repo_arg}/actions/runs/{rid}/jobs?per_page=100")  # ci-lint: allow GHAPI-001 on exit only: the jobs of a run being cancelled
+            jobs_resp = gh_json("api", f"repos/{repo_arg}/actions/runs/{rid}/jobs?per_page=100")
             if not isinstance(jobs_resp, dict):
                 if log:
                     log.emit(
@@ -2766,7 +2766,7 @@ def install_kill_handlers() -> None:
 def fetch_workflow_presence(repo: str, ref: str) -> bool | None:
     """True/False when the base branch does/doesn't have workflow files;
     None when GitHub could not be asked."""
-    res = gh("api", f"repos/{repo}/contents/.github/workflows?ref={ref}")  # ci-lint: allow GHAPI-001 once per head commit: memoized in no_checks_reasons
+    res = gh("api", f"repos/{repo}/contents/.github/workflows?ref={ref}")
     if not res.ok:
         return False if "HTTP 404" in res.stderr else None
     try:
@@ -2782,7 +2782,7 @@ def fetch_workflow_presence(repo: str, ref: str) -> bool | None:
 
 
 def fetch_head_commit_message(repo: str, sha: str) -> str | None:
-    data = gh_json("api", f"repos/{repo}/commits/{sha}")  # ci-lint: allow GHAPI-001 once per head commit: memoized in no_checks_reasons
+    data = gh_json("api", f"repos/{repo}/commits/{sha}")
     if not isinstance(data, dict):
         return None
     message = (data.get("commit") or {}).get("message")
@@ -2927,7 +2927,7 @@ def triggers_for_base(workflows: dict[str, str], base: str) -> dict[str, list[st
 
 def fetch_workflow_texts(repo: str, ref: str) -> dict[str, str] | None:
     """`{file name: YAML text}` for `.github/workflows` at `ref`; None if unreadable."""
-    res = gh("api", f"repos/{repo}/contents/.github/workflows?ref={ref}")  # ci-lint: allow GHAPI-001 once per head commit: memoized in no_checks_reasons
+    res = gh("api", f"repos/{repo}/contents/.github/workflows?ref={ref}")
     if not res.ok:
         return None
     try:
@@ -2941,7 +2941,7 @@ def fetch_workflow_texts(repo: str, ref: str) -> dict[str, str] | None:
         name = str(entry.get("name", "")) if isinstance(entry, dict) else ""
         if not name.endswith((".yml", ".yaml")):
             continue
-        data = gh_json("api", f"repos/{repo}/contents/.github/workflows/{name}?ref={ref}")  # ci-lint: allow GHAPI-001 once per head commit: memoized in no_checks_reasons
+        data = gh_json("api", f"repos/{repo}/contents/.github/workflows/{name}?ref={ref}")
         content = data.get("content") if isinstance(data, dict) else None
         if not isinstance(content, str):
             return None
@@ -2970,7 +2970,7 @@ def immediate_no_checks_reason(repo: str, snapshot: PRSnapshot) -> str | None:
 
 
 def fetch_queued_jobs(repo: str, run_id: int) -> list[dict]:
-    data = gh_json("api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")  # ci-lint: allow GHAPI-001 conditional: gh_json sends REST GETs through api_get (session broker ETag, else If-None-Match)
+    data = gh_json("api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
     jobs = data.get("jobs") if isinstance(data, dict) else None
     return [
         {"name": str(j.get("name", "?")), "labels": list(j.get("labels") or [])}
@@ -3010,7 +3010,7 @@ def fetch_run_jobs(run_id: str, repo: str | None) -> dict | None:
     porcelain view is never brokered). None on any error."""
     if not repo:
         return None
-    run = gh_json("api", f"repos/{repo}/actions/runs/{run_id}")  # ci-lint: allow GHAPI-001 conditional: gh_json sends REST GETs through api_get (session broker ETag, else If-None-Match)
+    run = gh_json("api", f"repos/{repo}/actions/runs/{run_id}")
     jobs = paginate(f"repos/{repo}/actions/runs/{run_id}/jobs", "jobs")
     if not isinstance(run, dict) or jobs is None:
         return None
@@ -3360,20 +3360,35 @@ def _sleep_remaining_interval(poll_started: float, interval: int) -> None:
         time.sleep(remaining)
 
 
-def watch(  # noqa: C901
-    pr: int,
-    repo: str | None,
-    interval: int,
-    timeout: int,
-    require_pattern: str | None,
-    opts: CancelOptions,
-    log: WatchLog | None = None,
-    *,
-    no_checks_grace: int = DEFAULT_NO_CHECKS_GRACE_SEC,
-    max_queued: int | None = None,
-    coderabbit_wait: int = DEFAULT_CODERABBIT_WAIT_SEC,
-    broker_wait: bool = True,
-) -> int:
+@dataclass(frozen=True)
+class WatchConfig:
+    """Typed options for `watch()` (GEN-045)."""
+
+    pr: int
+    repo: str | None
+    interval: int
+    timeout: int
+    require_pattern: str | None
+    opts: CancelOptions
+    log: WatchLog | None = None
+    no_checks_grace: int = DEFAULT_NO_CHECKS_GRACE_SEC
+    max_queued: int | None = None
+    coderabbit_wait: int = DEFAULT_CODERABBIT_WAIT_SEC
+    broker_wait: bool = True
+
+
+def watch(config: WatchConfig) -> int:  # noqa: C901
+    pr = config.pr
+    repo = config.repo
+    interval = config.interval
+    timeout = config.timeout
+    require_pattern = config.require_pattern
+    opts = config.opts
+    log = config.log
+    no_checks_grace = config.no_checks_grace
+    max_queued = config.max_queued
+    coderabbit_wait = config.coderabbit_wait
+    broker_wait = config.broker_wait
     deadline = time.monotonic() + timeout
     snapshot: PRSnapshot | None = None
     required_names: set[str] | None = None
@@ -4095,7 +4110,7 @@ def _act_on_verdict(  # noqa: C901
     if verdict.cancellation_derived:
         # A cancellation is often concurrency reacting to a new push. Never
         # exit on stale data: confirm the head before acting.
-        fresh = PRSnapshot.fetch(pr, repo)  # ci-lint: allow GHAPI-001 once per failure verdict, which then exits or drops the verdict
+        fresh = PRSnapshot.fetch(pr, repo)
         if fresh is None or fresh.head_sha != snapshot.head_sha:
             moved_to = fresh.head_sha if fresh is not None else None
             print(
@@ -4171,7 +4186,7 @@ def _act_on_verdict(  # noqa: C901
 def _failure_run_is_fresh(j: CheckJudgment, repo: str) -> bool:
     """Only positive, fresh evidence permits acting on a failed attempt (#2512)."""
     stale_before = STALE_READS
-    run = gh_json(  # ci-lint: allow GHAPI-001 conditional: REST GET revalidated by ETag
+    run = gh_json(
         "api", f"repos/{repo}/actions/runs/{j.run_id}"
     )
     if not isinstance(run, dict) or _lower(run.get("status")) != "completed":
@@ -5032,20 +5047,20 @@ def after_merge_branch(repo: str, pr: int) -> None:
         return
     try:
         view = gh_json("pr", "view", str(pr), "--repo", repo, "--json",
-                       "headRefName,headRefOid,isCrossRepository,labels")  # ci-lint: allow GHAPI-001 once per merge, after the watch ended
+                       "headRefName,headRefOid,isCrossRepository,labels")
         if not isinstance(view, dict) or not view.get("headRefName"):
             return
         branch = view["headRefName"]
-        info = gh_json("api", f"repos/{repo}")  # ci-lint: allow GHAPI-001 once per merge, after the watch ended
+        info = gh_json("api", f"repos/{repo}")
         setting = info.get("delete_branch_on_merge") if isinstance(info, dict) else None
-        ref = gh_json("api", f"repos/{repo}/git/ref/heads/{branch}")  # ci-lint: allow GHAPI-001 once per merge, after the watch ended
+        ref = gh_json("api", f"repos/{repo}/git/ref/heads/{branch}")
         ref_sha = ((ref or {}).get("object") or {}).get("sha") if isinstance(ref, dict) else None
         stacked_raw = gh_json("pr", "list", "--repo", repo, "--state", "open", "--base", branch,
-                              "--json", "number")  # ci-lint: allow GHAPI-001 once per merge, after the watch ended
+                              "--json", "number")
         stacked = [p.get("number") for p in stacked_raw or [] if isinstance(p, dict)]
         action, why = head_branch_decision(view, setting, ref_sha, stacked, KEEP_BRANCH)
         if action == "delete":
-            res = gh("api", "-X", "DELETE", f"repos/{repo}/git/refs/heads/{branch}")  # ci-lint: allow GHAPI-001 once per merge, after the watch ended
+            res = gh("api", "-X", "DELETE", f"repos/{repo}/git/refs/heads/{branch}")
             action, why = ("deleted", why) if res.ok else ("keep", f"delete failed: "
                                                             f"{res.stderr.strip()[:200]}")
         print(f"HEAD-BRANCH  #{pr} {branch} {action}: {why}")
@@ -5310,7 +5325,7 @@ def _print_triggers(repo: str | None, base: str) -> int:
     if not repo:
         print("UNRESOLVED  --triggers-for-base needs --repo OWNER/NAME", file=sys.stderr)
         return EXIT_USAGE
-    default = gh_json("api", f"repos/{repo}")  # ci-lint: allow GHAPI-001 one-shot query mode, not a watch loop
+    default = gh_json("api", f"repos/{repo}")
     ref = default.get("default_branch") if isinstance(default, dict) else None
     texts = fetch_workflow_texts(repo, str(ref or "HEAD"))
     if texts is None:
@@ -5476,17 +5491,19 @@ def main(argv: list[str] | None = None) -> int:
         if EXPLICIT_MERGE_WAIT:
             return follow_merge(pr_number, repo, log)
         code = watch(
-            pr_number,
-            repo,
-            ns.interval,
-            max(0, math.ceil(deadline - time.monotonic())),
-            ns.require,
-            opts,
-            log,
-            no_checks_grace=ns.no_checks_grace,
-            max_queued=ns.max_queued,
-            coderabbit_wait=ns.coderabbit_wait,
-            broker_wait=ns.broker_wait,
+            WatchConfig(
+                pr=pr_number,
+                repo=repo,
+                interval=ns.interval,
+                timeout=max(0, math.ceil(deadline - time.monotonic())),
+                require_pattern=ns.require,
+                opts=opts,
+                log=log,
+                no_checks_grace=ns.no_checks_grace,
+                max_queued=ns.max_queued,
+                coderabbit_wait=ns.coderabbit_wait,
+                broker_wait=ns.broker_wait,
+            )
         )
     except WatchKilled as killed:
         print(f"KILLED  {killed}", file=sys.stderr)

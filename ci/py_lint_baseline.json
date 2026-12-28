@@ -210,5 +210,17 @@
       "tests/test_xai_device_login.py": 2,
       "tests/test_xbuild_prepare.py": 1
     }
-  }
+  },
+  "version_caps": [
+    {
+      "at_version": "2.9.0",
+      "max_total": 550,
+      "issue": "talos-hq/clud#3551"
+    },
+    {
+      "at_version": "2.10.0",
+      "max_total": 0,
+      "issue": "talos-hq/clud#3551"
+    }
+  ]
 }

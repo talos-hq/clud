@@ -1220,19 +1220,21 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     let rust_use_soldr = config.rust.use_soldr && in_rust_tree(&payload.cwd);
     let mut evaluation = evaluate_command_with_policy_dialect_repo_root_and_pr_wait_gate(
         effective_command,
-        Some(&payload.cwd),
-        allow_hybrid_uv_run,
-        &config.bad_commands,
-        &config.bad_pipelines,
-        shell_dialect_for_payload(&payload),
-        repo_root.as_deref(),
-        worktree_root.as_deref(),
-        pr_wait_fail_fast_enabled,
-        rust_use_soldr,
-        // #1083: a shell-shaped tool labeled powershell/pwsh/cmd still gets the
-        // POSIX rm resolver, so bash-syntax root removals under those names are
-        // judged rather than silently allowed.
-        block_bad_cmd_gate::gates_tool(&payload.tool_name),
+        CommandEvalOptions {
+            cwd: Some(&payload.cwd),
+            allow_hybrid_uv_run,
+            bad_commands: &config.bad_commands,
+            bad_pipelines: &config.bad_pipelines,
+            dialect: shell_dialect_for_payload(&payload),
+            repo_root: repo_root.as_deref(),
+            worktree_root: worktree_root.as_deref(),
+            pr_wait_fail_fast_enabled,
+            rust_use_soldr,
+            // #1083: a shell-shaped tool labeled powershell/pwsh/cmd still gets the
+            // POSIX rm resolver, so bash-syntax root removals under those names are
+            // judged rather than silently allowed.
+            force_rm_resolver: block_bad_cmd_gate::gates_tool(&payload.tool_name),
+        },
     );
     for message in &evaluation.log_messages {
         append_log(message);
@@ -2791,17 +2793,32 @@ fn evaluate_command_with_policy_dialect_and_repo_root(
     // settings-derived value, via the fuller function below.
     evaluate_command_with_policy_dialect_repo_root_and_pr_wait_gate(
         command_text,
-        cwd,
-        allow_hybrid_uv_run,
-        bad_commands,
-        bad_pipelines,
-        dialect,
-        repo_root,
-        None,  // worktree_root — the location guard is off for these callers
-        true,  // pr_wait_fail_fast_enabled
-        true,  // rust_use_soldr — default blocking for tests/legacy callers
-        false, // force_rm_resolver — only run()'s shell-tool path forces it
+        CommandEvalOptions {
+            cwd,
+            allow_hybrid_uv_run,
+            bad_commands,
+            bad_pipelines,
+            dialect,
+            repo_root,
+            worktree_root: None,
+            pr_wait_fail_fast_enabled: true,
+            rust_use_soldr: true,
+            force_rm_resolver: false,
+        },
     )
+}
+
+struct CommandEvalOptions<'a> {
+    cwd: Option<&'a Path>,
+    allow_hybrid_uv_run: bool,
+    bad_commands: &'a [BadCommandRule],
+    bad_pipelines: &'a [BadPipelineRule],
+    dialect: ShellDialect,
+    repo_root: Option<&'a Path>,
+    worktree_root: Option<&'a Path>,
+    pr_wait_fail_fast_enabled: bool,
+    rust_use_soldr: bool,
+    force_rm_resolver: bool,
 }
 
 /// Same as [`evaluate_command_with_policy_dialect_and_repo_root`], plus
@@ -2815,33 +2832,23 @@ fn evaluate_command_with_policy_dialect_and_repo_root(
 /// bash syntax often enough that the resolver must judge them regardless of the
 /// dialect the tool name implies. The resolver is POSIX-syntax, so a genuine
 /// PowerShell command cannot form the `rm -rf "$VAR"/` shape it denies.
-#[allow(clippy::too_many_arguments)]
 fn evaluate_command_with_policy_dialect_repo_root_and_pr_wait_gate(
     command_text: &str,
-    cwd: Option<&Path>,
-    allow_hybrid_uv_run: bool,
-    bad_commands: &[BadCommandRule],
-    bad_pipelines: &[BadPipelineRule],
-    dialect: ShellDialect,
-    repo_root: Option<&Path>,
-    worktree_root: Option<&Path>,
-    pr_wait_fail_fast_enabled: bool,
-    rust_use_soldr: bool,
-    force_rm_resolver: bool,
+    options: CommandEvalOptions<'_>,
 ) -> CommandEvaluation {
     let context = EvaluationContext {
-        cwd,
-        allow_hybrid_uv_run,
-        bad_commands,
-        bad_pipelines,
-        repo_root,
-        worktree_root,
-        pr_wait_fail_fast_enabled,
-        rust_use_soldr,
+        cwd: options.cwd,
+        allow_hybrid_uv_run: options.allow_hybrid_uv_run,
+        bad_commands: options.bad_commands,
+        bad_pipelines: options.bad_pipelines,
+        repo_root: options.repo_root,
+        worktree_root: options.worktree_root,
+        pr_wait_fail_fast_enabled: options.pr_wait_fail_fast_enabled,
+        rust_use_soldr: options.rust_use_soldr,
     };
     let mut evaluation = CommandEvaluation::default();
-    evaluate_command_into(command_text, &context, dialect, 0, &mut evaluation);
-    let _ = force_rm_resolver;
+    evaluate_command_into(command_text, &context, options.dialect, 0, &mut evaluation);
+    let _ = options.force_rm_resolver;
     evaluation
 }
 
@@ -5829,16 +5836,18 @@ mod tests {
         // that the default-on tests above deny must be allowed.
         let evaluation = evaluate_command_with_policy_dialect_repo_root_and_pr_wait_gate(
             "gh pr checks 528 --watch",
-            None,
-            false,
-            &[],
-            &[],
-            ShellDialect::Posix,
-            None,
-            None,
-            false, // pr_wait_fail_fast_enabled
-            true,  // rust_use_soldr
-            false, // force_rm_resolver
+            CommandEvalOptions {
+                cwd: None,
+                allow_hybrid_uv_run: false,
+                bad_commands: &[],
+                bad_pipelines: &[],
+                dialect: ShellDialect::Posix,
+                repo_root: None,
+                worktree_root: None,
+                pr_wait_fail_fast_enabled: false,
+                rust_use_soldr: true,
+                force_rm_resolver: false,
+            },
         );
         assert!(
             evaluation.reason.is_none(),
@@ -5856,16 +5865,18 @@ mod tests {
             evaluation = Some(
                 evaluate_command_with_policy_dialect_repo_root_and_pr_wait_gate(
                     "gh pr checks 528 --watch",
-                    None,
-                    false,
-                    &[],
-                    &[],
-                    ShellDialect::Posix,
-                    None,
-                    None,
-                    true,  // pr_wait_fail_fast_enabled
-                    true,  // rust_use_soldr
-                    false, // force_rm_resolver
+                    CommandEvalOptions {
+                        cwd: None,
+                        allow_hybrid_uv_run: false,
+                        bad_commands: &[],
+                        bad_pipelines: &[],
+                        dialect: ShellDialect::Posix,
+                        repo_root: None,
+                        worktree_root: None,
+                        pr_wait_fail_fast_enabled: true,
+                        rust_use_soldr: true,
+                        force_rm_resolver: false,
+                    },
                 ),
             );
         });
@@ -7638,47 +7649,53 @@ mod tests {
         // Without forcing, a non-POSIX dialect skips the resolver (the bypass).
         let unforced = evaluate_command_with_policy_dialect_repo_root_and_pr_wait_gate(
             "rm -rf \"$V\"/",
-            None,
-            false,
-            &[],
-            &[],
-            ShellDialect::PowerShell,
-            None,
-            None,
-            true,
-            true,
-            false,
+            CommandEvalOptions {
+                cwd: None,
+                allow_hybrid_uv_run: false,
+                bad_commands: &[],
+                bad_pipelines: &[],
+                dialect: ShellDialect::PowerShell,
+                repo_root: None,
+                worktree_root: None,
+                pr_wait_fail_fast_enabled: true,
+                rust_use_soldr: true,
+                force_rm_resolver: false,
+            },
         );
         assert!(unforced.reason.is_none());
         // run() forces it for shell-shaped tools, so the same text now denies.
         let forced = evaluate_command_with_policy_dialect_repo_root_and_pr_wait_gate(
             "rm -rf \"$V\"/",
-            None,
-            false,
-            &[],
-            &[],
-            ShellDialect::PowerShell,
-            None,
-            None,
-            true,
-            true,
-            true,
+            CommandEvalOptions {
+                cwd: None,
+                allow_hybrid_uv_run: false,
+                bad_commands: &[],
+                bad_pipelines: &[],
+                dialect: ShellDialect::PowerShell,
+                repo_root: None,
+                worktree_root: None,
+                pr_wait_fail_fast_enabled: true,
+                rust_use_soldr: true,
+                force_rm_resolver: true,
+            },
         );
         assert!(forced.reason.is_none());
         // Genuine PowerShell cannot form the bash `rm -rf "$V"/` shape, so it
         // is unaffected.
         let legit = evaluate_command_with_policy_dialect_repo_root_and_pr_wait_gate(
             "Get-ChildItem -Recurse | Remove-Item",
-            None,
-            false,
-            &[],
-            &[],
-            ShellDialect::PowerShell,
-            None,
-            None,
-            true,
-            true,
-            true,
+            CommandEvalOptions {
+                cwd: None,
+                allow_hybrid_uv_run: false,
+                bad_commands: &[],
+                bad_pipelines: &[],
+                dialect: ShellDialect::PowerShell,
+                repo_root: None,
+                worktree_root: None,
+                pr_wait_fail_fast_enabled: true,
+                rust_use_soldr: true,
+                force_rm_resolver: true,
+            },
         );
         assert!(legit.reason.is_none());
     }

@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from tests import process
+from tests._timeouts import scaled_urlopen
 
 from ._daemon_helpers import daemon_env
 
@@ -349,12 +350,12 @@ def test_daemon_http_soul_cache_resolve_content_security_and_refresh(
         query = urllib.parse.urlencode({"cwd": str(tmp_path)})
         req_unauth = urllib.request.Request(f"{base}/v1/souls/resolve?{query}")
         with pytest.raises(urllib.error.HTTPError) as exc_info:
-            urllib.request.urlopen(req_unauth, timeout=10)
+            scaled_urlopen(req_unauth, timeout=10)
         assert exc_info.value.code == 401
 
         # 1. GET /v1/souls/resolve returns cached soul and content URL.
         req = urllib.request.Request(f"{base}/v1/souls/resolve?{query}", headers=headers)
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with scaled_urlopen(req, timeout=10) as resp:
             resolved = json.loads(resp.read())
         assert len(resolved["souls"]) == 1
         entry = resolved["souls"][0]
@@ -363,7 +364,7 @@ def test_daemon_http_soul_cache_resolve_content_security_and_refresh(
 
         # 2. GET /v1/souls/content/<key>/SOUL.md serves markdown with nosniff.
         req_md = urllib.request.Request(f"{base}{entry['content_url']}", headers=headers)
-        with urllib.request.urlopen(req_md, timeout=10) as resp:
+        with scaled_urlopen(req_md, timeout=10) as resp:
             assert resp.status == 200
             assert "text/markdown" in resp.headers.get("Content-Type", "")
             assert resp.headers.get("X-Content-Type-Options") == "nosniff"
@@ -376,7 +377,7 @@ def test_daemon_http_soul_cache_resolve_content_security_and_refresh(
         ]:
             req_bad = urllib.request.Request(f"{base}{bad_path}", headers=headers)
             with pytest.raises(urllib.error.HTTPError) as exc_info:
-                urllib.request.urlopen(req_bad, timeout=10)
+                scaled_urlopen(req_bad, timeout=10)
             assert exc_info.value.code == 400
 
         # 4. POST /v1/souls/refresh rejects unknown fields (SSRF probe) and bad JSON
@@ -389,7 +390,7 @@ def test_daemon_http_soul_cache_resolve_content_security_and_refresh(
                 method="POST",
             )
             with pytest.raises(urllib.error.HTTPError) as exc_info:
-                urllib.request.urlopen(req_bad_body, timeout=10)
+                scaled_urlopen(req_bad_body, timeout=10)
             assert exc_info.value.code == 400
 
         req_unknown = urllib.request.Request(
@@ -399,7 +400,7 @@ def test_daemon_http_soul_cache_resolve_content_security_and_refresh(
             method="POST",
         )
         with pytest.raises(urllib.error.HTTPError) as exc_info:
-            urllib.request.urlopen(req_unknown, timeout=10)
+            scaled_urlopen(req_unknown, timeout=10)
         assert exc_info.value.code == 404
 
         req_wait = urllib.request.Request(
@@ -408,7 +409,7 @@ def test_daemon_http_soul_cache_resolve_content_security_and_refresh(
             headers={**headers, "Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req_wait, timeout=15) as resp:
+        with scaled_urlopen(req_wait, timeout=15) as resp:
             assert resp.status == 200
             wait_body = json.loads(resp.read())
             assert wait_body["results"][0]["ok"] is True
@@ -416,7 +417,7 @@ def test_daemon_http_soul_cache_resolve_content_security_and_refresh(
 
         # Re-read cached content after 304 Not Modified to prove body was not truncated.
         req_md_after = urllib.request.Request(f"{base}{entry['content_url']}", headers=headers)
-        with urllib.request.urlopen(req_md_after, timeout=10) as resp:
+        with scaled_urlopen(req_md_after, timeout=10) as resp:
             assert resp.status == 200
             assert resp.read() == soul_body
 
@@ -426,7 +427,7 @@ def test_daemon_http_soul_cache_resolve_content_security_and_refresh(
             headers={**headers, "Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req_ok, timeout=10) as resp:
+        with scaled_urlopen(req_ok, timeout=10) as resp:
             assert resp.status == 202
             body = json.loads(resp.read())
             assert body["status"] == "accepted"
@@ -726,7 +727,7 @@ def test_dashboard_app_menu_surfaces_active_and_cached_souls(
         req_state = urllib.request.Request(
             f"http://127.0.0.1:{dash_port}/state.json", headers=cookie_headers
         )
-        with urllib.request.urlopen(req_state, timeout=10) as resp:
+        with scaled_urlopen(req_state, timeout=10) as resp:
             state = json.loads(resp.read())
 
         souls = state.get("souls")
@@ -747,7 +748,7 @@ def test_dashboard_app_menu_surfaces_active_and_cached_souls(
         )
 
         req_html = urllib.request.Request(f"http://127.0.0.1:{dash_port}/", headers=cookie_headers)
-        with urllib.request.urlopen(req_html, timeout=10) as resp:
+        with scaled_urlopen(req_html, timeout=10) as resp:
             html = resp.read().decode("utf-8")
         assert 'data-tab="souls"' in html
         assert "session-soul-card" in html

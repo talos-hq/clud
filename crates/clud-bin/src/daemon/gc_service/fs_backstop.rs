@@ -66,13 +66,8 @@ pub(super) fn load(path: &Path) -> CrawlState {
 }
 
 pub(super) fn save(path: &Path, state: &CrawlState) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let text = serde_json::to_string(state).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    crate::daemon::io_helpers::write_bytes_atomic(path, text.as_bytes())
 }
 
 /// Advance the crawl by at most `budget` entries. Returns repo root → the
@@ -178,5 +173,53 @@ mod tests {
         assert_eq!(load(&path), state);
         std::fs::write(&path, "{x").unwrap();
         assert_eq!(load(&path), CrawlState::default());
+    }
+
+    #[test]
+    fn concurrent_save_never_publishes_partial_json_or_leftover_tmps() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let path = crawl_path(dir.path());
+        let state = CrawlState {
+            stack: (0..256).map(|i| format!("/repo/path/{i}")).collect(),
+            last_complete_unix: 1_700_000_000,
+        };
+        save(&path, &state).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                let state = state.clone();
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = save(&path, &state);
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..300 {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let parsed: CrawlState = serde_json::from_str(&text)
+                    .unwrap_or_else(|e| panic!("partial fs-crawl.json: {e}"));
+                assert_eq!(parsed.stack.len(), 256);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for w in writers {
+            w.join().unwrap();
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path() != path)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
     }
 }

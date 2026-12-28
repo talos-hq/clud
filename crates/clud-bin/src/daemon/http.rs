@@ -542,6 +542,23 @@ pub struct PurgeResponse {
     pub skipped: usize,
 }
 
+/// Typed configuration for spawning the dashboard HTTP server thread (GEN-045).
+pub(super) struct DashboardSpawnConfig {
+    pub(super) state_dir: PathBuf,
+    pub(super) gc_tx: Option<mpsc::Sender<RegistryMsg>>,
+    pub(super) ipc_port: u16,
+    pub(super) started_at_unix: i64,
+    pub(super) live_sessions_provider: LiveSessionsProvider,
+    pub(super) telemetry: TelemetryStore,
+    pub(super) tool_telemetry: ToolTelemetryStore,
+    pub(super) dashboard_token: String,
+    pub(super) api_token: String,
+    pub(super) test_activity: Option<TestRuntimeActivity>,
+    pub(super) activity: Option<DaemonActivity>,
+    pub(super) api_lifecycle: Option<Arc<super::api_session_lifecycle::ApiSessionLifecycle>>,
+    pub(super) shutdown: Option<Arc<AtomicBool>>,
+}
+
 /// Spawn the dashboard's HTTP listener in a background thread.
 /// Returns the bound port (or `None` if the listener could not be brought
 /// up — logged once and the daemon continues without a dashboard).
@@ -556,7 +573,7 @@ pub(super) fn spawn_dashboard(
     tool_telemetry: ToolTelemetryStore,
     dashboard_token: String,
 ) -> Option<u16> {
-    spawn_dashboard_with_activity(
+    spawn_dashboard_with_activity(DashboardSpawnConfig {
         state_dir,
         gc_tx,
         ipc_port,
@@ -565,44 +582,23 @@ pub(super) fn spawn_dashboard(
         telemetry,
         tool_telemetry,
         dashboard_token,
-        crate::dashboard_auth::generate_token(),
-        None,
-        None,
-    )
+        api_token: crate::dashboard_auth::generate_token(),
+        test_activity: None,
+        activity: None,
+        api_lifecycle: None,
+        shutdown: None,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spawn_dashboard_with_activity(
-    state_dir: PathBuf,
-    gc_tx: Option<mpsc::Sender<RegistryMsg>>,
-    ipc_port: u16,
-    started_at_unix: i64,
-    live_sessions_provider: LiveSessionsProvider,
-    telemetry: TelemetryStore,
-    tool_telemetry: ToolTelemetryStore,
-    dashboard_token: String,
-    api_token: String,
-    test_activity: Option<TestRuntimeActivity>,
-    activity: Option<DaemonActivity>,
-) -> Option<u16> {
-    let api_lifecycle = Arc::new(super::api_session_lifecycle::ApiSessionLifecycle::new(
-        super::api_sessions::ApiSessionStore::new(state_dir.clone()),
-    ));
-    spawn_dashboard_with_activity_and_lifecycle(
-        state_dir,
-        gc_tx,
-        ipc_port,
-        started_at_unix,
-        live_sessions_provider,
-        telemetry,
-        tool_telemetry,
-        dashboard_token,
-        api_token,
-        test_activity,
-        activity,
-        api_lifecycle,
-        None,
-    )
+pub(super) fn spawn_dashboard_with_activity(mut config: DashboardSpawnConfig) -> Option<u16> {
+    if config.api_lifecycle.is_none() {
+        config.api_lifecycle = Some(Arc::new(
+            super::api_session_lifecycle::ApiSessionLifecycle::new(
+                super::api_sessions::ApiSessionStore::new(config.state_dir.clone()),
+            ),
+        ));
+    }
+    spawn_dashboard_with_activity_and_lifecycle(config)
 }
 
 /// Stack for the dashboard's serving thread.
@@ -615,21 +611,8 @@ const DASHBOARD_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Production passes the same manager to both IPC transports and HTTP. Test
 /// callers use `spawn_dashboard_with_activity`, which owns an isolated one.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_dashboard_with_activity_and_lifecycle(
-    state_dir: PathBuf,
-    gc_tx: Option<mpsc::Sender<RegistryMsg>>,
-    ipc_port: u16,
-    started_at_unix: i64,
-    live_sessions_provider: LiveSessionsProvider,
-    telemetry: TelemetryStore,
-    tool_telemetry: ToolTelemetryStore,
-    dashboard_token: String,
-    api_token: String,
-    test_activity: Option<TestRuntimeActivity>,
-    activity: Option<DaemonActivity>,
-    api_lifecycle: Arc<super::api_session_lifecycle::ApiSessionLifecycle>,
-    shutdown: Option<Arc<AtomicBool>>,
+    config: DashboardSpawnConfig,
 ) -> Option<u16> {
     let (server, port) = match DashboardServer::bind() {
         Ok(bound) => bound,
@@ -644,28 +627,7 @@ pub(super) fn spawn_dashboard_with_activity_and_lifecycle(
         // plain `spawn` gives a thread. Give the loop room to run.
         .stack_size(DASHBOARD_THREAD_STACK_BYTES)
         .name("clud-dashboard-http".to_string())
-        .spawn(move || {
-            let access = DashboardAccess::new(dashboard_token);
-            run_dashboard_loop(
-                server,
-                port,
-                access,
-                api_token,
-                state_dir,
-                gc_tx,
-                ipc_port,
-                started_at_unix,
-                live_sessions_provider,
-                DashboardTelemetryStores {
-                    telemetry,
-                    tool_telemetry,
-                },
-                test_activity,
-                activity,
-                api_lifecycle,
-                shutdown,
-            )
-        });
+        .spawn(move || run_dashboard_loop(server, port, config));
     match res {
         Ok(_) => Some(port),
         Err(err) => {
@@ -675,23 +637,32 @@ pub(super) fn spawn_dashboard_with_activity_and_lifecycle(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_dashboard_loop(
-    server: DashboardServer,
-    port: u16,
-    access: DashboardAccess,
-    api_token: String,
-    state_dir: PathBuf,
-    gc_tx: Option<mpsc::Sender<RegistryMsg>>,
-    ipc_port: u16,
-    started_at_unix: i64,
-    live_sessions_provider: LiveSessionsProvider,
-    stores: DashboardTelemetryStores,
-    test_activity: Option<TestRuntimeActivity>,
-    activity: Option<DaemonActivity>,
-    api_lifecycle: Arc<super::api_session_lifecycle::ApiSessionLifecycle>,
-    shutdown: Option<Arc<AtomicBool>>,
-) {
+fn run_dashboard_loop(server: DashboardServer, port: u16, config: DashboardSpawnConfig) {
+    let DashboardSpawnConfig {
+        state_dir,
+        gc_tx,
+        ipc_port,
+        started_at_unix,
+        live_sessions_provider,
+        telemetry,
+        tool_telemetry,
+        dashboard_token,
+        api_token,
+        test_activity,
+        activity,
+        api_lifecycle,
+        shutdown,
+    } = config;
+    let api_lifecycle = api_lifecycle.unwrap_or_else(|| {
+        Arc::new(super::api_session_lifecycle::ApiSessionLifecycle::new(
+            super::api_sessions::ApiSessionStore::new(state_dir.clone()),
+        ))
+    });
+    let access = DashboardAccess::new(dashboard_token);
+    let stores = DashboardTelemetryStores {
+        telemetry,
+        tool_telemetry,
+    };
     // #1743: the session `gh` read broker. Its store opens on first use.
     let gh_broker = Arc::new(crate::gh_broker::service::GhBroker::for_state_dir(
         &state_dir,

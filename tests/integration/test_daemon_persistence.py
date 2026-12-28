@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from tests import process
+from tests._timeouts import poll_until
 
 from ._daemon_helpers import (
     daemon_env,
@@ -151,10 +152,17 @@ class TestDaemonCentralizedPersistence:
             "3000",
         )
         try:
-            # Give the PTY worker time to ingest the paint bytes into its
-            # TerminalCapture before we disconnect. Without this, the reattach
-            # might win the race and see an empty grid.
-            time.sleep(0.5)
+            # Wait until the PTY worker has started and produced output before
+            # disconnecting, rather than sleeping a fixed interval.
+            log_path = state_dir / "sessions" / f"{session_id}.log"
+            assert poll_until(
+                lambda: (
+                    session_metadata(state_dir, session_id).get("root_pid") is not None
+                    and log_path.is_file()
+                    and log_path.stat().st_size > 0
+                ),
+                timeout=5.0,
+            ), "PTY worker never wrote paint bytes before disconnect"
             proc.kill()
             proc.wait(timeout=10)
 
@@ -473,38 +481,48 @@ class TestDaemonCentralizedPersistence:
                 text=True,
                 env=env,
             )
-            # Give the attach a beat to handshake with the worker before we
-            # forcibly kill it. Without this we might kill the client process
-            # before the worker has registered it, so eviction wouldn't be
-            # the path under test.
-            time.sleep(1.0)
+            # Wait until `first_attach` has completed its attach handshake with
+            # the worker (confirmed when a probe attach sees the occupied slot).
+            def _attach_registered() -> bool:
+                if first_attach is None or first_attach.poll() is not None:
+                    return True
+                probe = process.run(
+                    [str(clud_binary), "attach", session_id],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env=env,
+                )
+                return "session already has an attached client" in probe.stderr
+
+            assert poll_until(_attach_registered, timeout=5.0, interval=0.1)
             assert first_attach.poll() is None, (
                 f"attach client died before we could kill it: "
                 f"stderr={first_attach.stderr.read() if first_attach.stderr else ''!r}"
             )
 
             # Force-kill (no graceful shutdown) — leaves a half-closed TCP
-            # socket on the daemon's side until the heartbeat probes it.
+            # socket on the daemon's side until the heartbeat or next attach
+            # evicts the dead peer.
             kill_process_only(first_attach.pid)
             first_attach.wait(timeout=5)
 
-            # Heartbeat fires every 2s (see daemon.rs:1627). Wait long
-            # enough for at least one probe to detect the dead peer and
-            # call `evict_dead_client`. We also rely on `attach_client`
-            # itself calling `evict_dead_client` first (daemon.rs:399), so
-            # this is a belt-and-suspenders timeout.
-            time.sleep(3.0)
+            # Poll until the dead peer is evicted and a second attach succeeds.
+            second_attach: process.CompletedProcess[str] | None = None
 
-            # Second attach: must NOT be rejected as occupied. The mock
-            # backend has ~4s of sleep remaining, after which it exits 0
-            # and the attach drains and returns.
-            second_attach = process.run(
-                [str(clud_binary), "attach", session_id],
-                capture_output=True,
-                text=True,
-                timeout=20,
-                env=env,
-            )
+            def _evicted_and_reattached() -> bool:
+                nonlocal second_attach
+                second_attach = process.run(
+                    [str(clud_binary), "attach", session_id],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    env=env,
+                )
+                return "session already has an attached client" not in second_attach.stderr
+
+            assert poll_until(_evicted_and_reattached, timeout=10.0, interval=0.2)
+            assert second_attach is not None
             assert "session already has an attached client" not in second_attach.stderr, (
                 f"stale client was not evicted; stderr={second_attach.stderr!r}"
             )

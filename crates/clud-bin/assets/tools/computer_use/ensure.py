@@ -148,7 +148,21 @@ def write_active_record(home: Path, version: str, target: str, sha256: str, bina
     path = active_state_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
     record = {"version": version, "target": target, "sha256": sha256, "binary": binary}
-    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(record, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _scan_legacy_managed(home: Path, binary_rel: str) -> tuple[Path, str] | None:

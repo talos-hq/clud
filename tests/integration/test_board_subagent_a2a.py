@@ -19,6 +19,7 @@ import pytest
 
 from tests import process
 from tests.test_mcp_server import _FakeCtx
+from tests._timeouts import scaled_deadline, scaled_urlopen
 
 from ._daemon_helpers import daemon_env
 
@@ -32,7 +33,7 @@ PARENT = "main-agent"
 def _read_until(bridge, predicate, timeout: float = 60.0) -> list[dict]:
     """board_read (long-polling) as the main agent until ``predicate`` holds."""
     seen: list[dict] = []
-    deadline = time.monotonic() + timeout
+    deadline = scaled_deadline(timeout)
     while time.monotonic() < deadline:
         page = json.loads(asyncio.run(bridge.board_read(wait_seconds=5)))
         seen.extend(page.get("messages") or [])
@@ -49,7 +50,7 @@ def _card(bridge, agent_id: str, parent: str = PARENT) -> dict:
 
 
 def _wait_card_state(bridge, agent_id: str, expected: str, timeout: float = 15.0) -> dict:
-    deadline = time.monotonic() + timeout
+    deadline = scaled_deadline(timeout)
     last = None
     while time.monotonic() < deadline:
         listing = json.loads(asyncio.run(bridge.board_agents()))
@@ -480,7 +481,7 @@ def _post_board_agent(state_dir: Path, payload: dict[str, object]) -> dict:
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with scaled_urlopen(req, timeout=10) as resp:
         return json.loads(resp.read())
 
 

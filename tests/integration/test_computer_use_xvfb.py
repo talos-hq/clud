@@ -24,6 +24,7 @@ import pytest
 
 from ci.platforms import IS_LINUX
 from tests.process import DEVNULL, PIPE, Popen, TimeoutExpired, run
+from tests._timeouts import scaled_deadline
 
 pytestmark = pytest.mark.skipif(
     not IS_LINUX
@@ -37,7 +38,7 @@ PROTOCOL = "2025-06-18"
 
 
 def _wait_for(predicate, timeout: float, what: str) -> None:
-    deadline = time.monotonic() + timeout
+    deadline = scaled_deadline(timeout)
     while time.monotonic() < deadline:
         if predicate():
             return
@@ -96,7 +97,7 @@ class _McpClient:
     def request(self, method: str, params: dict, timeout: float = 240) -> dict:
         self.next_id += 1
         self._send({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
-        deadline = time.monotonic() + timeout
+        deadline = scaled_deadline(timeout)
         while time.monotonic() < deadline:
             try:
                 line = self.child.next_stdout(timeout=1.0)

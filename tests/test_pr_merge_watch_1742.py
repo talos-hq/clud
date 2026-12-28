@@ -134,7 +134,7 @@ def _drive(watcher, monkeypatch, gates: list) -> tuple[int, list, int]:
     monkeypatch.setattr(watcher, "fetch_gate_snapshot", fetch_gate)
     opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
     with pytest.raises(SystemExit) as exc:
-        watcher.watch(1624, REPO, 20, 3600, None, opts, None)
+        watcher.watch(watcher.WatchConfig(1624, REPO, 20, 3600, None, opts, None))
     return exc.value.code, cancels, polls["n"]
 
 

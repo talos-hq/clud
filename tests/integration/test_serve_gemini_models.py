@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests import process
+from tests._timeouts import scaled_float, scaled_http_conn
 
 pytestmark = pytest.mark.integration
 
@@ -112,7 +113,7 @@ def test_serve_lists_and_retrieves_gemini_models(
         assert address.hostname == "127.0.0.1"
 
         def call(method: str, path: str, body: dict | None = None):
-            connection = http.client.HTTPConnection(address.hostname, address.port, timeout=20)
+            connection = scaled_http_conn(address.hostname, address.port, timeout=20)
             headers = {"x-api-key": client_token}
             if body is not None:
                 headers["content-type"] = "application/json"
@@ -183,4 +184,4 @@ def test_serve_lists_and_retrieves_gemini_models(
             child.wait(timeout=15)
         owner.server.shutdown()
         owner.server.server_close()
-        owner.thread.join(timeout=5)
+        owner.thread.join(timeout=scaled_float(5))

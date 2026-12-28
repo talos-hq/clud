@@ -368,8 +368,21 @@ def subscribe(name: str) -> int:
         print(f"gap: missed seq {cursor + 1}..{first - 1}; recover with: watch.py since {cursor}")
     for event in events:
         print(format_event(event))
-    _cursor_file(name).write_text(str(max(int(e.get("seq", 0)) for e in events)))
+    cursor_path = _cursor_file(name)
+    _write_text_atomic(cursor_path, str(max(int(e.get("seq", 0)) for e in events)))
     return 0
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
 
 
 # --------------------------------------------------------------------- cli
