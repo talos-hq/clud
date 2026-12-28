@@ -81,6 +81,7 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     from ci.banned_legacy_deletion import main as check_banned_legacy_deletion
     from ci.banned_python3 import main as check_banned_python3
     from ci.banned_skill_sources import main as check_banned_skill_sources
+    from ci.banned_untyped_json import main as check_untyped_json
     from ci.banned_wheel_writes import main as check_banned_wheel_writes
     from ci.env import soldr_path
     from ci.fetch_fallbacks import main as check_fetch_fallbacks
@@ -99,6 +100,8 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         if run_soldr_lint(static_tools_argv(soldr, fmt=fmt)) != 0:
             return 1
     if run([sys.executable, "-m", "basedpyright"]) != 0:  # ci-lint: allow GEN-039 needs .venv
+        return 1
+    if check_untyped_json() != 0:
         return 1
     if check_banned_imports() != 0:
         return 1
