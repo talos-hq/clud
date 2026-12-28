@@ -4,6 +4,7 @@ use super::super::server::run_daemon_uninterrupted;
 use super::super::types::DaemonInfo;
 use super::endpoint::endpoint_for_state_dir;
 use super::*;
+use running_process::backend_identity::DaemonIdentityHashPolicy;
 use running_process::broker::backend_handle::{BackendHandle, DaemonProcess};
 use running_process::broker::backend_sdk::{
     read_daemon_identity_file, write_daemon_identity_file, FrameClient,
@@ -153,6 +154,45 @@ fn tier1_identity_sidecar_exists_by_the_time_daemon_reports_ready() {
     assert!(
         sidecar.is_some(),
         "daemon.json was published before the identity sidecar (exit={joined})"
+    );
+}
+
+/// #3569 regression: `start_frame_lane` must construct its `DaemonProcess`
+/// identity with `DaemonIdentityHashPolicy::Blake3Only` so startup records the
+/// BLAKE3 executable hash without performing a redundant full-binary read and
+/// SHA-256 pass (`legacy_exe_sha256 == [0; 32]`).
+#[test]
+fn tier1_frame_lane_identity_uses_blake3_only_policy() {
+    let _env = EnvGuard::unset(RUNNING_PROCESS_DISABLE_ENV);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let state_dir = tmp.path().to_path_buf();
+    let daemon_state_dir = state_dir.clone();
+    let daemon_thread = thread::spawn(move || run_daemon_uninterrupted(&daemon_state_dir));
+
+    let info = wait_for_daemon_ready(&state_dir);
+    let identity = wait_for_identity_sidecar(&state_dir);
+
+    let mut stream = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+    use std::io::{BufRead, BufReader, Write as _};
+    let request = serde_json::to_string(&DaemonRequest::Shutdown {
+        client_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        expected_daemon: Some(info.identity()),
+    })
+    .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    stream.flush().unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    assert_eq!(daemon_thread.join().unwrap(), 0);
+
+    assert_ne!(
+        identity.exe_hash, [0u8; 32],
+        "frame lane identity must still record the BLAKE3 executable digest"
+    );
+    assert_eq!(
+        identity.legacy_exe_sha256, [0u8; 32],
+        "frame lane must use DaemonIdentityHashPolicy::Blake3Only to skip redundant SHA-256 hashing"
     );
 }
 
@@ -537,7 +577,12 @@ fn running_process_disabled_requires_exact_value() {
 fn lane_with_sidecar(state_dir: &Path, started_at_unix_ms: u64) -> super::frame_lane::FrameLane {
     let endpoint = endpoint_for_state_dir(state_dir).expect("endpoint");
     let endpoint_path = endpoint.path.clone();
-    let mut daemon = DaemonProcess::current_process(endpoint, None).expect("identity");
+    let mut daemon = DaemonProcess::current_process_with_hash_policy(
+        endpoint,
+        None,
+        DaemonIdentityHashPolicy::Blake3Only,
+    )
+    .expect("identity");
     daemon.started_at_unix_ms = started_at_unix_ms;
     let identity_path = daemon_identity_path(state_dir);
     write_daemon_identity_file(&identity_path, &daemon).expect("write sidecar");
@@ -559,7 +604,12 @@ fn real_lane(
 ) {
     let endpoint = endpoint_for_state_dir(state_dir).expect("endpoint");
     let endpoint_path = endpoint.path.clone();
-    let mut daemon = DaemonProcess::current_process(endpoint, None).expect("identity");
+    let mut daemon = DaemonProcess::current_process_with_hash_policy(
+        endpoint,
+        None,
+        DaemonIdentityHashPolicy::Blake3Only,
+    )
+    .expect("identity");
     daemon.started_at_unix_ms = started_at_unix_ms;
     super::frame_lane::claim_endpoint(state_dir, &daemon, endpoint_path).expect("claim")
 }
@@ -648,7 +698,12 @@ fn cleanup_keeps_a_socket_whose_inode_was_reused_by_the_successor() {
     let (_b, listener) = real_lane(tmp.path(), 2_000);
     let endpoint = endpoint_for_state_dir(tmp.path()).unwrap();
     let identity_path = daemon_identity_path(tmp.path());
-    let mut daemon_a = DaemonProcess::current_process(endpoint.clone(), None).expect("identity");
+    let mut daemon_a = DaemonProcess::current_process_with_hash_policy(
+        endpoint.clone(),
+        None,
+        DaemonIdentityHashPolicy::Blake3Only,
+    )
+    .expect("identity");
     daemon_a.started_at_unix_ms = 1_000;
     let a = super::frame_lane::FrameLane::new(
         identity_path.clone(),

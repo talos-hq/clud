@@ -6,6 +6,7 @@ use std::thread;
 
 use interprocess::local_socket::traits::Listener as _;
 use interprocess::local_socket::ListenerOptions;
+use running_process::backend_identity::DaemonIdentityHashPolicy;
 use running_process::broker::backend_handle::DaemonProcess;
 use running_process::broker::backend_sdk::{
     read_daemon_identity_file, remove_daemon_identity_file, write_daemon_identity_file,
@@ -356,8 +357,12 @@ pub(super) fn start_frame_lane(
     let endpoint = endpoint_for_state_dir(state_dir)?;
     let endpoint_path = endpoint.path.clone();
 
-    let daemon = DaemonProcess::current_process(endpoint, None)
-        .map_err(|err| io::Error::other(err.to_string()))?;
+    let daemon = DaemonProcess::current_process_with_hash_policy(
+        endpoint,
+        None,
+        DaemonIdentityHashPolicy::Blake3Only,
+    )
+    .map_err(|err| io::Error::other(err.to_string()))?;
     let (lane, listener) = claim_endpoint(state_dir, &daemon, endpoint_path)?;
 
     let mux = Arc::new(BackendEndpointMux::new(
