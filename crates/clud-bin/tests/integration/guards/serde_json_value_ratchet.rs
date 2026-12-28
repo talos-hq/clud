@@ -124,7 +124,6 @@ const MAX_JSON_TRAVERSALS_PER_MODULE: &[(&str, usize)] = &[
     ("clud-bin/src/daemon/daemon_events.rs", 1),
     ("clud-bin/src/daemon/entry.rs", 17),
     ("clud-bin/src/daemon/gc_service.rs", 5),
-    ("clud-bin/src/daemon/gc_service/act_containers.rs", 5),
     ("clud-bin/src/daemon/gc_service/repo_branch_exec.rs", 2),
     ("clud-bin/src/daemon/gc_service/repo_branch_probe.rs", 4),
     ("clud-bin/src/daemon/gc_service/repo_worktree_probe.rs", 1),

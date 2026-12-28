@@ -193,7 +193,6 @@ def github_get(path: str, hostname: str | None = None) -> bytes:
     return result.stdout or b""
 
 
-
 def github_download(path: str, destination: Path, hostname: str | None) -> None:
     """Invoke ``gh api`` directly and write its raw stdout bytes to a private file."""
     command = ["gh", "api", path, "--allow-escape-sequences"]
@@ -224,7 +223,6 @@ def safe_display_path(path: Path) -> None:
         raise ValueError("artifact path is too long or contains control characters")
 
 
-
 def quote_path(path: Path, windows: bool | None = None) -> str:
     value = str(path)
     safe_display_path(path)
@@ -235,7 +233,6 @@ def quote_path(path: Path, windows: bool | None = None) -> str:
             raise ValueError("artifact path contains unsupported Windows shell characters")
         return f'"{value}"'
     return shlex.quote(value)
-
 
 
 def check_ancestor(info) -> None:
@@ -375,10 +372,8 @@ def print_range(path: Path, start: int, count: int) -> None:
     text, shown = bounded_parts(lines)
     print(text)
     next_line = start + shown
-    print(f"Continue at line {next_line}: --artifact {quote_path(path)} "
-          f"--start-line {next_line}")
+    print(f"Continue at line {next_line}: --artifact {quote_path(path)} --start-line {next_line}")
     print("For a truncated line, use its byte offset with --byte-offset.")
-
 
 
 def print_bytes(path: Path, offset: int, count: int) -> None:
@@ -391,8 +386,10 @@ def print_bytes(path: Path, offset: int, count: int) -> None:
         raise ValueError("requested byte offset is beyond the artifact")
     print(json.dumps(data.decode("utf-8", "replace"), ensure_ascii=True))
     print(f"hex: {data.hex()}")
-    print(f"Continue at byte {offset + len(data)}: --artifact {quote_path(path)} "
-          f"--byte-offset {offset + len(data)}")
+    print(
+        f"Continue at byte {offset + len(data)}: --artifact {quote_path(path)} "
+        f"--byte-offset {offset + len(data)}"
+    )
 
 
 def read_job(repo: str, run: int, job: int) -> tuple[str, str | None]:
@@ -423,7 +420,6 @@ def nonempty_log(stream) -> bool:
     return False
 
 
-
 def print_unsaved(log_path: str, host: str | None, reason: str) -> int:
     """No safe directory for the raw log: print the report on stdout (#3333).
 
@@ -435,8 +431,10 @@ def print_unsaved(log_path: str, host: str | None, reason: str) -> int:
     if not raw.strip():
         raise ValueError("job log is empty or still uploading; retry later")
     print(summarize_stream(io.BytesIO(raw)))
-    print(f"Full raw log: not saved ({reason}). The summary above is the whole report; "
-          "set CLUD_TOOL_OUTPUT_DIR to a private 0700 directory to save the raw log.")
+    print(
+        f"Full raw log: not saved ({reason}). The summary above is the whole report; "
+        "set CLUD_TOOL_OUTPUT_DIR to a private 0700 directory to save the raw log."
+    )
     print(f"ci_failure_report: artifact not saved: {reason}", file=sys.stderr)
     return 0
 
@@ -488,8 +486,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"could not save full log artifact: {exc}") from exc
         print(summary)
         print(f"Full raw log: {artifact}")
-        print(f"Continue with --artifact {quote_path(artifact)} "
-              "--start-line 1 --line-count 40")
+        print(f"Continue with --artifact {quote_path(artifact)} --start-line 1 --line-count 40")
         return 0
     except (RuntimeError, ValueError, OSError) as exc:
         print(f"ci_failure_report: {clean(str(exc))[:700]}", file=sys.stderr)

@@ -277,7 +277,8 @@ fn plan_in(
 ) -> Result<(Vec<Classified>, Plan), String> {
     let main_repo = main_repo.to_path_buf();
     let raw = crate::tools::git::GitClient::in_dir(&main_repo)
-        .stdout_ok(crate::tools::git::GitRequest::WorktreeListPorcelain)?;
+        .stdout_ok(crate::tools::git::GitRequest::WorktreeListPorcelain)
+        .map_err(|err| err.to_string())?;
     let entries = parse_worktree_porcelain(&raw);
 
     // Issue #1606: the daemon's squash-aware verdict for every worktree,
@@ -977,7 +978,8 @@ pub fn locate_main_repo_root() -> Result<PathBuf, String> {
 /// hook process's own cwd).
 pub fn locate_main_repo_root_from(start: &Path) -> Result<PathBuf, String> {
     let out = crate::tools::git::GitClient::in_dir(start)
-        .stdout_ok(crate::tools::git::GitRequest::RevParseGitCommonDir { absolute: true })?;
+        .stdout_ok(crate::tools::git::GitRequest::RevParseGitCommonDir { absolute: true })
+        .map_err(|err| err.to_string())?;
     let common = PathBuf::from(out.trim());
     // `--git-common-dir` points at `<main>/.git` (or a bare repo dir). The
     // main worktree is its parent. If the path's filename is `.git`, take

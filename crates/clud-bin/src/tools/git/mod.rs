@@ -5,7 +5,7 @@ pub mod manifest;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::tools::{execute, execute_with_deadline, ToolError, ToolOutput};
+use crate::tools::{execute, execute_with_deadline, ToolError, ToolManifest, ToolOutput};
 pub use manifest::{GitManifest, GitRequest, DEFAULT_GIT_DEADLINE};
 
 /// Typed client for `git` invocations bound to an optional working directory.
@@ -39,18 +39,18 @@ impl GitClient {
         execute_with_deadline(&self.manifest, request, deadline)
     }
 
-    /// Execute `request` and return `stdout` on exit 0, or a diagnostic error
+    /// Execute `request` and return `stdout` on exit 0, or a typed [`ToolError`]
     /// carrying a bounded stderr excerpt on failure.
-    pub fn stdout_ok(&self, request: GitRequest<'_>) -> Result<String, String> {
-        let out = self.call(request).map_err(|err| err.to_string())?;
+    pub fn stdout_ok(&self, request: GitRequest<'_>) -> Result<String, ToolError> {
+        let out = self.call(request)?;
         if out.code == 0 {
             Ok(out.stdout)
         } else {
-            Err(format!(
-                "git failed (exit {}): {}",
-                out.code,
-                out.error_excerpt()
-            ))
+            Err(ToolError::NonZeroExit {
+                context: self.manifest.context(),
+                code: out.code,
+                excerpt: out.error_excerpt(),
+            })
         }
     }
 }

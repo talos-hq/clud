@@ -129,6 +129,11 @@ pub enum ToolError {
         context: &'static str,
         message: String,
     },
+    NonZeroExit {
+        context: &'static str,
+        code: i32,
+        excerpt: String,
+    },
 }
 
 impl fmt::Display for ToolError {
@@ -139,6 +144,11 @@ impl fmt::Display for ToolError {
                 write!(f, "{context}: timed out after {}s", timeout.as_secs())
             }
             Self::Wait { context, message } => write!(f, "{context}: wait failed: {message}"),
+            Self::NonZeroExit {
+                context,
+                code,
+                excerpt,
+            } => write!(f, "{context} failed (exit {code}): {excerpt}"),
         }
     }
 }

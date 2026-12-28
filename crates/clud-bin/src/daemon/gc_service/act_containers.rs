@@ -45,17 +45,33 @@ pub(crate) fn orphaned(
         .collect()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DockerMountType {
+    Bind,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(serde::Deserialize)]
+struct DockerMount {
+    #[serde(rename = "Type")]
+    mount_type: DockerMountType,
+    #[serde(rename = "Source")]
+    source: Option<String>,
+}
+
 /// Pure: parse `docker inspect --format '{{.Name}}\t{{json .Mounts}}'`.
 /// `None` when any line is malformed: an incomplete answer removes nothing.
 pub(crate) fn parse_inspect(output: &str) -> Option<Vec<ActContainer>> {
     let mut out = Vec::new();
     for line in output.lines().filter(|l| !l.trim().is_empty()) {
         let (name, mounts) = line.split_once('\t')?;
-        let mounts: serde_json::Value = serde_json::from_str(mounts).ok()?;
+        let mounts: Vec<DockerMount> = serde_json::from_str(mounts).ok()?;
         let mut binds = Vec::new();
-        for mount in mounts.as_array()? {
-            if mount.get("Type")?.as_str()? == "bind" {
-                binds.push(PathBuf::from(mount.get("Source")?.as_str()?));
+        for mount in mounts {
+            if matches!(mount.mount_type, DockerMountType::Bind) {
+                binds.push(PathBuf::from(mount.source?));
             }
         }
         out.push(ActContainer {
@@ -131,7 +147,7 @@ pub(crate) fn sweep(roots: &[PathBuf]) {
         ) {
             Ok(rm_out) if rm_out.code == 0 => {
                 let env = format!("{name}-env");
-                let vol_names = [name.as_str(), env.as_str()];
+                let vol_names: [&str; 2] = [&name, &env];
                 match docker_client.call_with_deadline(
                     DockerRequest::VolumeRm { names: &vol_names },
                     Duration::from_secs(30),
