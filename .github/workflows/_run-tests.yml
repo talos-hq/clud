@@ -225,6 +225,22 @@ jobs:
           SHARD: ${{ inputs.shard }}
         run: '"$VENV_PY" -m ci.suite_check --suite "$SUITE" --shard "$SHARD" --logs-dir logs'
 
+      - name: Render test summary
+        if: ${{ always() && !cancelled() && inputs.suite != 'wheel-smoke' && inputs.suite != 'darling-unit' && inputs.suite != 'kvm-kernel' }}
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+          SUITE: ${{ inputs.suite }}
+          SHARD: ${{ inputs.shard }}
+        run: >-
+          if [ -n "${VENV_PY:-}" ] && [ -f "$VENV_PY" ]; then
+          "$VENV_PY" -m ci.render_test_summary
+          --logs-dir logs
+          --title "Test Summary ($TARGET / $SUITE / $SHARD)"
+          --top-n 25
+          --github-summary;
+          fi
+
       # TEST-006 Tier 1 (#3423): pure x86_64-apple-darwin Rust unit tests under
       # Darling on Linux — NO Docker/VM boot. Preinstalled on forge-darling Dell
       # runners (#3424); falls back to pinned Darling v0.1.20260608 debs zip

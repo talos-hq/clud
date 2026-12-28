@@ -33,9 +33,10 @@ import shutil
 import sys
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 from running_process import PseudoTerminalProcess, RunningProcess
 from running_process.pty import KEYBOARD_INTERRUPT_EXIT_CODES
@@ -203,6 +204,9 @@ def install_wheel(bundle: Path, env: dict[str, str]) -> int:
 
 # Makes `require_pty_or_skip!` fail instead of skip (tests/integration/common/mod.rs).
 REQUIRE_PTY_ENV = "CLUD_REQUIRE_PTY"
+# Opt-in full console stdout echoing; default is concise failure-first console output
+# while logs/* retains 100% of raw unredacted output (#3564).
+VERBOSE_LOGS_ENV = "CLUD_CI_VERBOSE_LOGS"
 # Load scale factor shared with `tests/_timeouts.py` and Rust `test_env::scaled`.
 TIMEOUT_SCALE_ENV = "CLUD_TEST_TIMEOUT_SCALE"
 # Mirrors `pyproject.toml` `[tool.pytest.ini_options]` `timeout` / `faulthandler_timeout`.
@@ -260,35 +264,126 @@ def pytest_timeout_args(env: Mapping[str, str]) -> list[str]:
     ]
 
 
-def run_in_terminal(argv: list[str], env: dict[str, str], timeout: float | None = None) -> int:
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_RUST_QUIET_LINE_RE = re.compile(r"^test \S+ \.\.\. (?:ok|ignored.*)$")
+_PYTEST_VERBOSE_PASS_RE = re.compile(r"^.+::.+ (?:PASSED|SKIPPED|XFAIL)(?:\s+\[.*\])?\s*$")
+PTY_PROGRESS_INTERVAL = 25
+
+
+def is_verbose_logs(env: Mapping[str, str] | None = None) -> bool:
+    """True when full unredacted console echoing is requested via `--verbose` or env."""
+    source = os.environ if env is None else env
+    return source.get(VERBOSE_LOGS_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def rust_concise_echo(line: str) -> bool:
+    """Filter passing/ignored libtest lines from console stdout; logs/* keeps 100%."""
+    clean = _ANSI_ESCAPE_RE.sub("", line).strip()
+    return _RUST_QUIET_LINE_RE.match(clean) is None
+
+
+class PytestConciseFilter:
+    """Suppress passing `-v` pytest lines on stdout while keeping heartbeats & failures."""
+
+    def __init__(self, heartbeat_every: int = 25) -> None:
+        self._heartbeat_every = max(1, heartbeat_every)
+        self._suppressed = 0
+
+    def __call__(self, line: str) -> bool:
+        clean = _ANSI_ESCAPE_RE.sub("", line).strip()
+        if _PYTEST_VERBOSE_PASS_RE.match(clean) is None:
+            return True
+        self._suppressed += 1
+        return self._suppressed % self._heartbeat_every == 0
+
+
+def _write_terminal_chunk(
+    chunk: str,
+    *,
+    concise: bool,
+    captured: list[str],
+    log_handle: TextIO | None,
+) -> None:
+    if log_handle is not None:
+        log_handle.write(chunk)
+        log_handle.flush()
+    if concise:
+        captured.append(chunk)
+    else:
+        sys.stdout.write(chunk)
+        sys.stdout.flush()
+
+
+def _flush_captured_output(captured: list[str]) -> None:
+    if not captured:
+        return
+    sys.stdout.write("".join(captured))
+    sys.stdout.flush()
+
+
+def _drain_terminal_loop(
+    terminal: PseudoTerminalProcess,
+    deadline: float,
+    *,
+    concise: bool,
+    captured: list[str],
+    log_handle: TextIO | None,
+) -> bool:
+    """Read terminal output until exit/EOF; returns False on timeout."""
+    while time.monotonic() < deadline:
+        try:
+            chunk = terminal.read_text(timeout=TERMINAL_READ_TIMEOUT_SECS)
+            _write_terminal_chunk(chunk, concise=concise, captured=captured, log_handle=log_handle)
+        except TimeoutError:
+            # ConPTY keeps its output pipe open after the child exits, so
+            # EOF may never come on Windows: an exited child is the end.
+            if terminal.poll() is not None:
+                _echo_remaining(terminal, concise=concise, captured=captured, log_handle=log_handle)
+                return True
+        except EOFError:
+            return True
+    return False
+
+
+def run_in_terminal(
+    argv: list[str],
+    env: dict[str, str],
+    timeout: float | None = None,
+    *,
+    log_path: Path | None = None,
+    concise: bool = False,
+) -> int:
     """Run `argv` inside a pseudo-terminal, echoing its output as it arrives.
 
     Inside the pseudo-terminal the harness's stdin and stdout are a console on
     Windows and a TTY on POSIX, exactly as when a user launches clud, so the
     PTY canary is expected to pass and `CLUD_REQUIRE_PTY=1` turns any failure
     into a red test instead of a skip.
+
+    When `log_path` is provided, every chunk is flushed to disk immediately so
+    artifact logs retain 100% raw output even on hang/cancellation. When
+    `concise=True`, passing runs stay quiet on stdout while failures and
+    timeouts echo the full captured output.
     """
     effective_timeout = (
         TERMINAL_TEST_TIMEOUT_SECS * timeout_scale(env) if timeout is None else timeout
     )
     child_env = dict(env)
     child_env[REQUIRE_PTY_ENV] = "1"
+    log_handle: TextIO | None = None
+    if log_path is not None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_handle = log_path.open("w", encoding="utf-8", errors="replace")
     terminal = PseudoTerminalProcess(argv, cwd=ROOT, env=child_env, capture=True, rows=50, cols=200)
+    captured: list[str] = []
     deadline = time.monotonic() + effective_timeout
     try:
-        while time.monotonic() < deadline:
-            try:
-                sys.stdout.write(terminal.read_text(timeout=TERMINAL_READ_TIMEOUT_SECS))
-                sys.stdout.flush()
-            except TimeoutError:
-                # ConPTY keeps its output pipe open after the child exits, so
-                # EOF may never come on Windows: an exited child is the end.
-                if terminal.poll() is not None:
-                    _echo_remaining(terminal)
-                    break
-            except EOFError:
-                break
-        else:
+        finished = _drain_terminal_loop(
+            terminal, deadline, concise=concise, captured=captured, log_handle=log_handle
+        )
+        if not finished:
+            if concise:
+                _flush_captured_output(captured)
             print(
                 f"::error::{' '.join(argv)} did not finish within "
                 f"{effective_timeout:.0f}s inside the pseudo-terminal",
@@ -296,9 +391,14 @@ def run_in_terminal(argv: list[str], env: dict[str, str], timeout: float | None 
             )
             terminal.kill()
             return 1
-        return _exit_code(terminal)
+        rc = _exit_code(terminal)
+        if concise and rc != 0:
+            _flush_captured_output(captured)
+        return rc
     finally:
         terminal.close()
+        if log_handle is not None:
+            log_handle.close()
 
 
 def _exit_code(terminal: PseudoTerminalProcess) -> int:
@@ -315,11 +415,18 @@ def _exit_code(terminal: PseudoTerminalProcess) -> int:
     return code
 
 
-def _echo_remaining(terminal: PseudoTerminalProcess) -> None:
+def _echo_remaining(
+    terminal: PseudoTerminalProcess,
+    *,
+    concise: bool = False,
+    captured: list[str] | None = None,
+    log_handle: TextIO | None = None,
+) -> None:
     """Echo output still in transit after exit, until it goes quiet or EOF."""
     now = time.monotonic()
     limit = now + TERMINAL_DRAIN_LIMIT_SECS
     quiet_at = now + TERMINAL_DRAIN_QUIET_SECS
+    sink = captured if captured is not None else []
     while (now := time.monotonic()) < min(limit, quiet_at):
         try:
             text = terminal.read_text(timeout=TERMINAL_READ_TIMEOUT_SECS)
@@ -327,8 +434,7 @@ def _echo_remaining(terminal: PseudoTerminalProcess) -> None:
             continue
         except EOFError:
             return
-        sys.stdout.write(text)
-        sys.stdout.flush()
+        _write_terminal_chunk(text, concise=concise, captured=sink, log_handle=log_handle)
         quiet_at = time.monotonic() + TERMINAL_DRAIN_QUIET_SECS
 
 
@@ -360,7 +466,19 @@ def dump_traces(name: str, trace_dir: Path) -> None:
             print(f"[pty-trace]   {line}", flush=True)
 
 
-def run_terminal_test(argv: list[str], name: str, env: dict[str, str]) -> int:
+def rust_pty_log_path(name: str) -> Path:
+    """Where one PTY test's raw terminal output is teed; uploaded under `logs/*`."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name.replace("::", "__")).strip("_") or "test"
+    return LOG_DIR / f"rust-pty-{safe}.log"
+
+
+def run_terminal_test(
+    argv: list[str],
+    name: str,
+    env: dict[str, str],
+    *,
+    quiet_pass: bool = False,
+) -> int:
     """Run one PTY test in its own pseudo-terminal, with mock-agent traces.
 
     #1310: one hung PTY test used to hold the whole harness until its
@@ -371,9 +489,17 @@ def run_terminal_test(argv: list[str], name: str, env: dict[str, str]) -> int:
     test_env = dict(env)
     test_env["MOCK_AGENT_TRACE_DIR"] = str(trace_dir)
     test_env["CLUD_PTY_PUMP_TRACE"] = "1"
-    rc = run_in_terminal([*argv, "--nocapture"], test_env)
+    concise = not is_verbose_logs(env)
+    rc = run_in_terminal(
+        [*argv, "--nocapture"],
+        test_env,
+        log_path=rust_pty_log_path(name),
+        concise=concise,
+    )
     if rc != 0:
         dump_traces(name, trace_dir)
+    elif concise and not quiet_pass:
+        print(f"[pty] PASS {name}", flush=True)
     return rc
 
 
@@ -408,7 +534,8 @@ def parse_failed_rust_tests(text: str) -> list[str]:
     """Extract failing test names from libtest output even when interleaved or truncated (#3195)."""
     failed: dict[str, None] = {}
     in_failures_list = False
-    for line in text.splitlines():
+    for raw_line in text.splitlines():
+        line = _ANSI_ESCAPE_RE.sub("", raw_line)
         match = _RUST_TEST_FAILED.match(line)
         if match is not None:
             failed.setdefault(match.group(1), None)
@@ -444,6 +571,31 @@ def _report_harness_failure(label: str, returncode: int, log_path: Path) -> str:
     return f"{label} ({detail}; see {log_path.name})"
 
 
+def _run_pty_batch(
+    runs: list[harness_plan.HarnessRun],
+    base_argv: list[str],
+    env: dict[str, str],
+    *,
+    concise: bool,
+) -> list[str]:
+    failed: list[str] = []
+    passed = 0
+    total = len(runs)
+    for idx, run in enumerate(runs, start=1):
+        name = run.tests[0]
+        rc = run_terminal_test(run.argv(base_argv), name, env, quiet_pass=concise)
+        if rc != 0:
+            failed.append(name)
+        else:
+            passed += 1
+        if concise and (idx % PTY_PROGRESS_INTERVAL == 0 or idx == total):
+            print(
+                f"pty: {idx}/{total} completed ({passed} passed, {len(failed)} failed)",
+                flush=True,
+            )
+    return failed
+
+
 def run_split_harness(argv: list[str], env: dict[str, str]) -> int:
     """Run the integration harness one category per process (#1726)."""
     harness_name = Path(argv[0]).name
@@ -451,20 +603,21 @@ def run_split_harness(argv: list[str], env: dict[str, str]) -> int:
     if not names:
         print(f"::error::{argv[0]} listed no tests", file=sys.stderr)
         return 1
+    concise = not is_verbose_logs(env)
+    echo_filter = rust_concise_echo if concise else None
+    runs = harness_plan.split_runs(names)
+    pty_runs = [run for run in runs if run.terminal]
+    normal_runs = [run for run in runs if not run.terminal]
     failed: list[str] = []
-    for run in harness_plan.split_runs(names):
-        run_argv = run.argv(argv)
-        if run.terminal:
-            rc = run_terminal_test(run_argv, run.tests[0], env)
-            if rc != 0:
-                failed.append(run.tests[0])
-        else:
-            print(f"+ {harness_name}: {run.category} ({len(run.tests)} tests)", flush=True)
-            log_path = rust_harness_log_path(f"{harness_name}-{run.category}")
-            rc = run_streamed(run_argv, env, log_path)
-            if rc != 0:
-                label = f"{harness_name}:{run.category}"
-                failed.append(_report_harness_failure(label, rc, log_path))
+    for run in normal_runs:
+        print(f"+ {harness_name}: {run.category} ({len(run.tests)} tests)", flush=True)
+        log_path = rust_harness_log_path(f"{harness_name}-{run.category}")
+        rc = run_streamed(run.argv(argv), env, log_path, echo_filter=echo_filter)
+        if rc != 0:
+            label = f"{harness_name}:{run.category}"
+            failed.append(_report_harness_failure(label, rc, log_path))
+    if pty_runs:
+        failed.extend(_run_pty_batch(pty_runs, argv, env, concise=concise))
     if failed:
         print(f"::error::failing integration tests: {', '.join(failed)}", file=sys.stderr)
         return 1
@@ -479,6 +632,7 @@ def run_harnesses(bundle: Path, manifest: dict, env: dict[str, str]) -> int:
         print("bundle contains no test harnesses", file=sys.stderr)
         return 1
 
+    echo_filter = None if is_verbose_logs(env) else rust_concise_echo
     failures: list[str] = []
     for harness in harnesses:
         if not harness.is_file():
@@ -498,7 +652,7 @@ def run_harnesses(bundle: Path, manifest: dict, env: dict[str, str]) -> int:
                 failures.append(f"{harness.name} (rc={rc})")
         else:
             log_path = rust_harness_log_path(harness.name)
-            rc = run_streamed(argv, env, log_path)
+            rc = run_streamed(argv, env, log_path, echo_filter=echo_filter)
             print("::endgroup::", flush=True)
             if rc != 0:
                 failures.append(_report_harness_failure(harness.name, rc, log_path))
@@ -530,8 +684,14 @@ def pytest_progress_path(suite: str) -> Path:
     return LOG_DIR / f"pytest-{suite}-progress.jsonl"
 
 
-def run_streamed(argv: list[str], env: dict[str, str], log_path: Path) -> int:
-    """Run `argv`, echoing each output line as it arrives and teeing it to a file.
+def run_streamed(
+    argv: list[str],
+    env: dict[str, str],
+    log_path: Path,
+    *,
+    echo_filter: Callable[[str], bool] | None = None,
+) -> int:
+    """Run `argv`, teeing every raw line to `log_path` and echoing matching lines.
 
     #1168: when the Windows integration job wedged past the 20-minute ceiling,
     the cancelled step's log was empty -- GitHub keeps no log for a cancelled
@@ -552,9 +712,10 @@ def run_streamed(argv: list[str], env: dict[str, str], log_path: Path) -> int:
     proc = RunningProcess(argv, cwd=ROOT, env=child_env)
     with log_path.open("w", encoding="utf-8", errors="replace") as log:
         for line in proc.line_iter(timeout=None):
-            print(line, flush=True)
             log.write(line + "\n")
             log.flush()
+            if echo_filter is None or echo_filter(line):
+                print(line, flush=True)
     code = proc.wait()
     return code if isinstance(code, int) else 1
 
@@ -567,6 +728,8 @@ def run_pytest(marker: str, env: dict[str, str], extra: list[str], *, suite: str
     ran. JUnit XML covers ordinary test failures, while the separately
     flushed progress journal names the active test if pytest exits abruptly.
     """
+    concise = not is_verbose_logs(env)
+    concise_flags = ["-q", "--tb=short", "-rfE"] if concise and suite == "unit" else []
     argv = [
         sys.executable,
         "-m",
@@ -580,11 +743,15 @@ def run_pytest(marker: str, env: dict[str, str], extra: list[str], *, suite: str
         "junit_logging=all",
         "--durations=25",
         *pytest_timeout_args(env),
+        *concise_flags,
         *extra,
     ]
     child_env = dict(env)
     child_env["CLUD_PYTEST_PROGRESS_LOG"] = str(pytest_progress_path(suite))
-    return run_streamed(argv, child_env, pytest_log_path(suite))
+    log_path = pytest_log_path(suite)
+    if concise and suite != "unit":
+        return run_streamed(argv, child_env, log_path, echo_filter=PytestConciseFilter())
+    return run_streamed(argv, child_env, log_path)
 
 
 def report_pytest_exit(returncode: int, *, allow_empty: bool = True) -> bool:
@@ -632,23 +799,26 @@ _SHARD_PYTHON = re.compile(r"py(\d+)of(\d+)")
 
 
 def parse_shard(name: str) -> Shard:
-    """`all` (default) | `rust` | `py<k>of<n>`.
+    """`all` (default) | `rust` | `python` | `py<k>of<n>`.
 
-    The Linux x64 unit lane is split into independent jobs (see
-    `ci/pytest_shard.py`): `rust` runs the Rust harnesses, `py1of3`..`py3of3`
-    each run a share of the pytest suite. `all` is the whole suite in one job.
+    The Linux x64 unit lane is split into independent jobs or steps (see
+    `ci/pytest_shard.py`): `rust` runs the Rust harnesses, `python` runs the
+    full unsharded pytest suite, and `py1of3`..`py3of3` each run a share of
+    the pytest suite. `all` is the whole suite in one invocation.
     The macOS x64 integration lane also takes `py<k>of<n>`; `rust` is unit-only.
     """
     if name == "all":
         return Shard(rust=True, python=True)
     if name == "rust":
         return Shard(rust=True, python=False)
+    if name == "python":
+        return Shard(rust=False, python=True)
     match = _SHARD_PYTHON.fullmatch(name)
     if match is not None:
         number, count = int(match.group(1)), int(match.group(2))
         if count >= 1 and 1 <= number <= count:
             return Shard(rust=False, python=True, spec=f"{number}/{count}")
-    raise ValueError(f"unknown unit shard {name!r}: expected all, rust or py<k>of<n>")
+    raise ValueError(f"unknown unit shard {name!r}: expected all, rust, python or py<k>of<n>")
 
 
 def run_unit_suite(
@@ -695,6 +865,37 @@ def shard_was_applied(spec: str, suite: str = "unit") -> bool:
     return applied_marker(spec) in text
 
 
+def _run_integration_suite(
+    bundle: Path, manifest: dict, env: dict[str, str], shard: Shard, pytest_args: list[str]
+) -> int:
+    if install_wheel(bundle, env) != 0:
+        return 1
+    env = env.copy()
+    # Point the integration suite at the *installed console scripts*, not the
+    # raw bundle binaries. ci/test.py:74-87,130-131 did this deliberately
+    # (`prefer_installed_clud`) so integration exercises the packaged
+    # trampoline path rather than a bare target/ binary. mock-agent is not
+    # part of the wheel, so it keeps pointing into the bundle.
+    installed = Path(sys.executable).parent / _exe("clud", manifest)
+    if installed.is_file():
+        env["CLUD_TEST_BINARY"] = str(installed)
+        guard = materialize_aliases(installed).get("clud-block-bad-cmd")
+        if guard is not None:
+            env["CLUD_TEST_BLOCK_BAD_CMD_BINARY"] = str(guard)
+    env["CLUD_INTEGRATION_TESTS"] = "1"
+    # See ci/test.py:154-159 (#37): the Windows exe-unlock rename+copy+GC dance
+    # keeps stdout/stderr pipe handles alive on Windows CI and wedges
+    # process.run in a pipe-EOF wait. Tests do not need hot-reload
+    # protection.
+    env["CLUD_NO_UNLOCK"] = "1"
+    # `-v` prints each test name before it runs, so a hang is pinned to an exact
+    # test rather than showing up as silent dead air before the job timeout.
+    rc = run_pytest(
+        "integration", env, ["-v", *shard_pytest_args(shard, pytest_args)], suite="integration"
+    )
+    return 0 if report_pytest_exit(rc) and shard_filter_held(shard, "integration") else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run a prebuilt CI test bundle")
     parser.add_argument("--bundle", type=Path, required=True)
@@ -702,7 +903,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--shard",
         default="all",
-        help="all (default) | rust (unit only) | py<k>of<n>; see ci/pytest_shard.py",
+        help="all (default) | rust (unit only) | python | py<k>of<n>; see ci/pytest_shard.py",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="echo every passing test line to stdout (default: concise failure-first console)",
     )
     parser.add_argument("pytest_args", nargs="*")
     args = parser.parse_args(argv)
@@ -713,6 +919,8 @@ def main(argv: list[str] | None = None) -> int:
     bundle = args.bundle.resolve()
     manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
     env = bundle_env(bundle, manifest)
+    if args.verbose:
+        env[VERBOSE_LOGS_ENV] = "1"
     stage_wheel(bundle)
 
     if args.suite == "unit":
@@ -740,32 +948,7 @@ def main(argv: list[str] | None = None) -> int:
             else 1
         )
 
-    if install_wheel(bundle, env) != 0:
-        return 1
-    env = env.copy()
-    # Point the integration suite at the *installed console scripts*, not the
-    # raw bundle binaries. ci/test.py:74-87,130-131 did this deliberately
-    # (`prefer_installed_clud`) so integration exercises the packaged
-    # trampoline path rather than a bare target/ binary. mock-agent is not
-    # part of the wheel, so it keeps pointing into the bundle.
-    installed = Path(sys.executable).parent / _exe("clud", manifest)
-    if installed.is_file():
-        env["CLUD_TEST_BINARY"] = str(installed)
-        guard = materialize_aliases(installed).get("clud-block-bad-cmd")
-        if guard is not None:
-            env["CLUD_TEST_BLOCK_BAD_CMD_BINARY"] = str(guard)
-    env["CLUD_INTEGRATION_TESTS"] = "1"
-    # See ci/test.py:154-159 (#37): the Windows exe-unlock rename+copy+GC dance
-    # keeps stdout/stderr pipe handles alive on Windows CI and wedges
-    # process.run in a pipe-EOF wait. Tests do not need hot-reload
-    # protection.
-    env["CLUD_NO_UNLOCK"] = "1"
-    # `-v` prints each test name before it runs, so a hang is pinned to an exact
-    # test rather than showing up as silent dead air before the job timeout.
-    rc = run_pytest(
-        "integration", env, ["-v", *shard_pytest_args(shard, args.pytest_args)], suite="integration"
-    )
-    return 0 if report_pytest_exit(rc) and shard_filter_held(shard, "integration") else 1
+    return _run_integration_suite(bundle, manifest, env, shard, args.pytest_args)
 
 
 if __name__ == "__main__":

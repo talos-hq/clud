@@ -19,6 +19,7 @@ from pathlib import Path
 
 from ci.run_bundle import parse_shard
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 LIBTEST_RESULT_RE = re.compile(
     r"test result:\s*\w+\.\s*"
     r"(?P<passed>\d+)\s+passed;\s*"
@@ -42,7 +43,7 @@ class SuiteCounts:
 def parse_cargo_test_log(path: Path) -> SuiteCounts:
     """Sum all libtest `test result:` summary lines in `path`."""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _ANSI_ESCAPE_RE.sub("", path.read_text(encoding="utf-8", errors="replace"))
     except OSError as exc:
         raise ValueError(f"cannot read cargo test log {path}: {exc}") from exc
     matches = list(LIBTEST_RESULT_RE.finditer(text))
@@ -110,7 +111,7 @@ def parse_rust_logs(logs_dir: Path) -> SuiteCounts:
     matched_files = 0
     for path in candidates:
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = _ANSI_ESCAPE_RE.sub("", path.read_text(encoding="utf-8", errors="replace"))
         except OSError as exc:
             raise ValueError(f"cannot read cargo test log {path}: {exc}") from exc
         matches = list(LIBTEST_RESULT_RE.finditer(text))

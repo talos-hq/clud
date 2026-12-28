@@ -45,6 +45,7 @@ RUN_TESTS = ROOT / ".github" / "workflows" / "_run-tests.yml"
     [
         ("all", Shard(rust=True, python=True)),
         ("rust", Shard(rust=True, python=False)),
+        ("python", Shard(rust=False, python=True)),
         ("py1of2", Shard(rust=False, python=True, spec="1/2")),
         ("py2of2", Shard(rust=False, python=True, spec="2/2")),
     ],
@@ -355,6 +356,45 @@ def test_python_shard_runs_pytest_with_its_slice_and_no_harnesses(
     assert (marker, suite) == ("not integration", "unit")
     assert env == {"X": "1"}
     assert extra == ["-p", "ci.pytest_shard", "--clud-shard", "2/2", "-q"]
+
+
+def test_unsharded_python_shard_runs_pytest_without_shard_plugin(
+    recorded: dict[str, object],
+) -> None:
+    assert run_unit_suite(Path("b"), {}, {"X": "1"}, parse_shard("python"), ["-k", "smoke"]) == 0
+    assert recorded["harnesses"] == 0
+    ((marker, env, extra, suite),) = recorded["pytest"]  # type: ignore[misc]
+    assert (marker, suite) == ("not integration", "unit")
+    assert env == {"X": "1"}
+    assert extra == ["-k", "smoke"]
+    assert SHARD_OPTION not in extra
+    assert "ci.pytest_shard" not in extra
+
+
+def test_suite_check_accepts_python_and_all_shards_including_colored_pty_logs(
+    tmp_path: Path,
+) -> None:
+    from ci import suite_check
+
+    (tmp_path / "pytest-unit.xml").write_text(
+        '<testsuites><testsuite tests="4" failures="0" errors="0" skipped="1"/></testsuites>',
+        encoding="utf-8",
+    )
+    # `--shard python` verifies only pytest JUnit, requiring no Rust logs.
+    assert (
+        suite_check.main(["--suite", "unit", "--shard", "python", "--logs-dir", str(tmp_path)]) == 0
+    )
+    assert suite_check.main(["--suite", "unit", "--shard", "all", "--logs-dir", str(tmp_path)]) == 1
+
+    # `--shard all` accepts ANSI-colored rust-pty-*.log alongside pytest-unit.xml.
+    (tmp_path / "rust-pty-pty__canary.log").write_text(
+        "running 1 test\n"
+        "test pty::canary ... \x1b[32mok\x1b[0m\n"
+        "test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; "
+        "0 filtered out; finished in 0.15s\n",
+        encoding="utf-8",
+    )
+    assert suite_check.main(["--suite", "unit", "--shard", "all", "--logs-dir", str(tmp_path)]) == 0
 
 
 def test_all_runs_everything_unsharded(recorded: dict[str, object]) -> None:
