@@ -1067,7 +1067,7 @@ jobs:
   test-windows-x64:
     name: Test windows-x64
     needs: [static, build-windows-x64]
-    if: ${{ !cancelled() && needs.build-windows-x64.result == 'success' }}
+    if: ${{ !cancelled() && needs.build-windows-x64.result == 'success' && (needs.static.outputs.mode == 'extended' || needs.static.outputs.mode == 'full' || needs.static.outputs.mode == 'windows') }}  # ci-lint: allow GEN-043 Stage-1 typed plan deferred to #3548
     strategy:
       fail-fast: false
       matrix:
@@ -1164,7 +1164,7 @@ jobs:
   test-linux-arm:
     name: Test linux-arm
     needs: [static, build-linux-arm]
-    if: ${{ !cancelled() && needs.build-linux-arm.result == 'success' }}
+    if: ${{ !cancelled() && needs.static.outputs.mode == 'full' && needs.build-linux-arm.result == 'success' }}  # ci-lint: allow GEN-043 Stage-1 typed plan deferred to #3548
     strategy:
       fail-fast: false
       matrix:
@@ -1221,7 +1221,7 @@ jobs:
   test-windows-arm:
     name: Test windows-arm
     needs: [static, build-windows-arm]
-    if: ${{ !cancelled() && needs.build-windows-arm.result == 'success' }}
+    if: ${{ !cancelled() && needs.static.outputs.mode == 'full' && needs.build-windows-arm.result == 'success' }}  # ci-lint: allow GEN-043 Stage-1 typed plan deferred to #3548
     strategy:
       fail-fast: false
       matrix:
@@ -1278,7 +1278,7 @@ jobs:
   test-macos-x64:
     name: Test macos-x64
     needs: [static, pool-builds, build-macos-x64]
-    if: ${{ !cancelled() && needs.build-macos-x64.result == 'success' }}
+    if: ${{ !cancelled() && needs.build-macos-x64.result == 'success' && (needs.static.outputs.mode == 'macos' || needs.static.outputs.mode == 'full') }}  # ci-lint: allow GEN-043 Stage-1 typed plan deferred to #3548
     strategy:
       fail-fast: false
       matrix:
