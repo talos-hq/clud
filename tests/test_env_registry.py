@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -105,14 +106,17 @@ def test_forge_artifact_transfer_oidc_recognizes_on() -> None:
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
-    with clud_env.patch({EnvKey.FORGE_ARTIFACT_USE_OIDC: "on"}):
-        assert module._default_use_oidc() is True
-    with clud_env.patch({EnvKey.FORGE_ARTIFACT_USE_OIDC: "0"}):
-        assert module._default_use_oidc() is False
-    with clud_env.patch({EnvKey.FORGE_ARTIFACT_USE_OIDC: "false"}):
-        assert module._default_use_oidc() is False
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+        with clud_env.patch({EnvKey.FORGE_ARTIFACT_USE_OIDC: "on"}):
+            assert module._default_use_oidc() is True
+        with clud_env.patch({EnvKey.FORGE_ARTIFACT_USE_OIDC: "0"}):
+            assert module._default_use_oidc() is False
+        with clud_env.patch({EnvKey.FORGE_ARTIFACT_USE_OIDC: "false"}):
+            assert module._default_use_oidc() is False
+    finally:
+        sys.modules.pop(spec.name, None)
 
 
 def test_env_flag_boundary_passes_with_zero_violations() -> None:
