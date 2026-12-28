@@ -11075,6 +11075,73 @@ fn in_band_context_length_failures_with_5000_inputs_stay_bounded_and_never_trunc
     }
 }
 
+#[test]
+fn pre_output_permanent_in_band_400s_emit_x_should_retry_false_streaming_and_non_streaming() {
+    let secret = "SECRET_PERMANENT_400_UPSTREAM_PROSE";
+    let cases = [
+        (
+            "cyber_policy",
+            format!(r#"{{"code":"cyber_policy","message":"{secret}"}}"#),
+        ),
+        (
+            "model_not_found",
+            format!(r#"{{"code":"model_not_found","message":"{secret}"}}"#),
+        ),
+        (
+            "invalid_request",
+            format!(r#"{{"type":"invalid_request","message":"{secret}"}}"#),
+        ),
+    ];
+
+    for (label, error_json) in cases {
+        for (mode, request_body) in [
+            ("streaming", PROBE_STREAM_BODY),
+            ("non_streaming", PROBE_BODY),
+        ] {
+            let failed = response_with_events(&format!(
+                "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n\
+                 event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{error_json},\"request_id\":\"req_{label}\"}}}}\n\n"
+            ));
+            let upstream = FakeResponses::start_with_response(Some(failed));
+            let mut bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+            let response = request(
+                bridge.socket_addr(),
+                &authorized("POST", "/v1/messages", bridge.bearer_token(), request_body),
+            );
+            bridge.shutdown().unwrap();
+
+            assert_eq!(status(&response), 400, "{label}/{mode}: {response}");
+            let (headers, _) = response.split_once("\r\n\r\n").expect("HTTP headers");
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("x-should-retry: false"),
+                "{label}/{mode}: missing x-should-retry: false header: {headers}"
+            );
+            let envelope = parse_error_envelope(&response);
+            assert_eq!(envelope.kind, "error", "{label}/{mode}");
+            assert_eq!(
+                envelope.error.kind, "invalid_request_error",
+                "{label}/{mode}"
+            );
+            assert!(
+                !response.contains(secret),
+                "{label}/{mode}: leaked upstream prose: {response}"
+            );
+            if label == "cyber_policy" {
+                assert!(
+                    envelope.error.message.contains("provider policy")
+                        && envelope.error.message.contains("not retryable")
+                        && envelope.error.message.contains("cyber_policy")
+                        && envelope.error.message.contains("--claude"),
+                    "{label}/{mode}: unexpected policy message: {}",
+                    envelope.error.message
+                );
+            }
+        }
+    }
+}
+
 /// #3585 RED -> GREEN: repeated requests with the same Anthropic model emit
 /// exactly one `model_substituted` line per `(requested, served)` pair per
 /// bridge instance, while a different requested model emits a new line.
@@ -11284,4 +11351,147 @@ fn model_substituted_dedup_set_caps_distinct_pairs() {
         lock_state(&seen).unwrap().len(),
         MAX_RECORDED_MODEL_SUBSTITUTIONS
     );
+}
+
+#[test]
+fn pipeline_error_headers_sets_x_should_retry_false_on_permanent_400s_not_transients() {
+    use crate::codex_pipeline::ContinuationInvariantFailure;
+    use crate::codex_translate::TranslateError;
+    use std::collections::BTreeMap;
+
+    let has_no_retry = |error: &PipelineError| {
+        pipeline_error_headers(error)
+            .iter()
+            .any(|(k, v)| k == "x-should-retry" && v == "false")
+    };
+    let has_any_retry_header = |error: &PipelineError| {
+        pipeline_error_headers(error)
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-should-retry"))
+    };
+
+    // Permanent client-request pipeline errors must emit x-should-retry: false.
+    let permanent_cases = vec![
+        PipelineError::Provider(ProviderFailure {
+            kind: ProviderKind::InvalidRequestError,
+            message: "policy".into(),
+            diagnostic: None,
+        }),
+        PipelineError::Translate(TranslateError::Invalid("bad request".into())),
+        PipelineError::ContinuationInvariant(Box::new(ContinuationInvariantFailure {
+            input_count: 2,
+            input_kinds: BTreeMap::new(),
+            function_call_count: 1,
+            function_call_output_count: 0,
+            unmatched_call_count: 1,
+            orphaned_output_count: 0,
+            source: "test",
+        })),
+    ];
+    for error in &permanent_cases {
+        assert_eq!(error.http_status(), 400, "{error:?}");
+        assert!(
+            has_no_retry(error),
+            "missing x-should-retry: false: {error:?}"
+        );
+    }
+
+    // Non-transient upstream HTTP 400/403/404/413/422 statuses must emit x-should-retry: false.
+    for (code, body) in [
+        (400, r#"{"error":{"code":"invalid_request"}}"#),
+        (403, r#"{"error":{"code":"forbidden"}}"#),
+        (404, r#"{"error":{"code":"model_not_found"}}"#),
+        (404, r#"{"detail":"Not Found"}"#),
+        (413, r#"{"error":{"code":"payload_too_large"}}"#),
+        (422, r#"{"error":{"code":"unprocessable"}}"#),
+    ] {
+        let failure = UpstreamFailure::from_parts(code, |_| None, body, Duration::from_secs(8));
+        let error = PipelineError::Upstream(UpstreamError::Status(failure));
+        assert!(
+            has_no_retry(&error),
+            "expected x-should-retry: false for upstream HTTP {code} ({body})"
+        );
+    }
+
+    // Retryable transient failures must NOT emit x-should-retry: false.
+    for kind in [
+        ProviderKind::RateLimitError,
+        ProviderKind::OverloadedError,
+        ProviderKind::Generic,
+    ] {
+        let error = PipelineError::Provider(ProviderFailure {
+            kind,
+            message: "transient".into(),
+            diagnostic: None,
+        });
+        assert!(
+            !has_any_retry_header(&error),
+            "transient provider failure {kind} must stay retryable"
+        );
+    }
+
+    let rate_limited = UpstreamFailure::from_parts(
+        429,
+        |name| (name == "retry-after").then(|| "5".to_string()),
+        r#"{"error":{"code":"rate_limit_exceeded"}}"#,
+        Duration::from_secs(8),
+    );
+    let rate_limit_err = PipelineError::Upstream(UpstreamError::Status(rate_limited));
+    assert!(!has_any_retry_header(&rate_limit_err));
+    assert!(
+        pipeline_error_headers(&rate_limit_err)
+            .iter()
+            .any(|(k, v)| k == "Retry-After" && v == "5"),
+        "Retry-After must be preserved on transient 429"
+    );
+
+    let generic_502 =
+        UpstreamFailure::from_parts(502, |_| None, "Bad Gateway", Duration::from_secs(8));
+    let generic_502_err = PipelineError::Upstream(UpstreamError::Status(generic_502));
+    assert!(!has_any_retry_header(&generic_502_err));
+
+    // Exhausted 429 keeps both x-should-retry: false and Retry-After.
+    let exhausted = UpstreamFailure::from_parts(
+        429,
+        |name| (name == "retry-after").then(|| "7".to_string()),
+        r#"{"error":{"code":"usage_limit_reached","resets_in_seconds":7}}"#,
+        Duration::from_secs(8),
+    );
+    let exhausted_err = PipelineError::Upstream(UpstreamError::Status(exhausted));
+    assert!(has_no_retry(&exhausted_err));
+    assert!(
+        pipeline_error_headers(&exhausted_err)
+            .iter()
+            .any(|(k, v)| k == "Retry-After" && v == "7"),
+        "Retry-After must be preserved on exhausted 429"
+    );
+}
+
+#[test]
+fn pre_output_transient_in_band_failures_do_not_emit_x_should_retry_false() {
+    for (code, expected_status) in [("rate_limit_exceeded", 429), ("server_error", 502)] {
+        let failed = response_with_events(&format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n\
+             event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"{code}\",\"message\":\"transient\"}}}}}}\n\n"
+        ));
+        let upstream = FakeResponses::start_with_response(Some(failed));
+        let mut bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+        let response = request(
+            bridge.socket_addr(),
+            &authorized(
+                "POST",
+                "/v1/messages",
+                bridge.bearer_token(),
+                PROBE_STREAM_BODY,
+            ),
+        );
+        bridge.shutdown().unwrap();
+
+        assert_eq!(status(&response), expected_status, "{code}: {response}");
+        let (headers, _) = response.split_once("\r\n\r\n").expect("HTTP headers");
+        assert!(
+            !headers.to_ascii_lowercase().contains("x-should-retry"),
+            "{code}: transient failure must not set x-should-retry: {headers}"
+        );
+    }
 }

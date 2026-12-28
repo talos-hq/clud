@@ -4886,21 +4886,39 @@ fn error_type_for(error: &PipelineError) -> &'static str {
 }
 
 /// Additional response headers for pipeline errors:
-/// - `x-should-retry: false` on generic upstream 404s (mapped to 502) and
-///   terminal account/credential failures so SDK clients do not enter retry
-///   storms against permanently rejected or expired credentials.
+/// - `x-should-retry: false` on generic upstream 404s (mapped to 502),
+///   terminal account/credential failures, and permanent client-request
+///   rejections (such as `cyber_policy` or invalid request/model 4xx) so SDK
+///   clients do not enter retry storms against deterministically rejected
+///   requests or expired credentials.
 /// - `Retry-After`, echoed to the client on a throttle or an exhaustion.
 fn pipeline_error_headers(error: &PipelineError) -> Vec<(String, String)> {
     let mut headers = Vec::new();
     // Preserve the permanent 404 retry policy despite the downstream 502, and
-    // tell SDK clients not to retry terminal account/credential failures.
-    if error.is_generic_upstream_404() || error.is_terminal_account_failure() {
+    // tell SDK clients not to retry terminal account/credential failures or
+    // permanent client-request rejections.
+    if error.is_generic_upstream_404()
+        || error.is_terminal_account_failure()
+        || is_non_retryable_client_request_error(error)
+    {
         headers.push(("x-should-retry".to_string(), "false".to_string()));
     }
     if let Some(seconds) = error.retry_after_seconds() {
         headers.push(("Retry-After".to_string(), seconds.to_string()));
     }
     headers
+}
+
+fn is_non_retryable_client_request_error(error: &PipelineError) -> bool {
+    match error {
+        PipelineError::Provider(failure) => failure.kind == ProviderKind::InvalidRequestError,
+        PipelineError::Translate(_) | PipelineError::ContinuationInvariant(_) => true,
+        PipelineError::Upstream(UpstreamError::Status(failure)) => {
+            matches!(failure.status(), 400 | 403 | 404 | 413 | 422)
+                && failure.class() != FailureClass::Transient
+        }
+        PipelineError::Compaction(_) | PipelineError::Upstream(_) => false,
+    }
 }
 
 #[track_caller]
