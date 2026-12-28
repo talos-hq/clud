@@ -1213,6 +1213,34 @@ impl ConnectionContext<'_> {
     }
 }
 
+fn request_route_path(path: &str) -> &str {
+    path.split('?').next().unwrap_or_default()
+}
+
+fn has_any_credential_header(parsed: &ParsedRequest) -> bool {
+    parsed.authorization.is_some()
+        || parsed.headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("x-api-key")
+                || name.eq_ignore_ascii_case(UNIFIED_GATEWAY_TOKEN_HEADER)
+        })
+}
+
+/// Claude Code's Bun runtime sends an unauthenticated bodyless
+/// `HEAD /api/hello` preconnect/reachability probe before `GET /v1/models` in
+/// both Codex and Unified modes (#3586). Answering it before auth avoids
+/// logging a false-positive notable 401 on every session startup while keeping
+/// every credentialed, non-HEAD, or body-bearing variant on the strict auth
+/// path.
+fn is_unauthenticated_hello_probe(parsed: &ParsedRequest) -> bool {
+    parsed.method == "HEAD"
+        && request_route_path(&parsed.path) == "/api/hello"
+        && parsed.content_length == 0
+        && parsed.body_prefix.is_empty()
+        && parsed.header("transfer-encoding").is_none()
+        && !has_any_credential_header(parsed)
+}
+
 /// Read the request headers and admit the request: size and credential
 /// checks. A refusal is recorded and answered here; `None` means the
 /// connection is done.
@@ -1236,8 +1264,12 @@ fn admit_request(
         };
 
     if parsed.content_length > config.max_body_bytes {
-        record_rejection(log, 413, "request_body_too_large");
+        record_request_rejection(log, 413, "request_body_too_large", &parsed);
         let _ = write_bridge_error(stream, 413);
+        return None;
+    }
+    if is_unauthenticated_hello_probe(&parsed) {
+        let _ = write_response(stream, 200, "application/json", b"", true);
         return None;
     }
     let authenticated = if config.standalone_client_auth {
@@ -1250,7 +1282,7 @@ fn admit_request(
             GatewayMode::Codex => "bearer_mismatch",
             GatewayMode::Unified(_) => "gateway_token_mismatch",
         };
-        record_rejection(log, 401, reason);
+        record_request_rejection(log, 401, reason, &parsed);
         if config.standalone_client_auth {
             let remaining = parsed
                 .content_length
@@ -1283,12 +1315,7 @@ fn route_request(
     // so matching the raw request target 404s a request that is perfectly
     // valid -- a defect only a live client surfaces, since the mock probe
     // sends a bare path.
-    let route = parsed
-        .path
-        .split('?')
-        .next()
-        .unwrap_or_default()
-        .to_string();
+    let route = request_route_path(&parsed.path).to_string();
     let method = parsed.method.clone();
     match (method.as_str(), route.as_str()) {
         (
@@ -1305,7 +1332,7 @@ fn route_request(
         ("POST", "/_clud/route/clear") => route_clear(stream, connection, &mut parsed),
         ("GET", "/healthz") => serve_health(stream, false),
         ("HEAD", "/healthz") => serve_health(stream, true),
-        ("HEAD", "/v1/messages") => {
+        ("HEAD", "/v1/messages" | "/api/hello") => {
             let _ = write_response(stream, 200, "application/json", b"", true);
         }
         ("POST", "/v1/messages/count_tokens") => {
@@ -1365,7 +1392,7 @@ fn route_request(
                     parsed.path
                 );
             }
-            record_rejection(log, 404, "unrouted_request");
+            record_request_rejection(log, 404, "unrouted_request", &parsed);
             let _ = write_bridge_error(stream, 404);
         }
     }
@@ -4702,15 +4729,89 @@ fn with_log(log: &SharedBridgeLog, record: impl FnOnce(&mut BridgeLog)) {
     }
 }
 
+fn classify_rejection_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+fn classify_rejection_route(path: &str) -> &'static str {
+    match request_route_path(path) {
+        "/api/hello" => "hello",
+        "/healthz" => "healthz",
+        "/v1/messages" => "messages",
+        "/v1/messages/count_tokens" => "count_tokens",
+        "/v1/models" => "models",
+        route if route.starts_with(MODELS_DETAIL_PREFIX) => "models",
+        "/_clud/context/compact" | "/_clud/context/clear" | "/_clud/context/compact-finished" => {
+            "context_control"
+        }
+        "/_clud/route/status" | "/_clud/route/clear" => "route_control",
+        "/v1/chat/completions" => "chat_completions",
+        "/v1/responses" => "responses",
+        "/v1/responses/compact" => "responses_compact",
+        "/v1/completions" => "completions",
+        "/v1beta/models" => "gemini_models",
+        route if route.starts_with(GEMINI_ROUTE_PREFIX) => "gemini",
+        "/v1/images/generations" | "/v1/images/edits" => "images",
+        "/v1/alpha/search" | "/backend-api/codex/alpha/search" => "alpha_search",
+        _ => "other",
+    }
+}
+
 fn record_rejection(log: Option<&SharedBridgeLog>, status: u16, reason: &'static str) {
+    record_rejection_with_route(log, status, reason, None);
+}
+
+fn record_request_rejection(
+    log: Option<&SharedBridgeLog>,
+    status: u16,
+    reason: &'static str,
+    parsed: &ParsedRequest,
+) {
+    record_rejection_with_route(
+        log,
+        status,
+        reason,
+        Some((
+            classify_rejection_method(&parsed.method),
+            classify_rejection_route(&parsed.path),
+        )),
+    );
+}
+
+fn record_rejection_with_route(
+    log: Option<&SharedBridgeLog>,
+    status: u16,
+    reason: &'static str,
+    classified: Option<(&'static str, &'static str)>,
+) {
     if let Some(log) = log {
         with_log(log, |log| {
-            log.record(serde_json::json!({
-                "ts_ms": unix_ms(),
-                "event": "request_rejected",
-                "downstream_status": status,
-                "reason": reason,
-            }))
+            let record = match classified {
+                Some((method, route)) => serde_json::json!({
+                    "ts_ms": unix_ms(),
+                    "event": "request_rejected",
+                    "downstream_status": status,
+                    "reason": reason,
+                    "method": method,
+                    "route": route,
+                }),
+                None => serde_json::json!({
+                    "ts_ms": unix_ms(),
+                    "event": "request_rejected",
+                    "downstream_status": status,
+                    "reason": reason,
+                }),
+            };
+            log.record(record);
         });
     }
 }

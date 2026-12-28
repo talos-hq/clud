@@ -9717,3 +9717,343 @@ fn codex_pre_commit_failover_verdict_classifies_route_failures_for_failover() {
         Some(RouteVerdict::Unauthenticated)
     );
 }
+
+#[derive(serde::Deserialize)]
+struct RejectionLogLine {
+    event: String,
+    downstream_status: u16,
+    reason: String,
+    method: Option<String>,
+    route: Option<String>,
+}
+
+fn parse_rejection_lines(text: &str) -> Vec<RejectionLogLine> {
+    text.lines()
+        .map(|line| serde_json::from_str::<RejectionLogLine>(line).unwrap())
+        .collect()
+}
+
+fn unified_test_bridge_config(log_path: std::path::PathBuf) -> BridgeConfig {
+    BridgeConfig::default()
+        .with_unified_gateway(UnifiedGatewayConfig::new(
+            Some("deepseek-test-secret".to_string()),
+            true,
+        ))
+        .with_log_path(log_path)
+}
+
+#[test]
+fn head_api_hello_probe_succeeds_without_auth_or_notable_log_in_codex_and_unified_modes() {
+    let probes = [
+        "HEAD /api/hello HTTP/1.1\r\nConnection: keep-alive\r\nUser-Agent: Bun/1.5.0\r\nAccept: */*\r\nHost: 127.0.0.1\r\n\r\n",
+        "HEAD /api/hello?probe=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    ];
+
+    for (mode_name, unified) in [("codex", false), ("unified", true)] {
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let log_path = tmp.path().join("bridge.jsonl");
+        let config = if unified {
+            unified_test_bridge_config(log_path.clone())
+        } else {
+            BridgeConfig::default().with_log_path(log_path.clone())
+        };
+        let mut bridge = BridgeHandle::start(config).unwrap();
+
+        for probe in probes {
+            let response = request(bridge.socket_addr(), probe);
+            assert_eq!(status(&response), 200, "{mode_name}: {response}");
+            assert!(
+                response.ends_with("\r\n\r\n"),
+                "{mode_name}: HEAD /api/hello must return an empty body: {response}"
+            );
+        }
+
+        // An authenticated HEAD /api/hello should also succeed cleanly.
+        let token = bridge.bearer_token().to_string();
+        let authed_probe = if unified {
+            authorized_with_headers(
+                "HEAD",
+                "/api/hello",
+                "native-claude-credential",
+                "",
+                &[(UNIFIED_GATEWAY_TOKEN_HEADER, &token)],
+            )
+        } else {
+            authorized("HEAD", "/api/hello", &token, "")
+        };
+        let authed_response = request(bridge.socket_addr(), &authed_probe);
+        assert_eq!(
+            status(&authed_response),
+            200,
+            "{mode_name}: {authed_response}"
+        );
+        assert!(
+            authed_response.ends_with("\r\n\r\n"),
+            "{mode_name}: authenticated HEAD /api/hello must return an empty body"
+        );
+
+        let log = bridge.log.as_ref().expect("configured log");
+        assert!(
+            !lock_log(log).unwrap().has_notable_records(),
+            "{mode_name}: HEAD /api/hello must not mark log notable"
+        );
+        assert!(
+            !lock_log(log).unwrap().has_records(),
+            "{mode_name}: HEAD /api/hello must not emit any log record"
+        );
+        bridge.shutdown().unwrap();
+        assert!(
+            !log_path.exists(),
+            "{mode_name}: HEAD /api/hello must not create bridge.jsonl on disk"
+        );
+    }
+}
+
+#[test]
+fn head_api_hello_followed_by_catalog_discovery_stays_ambient_retention() {
+    let fake = FakeResponses::start();
+    for (mode_name, unified) in [("codex", false), ("unified", true)] {
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let log_path = tmp.path().join("bridge.jsonl");
+        let config = if unified {
+            BridgeConfig::default()
+                .with_unified_gateway(
+                    UnifiedGatewayConfig::new(Some("deepseek-test-secret".to_string()), true)
+                        .with_upstreams(fake.base_url.clone(), fake.base_url.clone()),
+                )
+                .with_log_path(log_path.clone())
+        } else {
+            bridged_config(&fake).with_log_path(log_path.clone())
+        };
+        let mut bridge = BridgeHandle::start(config).unwrap();
+        let token = bridge.bearer_token().to_string();
+
+        let hello = request(
+            bridge.socket_addr(),
+            "HEAD /api/hello HTTP/1.1\r\nConnection: keep-alive\r\nUser-Agent: Bun/1.5.0\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        assert_eq!(status(&hello), 200, "{mode_name}: {hello}");
+
+        let models_req = if unified {
+            authorized_with_headers(
+                "GET",
+                "/v1/models?limit=1000",
+                "native-claude-credential",
+                "",
+                &[(UNIFIED_GATEWAY_TOKEN_HEADER, &token)],
+            )
+        } else {
+            authorized("GET", "/v1/models?limit=1000", &token, "")
+        };
+        let models = request(bridge.socket_addr(), &models_req);
+        assert_eq!(status(&models), 200, "{mode_name}: {models}");
+
+        let log = bridge.log.as_ref().expect("configured log");
+        assert!(
+            !lock_log(log).unwrap().has_notable_records(),
+            "{mode_name}: startup handshake must leave has_notable_records == false"
+        );
+        bridge.shutdown().unwrap();
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(text.contains(r#""event":"catalog_advertised""#), "{text}");
+        assert!(!text.contains(r#""event":"request_rejected""#), "{text}");
+        assert_eq!(
+            crate::gc::session_state::classify(tmp.path()),
+            crate::gc::session_state::Retention::Ambient,
+            "{mode_name}: startup handshake must classify as Retention::Ambient"
+        );
+    }
+}
+
+#[test]
+fn head_api_hello_auth_boundary_rejects_wrong_credentials_methods_bodies_and_other_routes() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "wrong Authorization on HEAD /api/hello",
+            "HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong-token\r\n\r\n",
+            "HEAD",
+            "hello",
+        ),
+        (
+            "wrong X-Clud-Gateway-Token on HEAD /api/hello",
+            "HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nX-Clud-Gateway-Token: wrong-token\r\n\r\n",
+            "HEAD",
+            "hello",
+        ),
+        (
+            "wrong x-api-key on HEAD /api/hello",
+            "HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nx-api-key: wrong-token\r\n\r\n",
+            "HEAD",
+            "hello",
+        ),
+        (
+            "non-zero body on unauthenticated HEAD /api/hello",
+            "HEAD /api/hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody",
+            "HEAD",
+            "hello",
+        ),
+        (
+            "unauthenticated GET /api/hello",
+            "GET /api/hello HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET",
+            "hello",
+        ),
+        (
+            "unauthenticated POST /api/hello",
+            "POST /api/hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            "POST",
+            "hello",
+        ),
+        (
+            "unauthenticated HEAD /v1/messages",
+            "HEAD /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "HEAD",
+            "messages",
+        ),
+        (
+            "unauthenticated HEAD /healthz",
+            "HEAD /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "HEAD",
+            "healthz",
+        ),
+    ];
+
+    for (mode_name, unified, expected_reason) in [
+        ("codex", false, "bearer_mismatch"),
+        ("unified", true, "gateway_token_mismatch"),
+    ] {
+        for (label, wire, expected_method, expected_route) in cases {
+            let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+            let log_path = tmp.path().join("bridge.jsonl");
+            let config = if unified {
+                unified_test_bridge_config(log_path.clone())
+            } else {
+                BridgeConfig::default().with_log_path(log_path.clone())
+            };
+            let mut bridge = BridgeHandle::start(config).unwrap();
+            let response = request(bridge.socket_addr(), wire);
+            assert_eq!(status(&response), 401, "{mode_name} / {label}: {response}");
+
+            let log = bridge.log.as_ref().expect("configured log");
+            assert!(
+                lock_log(log).unwrap().has_notable_records(),
+                "{mode_name} / {label}: 401 rejection must mark log notable"
+            );
+            bridge.shutdown().unwrap();
+
+            let text = std::fs::read_to_string(&log_path).unwrap();
+            let lines = parse_rejection_lines(&text);
+            assert_eq!(lines.len(), 1, "{mode_name} / {label}: {text}");
+            assert_eq!(lines[0].event, "request_rejected");
+            assert_eq!(lines[0].downstream_status, 401);
+            assert_eq!(lines[0].reason, expected_reason);
+            assert_eq!(lines[0].method.as_deref(), Some(*expected_method));
+            assert_eq!(lines[0].route.as_deref(), Some(*expected_route));
+        }
+    }
+}
+
+#[test]
+fn genuine_request_rejections_log_static_route_classification_without_leaking_paths_or_tokens() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(BridgeConfig::default().with_log_path(log_path.clone())).unwrap();
+    let bearer = bridge.bearer_token().to_string();
+
+    let wrong_bearer_canary = "secret-bearer-canary-3586";
+    let secret_path_canary = "secret-path-canary-3586";
+    let secret_query_canary = "sk-query-canary-3586";
+    let custom_verb_canary = "CUSTOM_SECRET_VERB";
+    let unrouted_path_canary = "unrouted-secret-path-3586";
+
+    let requests = [
+        (
+            format!(
+                "POST /v1/messages?beta=true HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {wrong_bearer_canary}\r\nContent-Length: 0\r\n\r\n"
+            ),
+            401_u16,
+            "bearer_mismatch",
+            "POST",
+            "messages",
+        ),
+        (
+            "POST /_clud/context/compact HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+                .to_string(),
+            401_u16,
+            "bearer_mismatch",
+            "POST",
+            "context_control",
+        ),
+        (
+            "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+                .to_string(),
+            401_u16,
+            "bearer_mismatch",
+            "POST",
+            "count_tokens",
+        ),
+        (
+            "GET /v1/models?limit=1000 HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),
+            401_u16,
+            "bearer_mismatch",
+            "GET",
+            "models",
+        ),
+        (
+            format!(
+                "{custom_verb_canary} /{secret_path_canary}?api_key={secret_query_canary} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {wrong_bearer_canary}\r\n\r\n"
+            ),
+            401_u16,
+            "bearer_mismatch",
+            "OTHER",
+            "other",
+        ),
+        (
+            authorized(
+                "GET",
+                &format!("/{unrouted_path_canary}?token={secret_query_canary}"),
+                &bearer,
+                "",
+            ),
+            404_u16,
+            "unrouted_request",
+            "GET",
+            "other",
+        ),
+    ];
+
+    for (wire, expected_status, _, _, _) in &requests {
+        let response = request(bridge.socket_addr(), wire);
+        assert_eq!(status(&response), *expected_status, "{response}");
+    }
+    bridge.shutdown().unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    for secret in [
+        bearer.as_str(),
+        wrong_bearer_canary,
+        secret_path_canary,
+        secret_query_canary,
+        custom_verb_canary,
+        unrouted_path_canary,
+    ] {
+        assert!(
+            !text.contains(secret),
+            "bridge.jsonl must never persist `{secret}`: {text}"
+        );
+    }
+
+    let lines = parse_rejection_lines(&text);
+    assert_eq!(lines.len(), requests.len(), "{text}");
+    for (line, (_, expected_status, expected_reason, expected_method, expected_route)) in
+        lines.iter().zip(requests.iter())
+    {
+        assert_eq!(line.event, "request_rejected");
+        assert_eq!(line.downstream_status, *expected_status);
+        assert_eq!(line.reason, *expected_reason);
+        assert_eq!(line.method.as_deref(), Some(*expected_method));
+        assert_eq!(line.route.as_deref(), Some(*expected_route));
+    }
+}
