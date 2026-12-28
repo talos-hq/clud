@@ -1167,11 +1167,16 @@ impl UpstreamAdmission {
                 return Some(permit);
             }
             queued_since.get_or_insert_with(Instant::now);
-            let _ = sync::wait_until(
+            match sync::wait_until(
                 &self.available,
                 state,
                 Deadline::after(ADMISSION_WAIT_SLICE),
-            );
+            ) {
+                Ok(guard) => drop(guard),
+                Err(sync::WaitError::TimedOut) => {
+                    // Slice elapsed; loop re-checks shutdown and permit availability.
+                }
+            }
         }
     }
 }
