@@ -29,9 +29,10 @@ pub(crate) enum ReclaimMode {
 /// Parse `CLUD_GC_REPO_WORKTREES`. An unrecognized value is doubt, and doubt
 /// never deletes: it maps to `Observe`.
 pub(crate) fn reclaim_mode_from_raw(raw: Option<&str>) -> ReclaimMode {
-    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "1" | "true" | "on" | "yes") => ReclaimMode::Delete,
-        Some("0" | "false" | "off" | "no") => ReclaimMode::Off,
+    match raw {
+        None => ReclaimMode::Delete,
+        Some(v) if v.trim().is_empty() || crate::env_flag::flag_value(v) => ReclaimMode::Delete,
+        Some(v) if crate::env_flag::is_off_value(v) => ReclaimMode::Off,
         Some(_) => ReclaimMode::Observe,
     }
 }

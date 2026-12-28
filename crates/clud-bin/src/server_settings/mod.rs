@@ -343,16 +343,20 @@ fn load_for_process() -> Snapshot {
 }
 
 fn is_disabled(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
+    value.is_some_and(crate::env_flag::is_off_value)
+}
+
+fn verbose_from(value: Option<&str>) -> bool {
+    value.is_some_and(crate::env_flag::flag_value)
 }
 
 pub(crate) fn trace(message: std::fmt::Arguments<'_>) {
-    if std::env::var_os(VERBOSE_ENV).is_some_and(|value| !value.is_empty() && value != "0") {
+    if verbose_from(
+        crate::env::EnvKey::CludVerboseServerSettings
+            .var()
+            .ok()
+            .as_deref(),
+    ) {
         crate::loop_console::diagnostic!("[clud] server settings: {message}");
     }
 }
@@ -571,6 +575,20 @@ mod tests {
             assert!(!is_disabled(Some(value)), "{value}");
         }
         assert!(!is_disabled(None));
+    }
+
+    #[test]
+    fn verbose_server_settings_uses_canonical_on_spellings() {
+        for value in ["1", "true", "yes", "on", " ON "] {
+            assert!(verbose_from(Some(value)), "{value:?} must enable verbose");
+        }
+        for value in ["0", "false", "no", "off", "", "maybe"] {
+            assert!(
+                !verbose_from(Some(value)),
+                "{value:?} must not enable verbose"
+            );
+        }
+        assert!(!verbose_from(None));
     }
 
     #[test]

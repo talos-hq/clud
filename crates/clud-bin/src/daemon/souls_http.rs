@@ -316,7 +316,7 @@ fn handle_refresh(mut request: Request, method: &Method, url: &str) {
         query_value(url, "wait")
             .map(str::to_ascii_lowercase)
             .as_deref(),
-        Some("1" | "true" | "yes")
+        Some("1" | "true" | "yes") // env-flag-ok: HTTP URL query param, not an env var
     );
     if !wait {
         let mut scheduled = Vec::new();

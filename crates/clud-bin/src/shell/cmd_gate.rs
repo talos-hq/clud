@@ -24,10 +24,7 @@ pub const GATE_KEY: &str = "CLUD_CMD_GATE";
 const PREFIX_KEY: &str = "CLUD_CMD_GATE_PREFIX";
 
 fn is_truthy(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    crate::env_flag::flag_value(raw)
 }
 
 fn lookup<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {

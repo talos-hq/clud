@@ -38,12 +38,15 @@ pub fn decide(
     conpty_relay: bool,
 ) -> TierDecision {
     if let Some(value) = env(TIER_OVERRIDE_ENV) {
-        let tier = match value.trim().to_ascii_lowercase().as_str() {
-            "kitty" => Some(ToastTier::Kitty),
-            "text" | "cells" => Some(ToastTier::TextCells),
-            "fallback" => Some(ToastTier::Fallback),
-            "off" | "0" | "false" => Some(ToastTier::Off),
-            _ => None,
+        let tier = if crate::env_flag::is_off_value(&value) {
+            Some(ToastTier::Off)
+        } else {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "kitty" => Some(ToastTier::Kitty),
+                "text" | "cells" => Some(ToastTier::TextCells),
+                "fallback" => Some(ToastTier::Fallback),
+                _ => None,
+            }
         };
         if let Some(tier) = tier {
             return decision(tier, format!("{TIER_OVERRIDE_ENV}={value}"));

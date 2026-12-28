@@ -394,9 +394,19 @@ def _decode_api_response(
     return data
 
 
+def _env_flag(value: str | None) -> bool:
+    if value is None:
+        return False
+    try:
+        from clud._env import flag_value
+    except ImportError:
+        return value.strip().lower() in {"1", "true", "yes", "on"}  # env-flag-ok: standalone PEP 723 tool fallback mirroring clud._env
+    return flag_value(value)
+
+
 def api_get(path: str, hostname: str | None = None) -> object | None:
     """Fetch one conditional REST page, using the session broker when present."""
-    broker = os.environ.get("CLUD_GH_READ_BROKER") == "1" and bool(
+    broker = _env_flag(os.environ.get("CLUD_GH_READ_BROKER")) and bool(
         os.environ.get("CLUD_GH_SHIM_TARGET")
     )
     cache_key = f"{hostname or 'github.com'}:{path}"

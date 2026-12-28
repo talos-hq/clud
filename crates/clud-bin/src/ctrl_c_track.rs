@@ -519,17 +519,7 @@ pub fn double_tap_enabled() -> bool {
     if !crate::platform::host::WINDOWS {
         return false;
     }
-    match std::env::var(ENV_DISABLE_DOUBLE_TAP) {
-        Ok(raw) => !env_var_is_truthy(&raw),
-        Err(_) => true,
-    }
-}
-
-fn env_var_is_truthy(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    !crate::env::EnvKey::CludNoDoubleCtrlC.flag()
 }
 
 /// Record the daemon-handoff outcome (issue #285 rec 2). Called from

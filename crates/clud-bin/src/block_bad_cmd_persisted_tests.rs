@@ -100,6 +100,20 @@ fn only_a_whole_file_read_is_guarded() {
 }
 
 #[test]
+fn canonical_explicit_off_values_disable_persisted_read_guard() {
+    for off in ["0", "false", "FALSE", "no", "off", " OFF "] {
+        assert!(disabled_from(Some(off)), "{off:?} must disable guard");
+    }
+    for not_off in ["", "1", "true", "yes", "on"] {
+        assert!(
+            !disabled_from(Some(not_off)),
+            "{not_off:?} must not disable guard"
+        );
+    }
+    assert!(!disabled_from(None));
+}
+
+#[test]
 fn the_first_whole_read_is_refused_and_the_retry_passes() {
     let mut ledger = Ledger::default();
     assert_eq!(decide(&mut ledger, "abc", 1_000), Verdict::Deny);

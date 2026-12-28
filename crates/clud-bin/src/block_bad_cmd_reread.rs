@@ -161,14 +161,11 @@ pub(super) fn applies_to(tool_name: &str) -> bool {
 
 /// Whether `CLUD_REREAD_GUARD` turns the guard off.
 pub(super) fn disabled_from(env: Option<&str>) -> bool {
-    env.is_some_and(|value| {
-        let value = value.trim();
-        value.eq_ignore_ascii_case("0") || value.eq_ignore_ascii_case("off")
-    })
+    env.is_some_and(crate::env_flag::is_off_value)
 }
 
 fn disabled() -> bool {
-    disabled_from(std::env::var(DISABLE_ENV).ok().as_deref())
+    disabled_from(crate::env::EnvKey::CludRereadGuard.var().ok().as_deref())
 }
 
 fn path_from(tool_input: Option<&Value>) -> Option<PathBuf> {

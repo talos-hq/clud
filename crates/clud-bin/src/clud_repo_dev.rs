@@ -21,7 +21,7 @@ pub fn is_clud_repo(root: &Path) -> bool {
 }
 
 pub fn skip_rm_identity_enabled() -> bool {
-    std::env::var(SKIP_RM_IDENTITY_ENV).as_deref() == Ok("1")
+    crate::env::EnvKey::CludSkipRmIdentity.flag()
 }
 
 /// The startup warning, painted yellow.

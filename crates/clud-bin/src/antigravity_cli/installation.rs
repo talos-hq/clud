@@ -94,22 +94,15 @@ fn installer_config(
 ) -> Result<ProcessConfig, String> {
     let script = script.to_string_lossy().into_owned();
     let (argv, env) = if platform == InstallPlatform::Windows {
-        let root = std::env::var("SystemRoot").map_err(|error| error.to_string())?;
+        let root = crate::env::lookup_process_var_case_tolerant("SystemRoot")
+            .ok_or_else(|| "SystemRoot is not set".to_string())?;
         let system = Path::new(&root).join("System32");
         let shell = system
             .join("WindowsPowerShell/v1.0/powershell.exe")
             .to_string_lossy()
             .into_owned();
-        let mut env = vec![
-            ("SystemRoot".into(), root),
-            ("USERPROFILE".into(), home.to_string_lossy().into_owned()),
-            ("PATH".into(), system.to_string_lossy().into_owned()),
-        ];
-        env.extend(["LOCALAPPDATA", "TEMP", "TMP"].iter().filter_map(|key| {
-            std::env::var(key)
-                .ok()
-                .map(|value| (key.to_string(), value))
-        }));
+        let env =
+            crate::env::ChildEnv::windows_baseline(&home, system.to_string_lossy())?.into_pairs();
         (
             vec![
                 shell,
@@ -157,5 +150,55 @@ mod tests {
         let digest = format!("{:x}", Sha256Hasher::digest(approved));
         assert!(require_digest(approved, &digest).is_ok());
         assert!(require_digest(b"changed script", &digest).is_err());
+    }
+
+    #[test]
+    fn windows_installer_env_preserves_processor_arch_pathext_and_comspec() {
+        let _guard = crate::test_env::home_lock();
+        let saved: Vec<(crate::env::EnvKey, Option<std::ffi::OsString>)> = [
+            crate::env::EnvKey::Systemroot,
+            crate::env::EnvKey::Systemdrive,
+            crate::env::EnvKey::ProcessorArchitecture,
+            crate::env::EnvKey::Pathext,
+            crate::env::EnvKey::Comspec,
+            crate::env::EnvKey::Appdata,
+        ]
+        .into_iter()
+        .map(|k| (k, k.get_os()))
+        .collect();
+        crate::env::EnvKey::Systemroot.set_var(r"C:\Windows");
+        crate::env::EnvKey::Systemdrive.set_var("C:");
+        crate::env::EnvKey::ProcessorArchitecture.set_var("AMD64");
+        crate::env::EnvKey::Pathext.set_var(".COM;.EXE;.BAT;.CMD");
+        crate::env::EnvKey::Comspec.set_var(r"C:\Windows\System32\cmd.exe");
+        crate::env::EnvKey::Appdata.set_var(r"C:\Users\alice\AppData\Roaming");
+
+        let cfg = installer_config(
+            InstallPlatform::Windows,
+            PathBuf::from(r"C:\Users\alice"),
+            Path::new(r"C:\Temp\install.ps1"),
+        );
+
+        for (k, prev) in saved {
+            match prev {
+                Some(v) => k.set_var(v),
+                None => k.remove_var(),
+            }
+        }
+
+        let cfg = cfg.expect("windows installer config");
+        let env = cfg.env.expect("explicit child env");
+        let has = |name: &str| env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+        for required in [
+            "SystemRoot",
+            "SystemDrive",
+            "PROCESSOR_ARCHITECTURE",
+            "PATHEXT",
+            "ComSpec",
+            "USERPROFILE",
+            "APPDATA",
+        ] {
+            assert!(has(required), "missing Windows baseline var {required}");
+        }
     }
 }

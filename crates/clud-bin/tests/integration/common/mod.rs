@@ -375,13 +375,9 @@ pub fn drain_answering_cursor_queries(
 /// clud under a real terminal — cannot silently lose its coverage (#691).
 pub const REQUIRE_PTY_ENV: &str = "CLUD_REQUIRE_PTY";
 
-/// Whether `CLUD_REQUIRE_PTY` asks for a hard failure: set and not
-/// `0`/`false`/empty.
+/// Whether `CLUD_REQUIRE_PTY` asks for a hard failure (canonical owned flag).
 pub fn pty_required() -> bool {
-    std::env::var(REQUIRE_PTY_ENV).is_ok_and(|value| {
-        let value = value.trim();
-        !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
-    })
+    clud::env::EnvKey::CludRequirePty.flag()
 }
 
 /// Skip the current test when the PTY subsystem isn't reliably relaying

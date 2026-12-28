@@ -285,7 +285,7 @@ Their `BUNDLED_SKILLS` constants ship different subsets of skills.
 
 **Context:** clud has two paths a user-facing session can take. The **direct runner** (`runner::run_plan_{subprocess,pty}`) spawns the backend straight from the foreground `clud` process; clean and low-overhead for a one-shot prompt. The **centralized daemon** (`daemon::run_centralized_session` → `attach_to_session`) puts a long-lived daemon between the user and the backend; gains attach/detach, kill-on-close Job Object lifetime, session listing, replay, and a uniform place to wire voice + DnD. Up through PR2 the centralized path was opt-in (`--detach`, `--experimental-daemon-centralized`, `CLUD_EXPERIMENTAL_DAEMON=1`); everything else used the direct runner.
 
-**Decision:** Centralized is now the **default for interactive launches** — when both stdin and stdout are TTYs. Non-interactive (piped) invocations keep using the direct runner. Explicit opt-out via `--no-daemon` or `CLUD_NO_DAEMON=1`; legacy `--experimental-daemon-centralized` / `CLUD_EXPERIMENTAL_DAEMON=1` stay as forced-on aliases for back-compat.
+**Decision:** Centralized is now the **default for interactive launches** — when both stdin and stdout are TTYs. Non-interactive (piped) invocations keep using the direct runner. Explicit opt-out via `--no-daemon` (and the historical daemon opt-out env var, later retired by DD-051); legacy `--experimental-daemon-centralized` / `CLUD_EXPERIMENTAL_DAEMON=1` stay as forced-on aliases for back-compat.
 
 **Rationale:**
 
@@ -298,7 +298,7 @@ Their `BUNDLED_SKILLS` constants ship different subsets of skills.
 
 | Approach | Why not |
 |---|---|
-| Flip the default unconditionally (centralized everywhere) | 43 integration tests broke on the trial run because they implicitly assert direct-mode behavior (stderr message wording, stdio framing). Either each test grows a `CLUD_NO_DAEMON=1` annotation or every test's expectations need updating — both invasive enough to justify the TTY-gate compromise. |
+| Flip the default unconditionally (centralized everywhere) | 43 integration tests broke on the trial run because they implicitly assert direct-mode behavior (stderr message wording, stdio framing). Either each test grows a `--no-daemon` annotation or every test's expectations need updating — both invasive enough to justify the TTY-gate compromise. |
 | Keep centralized opt-in indefinitely | Users with `clud foo` at the prompt should get the better experience by default; making them set an env var to opt in is friction nothing has shipped to justify. |
 | Use a separate `--centralized` flag instead of repurposing `--no-daemon` | Two flags governing the same axis (`--centralized` vs `--no-daemon`) is the kind of UI papercut that compounds. `--no-daemon` already existed for the gc-daemon opt-out; extending its meaning to "skip both daemons" matches user intent: if you said no-daemon, you meant *no* daemon. |
 
@@ -341,7 +341,7 @@ This supersedes the "separate GC daemon" half of [DD-006](#dd-006--cluddataredb-
 **Consequences:**
 
 - Daemon state dir is now `~/.clud/state/` (persistent) instead of `$TMP/clud-daemon` (transient). Survives reboots; aligns with the GC daemon's prior location so the redb file stays put.
-- `clud --no-daemon` and `CLUD_NO_DAEMON=1` now skip both spawn and registry access. `clud gc *` with `--no-daemon` is an error (no read-only fallback, unchanged from prior).
+- `clud --no-daemon` (and the historical negative daemon opt-out env var, later retired by DD-051) skips both spawn and registry access. `clud gc *` with `--no-daemon` is an error (no read-only fallback, unchanged from prior).
 - One-time migration: users with a running pre-merge `gc_daemon` process will hit a redb lock conflict on first post-merge run; the old process idle-shuts after its 30-min window or can be killed manually. The redb file itself is forward-compatible.
 - DD-006's "single owner" promise is intact; only the process identity moved. DD-011's "centralized as interactive default" remains reverted (per PR #152) and is independent of this change.
 
@@ -2304,7 +2304,7 @@ See [`architecture/provider-failover.md`](architecture/provider-failover.md).
 
 **Status:** Accepted
 
-**Context:** The old `CLUD_NO_DAEMON=1` convention made daemon creation the
+**Context:** The old negative daemon opt-out env-var convention made daemon creation the
 default for every newly added command path. A tool or hook invocation only
 remained safe if every dispatcher and every child environment remembered to
 set the negative flag. Version skew made that default dangerous: an older clud
@@ -2319,7 +2319,7 @@ after utility, tool, auth, maintenance, daemon-control, and internal modes have
 already dispatched. Tool children also strip the capability from their
 materialized environment. Existing compatible daemons remain usable without
 the capability; only daemon-state mutation is gated. `--no-daemon` remains the
-explicit CLI opt-out. This supersedes the `CLUD_NO_DAEMON` portions of DD-011
+explicit CLI opt-out. This supersedes the negative daemon env-var portions of DD-011
 and DD-012.
 
 Daemon shutdown is an explicit recovery action and accepts callers regardless
@@ -4001,7 +4001,7 @@ paste, drag-drop path normalization, F3 voice).
 `-p`/`--print` from clud or passthrough, `codex exec`, DeepSeek's headless
 profile). Everything else is subprocess: clud never fabricates a PTY when it
 has no terminal. This retires the per-harness, per-platform, `clud loop` and
-`grind` special cases and the `CLUD_PTY_DEFAULT` audit lever.
+`grind` special cases and the retired PTY-default audit env lever.
 
 **Rationale:** The TTY gate avoids the one hard hazard: redirected stdout
 (ConPTY hangs, and `clud -p ... > out.txt` must stay byte-exact). Headless
@@ -6026,7 +6026,7 @@ startup path (spawn and accept run in the background). A
 guard that never connects costs nothing: clud stops listening after 10 s. The
 reset bytes can in principle land after a fast shell's prompt has enabled
 bracketed paste; the guard acts on socket EOF, which comes before the shell
-can observe the child's exit. `CLUD_TERM_GUARD=0` opts out.
+can observe the child's exit. (The out-of-process guard and its opt-out env var were superseded by DD-147.)
 
 ## DD-147: Ctrl+C restores the terminal in-process; forced kills are out of scope
 

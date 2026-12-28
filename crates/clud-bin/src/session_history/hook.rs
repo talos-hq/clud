@@ -190,7 +190,7 @@ pub fn handle(args: &HookArgs, payload: &Value) -> Option<String> {
 pub const BRANCH_NUDGE_ENV: &str = "CLUD_BRANCH_NUDGE";
 
 fn branch_nudge_enabled() -> bool {
-    std::env::var(BRANCH_NUDGE_ENV).map_or(true, |v| v.trim() != "0")
+    !crate::env::EnvKey::CludBranchNudge.is_disabled()
 }
 
 /// The recovery context and the branch nudge, joined; `None` when neither.

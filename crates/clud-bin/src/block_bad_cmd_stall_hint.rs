@@ -148,10 +148,11 @@ impl CiActions {
 /// [`ENV_NAME`] wins, then `hooks.stall_hint`, then `true` by default.
 pub(super) fn enabled_from(env: Option<&str>, settings: Option<&Value>) -> bool {
     if let Some(raw) = env {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "0" | "false" | "off" | "no" => return false,
-            "1" | "true" | "on" | "yes" => return true,
-            _ => {}
+        if crate::env_flag::is_off_value(raw) {
+            return false;
+        }
+        if crate::env_flag::flag_value(raw) {
+            return true;
         }
     }
     settings

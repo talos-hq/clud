@@ -482,6 +482,16 @@ def ensure_driver(
     return ResolvedDriver(binary, "managed", spec["version"])
 
 
+def _env_is_off(value: str | None) -> bool:
+    if value is None:
+        return False
+    try:
+        from clud._env import is_off_value
+    except ImportError:
+        return value.strip().lower() in {"0", "false", "no", "off"}  # env-flag-ok: standalone PEP 723 tool fallback mirroring clud._env
+    return is_off_value(value)
+
+
 def driver_env() -> DriverEnv:
     env = DriverEnv(
         {
@@ -493,7 +503,7 @@ def driver_env() -> DriverEnv:
     env.setdefault("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
     env["CUA_DRIVER_RS_UPDATE_CHECK"] = "0"
     if platform.system().lower() == "linux" and env.get("WAYLAND_DISPLAY"):
-        if env.get("CLUD_CUA_NATIVE_WAYLAND") != "0":
+        if not _env_is_off(env.get("CLUD_CUA_NATIVE_WAYLAND")):
             env.setdefault("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
     return env
 

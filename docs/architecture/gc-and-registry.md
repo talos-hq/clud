@@ -887,8 +887,7 @@ Cancellation is cooperative via `Arc<AtomicBool>`. `Drop` (`crates/clud-bin/src/
 the thread; the startup-side guard `_scanner_guard` in `main.rs` triggers this on normal
 shutdown.
 
-If the daemon is unreachable, the scanner logs once (debug level, gated by
-`CLUD_GC_SCANNER_VERBOSE`) and **stops trying for the rest of the session**. It does not retry
+If the daemon is unreachable, the scanner logs once (debug level) and **stops trying for the rest of the session**. It does not retry
 on a backoff. This is intentional: in single-user CI/dev contexts there's no daemon to contact,
 and quiet failure is preferable to a 2s-per-cycle stream of error logs.
 

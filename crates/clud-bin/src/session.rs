@@ -641,7 +641,7 @@ pub fn mintty_without_console() -> bool {
 pub fn warn_if_mintty_without_console() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if std::env::var_os("CLUD_NO_MINTTY_WARNING").is_some() || !mintty_without_console() {
+        if crate::env::EnvKey::CludNoMinttyWarning.flag() || !mintty_without_console() {
             return;
         }
         crate::loop_console::diagnostic!(
@@ -1440,7 +1440,7 @@ where
 
     // #1310: `CLUD_PTY_PUMP_TRACE=1` turns on the pump's verbose lines for
     // any caller, so a CI run can show where a Windows PTY test stalls.
-    options.verbose |= std::env::var_os(PUMP_TRACE_ENV).is_some_and(|value| value != "0");
+    options.verbose |= crate::env::EnvKey::CludPtyPumpTrace.flag();
     let (event_tx, event_rx) = mpsc::channel::<PumpEvent>();
     let interactive_real_stdin = stdin_source_is_real_stdin::<R>() && terminals_are_interactive();
     let normalize_console_stdin =

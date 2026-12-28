@@ -774,9 +774,14 @@ def prepare_toolchain_locally(
     soldr is on PATH or in the repo `.venv` (the preflight then explains
     what is missing).
     """
+    from clud import _env as clud_env
+    from clud._env import EnvKey
+
     if env is None:
         env = os.environ
-    if env.get("GITHUB_ACTIONS") == "true" or env.get("CLUD_XBUILD_SKIP_PREPARE"):
+    if clud_env.foreign_flag(EnvKey.GITHUB_ACTIONS, env) or clud_env.flag(
+        EnvKey.CLUD_XBUILD_SKIP_PREPARE, env
+    ):
         return None
     from ci.env import soldr_path
 
@@ -832,7 +837,10 @@ def cross_toolchain_preflight(target: str) -> str | None:
     Returns an explanation, or `None` when there is nothing to warn about.
     """
     # CI prepares the toolchain in a prior step, so its env is already right.
-    if os.environ.get("GITHUB_ACTIONS") == "true":
+    from clud import _env as clud_env
+    from clud._env import EnvKey
+
+    if clud_env.foreign_flag(EnvKey.GITHUB_ACTIONS):
         return None
     # Only GNU/Linux cross builds hit this. Apple and MSVC fail earlier and
     # more clearly on their own SDK checks.

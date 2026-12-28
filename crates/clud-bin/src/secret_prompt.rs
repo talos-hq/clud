@@ -268,9 +268,9 @@ fn fixture_prompt(cancel: bool, path: Option<&std::path::Path>) -> Result<Secret
 
 fn real_ui_disabled() -> bool {
     cfg!(test)
-        || std::env::var_os("CLUD_TEST_NO_SECRET_UI").is_some()
-        || std::env::var_os("CLUD_INTEGRATION_TESTS").is_some()
-        || std::env::var_os("PYTEST_CURRENT_TEST").is_some()
+        || crate::env::EnvKey::CludTestNoSecretUi.flag()
+        || crate::env::EnvKey::CludIntegrationTests.flag()
+        || crate::env::EnvKey::PytestCurrentTest.is_set()
 }
 
 fn validate_secret(secret: Secret, multiline: bool) -> Result<Secret, Failure> {
@@ -284,8 +284,7 @@ fn validate_secret(secret: Secret, multiline: bool) -> Result<Secret, Failure> {
 }
 
 fn test_mode() -> bool {
-    cfg!(debug_assertions)
-        && std::env::var_os("CLUD_INTEGRATION_TESTS").is_some_and(|value| value == "1")
+    cfg!(debug_assertions) && crate::env::EnvKey::CludIntegrationTests.flag()
 }
 
 /// The multicall prompt has exactly the same validated sink options.

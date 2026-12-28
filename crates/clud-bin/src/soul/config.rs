@@ -144,11 +144,7 @@ pub fn auto_org_effective(cfg: &SoulsConfig) -> bool {
 
 #[must_use]
 pub fn auto_org_effective_with_env(cfg: &SoulsConfig, env_val: Option<&str>) -> bool {
-    match env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "false" | "off" | "no") => false,
-        Some("1" | "true" | "on" | "yes") => true,
-        _ => cfg.auto_discover_github_org,
-    }
+    crate::env_flag::parse_bool_override(env_val, cfg.auto_discover_github_org)
 }
 
 /// Raw HTTP URL for probing `<org>/.github/HEAD/SOUL.md`, respecting `CLUD_SOUL_GITHUB_RAW_BASE`.

@@ -234,13 +234,7 @@ pub fn session_tmp_dir_for(home: &Path) -> PathBuf {
 
 /// Whether the redirect is disabled via [`DISABLE_ENV`]. Default: enabled.
 pub fn is_disabled() -> bool {
-    match std::env::var(DISABLE_ENV) {
-        Ok(v) => matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        ),
-        Err(_) => false,
-    }
+    crate::env::EnvKey::CludSessionTmp.is_disabled()
 }
 
 /// The `(key, value)` temp-env overrides to layer onto a child environment,

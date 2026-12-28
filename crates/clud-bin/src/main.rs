@@ -70,10 +70,9 @@ fn run(mut args: args::Args) {
     }
     // #3346: hand off before reading a prompt, choosing a provider or starting
     // foreground threads. The newer client must see the original OS arguments.
-    let delegated = std::env::var_os(daemon::FOREGROUND_HANDOFF_ENV).is_some();
+    let delegated = clud::env::EnvKey::CludForegroundHandoff.flag();
     if delegated {
-        // SAFETY: startup is still single threaded. A nested launch is independent.
-        unsafe { std::env::remove_var(daemon::FOREGROUND_HANDOFF_ENV) };
+        clud::env::EnvKey::CludForegroundHandoff.remove_var();
     }
     if let Some(code) = daemon::handoff_foreground(&args, delegated) {
         std::process::exit(code);
@@ -274,6 +273,9 @@ fn start_checkout_presence(
 /// Modes that must run before the crash reporter, the runtime-cache hop and
 /// every other piece of launch machinery. `Some` is the process exit code.
 fn dispatch_before_startup(args: &args::Args) -> Option<i32> {
+    if let Some(args::Command::Env { subcommand }) = &args.command {
+        return Some(clud::env::run_env_command(subcommand));
+    }
     if args.dry_run && matches!(args.command, Some(args::Command::InstallAssets { .. })) {
         println!("Would repair bundled assets for detected harnesses");
         return Some(0);

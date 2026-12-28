@@ -855,7 +855,7 @@ impl Broker {
             host::log_event(&format!("clud sudo ran as administrator: {shown}"));
         }
         if self.info.is_none()
-            || std::env::var(sudo_grant::NOTIFY_COMMANDS_ENV).is_ok_and(|value| value.trim() == "0")
+            || crate::env::EnvKey::CludSudoNotifyCommands.is_disabled()
             || self
                 .last_notice
                 .is_some_and(|at| at.elapsed() < COMMAND_NOTICE_GAP)

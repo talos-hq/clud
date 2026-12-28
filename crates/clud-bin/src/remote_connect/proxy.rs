@@ -255,44 +255,7 @@ fn scrub(key: &str) -> bool {
     key.ends_with("_API_KEY")
         || key.ends_with("_AUTH_TOKEN")
         || key.ends_with("_OAUTH_TOKEN")
-        || key.starts_with("ANTHROPIC_")
-        || key.starts_with("OPENAI_")
-        || key.starts_with("OPENROUTER_")
-        || key.starts_with("OPENCODE_")
-        || matches!(
-            key.as_str(),
-            ORIGIN
-                | TOKEN
-                | MODEL
-                | BRIDGE
-                | "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
-                | "CLAUDE_CODE_API_KEY_HELPER"
-                | "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
-                | "CLAUDE_CODE_CUSTOM_HEADERS"
-                | "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
-                | "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"
-                | "CLAUDE_CODE_EXTRA_BODY"
-                | "CLAUDE_CODE_MODEL_CAPABILITIES"
-                | "CLAUDE_CODE_SUBAGENT_MODEL"
-                | "CLAUDE_CODE_USE_BEDROCK"
-                | "CLAUDE_CODE_USE_VERTEX"
-                | "CLAUDE_CODE_USE_FOUNDRY"
-                | "CLAUDE_CONFIG_DIR"
-                | "CODEX_HOME"
-                | "CODEX_AUTH_JSON"
-                | "XDG_CONFIG_HOME"
-                | "XDG_DATA_HOME"
-                | "XDG_STATE_HOME"
-                | "XDG_CACHE_HOME"
-                | "ENV"
-                | "BASH_ENV"
-                | "ZDOTDIR"
-                | "TERM"
-                | "CLUD_PROVIDER"
-                | "CLUD_SUBSCRIPTION_PROVIDER"
-                | "CLUD_ALLOW_METERED"
-                | "CLUD_METERED_PROVIDER"
-        )
+        || crate::env::is_remote_proxy_scrubbed_key(&key)
 }
 
 /// Parse an explicit remote harness name (`claude` or `opencode`; #3529).

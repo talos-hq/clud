@@ -73,7 +73,7 @@ pub fn unlock_exe() {
     // and, under investigation in #37, appears to keep stdout/stderr pipe
     // handles open on Windows GHA runners so Python's subprocess.run never
     // sees EOF. Set `CLUD_NO_UNLOCK=1` to disable.
-    if std::env::var_os("CLUD_NO_UNLOCK").is_some() {
+    if crate::env::EnvKey::CludNoUnlock.flag() {
         return;
     }
 
@@ -158,5 +158,29 @@ mod tests {
     fn test_gc_missing_dir() {
         // Should not panic on nonexistent directory.
         gc_old_files(Path::new("/nonexistent/dir"), "clud.exe");
+    }
+
+    #[test]
+    fn no_unlock_zero_or_false_does_not_disable_unlock() {
+        let _guard = crate::test_env::home_lock();
+        let prev = crate::env::EnvKey::CludNoUnlock.get_os();
+        for off in ["0", "false", "no", "off", ""] {
+            crate::env::EnvKey::CludNoUnlock.set_var(off);
+            assert!(
+                !crate::env::EnvKey::CludNoUnlock.flag(),
+                "CLUD_NO_UNLOCK={off:?} must not enable opt-out"
+            );
+        }
+        for on in ["1", "true", "yes", "on"] {
+            crate::env::EnvKey::CludNoUnlock.set_var(on);
+            assert!(
+                crate::env::EnvKey::CludNoUnlock.flag(),
+                "CLUD_NO_UNLOCK={on:?} must enable opt-out"
+            );
+        }
+        match prev {
+            Some(v) => crate::env::EnvKey::CludNoUnlock.set_var(v),
+            None => crate::env::EnvKey::CludNoUnlock.remove_var(),
+        }
     }
 }

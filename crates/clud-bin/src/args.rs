@@ -1661,6 +1661,11 @@ pub enum Command {
     },
     /// Explicit compatibility spelling for a normal backend launch.
     Run,
+    /// List registered environment variables, metadata, and live values.
+    Env {
+        #[command(subcommand)]
+        subcommand: crate::env::EnvSubcommand,
+    },
     /// Query clud's cached OpenRouter model and pricing catalog.
     Models {
         #[command(subcommand)]
@@ -2558,6 +2563,7 @@ pub(crate) const TOP_LEVEL_SUBCOMMANDS: &[&str] = &[
     "gc",
     "config",
     "extern",
+    "env",
     "ui",
     "trash",
     "tool",
@@ -3128,6 +3134,7 @@ pub(crate) const SPLITTER_BOOL_FLAGS: &[&str] = &[
     "--quiet-orphans",
     "--explain-orphans",
     "--json",
+    "--schema",
     // `clud doctor --fix`.
     "--fix",
     "--no-open",

@@ -1763,6 +1763,7 @@ fn build_launch_plan_for_target_at(
         | Some(Command::SecretsLokr { .. })
         | Some(Command::ComputerUse { .. })
         | Some(Command::Auth { .. })
+        | Some(Command::Env { .. })
         | Some(Command::Models { .. })
         | Some(Command::CodexUpdate)
         | Some(Command::DshUpdate)

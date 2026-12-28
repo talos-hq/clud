@@ -127,10 +127,7 @@ pub fn parse_originator_value(value: &str) -> Option<(&str, u32)> {
 /// a consumer setting it by hand is not silently ignored. A stray `…=0` must
 /// never exempt a process from reaping.
 pub fn is_truthy_marker(value: &str) -> bool {
-    !matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "" | "0" | "false" | "no" | "off"
-    )
+    crate::env_flag::foreign_flag_value(value)
 }
 
 /// Could the process now holding `parent_start_time` be `child`'s originator?

@@ -1397,7 +1397,7 @@ pub fn render_codex_bridge(
 pub fn discovery_is_disabled(env: &[(String, String)]) -> bool {
     env.iter().any(|(key, value)| {
         os_env_key_eq(key, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
-            && (value.trim() == "1" || value.trim().eq_ignore_ascii_case("true"))
+            && crate::env_flag::foreign_flag_value(value)
     })
 }
 

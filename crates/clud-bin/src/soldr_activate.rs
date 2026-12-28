@@ -48,19 +48,13 @@ const SOLDR_INSTALL_NO_DEADLINE: Duration = Duration::MAX;
 const SOLDR_LATEST_FRESHNESS: Duration = Duration::from_secs(24 * 60 * 60);
 const MIN_SOLDR_SHIMS_VERSION: VersionTriple = VersionTriple(0, 7, 55);
 
-/// Env-var that opts into chatty activation logging. Default is silent
-/// so clud's stderr stays empty across normal sessions — `clud` is a
-/// CLI orchestrator whose stderr is asserted clean by several
+/// Whether `CLUD_VERBOSE_SOLDR_SHIMS` opts into chatty activation logging.
+/// Default is silent so clud's stderr stays empty across normal sessions —
+/// `clud` is a CLI orchestrator whose stderr is asserted clean by several
 /// integration tests (e.g. `test_probe_demo_gfx_sixel_emits_sixel_bytes`).
 /// Users debugging soldr routing set this to `1`.
-const VERBOSE_ENV_VAR: &str = "CLUD_VERBOSE_SOLDR_SHIMS";
-
 fn verbose() -> bool {
-    let Some(value) = std::env::var_os(VERBOSE_ENV_VAR) else {
-        return false;
-    };
-    let s = value.to_string_lossy();
-    !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
+    crate::env::EnvKey::CludVerboseSoldrShims.flag()
 }
 
 /// Print a stderr line only when `CLUD_VERBOSE_SOLDR_SHIMS` is truthy.
