@@ -17,10 +17,11 @@ from __future__ import annotations
 import json
 import os
 import threading
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Any
 
+from ci.ci_types import EnvDict, JsonValue, StrMap
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -38,20 +39,33 @@ def _clud_binary() -> Path:
     return candidate
 
 
+@dataclass(frozen=True)
+class _HttpResponse:
+    status: int
+    payload: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class _RecordedRequest:
+    path: str
+    body: str
+    headers: StrMap
+
+
 class _MetaServer:
     """A scripted Meta-shaped OAuth + mint server on loopback."""
 
     def __init__(
         self,
-        token_responses: list[tuple[int, dict[str, object]]],
-        mint_response: tuple[int, dict[str, object]] | None = None,
+        token_responses: list[_HttpResponse],
+        mint_response: _HttpResponse | None = None,
     ) -> None:
         self.token_responses = list(token_responses)
-        self.mint_response = mint_response or (
+        self.mint_response = mint_response or _HttpResponse(
             200,
             {"api_key": "mk-1", "base_url": "https://muse.example/v1"},
         )
-        self.requests: list[tuple[str, str, dict[str, str]]] = []
+        self.requests: list[_RecordedRequest] = []
         self._server = HTTPServer(("127.0.0.1", 0), self._handler())
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -72,8 +86,8 @@ class _MetaServer:
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length).decode()
-                headers = {name.lower(): value for name, value in self.headers.items()}
-                outer.requests.append((self.path, body, headers))
+                headers = StrMap({name.lower(): value for name, value in self.headers.items()})
+                outer.requests.append(_RecordedRequest(self.path, body, headers))
                 if self.path == "/device":
                     self._respond(
                         200,
@@ -88,16 +102,15 @@ class _MetaServer:
                     )
                     return
                 if self.path == "/mint":
-                    status, payload = outer.mint_response
-                    self._respond(status, payload)
+                    self._respond(outer.mint_response.status, outer.mint_response.payload)
                     return
                 if not outer.token_responses:
                     self._respond(200, {"error": "test_exhausted"})
                     return
-                status, payload = outer.token_responses.pop(0)
-                self._respond(status, payload)
+                response = outer.token_responses.pop(0)
+                self._respond(response.status, response.payload)
 
-            def _respond(self, status: int, payload: dict[str, object]) -> None:
+            def _respond(self, status: int, payload: dict[str, JsonValue]) -> None:
                 body = json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -109,7 +122,7 @@ class _MetaServer:
         return Handler
 
     def paths(self) -> list[str]:
-        return [path for path, _body, _headers in self.requests]
+        return [req.path for req in self.requests]
 
     def __enter__(self) -> _MetaServer:
         self._thread.start()
@@ -121,14 +134,14 @@ class _MetaServer:
         self._thread.join(timeout=5)
 
 
-def _env(vault: Path) -> dict[str, str]:
-    env = dict(os.environ)
+def _env(vault: Path) -> EnvDict:
+    env = EnvDict(os.environ)
     env["CLUD_INTEGRATION_TESTS"] = "1"
     env["CLUD_TEST_SECRET_STORE_DIR"] = str(vault)
     return env
 
 
-def _run(vault: Path, args: list[str]) -> process.CompletedProcess[object]:
+def _run(vault: Path, args: list[str]) -> process.CompletedProcess[str]:
     return process.run(
         [str(_clud_binary()), "__meta-device-login", *args],
         env=_env(vault),
@@ -153,21 +166,21 @@ def _loopback_args(server: _MetaServer) -> list[str]:
     ]
 
 
-def _events(completed: process.CompletedProcess[object]) -> list[dict[str, Any]]:
+def _events(completed: process.CompletedProcess[str]) -> list[dict[str, JsonValue]]:
     return [json.loads(line) for line in (completed.stdout or "").splitlines() if line.strip()]
 
 
 def test_device_login_reports_the_code_then_mints_and_stores(tmp_path: Path) -> None:
     with _MetaServer(
         [
-            (400, {"error": "authorization_pending"}),
-            (400, {"error": "authorization_pending"}),
-            (
+            _HttpResponse(400, {"error": "authorization_pending"}),
+            _HttpResponse(400, {"error": "authorization_pending"}),
+            _HttpResponse(
                 200,
                 {"access_token": "dca-1", "token_type": "Bearer", "expires_in": 600},
             ),
         ],
-        mint_response=(
+        mint_response=_HttpResponse(
             200,
             {
                 "api_key": "mk-1",
@@ -186,29 +199,30 @@ def test_device_login_reports_the_code_then_mints_and_stores(tmp_path: Path) -> 
         assert events[0]["user_code"] == "USER-123"
         assert events[0]["verification_uri"] == "https://meta.com/device"
         details = events[1]["details"]
+        assert isinstance(details, dict)
         assert details["has_api_key"] is True
-        assert details["account"]["email"] == "zach@example.com"
-        assert details["account"]["base_url"] == "https://muse.example/v1"
-        assert details["account"]["subs_active"] is True
+        account = details["account"]
+        assert isinstance(account, dict)
+        assert account["email"] == "zach@example.com"
+        assert account["base_url"] == "https://muse.example/v1"
+        assert account["subs_active"] is True
         # The seam must never print a credential.
         assert "mk-1" not in (completed.stdout or "")
         assert "dca-1" not in (completed.stdout or "")
         # The mint call carries the dca token as a bearer and in the body.
-        mint_calls = [(body, headers) for path, body, headers in server.requests if path == "/mint"]
+        mint_calls = [req for req in server.requests if req.path == "/mint"]
         assert len(mint_calls) == 1
-        assert mint_calls[0][1]["authorization"] == "Bearer dca-1"
-        assert "dca-1" in mint_calls[0][0]
+        assert mint_calls[0].headers["authorization"] == "Bearer dca-1"
+        assert "dca-1" in mint_calls[0].body
         # Polls carry the device-code grant and the client id.
-        token_calls = [body for path, body, _headers in server.requests if path == "/token"]
+        token_calls = [req.body for req in server.requests if req.path == "/token"]
         assert len(token_calls) == 3
         for body in token_calls:
             assert "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code" in body
             assert "device_code=device-abc" in body
             assert "client_id=1031625952748946" in body
         # Every request identifies as the Muse Code CLI.
-        assert all(
-            headers["user-agent"] == "muse-code/1.0.2" for _path, _body, headers in server.requests
-        )
+        assert all(req.headers["user-agent"] == "muse-code/1.0.2" for req in server.requests)
         # The credential landed in the redirected vault.
         stored = list(tmp_path.glob("*.secret"))
         assert len(stored) == 1
@@ -217,8 +231,8 @@ def test_device_login_reports_the_code_then_mints_and_stores(tmp_path: Path) -> 
 
 def test_status_reports_the_stored_account_without_network(tmp_path: Path) -> None:
     with _MetaServer(
-        [(200, {"access_token": "dca-1", "token_type": "Bearer", "expires_in": 600})],
-        mint_response=(
+        [_HttpResponse(200, {"access_token": "dca-1", "token_type": "Bearer", "expires_in": 600})],
+        mint_response=_HttpResponse(
             200,
             {
                 "api_key": "mk-1",
@@ -236,6 +250,7 @@ def test_status_reports_the_stored_account_without_network(tmp_path: Path) -> No
         events = _events(completed)
         assert [event["event"] for event in events] == ["status"]
         details = events[0]["details"]
+        assert isinstance(details, dict)
         assert details["has_api_key"] is True
         assert details["email"] == "zach@example.com"
         assert details["base_url"] == "https://muse.example/v1"
@@ -251,15 +266,18 @@ def test_a_missing_stored_login_reports_null_status(tmp_path: Path) -> None:
 
 def test_a_failed_mint_keeps_the_dca_login_and_says_so(tmp_path: Path) -> None:
     with _MetaServer(
-        [(200, {"access_token": "dca-1", "token_type": "Bearer", "expires_in": 600})],
-        mint_response=(500, {"error": "denied", "error_description": "no tier"}),
+        [_HttpResponse(200, {"access_token": "dca-1", "token_type": "Bearer", "expires_in": 600})],
+        mint_response=_HttpResponse(500, {"error": "denied", "error_description": "no tier"}),
     ) as server:
         completed = _run(tmp_path, _loopback_args(server))
         assert completed.returncode == 0, completed.stderr
         events = _events(completed)
         details = events[-1]["details"]
+        assert isinstance(details, dict)
         assert details["has_api_key"] is False
-        assert "HTTP 500" in details["mint_problem"]
+        mint_problem = details["mint_problem"]
+        assert isinstance(mint_problem, str)
+        assert "HTTP 500" in mint_problem
         assert "mk-1" not in (completed.stdout or "")
         stored = list(tmp_path.glob("*.secret"))
         assert len(stored) == 1
@@ -271,14 +289,14 @@ def test_a_failed_mint_keeps_the_dca_login_and_says_so(tmp_path: Path) -> None:
 
 
 def test_denied_authorization_exits_nonzero_with_the_reason(tmp_path: Path) -> None:
-    with _MetaServer([(400, {"error": "access_denied"})]) as server:
+    with _MetaServer([_HttpResponse(400, {"error": "access_denied"})]) as server:
         completed = _run(tmp_path, _loopback_args(server))
         assert completed.returncode == 1
         assert "meta device authorization denied" in completed.stderr
 
 
 def test_expired_code_exits_nonzero(tmp_path: Path) -> None:
-    with _MetaServer([(400, {"error": "expired_token"})]) as server:
+    with _MetaServer([_HttpResponse(400, {"error": "expired_token"})]) as server:
         completed = _run(tmp_path, _loopback_args(server))
         assert completed.returncode == 1
         assert "meta device code expired" in completed.stderr

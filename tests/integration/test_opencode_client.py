@@ -13,11 +13,13 @@ import os
 import signal
 import threading
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 
+from ci.ci_types import EnvDict, JsonValue, StrMap
 from tests import process
 from tests._timeouts import scaled_float, scaled_http_conn
 from tests.metered_consent import consent_for
@@ -64,11 +66,17 @@ def _events(block: dict, reason: str, model: str) -> bytes:
     ).encode()
 
 
+@dataclass(frozen=True)
+class _RecordedRequest:
+    headers: StrMap
+    body: dict[str, JsonValue]
+
+
 @pytest.fixture
 def opencode_mock(tmp_path: Path):
     target = tmp_path / "read-me.txt"
     target.write_text("OPENCODE_FILE_CANARY_7251", encoding="utf-8")
-    requests: list[tuple[dict, dict]] = []
+    requests: list[_RecordedRequest] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -76,7 +84,7 @@ def opencode_mock(tmp_path: Path):
 
         def do_POST(self) -> None:
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            requests.append((dict(self.headers), body))
+            requests.append(_RecordedRequest(headers=StrMap(self.headers), body=body))
             has_result = any(
                 block.get("type") == "tool_result"
                 for message in body.get("messages", [])
@@ -113,8 +121,8 @@ def opencode_mock(tmp_path: Path):
         thread.join(timeout=scaled_float(5))
 
 
-def _environment(tmp_path: Path, upstream: str) -> dict[str, str]:
-    env = os.environ.copy()
+def _environment(tmp_path: Path, upstream: str) -> EnvDict:
+    env = EnvDict(os.environ)
     isolated = tmp_path / "home"
     isolated.mkdir()
     vault = isolated / "vault"
@@ -228,24 +236,33 @@ def _client_command(
     ]
 
 
-def _assert_tool_cycle(result, requests: list, model: str) -> None:
+def _assert_tool_cycle(result, requests: list[_RecordedRequest], model: str) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OPENCODE_E2E_FINISHED" in result.stdout, result.stdout + result.stderr
-    tool_results = [
-        block
-        for _, body in requests
-        for message in body.get("messages", [])
-        for block in message.get("content", [])
-        if isinstance(block, dict) and block.get("type") == "tool_result"
-    ]
+    tool_results: list[dict[str, JsonValue]] = []
+    for req in requests:
+        messages = req.body.get("messages", [])
+        if not isinstance(messages, list):
+            continue
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content", [])
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    tool_results.append(block)
     assert any("OPENCODE_FILE_CANARY_7251" in json.dumps(block) for block in tool_results)
     assert len(requests) >= 2
     assert all(
-        body["model"].removesuffix("[1m]") == model.removesuffix("[1m]") for _, body in requests
+        isinstance(req.body["model"], str)
+        and req.body["model"].removesuffix("[1m]") == model.removesuffix("[1m]")
+        for req in requests
     )
-    assert all("opencode-client-token" not in json.dumps(headers) for headers, _ in requests)
-    assert all("outer-client-token" not in json.dumps(headers) for headers, _ in requests)
-    assert all("upstream-canary-7251" in json.dumps(headers) for headers, _ in requests)
+    assert all("opencode-client-token" not in json.dumps(req.headers) for req in requests)
+    assert all("outer-client-token" not in json.dumps(req.headers) for req in requests)
+    assert all("upstream-canary-7251" in json.dumps(req.headers) for req in requests)
 
 
 @pytest.mark.parametrize(
@@ -286,6 +303,7 @@ def test_real_opencode_completes_a_served_tool_cycle(
             base = stack.enter_context(_gateway(clud_binary, outer_env, provider))
             env["CLUD_SERVE_CLIENT_TOKEN"] = outer_env["CLUD_SERVE_CLIENT_TOKEN"]
         address = urlsplit(base)
+        assert address.hostname is not None
         connection = scaled_http_conn(address.hostname, address.port, timeout=10)
         connection.request("GET", "/v1/models", headers={"x-api-key": "invalid"})
         assert connection.getresponse().status == 401

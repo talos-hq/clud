@@ -11,16 +11,28 @@ escape hatches.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
-from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import cast
 
 from ci.run_tests_plan import TestSuite, compute_timeout_minutes
-from ci.workflow_plan_dsl import append_github_file, write_typed_plan
+from ci.workflow_plan_dsl import (
+    GithubFileEntry,
+    NeedResult,
+    NeedsMap,
+    PlanObject,
+    PoolMode,
+    append_github_file,
+    is_self_hosted_labels,
+    need_outputs,
+    need_plan,
+    need_result,
+    parse_bool_flag,
+    parse_needs_json,
+    write_typed_plan,
+)
 
 
 class ReleaseGateStage(Enum):
@@ -52,7 +64,7 @@ def parse_release_gate_stage(raw: str) -> ReleaseGateStage:
 
 
 def _parse_bool(raw: str) -> bool:
-    return raw.strip().lower() == "true"
+    return parse_bool_flag(raw)
 
 
 @dataclass(frozen=True)
@@ -65,7 +77,7 @@ class ReleasePlanInput:
     notarize_only: bool
     resume_run_id: str
     forge_pool_labels: str
-    pool_mode: str
+    pool_mode: PoolMode
     is_fork: bool
 
 
@@ -233,7 +245,7 @@ def compute_release_plan(inp: ReleasePlanInput) -> ReleasePlan:
     is_resume = bool(inp.resume_run_id.strip())
     pool_eligible = (
         bool(inp.forge_pool_labels.strip())
-        and inp.pool_mode.strip().lower() != "hosted"
+        and inp.pool_mode is not PoolMode.HOSTED
         and (not inp.is_fork)
     )
     build_runner_labels = inp.forge_pool_labels.strip() if pool_eligible else '"ubuntu-24.04"'
@@ -263,43 +275,24 @@ def compute_release_plan(inp: ReleasePlanInput) -> ReleasePlan:
     )
 
 
-def _need_entry(needs: Mapping[str, object], job_id: str) -> Mapping[str, object]:
-    raw = needs.get(job_id)
-    return cast(Mapping[str, object], raw) if isinstance(raw, Mapping) else {}
+def _preflight_plan(needs: NeedsMap) -> PlanObject:
+    return need_plan(needs, "preflight")
 
 
-def _need_result(needs: Mapping[str, object], job_id: str) -> str:
-    result = _need_entry(needs, job_id).get("result")
-    return result.strip().lower() if isinstance(result, str) else ""
-
-
-def _need_outputs(needs: Mapping[str, object], job_id: str) -> Mapping[str, object]:
-    outputs = _need_entry(needs, job_id).get("outputs")
-    return cast(Mapping[str, object], outputs) if isinstance(outputs, Mapping) else {}
-
-
-def _preflight_plan(needs: Mapping[str, object]) -> Mapping[str, object]:
-    raw = _need_outputs(needs, "preflight").get("plan")
-    if not isinstance(raw, str) or not raw.strip():
-        return {}
-    parsed: object = json.loads(raw)
-    return cast(Mapping[str, object], parsed) if isinstance(parsed, Mapping) else {}
-
-
-def _full_ci_satisfied(needs: Mapping[str, object], plan: Mapping[str, object]) -> bool:
-    result = _need_result(needs, "full-ci-gate")
-    if result == "success":
+def _full_ci_satisfied(needs: NeedsMap, plan: PlanObject) -> bool:
+    result = need_result(needs, "full-ci-gate")
+    if result is NeedResult.SUCCESS:
         return True
-    return bool(plan.get("notarize_only", False)) and result == "skipped"
+    return bool(plan.get("notarize_only", False)) and result is NeedResult.SKIPPED
 
 
-def evaluate_pre_matrix_gate(needs: Mapping[str, object]) -> PreMatrixGatePlan:
+def evaluate_pre_matrix_gate(needs: NeedsMap) -> PreMatrixGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     is_resume = bool(plan.get("is_resume", False))
     ci_ok = _full_ci_satisfied(needs, plan)
-    full_ci_success = _need_result(needs, "full-ci-gate") == "success"
+    full_ci_success = need_result(needs, "full-ci-gate") is NeedResult.SUCCESS
     return PreMatrixGatePlan(
         allow_snapshot_public=preflight_ok and full_ci_success and (not notarize_only),
         allow_release_matrix=preflight_ok and ci_ok,
@@ -315,24 +308,24 @@ def evaluate_pre_matrix_gate(needs: Mapping[str, object]) -> PreMatrixGatePlan:
     )
 
 
-def evaluate_pre_build_gate(needs: Mapping[str, object]) -> PoolReleasePlan:
+def evaluate_pre_build_gate(needs: NeedsMap) -> PoolReleasePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    matrix_ok = _need_result(needs, "release-matrix") == "success"
-    pool_ok = _need_result(needs, "pool-release") in ("success", "skipped")
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    matrix_ok = need_result(needs, "release-matrix") is NeedResult.SUCCESS
+    pool_ok = need_result(needs, "pool-release").is_ok_or_skipped()
     notarize_only = bool(plan.get("notarize_only", False))
     is_resume = bool(plan.get("is_resume", False))
     ci_ok = _full_ci_satisfied(needs, plan)
-    full_ci_success = _need_result(needs, "full-ci-gate") == "success"
+    full_ci_success = need_result(needs, "full-ci-gate") is NeedResult.SUCCESS
 
-    pool_out = _need_outputs(needs, "pool-release")
+    pool_out = need_outputs(needs, "pool-release")
     raw_musl_runner = pool_out.get("static_musl")
     static_musl_runner = (
         raw_musl_runner.strip()
         if isinstance(raw_musl_runner, str) and raw_musl_runner.strip()
         else '"ubuntu-24.04"'
     )
-    static_musl_pool = "self-hosted" in static_musl_runner
+    static_musl_pool = is_self_hosted_labels(static_musl_runner)
     build_pool = bool(plan.get("pool_eligible", False))
     build_runner_labels = str(plan.get("build_runner_labels") or '"ubuntu-24.04"')
     build_save_cache = str(plan.get("build_save_cache") or "auto")
@@ -355,11 +348,11 @@ def evaluate_pre_build_gate(needs: Mapping[str, object]) -> PoolReleasePlan:
     )
 
 
-def evaluate_pre_sign_gate(needs: Mapping[str, object]) -> PreSignGatePlan:
+def evaluate_pre_sign_gate(needs: NeedsMap) -> PreSignGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    build_ok = _need_result(needs, "build") == "success"
-    musl_ok = _need_result(needs, "build-static-musl") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    build_ok = need_result(needs, "build") is NeedResult.SUCCESS
+    musl_ok = need_result(needs, "build-static-musl") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     return PreSignGatePlan(
         allow_windows_signature_smoke=preflight_ok and build_ok and (not notarize_only),
@@ -370,12 +363,12 @@ def evaluate_pre_sign_gate(needs: Mapping[str, object]) -> PreSignGatePlan:
     )
 
 
-def evaluate_pre_smoke_gate(needs: Mapping[str, object]) -> PreSmokeGatePlan:
+def evaluate_pre_smoke_gate(needs: NeedsMap) -> PreSmokeGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    matrix_ok = _need_result(needs, "release-matrix") == "success"
-    build_ok = _need_result(needs, "build") == "success"
-    sign_ok = _need_result(needs, "sign-macos") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    matrix_ok = need_result(needs, "release-matrix") is NeedResult.SUCCESS
+    build_ok = need_result(needs, "build") is NeedResult.SUCCESS
+    sign_ok = need_result(needs, "sign-macos") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     return PreSmokeGatePlan(
         allow_wheel_smoke=preflight_ok
@@ -390,15 +383,15 @@ def evaluate_pre_smoke_gate(needs: Mapping[str, object]) -> PreSmokeGatePlan:
     )
 
 
-def evaluate_pre_publish_release_gate(needs: Mapping[str, object]) -> PrePublishReleaseGatePlan:
+def evaluate_pre_publish_release_gate(needs: NeedsMap) -> PrePublishReleaseGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    full_ci_ok = _need_result(needs, "full-ci-gate") == "success"
-    snapshot_ok = _need_result(needs, "snapshot-public") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    full_ci_ok = need_result(needs, "full-ci-gate") is NeedResult.SUCCESS
+    snapshot_ok = need_result(needs, "snapshot-public") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     is_resume = bool(plan.get("is_resume", False))
     fresh_proofs_ok = all(
-        _need_result(needs, job) == "success"
+        need_result(needs, job) is NeedResult.SUCCESS
         for job in (
             "build",
             "wheel-smoke",
@@ -426,10 +419,10 @@ def evaluate_pre_publish_release_gate(needs: Mapping[str, object]) -> PrePublish
     )
 
 
-def evaluate_pre_candidate_gate(needs: Mapping[str, object]) -> PreCandidateGatePlan:
+def evaluate_pre_candidate_gate(needs: NeedsMap) -> PreCandidateGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    pub_ok = _need_result(needs, "publish-release") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    pub_ok = need_result(needs, "publish-release") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     is_resume = bool(plan.get("is_resume", False))
     return PreCandidateGatePlan(
@@ -440,13 +433,11 @@ def evaluate_pre_candidate_gate(needs: Mapping[str, object]) -> PreCandidateGate
     )
 
 
-def evaluate_post_candidate_catalog_gate(
-    needs: Mapping[str, object],
-) -> PostCandidateCatalogGatePlan:
+def evaluate_post_candidate_catalog_gate(needs: NeedsMap) -> PostCandidateCatalogGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    snapshot_ok = _need_result(needs, "snapshot-public") == "success"
-    cat_ok = _need_result(needs, "publish-candidate-catalog") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    snapshot_ok = need_result(needs, "snapshot-public") is NeedResult.SUCCESS
+    cat_ok = need_result(needs, "publish-candidate-catalog") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     return PostCandidateCatalogGatePlan(
         allow_verify_candidate_public=preflight_ok
@@ -461,12 +452,10 @@ def evaluate_post_candidate_catalog_gate(
     )
 
 
-def evaluate_pre_candidate_installer_gate(
-    needs: Mapping[str, object],
-) -> PreCandidateInstallerGatePlan:
+def evaluate_pre_candidate_installer_gate(needs: NeedsMap) -> PreCandidateInstallerGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    verify_ok = _need_result(needs, "verify-candidate-public") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    verify_ok = need_result(needs, "verify-candidate-public") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     return PreCandidateInstallerGatePlan(
         allow_verify_candidate_installer=preflight_ok and verify_ok and (not notarize_only),
@@ -474,12 +463,10 @@ def evaluate_pre_candidate_installer_gate(
     )
 
 
-def evaluate_candidate_acceptance_gate(
-    needs: Mapping[str, object],
-) -> CandidateAcceptanceGatePlan:
+def evaluate_candidate_acceptance_gate(needs: NeedsMap) -> CandidateAcceptanceGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    installer_ok = _need_result(needs, "verify-candidate-installer") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    installer_ok = need_result(needs, "verify-candidate-installer") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     return CandidateAcceptanceGatePlan(
         allow_verify_prior_public=preflight_ok and installer_ok and (not notarize_only),
@@ -487,16 +474,16 @@ def evaluate_candidate_acceptance_gate(
     )
 
 
-def evaluate_pre_publish_pypi_gate(needs: Mapping[str, object]) -> PrePublishPypiGatePlan:
+def evaluate_pre_publish_pypi_gate(needs: NeedsMap) -> PrePublishPypiGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    full_ci_ok = _need_result(needs, "full-ci-gate") == "success"
-    cand_ok = _need_result(needs, "candidate-acceptance-gate") == "success"
-    prior_ok = _need_result(needs, "verify-prior-public") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    full_ci_ok = need_result(needs, "full-ci-gate") is NeedResult.SUCCESS
+    cand_ok = need_result(needs, "candidate-acceptance-gate") is NeedResult.SUCCESS
+    prior_ok = need_result(needs, "verify-prior-public") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     is_resume = bool(plan.get("is_resume", False))
     fresh_proofs_ok = all(
-        _need_result(needs, job) == "success"
+        need_result(needs, job) is NeedResult.SUCCESS
         for job in (
             "build",
             "wheel-smoke",
@@ -520,11 +507,11 @@ def evaluate_pre_publish_pypi_gate(needs: Mapping[str, object]) -> PrePublishPyp
     )
 
 
-def evaluate_pre_promote_gate(needs: Mapping[str, object]) -> PrePromoteGatePlan:
+def evaluate_pre_promote_gate(needs: NeedsMap) -> PrePromoteGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    pypi_ok = _need_result(needs, "publish-pypi") == "success"
-    prior_ok = _need_result(needs, "verify-prior-public") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    pypi_ok = need_result(needs, "publish-pypi") is NeedResult.SUCCESS
+    prior_ok = need_result(needs, "verify-prior-public") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     return PrePromoteGatePlan(
         allow_promote_release=preflight_ok and pypi_ok and prior_ok and (not notarize_only),
@@ -532,10 +519,10 @@ def evaluate_pre_promote_gate(needs: Mapping[str, object]) -> PrePromoteGatePlan
     )
 
 
-def evaluate_post_promote_gate(needs: Mapping[str, object]) -> PostPromoteGatePlan:
+def evaluate_post_promote_gate(needs: NeedsMap) -> PostPromoteGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    promote_ok = _need_result(needs, "promote-release") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    promote_ok = need_result(needs, "promote-release") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     return PostPromoteGatePlan(
         allow_build_install_site=preflight_ok and promote_ok and (not notarize_only),
@@ -543,10 +530,10 @@ def evaluate_post_promote_gate(needs: Mapping[str, object]) -> PostPromoteGatePl
     )
 
 
-def evaluate_post_deploy_gate(needs: Mapping[str, object]) -> PostDeployGatePlan:
+def evaluate_post_deploy_gate(needs: NeedsMap) -> PostDeployGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    deploy_ok = _need_result(needs, "deploy-install-site") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    deploy_ok = need_result(needs, "deploy-install-site") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     return PostDeployGatePlan(
         allow_verify_promoted_public=preflight_ok and deploy_ok and (not notarize_only),
@@ -554,12 +541,10 @@ def evaluate_post_deploy_gate(needs: Mapping[str, object]) -> PostDeployGatePlan
     )
 
 
-def evaluate_pre_published_installer_gate(
-    needs: Mapping[str, object],
-) -> PrePublishedInstallerGatePlan:
+def evaluate_pre_published_installer_gate(needs: NeedsMap) -> PrePublishedInstallerGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    verify_ok = _need_result(needs, "verify-promoted-public") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    verify_ok = need_result(needs, "verify-promoted-public") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
     return PrePublishedInstallerGatePlan(
         allow_verify_published_installer=preflight_ok and verify_ok and (not notarize_only),
@@ -567,23 +552,23 @@ def evaluate_pre_published_installer_gate(
     )
 
 
-def evaluate_post_verify_gate(needs: Mapping[str, object]) -> PostVerifyGatePlan:
+def evaluate_post_verify_gate(needs: NeedsMap) -> PostVerifyGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
-    installer_res = _need_result(needs, "verify-published-installer")
-    allow = preflight_ok and (not notarize_only) and installer_res not in ("", "success", "skipped")
+    installer_res = need_result(needs, "verify-published-installer")
+    allow = preflight_ok and (not notarize_only) and installer_res.is_unsuccessful_nonempty()
     return PostVerifyGatePlan(
         allow_check_provisioning=allow,
         site_checkout_ref=str(plan.get("site_checkout_ref") or ""),
     )
 
 
-def evaluate_pre_retry_gate(needs: Mapping[str, object]) -> PreRetryGatePlan:
+def evaluate_pre_retry_gate(needs: NeedsMap) -> PreRetryGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
-    check_ok = _need_result(needs, "check-published-installer-provisioning") == "success"
-    retry_out = _need_outputs(needs, "check-published-installer-provisioning").get("retry_eligible")
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
+    check_ok = need_result(needs, "check-published-installer-provisioning") is NeedResult.SUCCESS
+    retry_out = need_outputs(needs, "check-published-installer-provisioning").get("retry_eligible")
     retry_eligible = isinstance(retry_out, str) and _parse_bool(retry_out)
     notarize_only = bool(plan.get("notarize_only", False))
     return PreRetryGatePlan(
@@ -595,14 +580,14 @@ def evaluate_pre_retry_gate(needs: Mapping[str, object]) -> PreRetryGatePlan:
     )
 
 
-def evaluate_post_acceptance_gate(needs: Mapping[str, object]) -> PostAcceptanceGatePlan:
+def evaluate_post_acceptance_gate(needs: NeedsMap) -> PostAcceptanceGatePlan:
     plan = _preflight_plan(needs)
-    preflight_ok = _need_result(needs, "preflight") == "success"
+    preflight_ok = need_result(needs, "preflight") is NeedResult.SUCCESS
     notarize_only = bool(plan.get("notarize_only", False))
-    accepted_res = _need_result(needs, "released-acceptance-gate")
-    pypi_ok = _need_result(needs, "publish-pypi") == "success"
+    accepted_res = need_result(needs, "released-acceptance-gate")
+    pypi_ok = need_result(needs, "publish-pypi") is NeedResult.SUCCESS
     promotion_chain_present = all(
-        bool(_need_result(needs, job))
+        need_result(needs, job) is not NeedResult.EMPTY
         for job in (
             "promote-release",
             "deploy-install-site",
@@ -610,13 +595,13 @@ def evaluate_post_acceptance_gate(needs: Mapping[str, object]) -> PostAcceptance
             "verify-published-installer",
         )
     )
-    allow_notify = preflight_ok and (not notarize_only) and accepted_res == "success"
+    allow_notify = preflight_ok and (not notarize_only) and accepted_res is NeedResult.SUCCESS
     allow_rollback = (
         preflight_ok
         and (not notarize_only)
         and pypi_ok
         and promotion_chain_present
-        and accepted_res != "success"
+        and accepted_res is not NeedResult.SUCCESS
     )
     return PostAcceptanceGatePlan(
         allow_notify_stable_release=allow_notify,
@@ -645,8 +630,8 @@ _SIMPLE_GATE_DISPATCH = {
 }
 
 
-def _matrix_output(needs: Mapping[str, object], key: str) -> str:
-    raw = _need_outputs(needs, "release-matrix").get(key)
+def _matrix_output(needs: NeedsMap, key: str) -> str:
+    raw = need_outputs(needs, "release-matrix").get(key)
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
     return '{"include":[]}'
@@ -663,7 +648,7 @@ def _cmd_plan(out_path: str | None) -> int:
             notarize_only=_parse_bool(os.environ.get("NOTARIZE_ONLY", "false")),
             resume_run_id=os.environ.get("RESUME_RUN_ID", ""),
             forge_pool_labels=os.environ.get("FORGE_POOL_LABELS", ""),
-            pool_mode=os.environ.get("CLUD_LINUX_X64_POOL_MODE", ""),
+            pool_mode=PoolMode.from_wire(os.environ.get("CLUD_LINUX_X64_POOL_MODE", "")),
             is_fork=_parse_bool(os.environ.get("IS_FORK", "false")),
         )
     )
@@ -673,24 +658,23 @@ def _cmd_plan(out_path: str | None) -> int:
 
 
 def _cmd_gate(stage: ReleaseGateStage, out_path: str | None) -> int:
-    needs_raw: object = json.loads(os.environ.get("NEEDS_JSON", "{}") or "{}")
-    needs: Mapping[str, object] = (
-        cast(Mapping[str, object], needs_raw) if isinstance(needs_raw, Mapping) else {}
-    )
+    needs = parse_needs_json(os.environ.get("NEEDS_JSON", "{}"))
     if stage is ReleaseGateStage.PRE_BUILD:
         encoded = write_typed_plan(evaluate_pre_build_gate(needs), out_path)
         append_github_file(
             out_path,
             [
-                ("build_matrix", _matrix_output(needs, "build")),
-                ("static_musl_matrix", _matrix_output(needs, "static_musl")),
+                GithubFileEntry("build_matrix", _matrix_output(needs, "build")),
+                GithubFileEntry("static_musl_matrix", _matrix_output(needs, "static_musl")),
             ],
         )
         print(f"plan={encoded}")
         return 0
     if stage is ReleaseGateStage.PRE_SMOKE:
         encoded = write_typed_plan(evaluate_pre_smoke_gate(needs), out_path)
-        append_github_file(out_path, [("smoke_matrix", _matrix_output(needs, "smoke"))])
+        append_github_file(
+            out_path, [GithubFileEntry("smoke_matrix", _matrix_output(needs, "smoke"))]
+        )
         print(f"plan={encoded}")
         return 0
     evaluator = _SIMPLE_GATE_DISPATCH[stage]

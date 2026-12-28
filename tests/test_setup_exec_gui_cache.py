@@ -14,12 +14,12 @@ import os
 import re
 import stat
 from pathlib import Path
-from typing import Any
 
 import pytest
 import yaml
 
 from ci import process
+from ci.ci_types import JsonValue, StrMap
 from ci.platforms import IS_LINUX
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,19 +46,19 @@ PHASE_LABELS = (
 )
 
 
-def _load_steps() -> list[dict[str, Any]]:
+def _load_steps() -> list[dict[str, JsonValue]]:
     data = yaml.safe_load(ACTION_YML.read_text(encoding="utf-8"))
     return list(data["runs"]["steps"])
 
 
-def _step_by_id(step_id: str) -> dict[str, Any]:
+def _step_by_id(step_id: str) -> dict[str, JsonValue]:
     for step in _load_steps():
         if step.get("id") == step_id:
             return step
     raise AssertionError(f"step with id={step_id!r} not found in {ACTION_YML}")
 
 
-def _step_by_name(name: str) -> dict[str, Any]:
+def _step_by_name(name: str) -> dict[str, JsonValue]:
     for step in _load_steps():
         if step.get("name") == name:
             return step
@@ -80,8 +80,8 @@ def _render_cache_expr(
     return rendered
 
 
-def _parse_github_output(path: Path) -> dict[str, str]:
-    outputs: dict[str, str] = {}
+def _parse_github_output(path: Path) -> StrMap:
+    outputs = StrMap()
     for line in path.read_text(encoding="utf-8").splitlines():
         if "=" in line:
             key, value = line.split("=", 1)
@@ -94,7 +94,7 @@ def _run_resolve_image(
     name: str,
     os_release_body: str | None,
     extra_env: dict[str, str] | None = None,
-) -> dict[str, str]:
+) -> StrMap:
     step = _step_by_id("runner-image")
     out_file = tmp_path / f"{name}.out"
     out_file.touch()
@@ -110,13 +110,16 @@ def _run_resolve_image(
     env["OS_RELEASE_PATH"] = str(os_release)
     if extra_env:
         env.update(extra_env)
-    process.run(["bash", "-c", step["run"]], check=True, env=env)
+    step_run = step["run"]
+    assert isinstance(step_run, str)
+    process.run(["bash", "-c", step_run], check=True, env=env)
     return _parse_github_output(out_file)
 
 
 def test_gui_debs_cache_keys_are_scoped_to_distro_release() -> None:
     restore_step = _step_by_id("gui-debs")
     restore_with = restore_step["with"]
+    assert isinstance(restore_with, dict)
     primary_key = str(restore_with["key"]).strip()
     restore_keys = [
         line.strip() for line in str(restore_with["restore-keys"]).splitlines() if line.strip()
@@ -179,7 +182,9 @@ def test_gui_debs_cache_keys_are_scoped_to_distro_release() -> None:
     assert not any(legacy_u24_v1.startswith(prefix) for prefix in u26_restore)
 
     save_step = _step_by_name("Save Linux native window runtime packages")
-    assert save_step["with"]["key"] == "${{ steps.gui-debs.outputs.cache-primary-key }}"
+    save_with = save_step["with"]
+    assert isinstance(save_with, dict)
+    assert save_with["key"] == "${{ steps.gui-debs.outputs.cache-primary-key }}"
     assert "github.event_name == 'merge_group'" in str(save_step["if"])
     assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in str(save_step["if"])
 
@@ -234,6 +239,7 @@ def test_resolve_runner_image_emits_distinct_distro_and_id(tmp_path: Path) -> No
     assert fallback["id"].startswith("ubuntu24-")
 
     restore_with = _step_by_id("gui-debs")["with"]
+    assert isinstance(restore_with, dict)
     primary_key = str(restore_with["key"]).strip()
     restore_prefixes = [
         line.strip() for line in str(restore_with["restore-keys"]).splitlines() if line.strip()

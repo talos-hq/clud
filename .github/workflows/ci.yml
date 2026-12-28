@@ -408,7 +408,7 @@ jobs:
       - name: Sync lint tools
         run: uv sync --frozen --group dev --no-install-project --python 3.11
       - name: Type check and repo guards
-        run: .venv/bin/python ci/lint.py --static-only --within-soldr-lint
+        run: PYTHONPATH=. .venv/bin/python ci/lint.py --static-only --within-soldr-lint
       - name: Set up lint toolchain
         uses: ./.github/actions/setup-build
         with:

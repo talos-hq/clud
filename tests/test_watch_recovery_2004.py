@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -108,8 +109,8 @@ def test_status_polling_cannot_replace_session_waiting(tmp_path: Path, tool: str
 HARNESS = Path(__file__).resolve().parent / "fixtures" / "gh_watch_harness.py"
 
 
-def watcher_env(tmp_path: Path, scenario: str, *, controlled: bool = True) -> dict[str, str]:
-    env = {key: value for key, value in os.environ.items() if not key.startswith("CLUD_")}
+def watcher_env(tmp_path: Path, scenario: str, *, controlled: bool = True) -> EnvDict:
+    env = EnvDict({key: value for key, value in os.environ.items() if not key.startswith("CLUD_")})
     env.update(
         HOME=str(tmp_path),
         USERPROFILE=str(tmp_path),
@@ -197,6 +198,8 @@ def test_recovery_keeps_one_live_process_until_its_real_terminal_result(
             child.stdin.flush()
             code = completion.result(timeout=15)
             assert child.pid == session_id
+            assert child.stdout is not None
+            assert child.stderr is not None
             assert code == expected, (child.stdout.read(), child.stderr.read())
             if code == 0:
                 result = process.run(
@@ -217,6 +220,7 @@ def test_recovery_keeps_one_live_process_until_its_real_terminal_result(
                 assert not marker.exists()
                 if code == 124:
                     stderr = child.stderr.read()
+                    assert isinstance(stderr, str)
                     assert '"status":"in-progress"' in stderr or '"status": "in-progress"' in stderr
                     assert "resume_hint" in stderr
             assert not (tmp_path / "cancels").exists()

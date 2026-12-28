@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import signal
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,28 @@ from running_process import (
 
 from tests._timeouts import scaled, scaled_float
 
-# Win32 constants accepted by running-process's ``creationflags`` argument.
+
+@dataclass(frozen=True)
+class CommunicateResult:
+    stdout: str | bytes
+    stderr: str | bytes
+
+    def __iter__(self) -> Iterator[str | bytes]:
+        yield self.stdout
+        yield self.stderr
+
+
+@dataclass(frozen=True)
+class ProcessRow:
+    pid: int
+    ppid: int | None
+    create_time: float | None
+
+
+class ChildIndex(dict[int, list[int]]):
+    """Mapping from parent PID to verified child PIDs."""
+
+
 CREATE_NEW_CONSOLE = 0x00000010
 CREATE_NO_WINDOW = 0x08000000
 
@@ -48,7 +70,7 @@ __all__ = [
 
 
 class _CapturedReader:
-    def __init__(self, process: RunningProcess, stream: str) -> None:
+    def __init__(self, process: RunningProcess | PseudoTerminalProcess, stream: str) -> None:
         self._process = process
         self._stream = stream
 
@@ -72,7 +94,7 @@ class _CapturedReader:
 
 
 class _ChildStdin:
-    def __init__(self, process: RunningProcess) -> None:
+    def __init__(self, process: RunningProcess | PseudoTerminalProcess) -> None:
         self._process = process
 
     def write(self, data: str | bytes) -> int:
@@ -109,6 +131,7 @@ class RunningChild:
         capture = kwargs.get("capture")
         if capture is None:
             capture = stdout in (PIPE, DEVNULL) or stderr in (PIPE, DEVNULL)
+        self._process: RunningProcess | PseudoTerminalProcess
         if uses_pty:
             # running-process intentionally does not adopt raw PTY descriptors.
             # Use its owned PTY instead, which still makes all child stdio a TTY.
@@ -146,6 +169,8 @@ class RunningChild:
 
     @property
     def returncode(self) -> int | None:
+        if isinstance(self._process, PseudoTerminalProcess):
+            return self._process.poll()
         return self._process.returncode
 
     @property
@@ -163,27 +188,51 @@ class RunningChild:
                 # running-process treats child Ctrl+C exit statuses as a
                 # KeyboardInterrupt. Popen.wait() returns the status instead;
                 # distinguish that case from an actual interrupt of pytest.
-                result = self._process.returncode
+                result = self.returncode
                 if result not in RunningProcess.KEYBOARD_INTERRUPT_EXIT_CODES:
                     raise
             if isinstance(result, int):
                 return result
             raise RuntimeError("idle wait is unsupported by the test process adapter")
         except TimeoutError as exc:
+            if isinstance(self._process, PseudoTerminalProcess):
+                raw_out = self._process.output
+                output: str | bytes = (
+                    self._process.output_text
+                    if self._text
+                    else (
+                        raw_out
+                        if isinstance(raw_out, bytes)
+                        else raw_out.encode("utf-8", "replace")
+                    )
+                )
+                stderr: str | bytes = "" if self._text else b""
+            else:
+                output = self._process.stdout
+                stderr = self._process.stderr
             raise TimeoutExpired(
                 self.args,
                 timeout if timeout is not None else 0,
-                output=self._process.stdout,
-                stderr=self._process.stderr,
+                output=output,
+                stderr=stderr,
             ) from exc
 
     def communicate(
         self, input: str | bytes | None = None, timeout: float | None = None
-    ) -> tuple[str | bytes, str | bytes]:
+    ) -> CommunicateResult:
         if input is not None:
             self._process.write(input)
         self.wait(timeout=timeout)
-        return self._process.stdout, self._process.stderr
+        if isinstance(self._process, PseudoTerminalProcess):
+            raw_out = self._process.output
+            output: str | bytes = (
+                self._process.output_text
+                if self._text
+                else (raw_out if isinstance(raw_out, bytes) else raw_out.encode("utf-8", "replace"))
+            )
+            stderr: str | bytes = "" if self._text else b""
+            return CommunicateResult(output, stderr)
+        return CommunicateResult(self._process.stdout, self._process.stderr)
 
     def terminate(self) -> None:
         self._process.terminate()
@@ -203,9 +252,13 @@ class RunningChild:
         self._process.send_interrupt()
 
     def next_stdout(self, timeout: float) -> str | bytes | object:
+        if isinstance(self._process, PseudoTerminalProcess):
+            raise NotImplementedError("next_stdout is not supported for PseudoTerminalProcess")
         return self._process.get_next_stdout_line(timeout=scaled_float(timeout))
 
     def next_stderr(self, timeout: float) -> str | bytes | object:
+        if isinstance(self._process, PseudoTerminalProcess):
+            raise NotImplementedError("next_stderr is not supported for PseudoTerminalProcess")
         return self._process.get_next_stderr_line(timeout=scaled_float(timeout))
 
 
@@ -214,8 +267,8 @@ Popen = RunningChild
 
 
 def index_children(
-    rows: Iterable[tuple[int, int | None, float | None]],
-) -> dict[int, list[int]]:
+    rows: Iterable[ProcessRow | Sequence[int | float | None]],
+) -> ChildIndex:
     """Parent -> children over `(pid, ppid, create_time)` rows, real links only.
 
     Windows never rewrites a parent PID when the parent exits, and it recycles
@@ -223,15 +276,29 @@ def index_children(
     that PID as its parent. A real child is never older than its parent; a
     child that is, or whose age cannot be read, is not linked (#1738).
     """
-    table = {pid: (ppid, created) for pid, ppid, created in rows}
+    table: dict[int, ProcessRow] = {}
+    for item in rows:
+        if isinstance(item, ProcessRow):
+            row = item
+        else:
+            raw_pid, raw_ppid, raw_created = item[0], item[1], item[2]
+            assert isinstance(raw_pid, int)
+            row = ProcessRow(
+                pid=raw_pid,
+                ppid=raw_ppid if isinstance(raw_ppid, int) else None,
+                create_time=float(raw_created) if isinstance(raw_created, (int, float)) else None,
+            )
+        table[row.pid] = row
     children: dict[int, list[int]] = defaultdict(list)
-    for pid, (ppid, created) in table.items():
+    for pid, row in table.items():
+        ppid = row.ppid
+        created = row.create_time
         if ppid is None or ppid == pid or ppid not in table or created is None:
             continue
-        parent_created = table[ppid][1]
+        parent_created = table[ppid].create_time
         if parent_created is not None and created >= parent_created:
             children[ppid].append(pid)
-    return dict(children)
+    return ChildIndex(children)
 
 
 def descendants(children: dict[int, list[int]], root: int) -> list[int]:
@@ -266,7 +333,8 @@ def terminate_process_tree(pid: int, timeout_seconds: float = 3.0) -> bool:
     if root is None:
         return True
     children = index_children(
-        (child, proc.info["ppid"], proc.info["create_time"]) for child, proc in procs.items()
+        ProcessRow(child, proc.info["ppid"], proc.info["create_time"])
+        for child, proc in procs.items()
     )
     targets = [procs[child] for child in reversed(descendants(children, pid))]
     targets.append(root)

@@ -22,6 +22,8 @@ TOOL = (
 @pytest.fixture(scope="module")
 def watcher():
     spec = importlib.util.spec_from_file_location("pr_merge_watch_1893", TOOL)
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["pr_merge_watch_1893"] = module
     spec.loader.exec_module(module)
@@ -88,7 +90,7 @@ def test_the_watcher_reports_no_trigger_for_base_immediately(watcher, monkeypatc
     monkeypatch.setattr(watcher, "fetch_workflow_presence", lambda *a: True)
     monkeypatch.setattr(watcher, "fetch_workflow_texts", lambda *a: {"pr.yaml": MASTER_ONLY})
     monkeypatch.setattr(watcher, "fetch_head_commit_message", lambda *a: "feat: x")
-    snapshot = watcher.PRSnapshot(10, "OPEN", "MERGEABLE", "abc", FEATURE, "grind/5")
+    snapshot = watcher.PRSnapshot(10, watcher.PRState.OPEN, "MERGEABLE", "abc", FEATURE, "grind/5")
     assert watcher.immediate_no_checks_reason("o/r", snapshot) == "no_trigger_for_base"
     snapshot.base_ref = "master"
     assert watcher.immediate_no_checks_reason("o/r", snapshot) is None

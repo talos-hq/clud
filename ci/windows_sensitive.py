@@ -1,3 +1,4 @@
+# pyright: strict
 """Which PR changes need the Windows x64 lanes without a `ci-windows` label.
 
 Routine PR CI and the merge queue run Linux x64 only. Three Windows regressions
@@ -81,7 +82,7 @@ def sensitive_path(path: str) -> str | None:
 
 def python_test_hazards(text: str) -> list[str]:
     """Windows portability hazards in one Python test's source."""
-    hazards = []
+    hazards: list[str] = []
     if _MAKES_EXECUTABLE.search(text) and _EDITS_PATH.search(text):
         hazards.append("puts an executable stub on PATH")
     if _EXEC_BIT_ASSERT.search(text):
@@ -95,7 +96,7 @@ def windows_reasons(changed: Iterable[str], read: Callable[[str], str | None]) -
     `read` returns a changed file's text at the PR head, or None when the PR
     deleted it (a deleted test cannot break on Windows).
     """
-    reasons = []
+    reasons: list[str] = []
     for path in changed:
         pattern = sensitive_path(path)
         if pattern:

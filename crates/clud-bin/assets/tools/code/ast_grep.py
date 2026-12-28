@@ -54,7 +54,8 @@ def main(argv: list[str]) -> int:
     proc = RunningProcess([str(exe), *argv], check=False)
     for line in proc.line_iter(timeout=None):
         print(line, flush=True)
-    return proc.wait()
+    rc = proc.wait()
+    return rc if isinstance(rc, int) else 1
 
 
 if __name__ == "__main__":

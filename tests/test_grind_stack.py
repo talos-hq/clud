@@ -10,6 +10,8 @@ from typing import Any
 
 import pytest
 
+from ci.ci_types import JsonValue
+
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "crates/clud-bin/assets/workflows/grind-coord.js"
 LINTER = ROOT / "crates/clud-bin/assets/tools/grind/lint_workflow.py"
@@ -38,15 +40,15 @@ def _stack_args(
     stack_size: int = 5,
     holding_mode: str = "draft_pr",
     attestation_mode: str = "enforcing",
-    extra_tasks: list[dict[str, Any]] | None = None,
-    policy_extra: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    tasks: list[dict[str, Any]] = [
+    extra_tasks: list[dict[str, JsonValue]] | None = None,
+    policy_extra: dict[str, JsonValue] | None = None,
+) -> dict[str, JsonValue]:
+    tasks: list[JsonValue] = [
         {"id": str(i + 1), "issue": i + 1, "affinity": "core"} for i in range(n_tasks)
     ]
     if extra_tasks:
         tasks.extend(extra_tasks)
-    policy: dict[str, Any] = {
+    policy: dict[str, JsonValue] = {
         "maxInFlight": 2,
         "maxFixups": 3,
         "maxWatches": 6,
@@ -71,13 +73,13 @@ def _stack_args(
     }
 
 
-def _run(tmp_path: Path, args: dict[str, Any], sc: Any) -> dict[str, Any]:
+def _run(tmp_path: Path, args: dict[str, JsonValue], sc: Any) -> dict:
     run = LW.simulate(shutil.which("node"), TEMPLATE, args, sc, tmp_path)
     assert "error" not in run, run.get("error")
     return run
 
 
-def _labels(run: dict[str, Any]) -> list[str]:
+def _labels(run: dict) -> list[str]:
     return [e["label"] for e in run["trace"] if e["ev"] == "start"]
 
 

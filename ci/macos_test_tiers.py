@@ -31,8 +31,8 @@ import shutil
 import sys
 import tempfile
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path, PurePath, PurePosixPath
-from typing import Literal
 
 from running_process.compat import TimeoutExpired
 
@@ -84,17 +84,37 @@ KVM_REQUIRED_CHECKS: tuple[str, ...] = (
 )
 
 
+class MatchKind(Enum):
+    PREFIX = "prefix"
+    SUBSTRING = "substring"
+
+
+class TestTier(Enum):
+    TIER1_DARLING = "tier1_darling"
+    TIER2_KVM = "tier2_kvm"
+    TIER3_HOST_TOOLS = "tier3_host_tools"
+
+
+class HarnessKind(Enum):
+    PARTITIONED_LIB = "partitioned_lib"
+    TIER2_ONLY = "tier2_only"
+
+
 @dataclass(frozen=True)
 class PartitionRule:
     """One explicit rule routing a Darwin kernel-surface test to Tier 2 KVM."""
 
     pattern: str
     category: str
-    reason: str
-    match_kind: Literal["prefix", "substring"] = "prefix"
+    rationale: str
+    match_kind: MatchKind = MatchKind.PREFIX
+
+    @property
+    def reason(self) -> str:
+        return self.rationale
 
     def matches(self, test_name: str) -> bool:
-        if self.match_kind == "prefix":
+        if self.match_kind is MatchKind.PREFIX:
             prefix = self.pattern.rstrip(":")
             return test_name == prefix or test_name.startswith(f"{prefix}::")
         return self.pattern in test_name.lower()
@@ -718,25 +738,25 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "codesign",
         "macos_kernel",
         "Apple codesign kernel/tool surface",
-        match_kind="substring",
+        match_kind=MatchKind.SUBSTRING,
     ),
     PartitionRule(
         "launchd",
         "macos_kernel",
         "Darwin launchd service surface",
-        match_kind="substring",
+        match_kind=MatchKind.SUBSTRING,
     ),
     PartitionRule(
         "launchctl",
         "macos_kernel",
         "Darwin launchctl service surface",
-        match_kind="substring",
+        match_kind=MatchKind.SUBSTRING,
     ),
     PartitionRule(
         "kqueue",
         "macos_kernel",
         "Darwin kqueue kernel event queue",
-        match_kind="substring",
+        match_kind=MatchKind.SUBSTRING,
     ),
 )
 
@@ -826,9 +846,13 @@ TIER3_HOST_TOOL_RULES: tuple[PartitionRule, ...] = (
 
 @dataclass(frozen=True)
 class TestTierAssignment:
-    tier: Literal["tier1_darling", "tier2_kvm", "tier3_host_tools"]
-    reason: str
+    tier: TestTier
+    rationale: str
     rule: str | None = None
+
+    @property
+    def reason(self) -> str:
+        return self.rationale
 
 
 @dataclass(frozen=True)
@@ -852,37 +876,37 @@ class FailureExcerpt:
     lines: list[str]
 
 
-def classify_harness(harness_path: Path) -> Literal["partitioned_lib", "tier2_only"]:
+def classify_harness(harness_path: Path) -> HarnessKind:
     """Classify a compiled cargo test harness binary by stem."""
     name = harness_plan.harness_name(harness_path)
     if name in TIER2_ONLY_HARNESSES:
-        return "tier2_only"
-    return "partitioned_lib"
+        return HarnessKind.TIER2_ONLY
+    return HarnessKind.PARTITIONED_LIB
 
 
 def classify_test(harness_name: str, test_name: str) -> TestTierAssignment:
     """Assign a single Rust test to Tier 1 (Darling), Tier 2 (KVM), or Tier 3 (host tools)."""
     if harness_name in TIER2_ONLY_HARNESSES:
         return TestTierAssignment(
-            tier="tier2_kvm",
-            reason=f"harness {harness_name!r} exercises Darwin kernel/PTY/daemon surface",
+            tier=TestTier.TIER2_KVM,
+            rationale=f"harness {harness_name!r} exercises Darwin kernel/PTY/daemon surface",
             rule=f"harness:{harness_name}",
         )
     for rule in TIER3_HOST_TOOL_RULES:
         if rule.matches(test_name):
             return TestTierAssignment(
-                tier="tier3_host_tools",
-                reason=f"{rule.category}: {rule.reason}",
+                tier=TestTier.TIER3_HOST_TOOLS,
+                rationale=f"{rule.category}: {rule.reason}",
                 rule=rule.pattern,
             )
     for rule in TIER2_KERNEL_SURFACE_RULES:
         if rule.matches(test_name):
             return TestTierAssignment(
-                tier="tier2_kvm",
-                reason=f"{rule.category}: {rule.reason}",
+                tier=TestTier.TIER2_KVM,
+                rationale=f"{rule.category}: {rule.reason}",
                 rule=rule.pattern,
             )
-    return TestTierAssignment(tier="tier1_darling", reason="pure Rust unit test")
+    return TestTierAssignment(tier=TestTier.TIER1_DARLING, rationale="pure Rust unit test")
 
 
 def partition_tests(harness_name: str, test_names: list[str]) -> PartitionResult:
@@ -893,9 +917,9 @@ def partition_tests(harness_name: str, test_names: list[str]) -> PartitionResult
     reasons = StrMap()
     for name in test_names:
         assignment = classify_test(harness_name, name)
-        if assignment.tier == "tier1_darling":
+        if assignment.tier is TestTier.TIER1_DARLING:
             tier1.append(name)
-        elif assignment.tier == "tier2_kvm":
+        elif assignment.tier is TestTier.TIER2_KVM:
             tier2.append(name)
             reasons[name] = assignment.reason
         else:
@@ -1115,7 +1139,7 @@ def _run_darling_harness(
     darling_bin: str, harness: Path, env: dict[str, str], *, log_path: Path
 ) -> DarlingHarnessRun:
     name = harness_plan.harness_name(harness)
-    if classify_harness(harness) == "tier2_only":
+    if classify_harness(harness) is HarnessKind.TIER2_ONLY:
         print(f"[tier1-darling] {harness.name}: deferred to Tier 2 KVM (tier2_only harness)")
         return DarlingHarnessRun(
             0,
@@ -1146,14 +1170,16 @@ def _run_darling_harness(
         )
         if batch_rc != 0 and rc == 0:
             rc = batch_rc
+    tier2_deferred: list[JsonValue] = list(sorted(part.tier2))
+    tier3_deferred: list[JsonValue] = list(sorted(part.tier3_host_tools))
     summary: dict[str, JsonValue] = {
         "harness": harness.name,
         "classification": "partitioned_lib",
         "tier1": len(part.tier1),
         "tier2": len(part.tier2),
         "tier3_host_tools": len(part.tier3_host_tools),
-        "tier2_deferred": sorted(part.tier2),
-        "tier3_deferred": sorted(part.tier3_host_tools),
+        "tier2_deferred": tier2_deferred,
+        "tier3_deferred": tier3_deferred,
     }
     return DarlingHarnessRun(rc, summary)
 
@@ -1229,7 +1255,7 @@ def run_darling_tier1(
 def _rule_grep_lines(rules: tuple[PartitionRule, ...]) -> list[str]:
     lines: list[str] = []
     for rule in rules:
-        if rule.match_kind == "prefix":
+        if rule.match_kind is MatchKind.PREFIX:
             # Exact test paths (containing `::tests::`) match themselves verbatim;
             # module prefixes append `::` so sibling modules don't collide.
             base = rule.pattern.rstrip(":")
@@ -1475,7 +1501,7 @@ def prepare_kvm_tier2(
     tier2_only_names: list[str] = []
     for harness in sorted(p for p in (bundle / "tests").glob("*") if p.is_file()):
         shutil.copy2(harness, share_dir / harness.name)
-        if classify_harness(harness) == "tier2_only":
+        if classify_harness(harness) is HarnessKind.TIER2_ONLY:
             tier2_only_names.append(harness.name)
         else:
             partitioned_names.append(harness.name)

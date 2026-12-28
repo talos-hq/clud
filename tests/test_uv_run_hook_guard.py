@@ -41,7 +41,7 @@ def _load_guard():
     """
     if str(TOOL_DIR) not in sys.path:
         sys.path.insert(0, str(TOOL_DIR))
-    import uv_run_hook_guard
+    import uv_run_hook_guard  # pyright: ignore[reportMissingImports]
 
     return uv_run_hook_guard
 

@@ -140,6 +140,18 @@ def parse_sub_issues(text: str) -> list[dict]:
     return out
 
 
+@dataclass(frozen=True)
+class FoundRef:
+    pos: int
+    ref: int | str
+
+
+@dataclass(frozen=True)
+class IssueTarget:
+    repo: str | None
+    number: int
+
+
 def parse_task_list_refs(body: str | None) -> list[int | str]:
     """Collect issue refs from GitHub task-list lines, de-duplicated in order."""
     refs: list[int | str] = []
@@ -154,17 +166,17 @@ def parse_task_list_refs(body: str | None) -> list[int | str]:
         if not _TASK_LINE.match(line):
             continue
         rest = _TASK_LINE.sub("", line, count=1)
-        found: list[tuple[int, int | str]] = []
+        found: list[FoundRef] = []
         for m in _ISSUE_URL.finditer(rest):
-            found.append((m.start(), f"{m.group(1)}/{m.group(2)}#{m.group(3)}"))
+            found.append(FoundRef(m.start(), f"{m.group(1)}/{m.group(2)}#{m.group(3)}"))
         scrubbed = _ISSUE_URL.sub(lambda m: " " * len(m.group(0)), rest)
         for m in _REF.finditer(scrubbed):
             if m.group(1):
-                found.append((m.start(), f"{m.group(1)}/{m.group(2)}#{m.group(3)}"))
+                found.append(FoundRef(m.start(), f"{m.group(1)}/{m.group(2)}#{m.group(3)}"))
             else:
-                found.append((m.start(), int(m.group(3))))
-        for _, ref in sorted(found, key=lambda x: x[0]):
-            add(ref)
+                found.append(FoundRef(m.start(), int(m.group(3))))
+        for item in sorted(found, key=lambda x: x.pos):
+            add(item.ref)
     return refs
 
 
@@ -195,15 +207,15 @@ def build_result(sub_issues_json: str, body: str | None, repo: str | None = None
     }
 
 
-def parse_issue_arg(issue: str, repo: str | None) -> tuple[str | None, int]:
-    """Return (repo or None, number) from a number or issue URL."""
+def parse_issue_arg(issue: str, repo: str | None) -> IssueTarget:
+    """Return repo (or None) and number from a number or issue URL."""
     issue = issue.strip()
     m = _ARG_URL.match(issue)
     if m:
-        return (repo or f"{m.group(1)}/{m.group(2)}"), int(m.group(3))
+        return IssueTarget(repo or f"{m.group(1)}/{m.group(2)}", int(m.group(3)))
     text = issue.lstrip("#")
     if text.isdigit() and int(text) > 0:
-        return repo, int(text)
+        return IssueTarget(repo, int(text))
     raise UsageError(f"not an issue number or issue URL: {issue!r}")
 
 
@@ -259,7 +271,8 @@ def main(argv: list[str] | None = None) -> int:
         ns = parser.parse_args(sys.argv[1:] if argv is None else argv)
         if ns.repo is not None and not re.fullmatch(r"[\w.-]+/[\w.-]+", ns.repo):
             raise UsageError(f"--repo must be OWNER/REPO, got {ns.repo!r}")
-        repo, number = parse_issue_arg(ns.issue, ns.repo)
+        target = parse_issue_arg(ns.issue, ns.repo)
+        repo, number = target.repo, target.number
     except UsageError as exc:
         print(f"usage error: {exc}", file=sys.stderr)
         parser.print_usage(sys.stderr)

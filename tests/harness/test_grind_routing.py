@@ -23,13 +23,25 @@ Script notes:
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from tests.harness import worlds
-from tests.harness.harness import Harness, RunResult, questions_before
+from tests.harness.harness import (
+    Harness,
+    HookRecord,
+    JsonMapping,
+    MockExpect,
+    MockScript,
+    MockStep,
+    RunResult,
+    questions_before,
+)
+from tests.harness.worlds import IssueMap
 
 TOOL = "clud tool run github/is_meta_issue.py"
 OK = {"is_error": False}
@@ -55,29 +67,41 @@ REFUSAL = (
 )
 
 
-def _bash(command: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+@dataclass(frozen=True)
+class _LocalState:
+    """Worktrees, local refs, origin refs and stashes: what a refusal must not touch."""
+
+    worktrees: str
+    local_refs: str
+    origin_refs: str
+    stashes: str
 
 
-def _after(expect: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def _bash(command: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+    )
+
+
+def _after(expect: JsonMapping, step: JsonMapping) -> MockStep:
     """`step`, first checking the previous step's tool results."""
-    return {**step, "expect": expect}
+    return MockStep({**step, "expect": expect})
 
 
-def _saw(text: str) -> dict[str, Any]:
-    return {"is_error": False, "content_contains": text}
+def _saw(text: str) -> MockExpect:
+    return MockExpect({"is_error": False, "content_contains": text})
 
 
-def _ask() -> dict[str, Any]:
-    return {"tool_use": {"name": "AskUserQuestion", "input": {"questions": [CONVERT_Q]}}}
+def _ask() -> MockStep:
+    return MockStep({"tool_use": {"name": "AskUserQuestion", "input": {"questions": [CONVERT_Q]}}})
 
 
-def _main(steps: list[dict[str, Any]]) -> dict[str, Any]:
-    return {"default_text": "OK", "roles": [{"name": "main", "steps": steps}]}
+def _main(steps: Sequence[JsonMapping]) -> MockScript:
+    return MockScript({"default_text": "OK", "roles": [{"name": "main", "steps": list(steps)}]})
 
 
-def _issues(h: Harness) -> dict[str, Any]:
-    return h.read_gh_state().get("issues", {})
+def _issues(h: Harness) -> IssueMap:
+    return IssueMap(h.read_gh_state().get("issues", {}))
 
 
 def _no_notes(result: RunResult) -> None:
@@ -92,11 +116,11 @@ def _no_workflow(result: RunResult) -> None:
     assert not [h for h in result.hooks if h.get("tool_name") == "Workflow"]
 
 
-def _questions(result: RunResult) -> list[dict[str, Any]]:
+def _questions(result: RunResult) -> list[HookRecord]:
     return questions_before(result, "grind-planner")
 
 
-def _created(h: Harness, before: dict[str, Any]) -> list[str]:
+def _created(h: Harness, before: JsonMapping) -> list[str]:
     return sorted((n for n in _issues(h) if n not in before), key=int)
 
 
@@ -104,13 +128,13 @@ def _refs(h: Harness, where: Path | None = None) -> str:
     return h.git("for-each-ref", "--format=%(refname)", cwd=where)
 
 
-def _local_state(h: Harness) -> tuple[str, str, str, str]:
+def _local_state(h: Harness) -> _LocalState:
     """Worktrees, local refs, origin refs and stashes: what a refusal must not touch."""
-    return (
-        h.git("worktree", "list"),
-        _refs(h),
-        _refs(h, h.origin),
-        h.git("stash", "list"),
+    return _LocalState(
+        worktrees=h.git("worktree", "list"),
+        local_refs=_refs(h),
+        origin_refs=_refs(h, h.origin),
+        stashes=h.git("stash", "list"),
     )
 
 
@@ -137,7 +161,7 @@ def _attach(parent: str, child: str) -> str:
     return f"gh api -X POST repos/o/r/issues/{parent}/sub_issues -F sub_issue_id={child}"
 
 
-def _attach_steps(parent: str, children: tuple[str, ...]) -> list[dict[str, Any]]:
+def _attach_steps(parent: str, children: tuple[str, ...]) -> list[MockStep]:
     """One write per command: the hook refuses chained GitHub mutations (#1979)."""
     return [_after(OK, _bash(_attach(parent, c))) for c in children]
 
@@ -159,7 +183,7 @@ def _verified(h: Harness, parent: str, children: tuple[str, ...]) -> None:
         assert ["api", f"repos/o/r/issues/{c}/parent"] in gets, (c, gets)
 
 
-def _run(h: Harness, steps: list[dict[str, Any]], **kw: Any) -> RunResult:
+def _run(h: Harness, steps: Sequence[JsonMapping], **kw: Any) -> RunResult:
     result = h.run("/grind", _main(steps), **kw)
     assert result.returncode == 0, result.stdout[-3000:]
     _no_notes(result)
@@ -363,9 +387,7 @@ def test_r8_meta_with_every_sub_issue_closed_has_nothing_to_do(harness: Harness)
     ],
     ids=["sub-issues-502", "gh-fail"],
 )
-def test_r9_gh_failure_surfaces_and_changes_nothing(
-    harness: Harness, fault: dict[str, Any]
-) -> None:
+def test_r9_gh_failure_surfaces_and_changes_nothing(harness: Harness, fault: JsonMapping) -> None:
     state = worlds.meta_with_sub_issues()
     state.update(json.loads(json.dumps(fault)))
     harness.write_gh_state(state)

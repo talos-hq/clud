@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import json
 import threading
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import StrMap
 from tests import process
 from tests._timeouts import scaled_float, scaled_http_conn
 
@@ -29,11 +31,18 @@ _SEARCH_PAYLOAD = {
 }
 
 
+@dataclass(frozen=True)
+class _RecordedRequest:
+    path: str
+    headers: StrMap
+    body: bytes
+
+
 class _FakeSearchServer:
     """A Codex search endpoint that records every request it receives."""
 
     def __init__(self) -> None:
-        self.requests: list[tuple[str, dict[str, str], bytes]] = []
+        self.requests: list[_RecordedRequest] = []
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -43,7 +52,9 @@ class _FakeSearchServer:
             def do_POST(self) -> None:
                 size = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(size)
-                owner.requests.append((self.path, dict(self.headers), body))
+                owner.requests.append(
+                    _RecordedRequest(path=self.path, headers=StrMap(self.headers), body=body)
+                )
                 payload = json.dumps(_SEARCH_PAYLOAD).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -131,7 +142,8 @@ def test_serve_codex_answers_alpha_search(
         # The upstream answer reaches the client byte-for-byte.
         assert json.loads(body) == _SEARCH_PAYLOAD
         assert len(upstream.requests) == 1
-        path, headers, raw = upstream.requests[0]
+        req = upstream.requests[0]
+        path, headers, raw = req.path, req.headers, req.body
         assert path.endswith("/alpha/search"), path
         forwarded = json.loads(raw)
         # The search payload is forwarded as-is, minus the prompt-cache fields
@@ -150,7 +162,7 @@ def test_serve_codex_answers_alpha_search(
         status, body = _call(address, "/backend-api/codex/alpha/search", payload, token)
         assert status == 200, body
         assert len(upstream.requests) == 2
-        assert upstream.requests[1][0].endswith("/alpha/search")
+        assert upstream.requests[1].path.endswith("/alpha/search")
     finally:
         if child.poll() is None:
             child.terminate()

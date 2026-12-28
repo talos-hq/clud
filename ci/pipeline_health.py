@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, Protocol, cast
 
 import tomllib
 
@@ -197,7 +197,7 @@ class PatchLease:
 
     active: bool
     started_at: datetime | None = None
-    reason: str = ""
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -294,13 +294,19 @@ def parse_timestamp(raw: str) -> datetime | None:
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
 
 
-def _json_str(obj: dict[str, object], key: str) -> str:
-    value = obj.get(key)
+class _JsonRecord(Protocol):
+    def __getitem__(self, key: str, /) -> object: ...
+
+    def __contains__(self, key: object, /) -> bool: ...
+
+
+def _json_str(obj: _JsonRecord, key: str) -> str:
+    value = obj[key] if key in obj else None
     return value if isinstance(value, str) else ""
 
 
-def _json_int(obj: dict[str, object], key: str) -> int:
-    value = obj.get(key)
+def _json_int(obj: _JsonRecord, key: str) -> int:
+    value = obj[key] if key in obj else None
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
@@ -361,7 +367,7 @@ def load_patch_lease(path: Path) -> PatchLease | None:
     started = parse_timestamp(started_raw) if isinstance(started_raw, str) else None
     reason_raw = doc.get("reason")
     reason = reason_raw if isinstance(reason_raw, str) else ""
-    return PatchLease(active=active, started_at=started, reason=reason)
+    return PatchLease(active=active, started_at=started, note=reason)
 
 
 def _latest_completed(runs: Sequence[WorkflowRun]) -> WorkflowRun | None:
@@ -591,6 +597,11 @@ def aggregate_signals(
     )
 
 
+class _FetchedRuns(NamedTuple):
+    runs: tuple[WorkflowRun, ...]
+    error: str | None
+
+
 def _fetch_workflow_runs(
     *,
     repo: str,
@@ -598,16 +609,16 @@ def _fetch_workflow_runs(
     query: str,
     runner: CommandRunner,
     timeout: float,
-) -> tuple[tuple[WorkflowRun, ...], str | None]:
+) -> _FetchedRuns:
     endpoint = f"repos/{repo}/actions/workflows/{workflow_file}/runs?{query}"
     out = runner(("gh", "api", endpoint), timeout)
     if out.returncode != 0:
         detail = (out.stderr or out.stdout).strip() or f"exit {out.returncode}"
-        return (), f"{workflow_file}: {detail}"
+        return _FetchedRuns((), f"{workflow_file}: {detail}")
     parsed = parse_workflow_runs(out.stdout, workflow_file)
     if parsed is None:
-        return (), f"{workflow_file}: malformed workflow runs payload"
-    return parsed, None
+        return _FetchedRuns((), f"{workflow_file}: malformed workflow runs payload")
+    return _FetchedRuns(parsed, None)
 
 
 def probe_stop_the_line_fast(

@@ -1,3 +1,4 @@
+# pyright: strict
 """Verify all jobs in the current GitHub Actions run attempt for `CI OK`.
 
     python -m ci.ci_ok_attempt
@@ -22,18 +23,56 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from enum import Enum
 from http.client import HTTPException
-from typing import Any
+from typing import Protocol, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-HARD_FAILURES: frozenset[str] = frozenset(
-    {"failure", "timed_out", "startup_failure", "action_required"}
+from ci.ci_types import JsonValue
+
+
+class JobConclusion(Enum):
+    """GitHub Actions job conclusions relevant to attempt verification."""
+
+    FAILURE = "failure"
+    TIMED_OUT = "timed_out"
+    STARTUP_FAILURE = "startup_failure"
+    ACTION_REQUIRED = "action_required"
+    CANCELLED = "cancelled"
+    OTHER = ""
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, raw: object) -> JobConclusion:
+        if not isinstance(raw, str):
+            return cls.OTHER
+        for member in cls:
+            if member is not cls.OTHER and member.value == raw:
+                return member
+        return cls.OTHER
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+HARD_FAILURES: frozenset[JobConclusion] = frozenset(
+    {
+        JobConclusion.FAILURE,
+        JobConclusion.TIMED_OUT,
+        JobConclusion.STARTUP_FAILURE,
+        JobConclusion.ACTION_REQUIRED,
+    }
 )
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 DEFAULT_RETRIES = 3
 PER_PAGE = 100
+
+
+class ApiObject(dict[str, JsonValue]):
+    """JSON object returned by a repo-scoped GitHub REST API endpoint."""
 
 
 @dataclass(frozen=True)
@@ -61,7 +100,22 @@ class AttemptVerdict:
         return not self.errors
 
 
-RepoJsonFetcher = Callable[[str], dict[str, Any]]
+@dataclass(frozen=True)
+class CancelledOutcome:
+    """Classified errors and supersession notices for cancelled jobs."""
+
+    errors: tuple[str, ...]
+    notices: tuple[str, ...]
+
+
+class RepoJsonFetcher(Protocol):
+    def __call__(self, path: str, /) -> JsonValue: ...
+
+
+def _as_api_object(raw: JsonValue) -> ApiObject:
+    if isinstance(raw, dict):
+        return ApiObject(raw)
+    return ApiObject()
 
 
 def _is_retryable(error: Exception) -> bool:
@@ -76,7 +130,7 @@ def fetch_repo_json(
     *,
     retries: int = DEFAULT_RETRIES,
     sleep_fn: Callable[[float], None] = time.sleep,
-) -> dict[str, Any]:
+) -> ApiObject:
     """GET a repo-scoped GitHub REST API JSON object with bounded retries."""
     url = f"{config.api_base}/repos/{config.repo}/{repo_path.lstrip('/')}"
     headers = {
@@ -93,10 +147,10 @@ def fetch_repo_json(
         try:
             with urlopen(request, timeout=30) as response:
                 body = response.read()
-            payload: Any = json.loads(body) if body else {}
+            payload: JsonValue = cast(JsonValue, json.loads(body)) if body else {}
             if not isinstance(payload, dict):
                 raise ValueError(f"Expected JSON object from {url}, got {type(payload).__name__}")
-            return payload
+            return ApiObject(payload)
         except Exception as error:
             if attempt > retries or not _is_retryable(error):
                 raise
@@ -107,17 +161,17 @@ def paginate_items(
     repo_path: str,
     item_key: str,
     fetch: RepoJsonFetcher,
-) -> list[dict[str, Any]]:
+) -> list[ApiObject]:
     """Paginate a repo-scoped GitHub Actions list endpoint until exhausted."""
     sep = "&" if "?" in repo_path else "?"
-    collected: list[dict[str, Any]] = []
+    collected: list[ApiObject] = []
     page = 1
     while True:
-        payload = fetch(f"{repo_path}{sep}per_page={PER_PAGE}&page={page}")
+        payload = _as_api_object(fetch(f"{repo_path}{sep}per_page={PER_PAGE}&page={page}"))
         raw_items = payload.get(item_key)
         if not isinstance(raw_items, list) or not raw_items:
             break
-        batch = [item for item in raw_items if isinstance(item, dict)]
+        batch = [ApiObject(item) for item in raw_items if isinstance(item, dict)]
         collected.extend(batch)
         if len(raw_items) < PER_PAGE:
             break
@@ -131,25 +185,26 @@ def _find_newer_run_ids(
 ) -> list[int]:
     if not config.allow_superseded or not config.head_sha:
         return []
-    current_run = fetch(f"actions/runs/{config.run_id}")
+    current_run = _as_api_object(fetch(f"actions/runs/{config.run_id}"))
     workflow_id = current_run.get("workflow_id")
     if workflow_id is None:
         return []
     encoded_sha = quote(config.head_sha, safe="")
     runs_path = f"actions/workflows/{workflow_id}/runs?head_sha={encoded_sha}"
     runs = paginate_items(runs_path, "workflow_runs", fetch)
-    return [
-        int(run["id"])
-        for run in runs
-        if isinstance(run.get("id"), int) and run["id"] > config.run_id
-    ]
+    newer: list[int] = []
+    for run in runs:
+        run_id = run.get("id")
+        if isinstance(run_id, int) and not isinstance(run_id, bool) and run_id > config.run_id:
+            newer.append(run_id)
+    return newer
 
 
 def _classify_cancelled_jobs(
     config: AttemptConfig,
-    cancelled_jobs: list[dict[str, Any]],
+    cancelled_jobs: list[ApiObject],
     fetch: RepoJsonFetcher,
-) -> tuple[list[str], list[str]]:
+) -> CancelledOutcome:
     errors: list[str] = []
     notices: list[str] = []
     newer_ids = _find_newer_run_ids(config, fetch)
@@ -169,7 +224,7 @@ def _classify_cancelled_jobs(
                 f"{name}: uncovered (cancelled in run {config.run_id} attempt "
                 f"{config.attempt}; {html_url})"
             )
-    return errors, notices
+    return CancelledOutcome(errors=tuple(errors), notices=tuple(notices))
 
 
 def evaluate_attempt(config: AttemptConfig, fetch: RepoJsonFetcher) -> AttemptVerdict:
@@ -182,26 +237,28 @@ def evaluate_attempt(config: AttemptConfig, fetch: RepoJsonFetcher) -> AttemptVe
         errors.append(f"No jobs returned for run {config.run_id} attempt {config.attempt}")
         return AttemptVerdict(tuple(errors), tuple(notices))
 
-    cancelled_jobs: list[dict[str, Any]] = []
+    cancelled_jobs: list[ApiObject] = []
     for job in jobs:
-        conclusion = job.get("conclusion")
+        conclusion = JobConclusion.from_wire(job.get("conclusion"))
         if conclusion in HARD_FAILURES:
             name = str(job.get("name", "<unknown>"))
             html_url = str(job.get("html_url", ""))
             errors.append(
-                f"{name}: {conclusion} (run {config.run_id} attempt {config.attempt}; {html_url})"
+                f"{name}: {conclusion.to_wire()} "
+                f"(run {config.run_id} attempt {config.attempt}; {html_url})"
             )
-        elif conclusion == "cancelled":
+        elif conclusion is JobConclusion.CANCELLED:
             cancelled_jobs.append(job)
 
     if cancelled_jobs:
-        cancel_errors, cancel_notices = _classify_cancelled_jobs(config, cancelled_jobs, fetch)
-        errors.extend(cancel_errors)
-        notices.extend(cancel_notices)
+        outcome = _classify_cancelled_jobs(config, cancelled_jobs, fetch)
+        errors.extend(outcome.errors)
+        notices.extend(outcome.notices)
 
     return AttemptVerdict(tuple(errors), tuple(notices))
 
 
+# stringly: edge
 def config_from_env(env: Mapping[str, str]) -> AttemptConfig:
     """Build `AttemptConfig` from GitHub Actions environment variables."""
     repo = env["GITHUB_REPOSITORY"]

@@ -15,9 +15,10 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
+from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -35,14 +36,24 @@ def _clud_binary() -> Path:
     return candidate
 
 
+def _as_dict(value: JsonValue) -> dict[str, JsonValue]:
+    assert isinstance(value, dict), value
+    return value
+
+
+def _as_list(value: JsonValue) -> list[JsonValue]:
+    assert isinstance(value, list), value
+    return value
+
+
 def _apply(
-    rules: dict[str, Any],
-    payload: dict[str, Any],
+    rules: dict[str, JsonValue],
+    payload: dict[str, JsonValue],
     model: str,
     protocol: str = "claude",
     headers: dict[str, str] | None = None,
     from_protocol: str | None = None,
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     command = [
         str(_clud_binary()),
         "__apply-payload-rules",
@@ -67,7 +78,7 @@ def _apply(
 
 
 def test_default_fills_absent_params_and_override_replaces_them() -> None:
-    rules = {
+    rules: dict[str, JsonValue] = {
         "default": [
             {
                 "models": [{"name": "claude-*", "protocol": "claude"}],
@@ -79,7 +90,7 @@ def test_default_fills_absent_params_and_override_replaces_them() -> None:
         ],
     }
     result = _apply(rules, {"model": "claude-sonnet-4", "temperature": 1.0}, "claude-sonnet-4")
-    payload = result["payload"]
+    payload = _as_dict(result["payload"])
     assert payload["max_tokens"] == 4096, "default fills what the caller omitted"
     assert payload["temperature"] == 0.0, "override wins over both"
     assert result["outcome"] == {
@@ -92,7 +103,7 @@ def test_default_fills_absent_params_and_override_replaces_them() -> None:
 
 
 def test_filter_removes_a_path_and_a_selector_miss_changes_nothing() -> None:
-    rules = {
+    rules: dict[str, JsonValue] = {
         "filter": [
             {"models": [{"name": "claude-*"}], "params": ["metadata.user_id"]},
         ]
@@ -102,12 +113,12 @@ def test_filter_removes_a_path_and_a_selector_miss_changes_nothing() -> None:
         {"model": "claude-opus-4", "metadata": {"user_id": "probe", "keep": 1}},
         "claude-opus-4",
     )
-    assert hit["payload"]["metadata"] == {"keep": 1}
-    assert hit["outcome"]["filtered"] == 1
+    assert _as_dict(hit["payload"])["metadata"] == {"keep": 1}
+    assert _as_dict(hit["outcome"])["filtered"] == 1
 
     missed = _apply(rules, {"model": "gpt-6-sol", "metadata": {"user_id": "x"}}, "gpt-6-sol")
-    assert missed["payload"]["metadata"] == {"user_id": "x"}
-    assert missed["outcome"]["changed"] is False
+    assert _as_dict(missed["payload"])["metadata"] == {"user_id": "x"}
+    assert _as_dict(missed["outcome"])["changed"] is False
 
 
 def test_rules_file_is_loaded_from_disk_and_a_typo_is_refused(tmp_path: Path) -> None:
@@ -247,11 +258,15 @@ def test_a_malformed_selector_in_a_filter_never_fails_the_request() -> None:
         {"tools": [{"name": "WebSearch"}]},
         "claude-sonnet-4",
     )
-    assert result["payload"]["tools"] == [{"name": "WebSearch"}]
-    assert result["payload"]["temperature"] == 0.1
-    assert result["outcome"]["filtered"] == 0
-    assert len(result["outcome"]["problems"]) == 1
-    assert "must compare one field" in result["outcome"]["problems"][0]
+    payload = _as_dict(result["payload"])
+    outcome = _as_dict(result["outcome"])
+    problems = _as_list(outcome["problems"])
+    assert payload["tools"] == [{"name": "WebSearch"}]
+    assert payload["temperature"] == 0.1
+    assert outcome["filtered"] == 0
+    assert len(problems) == 1
+    assert isinstance(problems[0], str)
+    assert "must compare one field" in problems[0]
 
 
 def test_a_selector_only_write_path_is_refused_when_the_file_loads(tmp_path: Path) -> None:
@@ -274,7 +289,7 @@ def test_a_selector_only_write_path_is_refused_when_the_file_loads(tmp_path: Pat
 
 def test_a_header_condition_gates_a_rule_on_the_callers_own_headers() -> None:
     """Upstream `headers` conditions: every configured header must match."""
-    rules = {
+    rules: dict[str, JsonValue] = {
         "override": [
             {
                 "models": [{"name": "claude-*", "headers": {"X-Client-Tier": "tenant-*-region-*"}}],
@@ -288,8 +303,8 @@ def test_a_header_condition_gates_a_rule_on_the_callers_own_headers() -> None:
         "claude-sonnet-4",
         headers={"X-Client-Tier": "tenant-acme-region-eu"},
     )
-    assert matched["payload"]["metadata"]["tier_seen"] is True
-    assert matched["outcome"]["overridden"] == 1
+    assert _as_dict(_as_dict(matched["payload"])["metadata"])["tier_seen"] is True
+    assert _as_dict(matched["outcome"])["overridden"] == 1
 
     # A header the request does not carry cannot match, and neither can a
     # value outside the pattern.
@@ -297,12 +312,12 @@ def test_a_header_condition_gates_a_rule_on_the_callers_own_headers() -> None:
         missed = _apply(
             rules, {"model": "claude-sonnet-4", "metadata": {}}, "claude-sonnet-4", headers=headers
         )
-        assert "tier_seen" not in missed["payload"]["metadata"]
-        assert missed["outcome"]["changed"] is False
+        assert "tier_seen" not in _as_dict(_as_dict(missed["payload"])["metadata"])
+        assert _as_dict(missed["outcome"])["changed"] is False
 
 
 def test_match_not_match_exist_and_not_exist_select_on_payload_shape() -> None:
-    rules = {
+    rules: dict[str, JsonValue] = {
         "override": [
             {
                 "models": [{"name": "claude-*", "match": [{"metadata.client": "codex"}]}],
@@ -327,12 +342,12 @@ def test_match_not_match_exist_and_not_exist_select_on_payload_shape() -> None:
         {"model": "claude-sonnet-4", "metadata": {"client": "codex", "user_id": "u"}},
         "claude-sonnet-4",
     )
-    metadata = hit["payload"]["metadata"]
+    metadata = _as_dict(_as_dict(hit["payload"])["metadata"])
     assert metadata["matched"] is True
     assert metadata["not_matched"] is True
     assert metadata["existed"] is True
     assert metadata["not_existed"] is True
-    assert hit["outcome"]["overridden"] == 4
+    assert _as_dict(hit["outcome"])["overridden"] == 4
 
     missed = _apply(
         rules,
@@ -342,17 +357,17 @@ def test_match_not_match_exist_and_not_exist_select_on_payload_shape() -> None:
         },
         "claude-sonnet-4",
     )
-    assert missed["payload"]["metadata"] == {
+    assert _as_dict(missed["payload"])["metadata"] == {
         "client": "claude",
         "mode": "dev",
         "disable_payload": 1,
     }
-    assert missed["outcome"]["changed"] is False
+    assert _as_dict(missed["outcome"])["changed"] is False
 
 
 def test_a_malformed_condition_path_is_reported_and_skips_only_its_rule() -> None:
     """A bad condition path must not fail the request nor the good rules."""
-    rules = {
+    rules: dict[str, JsonValue] = {
         "override": [
             {
                 "models": [{"name": "claude-*", "match": [{"a..b": 1}]}],
@@ -362,10 +377,13 @@ def test_a_malformed_condition_path_is_reported_and_skips_only_its_rule() -> Non
         ]
     }
     result = _apply(rules, {"model": "claude-sonnet-4", "metadata": {}}, "claude-sonnet-4")
-    assert "bad" not in result["payload"]["metadata"]
-    assert result["payload"]["metadata"]["good"] is True
-    assert len(result["outcome"]["problems"]) == 1
-    assert "empty path segment" in result["outcome"]["problems"][0]
+    metadata = _as_dict(_as_dict(result["payload"])["metadata"])
+    problems = _as_list(_as_dict(result["outcome"])["problems"])
+    assert "bad" not in metadata
+    assert metadata["good"] is True
+    assert len(problems) == 1
+    assert isinstance(problems[0], str)
+    assert "empty path segment" in problems[0]
 
 
 def test_a_header_without_a_colon_is_refused_by_the_seam() -> None:
@@ -387,7 +405,7 @@ def test_raw_rules_set_json_text_and_are_refused_when_unparsable(tmp_path: Path)
     schema into a parameter; a plain string value would reach the provider as
     text, which is the bug this pins.
     """
-    rules = {
+    rules: dict[str, JsonValue] = {
         "default-raw": [
             {
                 "models": [{"name": "gemini-*"}],
@@ -402,8 +420,8 @@ def test_raw_rules_set_json_text_and_are_refused_when_unparsable(tmp_path: Path)
         "gemini-2.5-pro",
         protocol="gemini",
     )
-    payload = result["payload"]
-    assert payload["generationConfig"]["responseJsonSchema"] == {"type": "object"}
+    payload = _as_dict(result["payload"])
+    assert _as_dict(payload["generationConfig"])["responseJsonSchema"] == {"type": "object"}
     assert payload["candidateCount"] == 2
     assert result["outcome"] == {
         "defaulted": 1,
@@ -438,7 +456,7 @@ def test_from_protocol_selects_on_the_shape_the_client_spoke() -> None:
     callers that hit the same route. The process seam must expose the same
     distinction, including "unknown source cannot satisfy a pinned pattern".
     """
-    rules = {
+    rules: dict[str, JsonValue] = {
         "override": [
             {
                 "models": [{"name": "claude-*", "from-protocol": "openai"}],
@@ -456,8 +474,9 @@ def test_from_protocol_selects_on_the_shape_the_client_spoke() -> None:
         "claude-sonnet-4",
         from_protocol="openai",
     )
-    assert chat["payload"]["max_tokens"] == 32
-    assert "metadata" not in chat["payload"], "the Claude-shaped rule must not fire"
+    chat_payload = _as_dict(chat["payload"])
+    assert chat_payload["max_tokens"] == 32
+    assert "metadata" not in chat_payload, "the Claude-shaped rule must not fire"
 
     messages = _apply(
         rules,
@@ -465,18 +484,30 @@ def test_from_protocol_selects_on_the_shape_the_client_spoke() -> None:
         "claude-sonnet-4",
         from_protocol="claude",
     )
-    assert messages["payload"]["max_tokens"] == 1024
-    assert messages["payload"]["metadata"]["via"] == "messages"
+    messages_payload = _as_dict(messages["payload"])
+    assert messages_payload["max_tokens"] == 1024
+    assert _as_dict(messages_payload["metadata"])["via"] == "messages"
 
     unknown = _apply(rules, {"max_tokens": 1024}, "claude-sonnet-4")
-    assert unknown["payload"]["max_tokens"] == 1024
-    assert "metadata" not in unknown["payload"]
-    assert unknown["outcome"]["changed"] is False
+    unknown_payload = _as_dict(unknown["payload"])
+    assert unknown_payload["max_tokens"] == 1024
+    assert "metadata" not in unknown_payload
+    assert _as_dict(unknown["outcome"])["changed"] is False
+
+
+@dataclass(frozen=True)
+class _SettingsApplyResult:
+    returncode: int
+    stderr: str
+    result: dict[str, JsonValue] | None
 
 
 def _apply_from_settings(
-    settings: dict[str, Any], payload: dict[str, Any], model: str, tmp_path: Path
-) -> tuple[int, str, dict[str, Any] | None]:
+    settings: dict[str, JsonValue],
+    payload: dict[str, JsonValue],
+    model: str,
+    tmp_path: Path,
+) -> _SettingsApplyResult:
     settings_file = tmp_path / "settings.json"
     settings_file.write_text(json.dumps(settings))
     completed = process.run(
@@ -494,7 +525,7 @@ def _apply_from_settings(
         timeout=30,
     )
     parsed = json.loads(completed.stdout) if completed.returncode == 0 else None
-    return completed.returncode, completed.stderr, parsed
+    return _SettingsApplyResult(completed.returncode, completed.stderr, parsed)
 
 
 def test_settings_json_owns_the_rules_under_requests_payload(tmp_path: Path) -> None:
@@ -503,7 +534,7 @@ def test_settings_json_owns_the_rules_under_requests_payload(tmp_path: Path) -> 
     The key mirrors upstream's own config section, so a rules file an operator
     already has can be pasted under `requests.payload` unchanged.
     """
-    settings = {
+    settings: dict[str, JsonValue] = {
         "requests": {
             "payload": {
                 "override": [{"models": [{"name": "claude-*"}], "params": {"temperature": 0.3}}]
@@ -511,33 +542,33 @@ def test_settings_json_owns_the_rules_under_requests_payload(tmp_path: Path) -> 
         },
         "model_contexts": {"windows": {"claude-sonnet-4": 200000}},
     }
-    code, stderr, result = _apply_from_settings(
+    outcome = _apply_from_settings(
         settings, {"model": "claude-sonnet-4", "temperature": 1.0}, "claude-sonnet-4", tmp_path
     )
-    assert code == 0, stderr
-    assert result is not None
-    assert result["payload"]["temperature"] == 0.3
-    assert result["outcome"]["overridden"] == 1
+    assert outcome.returncode == 0, outcome.stderr
+    assert outcome.result is not None
+    assert _as_dict(outcome.result["payload"])["temperature"] == 0.3
+    assert _as_dict(outcome.result["outcome"])["overridden"] == 1
 
 
 def test_settings_without_the_payload_key_is_a_named_refusal(tmp_path: Path) -> None:
     """A settings file that carries no rules must say so, not silently pass."""
-    code, stderr, _ = _apply_from_settings(
+    outcome = _apply_from_settings(
         {"model_contexts": {"windows": {}}},
         {"model": "claude-sonnet-4"},
         "claude-sonnet-4",
         tmp_path,
     )
-    assert code == 2
-    assert "requests.payload" in stderr, stderr
+    assert outcome.returncode == 2
+    assert "requests.payload" in outcome.stderr, outcome.stderr
 
 
 def test_settings_payload_with_a_typo_is_refused_rather_than_ignored(tmp_path: Path) -> None:
-    code, stderr, _ = _apply_from_settings(
+    outcome = _apply_from_settings(
         {"requests": {"payload": {"defualt": []}}},
         {"model": "claude-sonnet-4"},
         "claude-sonnet-4",
         tmp_path,
     )
-    assert code == 2
-    assert "requests.payload" in stderr, stderr
+    assert outcome.returncode == 2
+    assert "requests.payload" in outcome.stderr, outcome.stderr

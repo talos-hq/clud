@@ -20,6 +20,7 @@ from typing import ClassVar
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests.process import run as run_process
 
@@ -44,12 +45,12 @@ def _clud() -> Path:
 
 
 @pytest.fixture(scope="module")
-def installed(tmp_path_factory: pytest.TempPathFactory) -> dict[str, str]:
+def installed(tmp_path_factory: pytest.TempPathFactory) -> EnvDict:
     clud = _clud()
     home = tmp_path_factory.mktemp("home")
     vault = tmp_path_factory.mktemp("vault")
     (vault / VAULT_FILE).write_text(CANARY, encoding="utf-8")
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     for name in ("DEEPSEEK_API_KEY", "OPENROUTER_API_KEY"):
         env.pop(name, None)
     env["HOME"] = str(home)

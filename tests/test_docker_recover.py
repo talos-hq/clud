@@ -262,7 +262,7 @@ def test_missing_pipe_engine_down_classifies_as_engine_unavailable(dr):
         "The system cannot find the file specified.",
         free_disk_bytes=100 * 1024**3,
         free_mem_bytes=8 * 1024**3,
-        wsl_docker_distro_state="Stopped",
+        wsl_docker_distro_state=dr.WslDistroState.STOPPED,
     )
     assert dr.classify_failure(snap) == dr.CAT_ENGINE_UNAVAILABLE
     report = dr.assess_health(snap)
@@ -986,7 +986,7 @@ def test_engine_wedged_classification_and_ladder(dr):
         engine_state=dr.ENGINE_SERVER_ERROR,
         free_mem_bytes=86 * 1024**3,
         free_disk_bytes=55 * 1024**3,
-        wsl_docker_distro_state="Running",
+        wsl_docker_distro_state=dr.WslDistroState.RUNNING,
     )
     assert dr.classify_failure(wedged) == dr.CAT_ENGINE_WEDGED
 
@@ -1008,7 +1008,7 @@ def test_doctor_reports_engine_unhealthy_not_unreachable(dr):
         engine_state=dr.ENGINE_SERVER_ERROR,
         free_mem_bytes=86 * 1024**3,
         free_disk_bytes=55 * 1024**3,
-        wsl_docker_distro_state="Running",
+        wsl_docker_distro_state=dr.WslDistroState.RUNNING,
     )
     text = " ".join(dr.assess_health(wedged).failures)
     assert "server reachable but engine unhealthy" in text
@@ -1035,16 +1035,20 @@ def test_engine_wedged_is_conservative(dr):
     )
     # Distro not running -> the #531 shape, not this one.
     stopped = dr.HealthSnapshot(
-        **base, engine_state=dr.ENGINE_SERVER_ERROR, wsl_docker_distro_state="Stopped"
+        **base,
+        engine_state=dr.ENGINE_SERVER_ERROR,
+        wsl_docker_distro_state=dr.WslDistroState.STOPPED,
     )
     assert dr.classify_failure(stopped) == dr.CAT_ENGINE_UNAVAILABLE
     # Server unreachable (pipe absent) -> also not this one.
     unreachable = dr.HealthSnapshot(
-        **base, engine_state=dr.ENGINE_UNREACHABLE, wsl_docker_distro_state="Running"
+        **base,
+        engine_state=dr.ENGINE_UNREACHABLE,
+        wsl_docker_distro_state=dr.WslDistroState.RUNNING,
     )
     assert dr.classify_failure(unreachable) == dr.CAT_ENGINE_UNAVAILABLE
     # Unknown engine state (older snapshot) -> unchanged behaviour.
-    unknown = dr.HealthSnapshot(**base, wsl_docker_distro_state="Running")
+    unknown = dr.HealthSnapshot(**base, wsl_docker_distro_state=dr.WslDistroState.RUNNING)
     assert dr.classify_failure(unknown) == dr.CAT_ENGINE_UNAVAILABLE
     # Resource pressure still wins - it is checked first.
     starved = dr.HealthSnapshot(
@@ -1053,7 +1057,7 @@ def test_engine_wedged_is_conservative(dr):
         engine_state=dr.ENGINE_SERVER_ERROR,
         free_mem_bytes=1,
         free_disk_bytes=1,
-        wsl_docker_distro_state="Running",
+        wsl_docker_distro_state=dr.WslDistroState.RUNNING,
     )
     assert dr.classify_failure(starved) == dr.CAT_STORAGE_PRESSURE
 
@@ -1224,7 +1228,7 @@ def test_engine_timeout_alone_never_recommends_deleting_the_disk(dr):
         engine_error="docker server did not respond within the probe timeout",
         free_mem_bytes=86 * 1024**3,
         free_disk_bytes=55 * 1024**3,
-        wsl_docker_distro_state="Running",
+        wsl_docker_distro_state=dr.WslDistroState.RUNNING,
     )
     assert dr.classify_failure(starting) != dr.CAT_ENGINE_WEDGED
     ladder = dr.recommended_remedy(dr.assess_health(starting), disk_low=False)
@@ -1248,7 +1252,7 @@ def test_engine_wedged_does_not_steal_healthy_or_resource_pressure(dr):
         engine_state=dr.ENGINE_SERVER_ERROR,
         free_mem_bytes=1,
         free_disk_bytes=55 * 1024**3,
-        wsl_docker_distro_state="Running",
+        wsl_docker_distro_state=dr.WslDistroState.RUNNING,
     )
     assert dr.classify_failure(mem) == dr.CAT_RESOURCE_PRESSURE
     # No WSL distro state at all (macOS/Linux) never wedges.

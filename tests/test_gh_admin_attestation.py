@@ -6,11 +6,13 @@ import base64
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from prooft import Repo
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.test_gh_shim import _alias, _no_session, _session
@@ -40,10 +42,15 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+@dataclass(frozen=True)
+class _MergeWorld:
+    alias: Path
+    repo: Path
+    env: EnvDict
+
+
 @pytest.fixture(params=[False, True], ids=["standalone", "session"])
-def merge_world(
-    tmp_path: Path, request: pytest.FixtureRequest
-) -> tuple[Path, Path, dict[str, str]]:
+def merge_world(tmp_path: Path, request: pytest.FixtureRequest) -> _MergeWorld:
     alias = _alias(tmp_path)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -93,7 +100,7 @@ def merge_world(
     if request.param:
         env.update(_session(alias))
         env["CLUD_GH_SHIM_TARGET"] = str(real)
-    return alias, repo, env
+    return _MergeWorld(alias=alias, repo=repo, env=env)
 
 
 def _publish(repo: Path, env: dict[str, str], *, raced: bool = False) -> str:
@@ -107,8 +114,8 @@ def _publish(repo: Path, env: dict[str, str], *, raced: bool = False) -> str:
 
 
 @pytest.mark.parametrize("scenario", ["attested", "skip", "non_admin"])
-def test_allowed_merge(merge_world: tuple[Path, Path, dict[str, str]], scenario: str) -> None:
-    alias, repo, env = merge_world
+def test_allowed_merge(merge_world: _MergeWorld, scenario: str) -> None:
+    alias, repo, env = merge_world.alias, merge_world.repo, merge_world.env
     args = ["pr", "merge", "7", "--merge"]
     if scenario != "non_admin":
         args.append("--admin")
@@ -143,8 +150,8 @@ def test_allowed_merge(merge_world: tuple[Path, Path, dict[str, str]], scenario:
 @pytest.mark.parametrize(
     "scenario", ["unattested", "wrong_tree", "raced", "stale_pin", "prefix_admin"]
 )
-def test_refused_merge(merge_world: tuple[Path, Path, dict[str, str]], scenario: str) -> None:
-    alias, repo, env = merge_world
+def test_refused_merge(merge_world: _MergeWorld, scenario: str) -> None:
+    alias, repo, env = merge_world.alias, merge_world.repo, merge_world.env
     if scenario == "wrong_tree":
         Repo(repo).stamp([GATE])
         (repo / "README.md").write_text("changed outside the lane inputs\n", encoding="utf-8")

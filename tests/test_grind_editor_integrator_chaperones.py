@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ci.ci_types import JsonValue
 from tests import process
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,21 +25,21 @@ ASSETS = ROOT / "crates/clud-bin/assets"
 HEAD = "b" * 40
 
 
-def _slow(value: Any, ms: int = 80) -> dict[str, Any]:
+def _slow(value: JsonValue, ms: int = 80) -> dict[str, JsonValue]:
     return {"delay_ms": ms, "value": value}
 
 
-def _verdict(verdict: str, **extra: Any) -> dict[str, Any]:
+def _verdict(verdict: str, **extra: JsonValue) -> dict[str, JsonValue]:
     return {"verdict": verdict, "summary": verdict, **extra}
 
 
 MERGED = _verdict("merged", exit_code=0)
-FIXED = {"pushed": True, "summary": "fixed", "head_sha": HEAD}
+FIXED: dict[str, JsonValue] = {"pushed": True, "summary": "fixed", "head_sha": HEAD}
 
 
 def probe(
     tmp_path: Path,
-    script: dict[str, list[Any]],
+    script: dict[str, list[JsonValue]],
     goals: tuple[str, ...] = ("g1",),
     mode: str = "sequential",
     **extra: Any,
@@ -208,7 +209,7 @@ def test_chaperones_fix_up_themselves_without_the_integrator_lock(tmp_path: Path
 def test_the_fixup_pool_is_bounded_and_recycles_a_warm_worktree(tmp_path: Path) -> None:
     fails = _verdict("needs_fixup", failure_log="ejected")
     goals = ("g1", "g2", "g3", "g4")
-    script: dict[str, list[Any]] = {f"chaperone:{g}": [fails, MERGED] for g in goals}
+    script: dict[str, list[JsonValue]] = {f"chaperone:{g}": [fails, MERGED] for g in goals}
     script["chaperone-fix:"] = [_slow(FIXED) for _ in goals]
     out = probe(tmp_path, script, goals=goals, mode="parallel", fixupPool=2)
     assert _peak(out, "chaperone-fix:") == 2
@@ -282,11 +283,12 @@ def test_a_chaperone_tool_mistake_spends_no_fix_round_and_is_bounded(tmp_path: P
 
 
 def test_a_dependent_starts_integrating_only_after_its_dependency_merged(tmp_path: Path) -> None:
-    def planned(depends: list[str], name: str) -> dict[str, Any]:
+    def planned(depends: list[str], name: str) -> dict[str, JsonValue]:
+        depends_on: list[JsonValue] = list(depends)
         return {
             "checkout": str(tmp_path),
             "branch": f"grind/{name}",
-            "depends_on": depends,
+            "depends_on": depends_on,
             "verify": "true",
             "tasks": [{"id": "t", "files": ["a.rs"], "instructions": "do"}],
         }
@@ -308,11 +310,12 @@ def test_a_dependent_starts_integrating_only_after_its_dependency_merged(tmp_pat
 def test_a_sequential_dependent_waits_for_a_dependency_still_in_its_chaperone(
     tmp_path: Path,
 ) -> None:
-    def planned(depends: list[str], name: str) -> dict[str, Any]:
+    def planned(depends: list[str], name: str) -> dict[str, JsonValue]:
+        depends_on: list[JsonValue] = list(depends)
         return {
             "checkout": str(tmp_path),
             "branch": f"grind/{name}",
-            "depends_on": depends,
+            "depends_on": depends_on,
             "verify": "true",
             "tasks": [{"id": "t", "files": ["a.rs"], "instructions": "do"}],
         }
@@ -331,11 +334,12 @@ def test_a_sequential_dependent_waits_for_a_dependency_still_in_its_chaperone(
 
 
 def test_a_dependent_is_blocked_when_its_dependency_gets_stuck(tmp_path: Path) -> None:
-    def planned(depends: list[str]) -> dict[str, Any]:
+    def planned(depends: list[str]) -> dict[str, JsonValue]:
+        depends_on: list[JsonValue] = list(depends)
         return {
             "checkout": str(tmp_path),
             "branch": "grind/x",
-            "depends_on": depends,
+            "depends_on": depends_on,
             "verify": "true",
             "tasks": [{"id": "t", "files": ["a.rs"], "instructions": "do"}],
         }

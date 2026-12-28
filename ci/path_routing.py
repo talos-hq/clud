@@ -1,3 +1,4 @@
+# pyright: strict
 """Declarative TEST-004 path-to-suite and path-to-OS router (#3402, forge-ci/ci.yml#518).
 
 Classifies a PR or merge-group diff into:

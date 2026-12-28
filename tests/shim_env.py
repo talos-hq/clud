@@ -12,6 +12,7 @@ import functools
 import json
 from pathlib import Path
 
+from ci.ci_types import EnvDict
 from tests import process
 
 
@@ -27,16 +28,18 @@ def registry(shim: Path) -> dict:
     return _registry(str(shim))
 
 
-def session_env(shim: Path, shim_dir: Path) -> dict[str, str]:
+def session_env(shim: Path, shim_dir: Path) -> EnvDict:
     """The keys every in-session alias needs: the ABI stamp and alias dir."""
     info = registry(shim)
-    return {
-        info["abi_key"]: info["abi"],
-        info["session_dir_key"]: str(shim_dir),
-        # A session without this key reads the user's settings and reaches
-        # the user's own daemon (#1743); a test opts in explicitly.
-        "CLUD_GH_READ_BROKER": "0",
-    }
+    return EnvDict(
+        {
+            info["abi_key"]: info["abi"],
+            info["session_dir_key"]: str(shim_dir),
+            # A session without this key reads the user's settings and reaches
+            # the user's own daemon (#1743); a test opts in explicitly.
+            "CLUD_GH_READ_BROKER": "0",
+        }
+    )
 
 
 def session_key_names(shim: Path) -> set[str]:

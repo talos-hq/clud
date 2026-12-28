@@ -11,7 +11,14 @@ from typing import Any
 
 import pytest
 
-from tests.harness.harness import Harness, RunResult
+from tests.harness.harness import (
+    Harness,
+    JsonMapping,
+    MockRole,
+    MockScript,
+    MockStep,
+    RunResult,
+)
 from tests.harness.test_grind import (
     _after,
     _bash,
@@ -56,63 +63,68 @@ def capture_resume_input(h: Harness, monkeypatch: pytest.MonkeyPatch) -> Path:
     return output
 
 
-def gate_role(name: str, goal: str, tag: str, ready: bool, epoch: int | None = None) -> dict:
-    role = {
-        "name": name,
-        "match": "You are the /grind gate checker",
-        "match_prompt": [
-            f"Goal {goal}:",
-        ],
-        "steps": [
-            _bash(f"gh release view {tag} --repo o/r"),
-            _after({"is_error": not ready}, _structured({"ready": ready, "evidence": tag})),
-        ],
-    }
+def gate_role(name: str, goal: str, tag: str, ready: bool, epoch: int | None = None) -> MockRole:
+    role = MockRole(
+        {
+            "name": name,
+            "match": "You are the /grind gate checker",
+            "match_prompt": [
+                f"Goal {goal}:",
+            ],
+            "steps": [
+                _bash(f"gh release view {tag} --repo o/r"),
+                _after({"is_error": not ready}, _structured({"ready": ready, "evidence": tag})),
+            ],
+        }
+    )
     if epoch is not None:
         role["match_prompt"].append(f"Observation: {epoch}/1.")
     return role
 
 
-def native_resume_steps(captured: Path, scheduled: bool) -> list[dict[str, Any]]:
-    steps = [{"text": "unused"}, {"text": "unused"}]
+def native_resume_steps(captured: Path, scheduled: bool) -> list[MockStep]:
+    steps: list[MockStep] = [MockStep({"text": "unused"}), MockStep({"text": "unused"})]
     if scheduled:
         steps.extend(
             [
-                {
-                    "tool_use": {
-                        "name": "ScheduleWakeup",
-                        "input": {
-                            "delaySeconds": 60,
-                            "noop": False,
-                            "reason": (
-                                "Resume the deferred publication branch after its native wakeup."
-                            ),
-                            "prompt": 'WAKE_DEFERRED_GRAPH remaining_goals=["b","c"]',
-                        },
+                MockStep(
+                    {
+                        "tool_use": {
+                            "name": "ScheduleWakeup",
+                            "input": {
+                                "delaySeconds": 60,
+                                "noop": False,
+                                "reason": (
+                                    "Resume the deferred publication branch "
+                                    "after its native wakeup."
+                                ),
+                                "prompt": 'WAKE_DEFERRED_GRAPH remaining_goals=["b","c"]',
+                            },
+                        }
                     }
-                },
-                _after({"is_error": False}, {"text": "GRAPH_RESUMPTION_ARMED"}),
+                ),
+                MockStep(_after({"is_error": False}, {"text": "GRAPH_RESUMPTION_ARMED"})),
             ]
         )
     steps.extend(
         [
-            {"tool_use": {"name": "Workflow", "input_file": str(captured)}},
-            _after({"is_error": False}, {"text": "NATIVE_RESUME_STARTED"}),
+            MockStep({"tool_use": {"name": "Workflow", "input_file": str(captured)}}),
+            MockStep(_after({"is_error": False}, {"text": "NATIVE_RESUME_STARTED"})),
         ]
     )
     if scheduled:
         steps.extend(
             [
-                {"tool_use": {"name": "ScheduleWakeup", "input": {"stop": True}}},
-                _after({"is_error": False}, {"text": "NATIVE_GRAPH_RESUME_COMPLETE"}),
+                MockStep({"tool_use": {"name": "ScheduleWakeup", "input": {"stop": True}}}),
+                MockStep(_after({"is_error": False}, {"text": "NATIVE_GRAPH_RESUME_COMPLETE"})),
             ]
         )
     else:
-        steps.append({"text": "NATIVE_GRAPH_RESUME_COMPLETE"})
+        steps.append(MockStep({"text": "NATIVE_GRAPH_RESUME_COMPLETE"}))
     return steps
 
 
-def scheduled_resume(h: Harness, script: dict[str, Any]) -> RunResult:
+def scheduled_resume(h: Harness, script: MockScript | JsonMapping) -> RunResult:
     """Keep native wakeup failures observable after the PTY times out."""
     try:
         return h.run_clud_interactive(
@@ -607,7 +619,7 @@ def test_native_resume_replays_one_unchanged_agent(
         "---\nname: resume-cache-probe\ndescription: Native cache probe\ntools: [Bash]\n---\n"
         "NATIVE_CACHE_PROBE_ROLE\n"
     )
-    options = {"agentType": "resume-cache-probe", "label": "cache-probe"}
+    options: Any = {"agentType": "resume-cache-probe", "label": "cache-probe"}
     if structured:
         options["schema"] = {
             "type": "object",

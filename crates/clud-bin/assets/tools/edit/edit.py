@@ -264,7 +264,7 @@ SEG_RE = re.compile(
 @dataclass
 class Seg:
     key: str
-    sel: str | None  # "k=v" or "N" or None
+    sel: str | None  # selector expression (k=v or index N) or None
 
 
 def parse_path(path: str) -> list[Seg]:
@@ -362,7 +362,13 @@ class KV:
     value: str
 
 
-def _value_span(line: str, start: int) -> tuple[int, int]:
+@dataclass(frozen=True)
+class ValueSpan:
+    start: int
+    end: int
+
+
+def _value_span(line: str, start: int) -> ValueSpan:
     i, depth, quote = start, 0, None
     body = line.rstrip("\r\n")
     while i < len(body):
@@ -385,7 +391,7 @@ def _value_span(line: str, start: int) -> tuple[int, int]:
         raise EditError("value spans several lines; use `edit text` for it")
     vend = len(body[:i].rstrip())
     vstart = start + (len(body[start:]) - len(body[start:].lstrip()))
-    return vstart, vend
+    return ValueSpan(vstart, vend)
 
 
 def _find_kv(lines: list[str], sec: Section, keys: list[str]) -> KV | None:
@@ -395,8 +401,8 @@ def _find_kv(lines: list[str], sec: Section, keys: list[str]) -> KV | None:
         if not m or lines[i].lstrip().startswith("#"):
             continue
         if toml_keys(m.group(2)) == keys:
-            vs, ve = _value_span(lines[i], m.end())
-            hits.append(KV(i, vs, ve, lines[i][vs:ve]))
+            span = _value_span(lines[i], m.end())
+            hits.append(KV(i, span.start, span.end, lines[i][span.start : span.end]))
     if len(hits) > 1:
         raise EditError(f"key {'.'.join(keys)} appears {len(hits)} times in one table")
     return hits[0] if hits else None
@@ -410,8 +416,15 @@ def _children(secs, parent_idx, keys, is_array):
     ]
 
 
-def toml_resolve(lines: list[str], segs: list[Seg]) -> tuple[Section, list[str], int]:
-    """Return (section holding the key, remaining dotted key, section idx)."""
+@dataclass(frozen=True)
+class ResolvedTomlPath:
+    section: Section
+    keys: list[str]
+    section_index: int
+
+
+def toml_resolve(lines: list[str], segs: list[Seg]) -> ResolvedTomlPath:
+    """Return section holding the key, remaining dotted key, and section index."""
     secs = toml_sections(lines)
     cur, base = 0, []
     last_sel = max((i for i, s in enumerate(segs) if s.sel is not None), default=-1)
@@ -432,8 +445,8 @@ def toml_resolve(lines: list[str], segs: list[Seg]) -> tuple[Section, list[str],
     for cut in range(len(rest) - 1, 0, -1):
         sub = _children(secs, cur, base + rest[:cut], False)
         if len(sub) == 1:
-            return secs[sub[0]], rest[cut:], sub[0]
-    return secs[cur], rest, cur
+            return ResolvedTomlPath(secs[sub[0]], rest[cut:], sub[0])
+    return ResolvedTomlPath(secs[cur], rest, cur)
 
 
 def _where(segs: list[Seg], i: int) -> str:
@@ -477,24 +490,33 @@ def _select(items, sel: str):
     return hits[0]
 
 
+def _require_value(value: str | None) -> str:
+    if value is None:
+        raise EditError("value is required")
+    return value
+
+
 def toml_edit(text: str, verb: str, path: str, value: str | None, create: bool) -> str:
     segs = parse_path(path)
     lines = text.splitlines(keepends=True)
-    sec, rest, _ = toml_resolve(lines, segs)
+    resolved = toml_resolve(lines, segs)
+    sec, rest = resolved.section, resolved.keys
     hit = _find_kv(lines, sec, rest)
     if verb == "get":
         if hit is None:
             raise EditError(f"{path}: not found")
         return hit.value
-    if hit is None and not (verb == "set" and create):
-        raise EditError(f"{path}: not found (pass --create to add it)")
     if verb == "delete":
+        if hit is None:
+            raise EditError(f"{path}: not found (pass --create to add it)")
         del lines[hit.line]
     elif hit is None:
-        _insert_kv(lines, sec, rest, value)
+        if not (verb == "set" and create):
+            raise EditError(f"{path}: not found (pass --create to add it)")
+        _insert_kv(lines, sec, rest, _require_value(value))
     else:
         ln = lines[hit.line]
-        lines[hit.line] = ln[: hit.vstart] + value + ln[hit.vend :]
+        lines[hit.line] = ln[: hit.vstart] + _require_value(value) + ln[hit.vend :]
     new = "".join(lines)
     _verify_toml(new, segs, verb, value)
     return new
@@ -522,7 +544,7 @@ def _verify_toml(new: str, segs: list[Seg], verb: str, value: str | None) -> Non
         if verb == "delete":
             return
         raise EditError("edit did not land on the requested path; refusing") from None
-    if verb == "delete" or got != tomllib.loads("v = " + value)["v"]:
+    if verb == "delete" or got != tomllib.loads("v = " + _require_value(value))["v"]:
         raise EditError("edit did not land on the requested path; refusing")
 
 
@@ -534,6 +556,12 @@ class Binding:
     path: list[str]
     start: int  # offset of the value expression
     end: int  # offset of the terminating ';'
+
+
+@dataclass(frozen=True)
+class AttrPath:
+    parts: list[str]
+    next_index: int
 
 
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_'-]*")
@@ -636,7 +664,7 @@ class NixScanner:
             if m and m.group(0) == "inherit":
                 i = self.skip_expr_until(m.end(), ";") + 1
                 continue
-            _, i = self.attrpath(i)
+            i = self.attrpath(i).next_index
             if not self.s.startswith("=", i):
                 raise EditError(f"expected '=' in let at line {line_of(self.s, i)}")
             i = self.skip_expr_until(i + 1, ";") + 1
@@ -658,7 +686,7 @@ class NixScanner:
         k = self.skip_ws(m.end())
         return k < len(self.s) and self.s[k] in ",?}"
 
-    def attrpath(self, i: int) -> tuple[list[str], int]:
+    def attrpath(self, i: int) -> AttrPath:
         parts = []
         while True:
             i = self.skip_ws(i)
@@ -674,7 +702,7 @@ class NixScanner:
                 i = m.end()
             i = self.skip_ws(i)
             if not self.s.startswith(".", i):
-                return parts, i
+                return AttrPath(parts, i)
             i += 1
 
     def attrset_body(self, i: int, prefix: list[str] | None) -> int:
@@ -689,7 +717,8 @@ class NixScanner:
             if m and m.group(0) == "inherit":
                 i = self.skip_expr_until(m.end(), ";") + 1
                 continue
-            parts, i = self.attrpath(i)
+            parsed = self.attrpath(i)
+            parts, i = parsed.parts, parsed.next_index
             if not s.startswith("=", i):
                 raise EditError(f"expected '=' after {'.'.join(parts)} at line {line_of(s, i)}")
             full = None if prefix is None else prefix + parts
@@ -720,9 +749,10 @@ def nix_edit(text: str, verb: str, path: str, value: str | None) -> str:
         return text[b.start : b.end].rstrip()
     old_val = text[b.start : b.end]
     trail = old_val[len(old_val.rstrip()) :]
-    new = text[: b.start] + value.strip() + trail + text[b.end :]
+    val = _require_value(value).strip()
+    new = text[: b.start] + val + trail + text[b.end :]
     after = [x for x in NixScanner(new).scan() if x.path == want]
-    if len(after) != 1 or new[after[0].start : after[0].end].rstrip() != value.strip():
+    if len(after) != 1 or new[after[0].start : after[0].end].rstrip() != val:
         raise EditError("EXPR changes the file's structure (unbalanced or contains ';'); refusing")
     return new
 
@@ -745,7 +775,7 @@ def _common(a: list[str], b: list[str]) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="edit.py", description=__doc__.split("\n\n")[0])
+    p = argparse.ArgumentParser(prog="edit.py", description=(__doc__ or "").split("\n\n")[0])
     fam = p.add_subparsers(dest="family", required=True)
 
     tp = fam.add_parser("toml")

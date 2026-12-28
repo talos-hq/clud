@@ -199,13 +199,16 @@ import socket
 import sys
 import time
 import urllib.request
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from enum import IntEnum
+from enum import Enum, IntEnum
 from pathlib import Path
-from typing import NoReturn, TextIO
+from typing import NamedTuple, NoReturn, TextIO, TypeAlias
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
+
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 
 class WatchExit(IntEnum):
@@ -406,13 +409,22 @@ def normalize_log(text: str) -> str:
     return "\n".join(LOG_LINE_PREFIX.sub("", line) for line in lines)
 
 
+class ClassifierRule(NamedTuple):
+    pattern: re.Pattern[str]
+    label: str
+
+
 # First-error classifier patterns, applied to the normalized log.
 # Order matters: first match wins.
-CLASSIFIERS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"^Diff in .*?:\d+:|run `cargo fmt", re.MULTILINE), "rustfmt drift"),
-    (re.compile(r"^error: .*?clippy::|warning:.*?clippy::", re.MULTILINE), "clippy warning"),
-    (re.compile(r"^error\[E\d+\]:|^error: could not compile", re.MULTILINE), "compile error"),
-    (
+CLASSIFIERS: list[ClassifierRule] = [
+    ClassifierRule(re.compile(r"^Diff in .*?:\d+:|run `cargo fmt", re.MULTILINE), "rustfmt drift"),
+    ClassifierRule(
+        re.compile(r"^error: .*?clippy::|warning:.*?clippy::", re.MULTILINE), "clippy warning"
+    ),
+    ClassifierRule(
+        re.compile(r"^error\[E\d+\]:|^error: could not compile", re.MULTILINE), "compile error"
+    ),
+    ClassifierRule(
         re.compile(
             r"^thread .*? panicked at"
             r"|FAILED \(\d+\)"
@@ -430,11 +442,11 @@ CLASSIFIERS: list[tuple[re.Pattern[str], str]] = [
         ),
         "test failure",
     ),
-    (
+    ClassifierRule(
         re.compile(r"^ruff (check|format).*?(failed|error)", re.MULTILINE | re.IGNORECASE),
         "ruff violation",
     ),
-    (
+    ClassifierRule(
         re.compile(
             r"timed out|connection refused|temporary failure|EAI_AGAIN|503 Service",
             re.MULTILINE | re.IGNORECASE,
@@ -596,25 +608,42 @@ def shared_reads() -> bool:
     return broker_reads() or ghd_reads()
 
 
-# REST GETs this process sent outside a broker: path -> (ETag, parsed body).
-_CONDITIONAL_CACHE: dict[str, tuple[str, object]] = {}
+@dataclass(frozen=True)
+class CachedResponse:
+    etag: str
+    body: object
 
 
-def _split_include(text: str) -> tuple[int, dict[str, str], str]:
-    """`gh api -i` output -> (status, lower-case headers, body). Output with
+class HttpHeaders(dict[str, str]):
+    """Lower-cased HTTP response headers."""
+
+
+@dataclass(frozen=True)
+class HttpResponseParts:
+    http_code: int
+    headers: HttpHeaders
+    body: str
+
+
+# REST GETs this process sent outside a broker: path -> CachedResponse.
+_CONDITIONAL_CACHE: dict[str, CachedResponse] = {}
+
+
+def _split_include(text: str) -> HttpResponseParts:
+    """`gh api -i` output -> status, lower-case headers, body. Output with
     no status line (a fake, an older gh) reads as a plain 200 body."""
     if not text.startswith("HTTP/"):
-        return 200, {}, text
+        return HttpResponseParts(200, HttpHeaders(), text)
     head, _, body = text.replace("\r\n", "\n").partition("\n\n")
     lines = head.split("\n")
     parts = lines[0].split()
     status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-    headers = {}
+    headers = HttpHeaders()
     for line in lines[1:]:
         name, sep, value = line.partition(":")
         if sep:
             headers[name.strip().lower()] = value.strip()
-    return status, headers, body
+    return HttpResponseParts(status, headers, body)
 
 
 def api_get(path: str) -> object | None:
@@ -632,18 +661,18 @@ def api_get(path: str) -> object | None:
     if cached is None:
         r = gh("api", "-i", path)
     else:
-        r = gh("api", "-i", path, "-H", f"If-None-Match: {cached[0]}")
-    status, headers, body = _split_include(r.stdout)
-    if status == 304 and cached is not None:
+        r = gh("api", "-i", path, "-H", f"If-None-Match: {cached.etag}")
+    parsed = _split_include(r.stdout)
+    if parsed.http_code == 304 and cached is not None:
         # gh exits 1 on a 304; it is not a failure to report.
         _restore_gh_error(noted)
-        return cached[1]
-    if not r.ok or status != 200:
+        return cached.body
+    if not r.ok or parsed.http_code != 200:
         return None
-    data = _parse_json(GhResult(0, body, ""))
-    etag = headers.get("etag")
+    data = _parse_json(GhResult(0, parsed.body, ""))
+    etag = parsed.headers.get("etag")
     if etag and data is not None:
-        _CONDITIONAL_CACHE[path] = (etag, data)
+        _CONDITIONAL_CACHE[path] = CachedResponse(etag, data)
     return data
 
 
@@ -671,17 +700,132 @@ def gh_json(*args: str) -> object | None:
     return _parse_json(gh(*args))
 
 
+class PRState(Enum):
+    OPEN = "OPEN"
+    MERGED = "MERGED"
+    CLOSED = "CLOSED"
+    UNKNOWN = "UNKNOWN"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: object) -> PRState:
+        raw = str(value or "").upper()
+        for member in cls:
+            if member.value == raw:
+                return member
+        return cls.UNKNOWN
+
+
+class MergeState(Enum):
+    CLEAN = "CLEAN"
+    DIRTY = "DIRTY"
+    BEHIND = "BEHIND"
+    BLOCKED = "BLOCKED"
+    UNSTABLE = "UNSTABLE"
+    HAS_HOOKS = "HAS_HOOKS"
+    DRAFT = "DRAFT"
+    UNKNOWN = "UNKNOWN"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: object) -> MergeState:
+        raw = str(value or "").upper()
+        for member in cls:
+            if member.value == raw:
+                return member
+        return cls.UNKNOWN
+
+
+class CheckRowState(Enum):
+    SUCCESS = "SUCCESS"
+    FAILURE = "FAILURE"
+    PENDING = "PENDING"
+    IN_PROGRESS = "IN_PROGRESS"
+    CANCELLED = "CANCELLED"
+    SKIPPED = "SKIPPED"
+    NEUTRAL = "NEUTRAL"
+    TIMED_OUT = "TIMED_OUT"
+    ACTION_REQUIRED = "ACTION_REQUIRED"
+    STALE = "STALE"
+    STARTUP_FAILURE = "STARTUP_FAILURE"
+    QUEUED = "QUEUED"
+    WAITING = "WAITING"
+    REQUESTED = "REQUESTED"
+    ERROR = "ERROR"
+    EXPECTED = "EXPECTED"
+    UNKNOWN = "UNKNOWN"
+    EMPTY = ""
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: object) -> CheckRowState:
+        raw = str(value or "").upper()
+        for member in cls:
+            if member.value == raw:
+                return member
+        return cls.UNKNOWN
+
+
+class JudgmentState(Enum):
+    PASS = "pass"
+    FAIL = "fail"
+    PENDING = "pending"
+    APPROVAL_REQUIRED = "approval_required"
+    STALE = "stale"
+    SUPERSEDED = "superseded"
+
+
+class RunStatus(Enum):
+    QUEUED = "queued"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    WAITING = "waiting"
+    REQUESTED = "requested"
+    PENDING = "pending"
+    NONE = ""
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: object) -> RunStatus:
+        raw = str(value or "").lower()
+        for member in cls:
+            if member.value == raw:
+                return member
+        return cls.NONE
+
+
+class VerdictState(Enum):
+    PENDING = "pending"
+    PASS = "pass"
+    FAIL = "fail"
+    APPROVAL_REQUIRED = "approval_required"
+    NEVER_REPORTED = "never_reported"
+    STALE = "stale"
+
+
 @dataclass
 class PRSnapshot:
     """One sample of the PR's gateable state."""
 
     number: int
-    state: str  # OPEN | MERGED | CLOSED
+    state: PRState
     mergeable: str  # MERGEABLE | CONFLICTING | UNKNOWN
     head_sha: str
     base_ref: str
     head_ref: str = ""
-    merge_state: str = "UNKNOWN"  # mergeStateStatus: CLEAN | DIRTY | BEHIND | BLOCKED | ...
+    merge_state: MergeState = MergeState.UNKNOWN
     # In a merge queue or set to auto-merge (#2035): GitHub, not the caller,
     # will merge it, so green is followed to the merge itself.
     merge_pending: bool = False
@@ -700,12 +844,12 @@ class PRSnapshot:
             return None
         return cls(
             number=int(data.get("number", pr)),
-            state=str(data.get("state", "UNKNOWN")),
+            state=PRState.from_wire(data.get("state", "UNKNOWN")),
             mergeable=str(data.get("mergeable", "UNKNOWN")),
             head_sha=str(data.get("headRefOid", "")),
             base_ref=str(data.get("baseRefName", "main")),
             head_ref=str(data.get("headRefName") or ""),
-            merge_state=str(data.get("mergeStateStatus") or "UNKNOWN"),
+            merge_state=MergeState.from_wire(data.get("mergeStateStatus") or "UNKNOWN"),
         )
 
 
@@ -713,13 +857,23 @@ class PRSnapshot:
 class CheckRow:
     name: str
     bucket: str  # pass | fail | pending | skipping
-    state: str
+    state: CheckRowState
     link: str | None = None
     job_id: str | None = None  # populated lazily for failing checks
 
 
-def check_counts(checks: list[CheckRow]) -> dict[str, int]:
-    counts = {"total": len(checks), "pending": 0, "failed": 0, "succeeded": 0, "skipped": 0}
+class CheckCounts(dict[str, int]):
+    """Check counts by bucket (total, pending, failed, succeeded, skipped)."""
+
+
+class RunIdMap(dict[str, int]):
+    """Workflow key -> newest failing run id."""
+
+
+def check_counts(checks: list[CheckRow]) -> CheckCounts:
+    counts = CheckCounts(
+        {"total": len(checks), "pending": 0, "failed": 0, "succeeded": 0, "skipped": 0}
+    )
     for check in checks:
         bucket = check.bucket.lower()
         if bucket == "pass":
@@ -756,7 +910,7 @@ class CheckJudgment:
 
     name: str
     workflow: str
-    state: str  # pass | fail | pending | approval_required | stale | superseded
+    state: JudgmentState
     conclusion: str
     check_run_id: int | None
     run_id: int | None
@@ -766,25 +920,29 @@ class CheckJudgment:
     cancelled: bool = False  # the failure is derived from a cancellation
     # The owning run's attempt and status when judged: a cancel re-checks them.
     run_attempt: int | None = None
-    run_status: str = ""
+    run_status: RunStatus = RunStatus.NONE
 
     def as_check_row(self) -> CheckRow:
-        bucket = {"pass": "pass", "superseded": "pass", "pending": "pending"}.get(
-            self.state, "fail"
+        bucket = {
+            JudgmentState.PASS: "pass",
+            JudgmentState.SUPERSEDED: "pass",
+            JudgmentState.PENDING: "pending",
+        }.get(self.state, "fail")
+        return CheckRow(
+            self.name, bucket, CheckRowState.from_wire(self.conclusion), self.link
         )
-        return CheckRow(self.name, bucket, self.conclusion.upper(), self.link)
 
 
 @dataclass
 class Verdict:
     """What the head commit's checks say, after the supersession rule."""
 
-    state: str  # pending | pass | fail | approval_required | never_reported | stale
+    state: VerdictState
     judgments: list[CheckJudgment]
     failing: list[CheckJudgment]
     advisory_failing: list[CheckJudgment]
     # workflow key -> newest failing run id: the cancellation scope.
-    failing_run_ids: dict[str, int]
+    failing_run_ids: RunIdMap
     missing: list[str]
     notes: list[str]
 
@@ -861,15 +1019,42 @@ def _matching_job(jobs: list[dict], judgment: CheckJudgment) -> dict | None:
     return None
 
 
+@dataclass(frozen=True)
+class RunAttemptKey:
+    run_id: int
+    attempt: int
+
+
+@dataclass(frozen=True, order=True)
+class RunOrderKey:
+    created_at: float
+    run_number: int
+    run_id: int
+
+
+@dataclass(frozen=True)
+class CheckRunEntry:
+    check: dict[str, JsonValue]
+    run: dict[str, JsonValue] | None
+
+
+@dataclass(frozen=True)
+class CheckGroupKey:
+    workflow_key: str
+    check_name: str
+
+
 def _find_zero_step_cancelled_ids(verdict: Verdict, repo: str) -> set[int]:
     """Inspect jobs for cancelled failures to find 0-step GitHub cancellations (#3008)."""
-    by_run: dict[tuple[int, int], list[CheckJudgment]] = {}
+    by_run: dict[RunAttemptKey, list[CheckJudgment]] = {}
     for j in verdict.failing:
         if j.cancelled and j.run_id is not None and j.check_run_id is not None:
-            by_run.setdefault((j.run_id, j.run_attempt or 1), []).append(j)
+            by_run.setdefault(RunAttemptKey(j.run_id, j.run_attempt or 1), []).append(j)
     ignored: set[int] = set()
-    for (run_id, attempt), items in by_run.items():
-        jobs = paginate(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+    for run_key, items in by_run.items():
+        jobs = paginate(
+            f"repos/{repo}/actions/runs/{run_key.run_id}/attempts/{run_key.attempt}/jobs", "jobs"
+        )
         if not jobs:
             continue
         for j in items:
@@ -894,13 +1079,13 @@ def _run_succeeded(run: dict | None) -> bool:
     )
 
 
-def _run_order(run: dict) -> tuple[float, int, int]:
+def _run_order(run: dict) -> RunOrderKey:
     """Creation order of a workflow run: `created_at`, then `run_number` (#1710).
 
     Never the run id alone: two runs created in one second (a PR opened with a
     label fires `opened` and `labeled`) get ids in no reliable order.
     """
-    return (
+    return RunOrderKey(
         _parse_iso(run.get("created_at")) or 0.0,
         _as_int(run.get("run_number")) or 0,
         _as_int(run.get("id")) or 0,
@@ -959,22 +1144,22 @@ def _pass_is_superseded(check: dict, run: dict | None, head_runs: list[dict]) ->
     )
 
 
-def _effective(entries: list[tuple[dict, dict | None]]) -> tuple[dict, dict | None]:
+def _effective(entries: list[CheckRunEntry]) -> CheckRunEntry:
     """The entry that stands for a group, in check-run id order.
 
     A cancelled check is replaced by anything newer. A newer cancellation
     never hides an older result, and a newer skip never hides an older result
     that actually ran.
     """
-    ordered = sorted(entries, key=lambda entry: entry[0]["id"])
+    ordered = sorted(entries, key=lambda entry: _as_int(entry.check.get("id")) or 0)
     current = ordered[0]
     for entry in ordered[1:]:
-        check = entry[0]
-        if _is_cancelled(current[0]):
+        check = entry.check
+        if _is_cancelled(current.check):
             current = entry
         elif _is_cancelled(check):
             continue
-        elif _is_skipped(check) and not _is_skipped(current[0]):
+        elif _is_skipped(check) and not _is_skipped(current.check):
             continue
         else:
             current = entry
@@ -1047,13 +1232,15 @@ def judge_check_runs(  # noqa: C901
         own = _run_order(runs_by_id[run_id])
         return [r for r in siblings(key, run_id) if not _is_cancelled(r) or _run_order(r) > own]
 
-    def resolve_replaced(key: str, run_id: int) -> str | None:
+    def resolve_replaced(key: str, run_id: int) -> JudgmentState | None:
         """pending/superseded when a replacement exists, else None."""
         found = replacements(key, run_id)
         if not found:
             return None
-        return "pending" if any(_lower(r.get("status")) != "completed" for r in found) else (
-            "superseded"
+        return (
+            JudgmentState.PENDING
+            if any(_lower(r.get("status")) != "completed" for r in found)
+            else JudgmentState.SUPERSEDED
         )
 
     # A cancelled run with a live sibling was superseded by concurrency: its
@@ -1065,7 +1252,7 @@ def judge_check_runs(  # noqa: C901
         and any(not _is_cancelled(s) for s in siblings(_workflow_key(r), r["id"]))
     }
 
-    groups: dict[tuple[str, str], list[tuple[dict, dict | None]]] = {}
+    groups: dict[CheckGroupKey, list[CheckRunEntry]] = {}
     for check in check_runs:
         if not isinstance(check, dict) or check.get("head_sha") != head_sha:
             continue
@@ -1086,45 +1273,48 @@ def judge_check_runs(  # noqa: C901
             key = _workflow_key(run)
         else:
             key = f"app:{(check.get('app') or {}).get('slug') or 'unknown'}"
-        groups.setdefault((key, name), []).append((check, run))
+        groups.setdefault(CheckGroupKey(key, name), []).append(CheckRunEntry(check, run))
 
     # Runs a cancellation has reached, even while they still read in_progress.
     runs_with_cancelled_check = {
-        run["id"]
+        rid
         for entries in groups.values()
-        for check, run in entries
-        if run is not None
-        and _is_cancelled(check)
-        and not is_zero_step_cancelled_job(check)
+        for entry in entries
+        if entry.run is not None
+        and (rid := _as_int(entry.run.get("id"))) is not None
+        and _is_cancelled(entry.check)
+        and not is_zero_step_cancelled_job(entry.check)
         and not (
             ignored_check_run_ids is not None
-            and _as_int(check.get("id")) in ignored_check_run_ids
+            and _as_int(entry.check.get("id")) in ignored_check_run_ids
         )
     }
 
     judgments: list[CheckJudgment] = []
     notes: list[str] = []
-    for (key, name), entries in groups.items():
-        events = {str(run.get("event")) for _check, run in entries if run is not None}
+    for group_key, entries in groups.items():
+        key, name = group_key.workflow_key, group_key.check_name
+        events = {str(entry.run.get("event")) for entry in entries if entry.run is not None}
         if len(events) > 1:
             notes.append(
                 f"{name} ({key}) reported by runs from events {sorted(events)}; "
                 "the newest check counts"
             )
-        live = [e for e in entries if e[1] is None or e[1]["id"] not in superseded_runs]
-        check, run = _effective(live or entries)
+        live = [e for e in entries if e.run is None or e.run["id"] not in superseded_runs]
+        effective = _effective(live or entries)
+        check, run = effective.check, effective.run
         status = _lower(check.get("status"))
         conclusion = _lower(check.get("conclusion"))
         run_id = _as_int(run.get("id")) if run is not None else None
         cancelled = False
         if status != "completed":
-            state = "pending"
+            state = JudgmentState.PENDING
         elif conclusion in PASSING_CONCLUSIONS:
-            state = "pass"
+            state = JudgmentState.PASS
         elif conclusion == "action_required":
-            state = "approval_required"
+            state = JudgmentState.APPROVAL_REQUIRED
         elif conclusion == "stale":
-            state = "stale"
+            state = JudgmentState.STALE
         elif conclusion == "cancelled":
             check_id = _as_int(check.get("id"))
             if is_zero_step_cancelled_job(check) or (
@@ -1132,19 +1322,19 @@ def judge_check_runs(  # noqa: C901
                 and check_id is not None
                 and check_id in ignored_check_run_ids
             ):
-                state = "superseded"
+                state = JudgmentState.SUPERSEDED
                 notes.append(f"{name} ({key}) was cancelled by GitHub with 0 steps run; ignored")
             else:
                 cancelled = True
                 if run is not None and _lower(run.get("status")) != "completed":
-                    state = "pending"  # its own run is re-running
+                    state = JudgmentState.PENDING  # its own run is re-running
                 else:
                     replaced = resolve_replaced(key, run_id) if run_id is not None else None
-                    state = replaced or "fail"
+                    state = replaced or JudgmentState.FAIL
         elif _from_older_attempt(check, run):
-            state = "pending"  # a re-run attempt has not reported this check yet
+            state = JudgmentState.PENDING  # a re-run attempt has not reported this check yet
         else:
-            state = "fail"
+            state = JudgmentState.FAIL
             # A failure in a cancelled run (an `if: always()` gate, a job that
             # `needs:` a cancelled one) is the cancellation's, not the code's:
             # a replacement run supersedes it. So does one in a run that is
@@ -1160,13 +1350,14 @@ def judge_check_runs(  # noqa: C901
             # A run's own conclusion can read `failure` before it settles on
             # `cancelled` (#2059): while a sibling of its workflow is still
             # live, a failure in a run a cancellation reached waits on it.
-            elif run_id in runs_with_cancelled_check and any(
+            elif run_id is not None and run_id in runs_with_cancelled_check and any(
                 not _is_cancelled(s) and _lower(s.get("status")) != "completed"
                 for s in siblings(key, run_id)
             ):
-                state = "pending"
-        if state == "pass" and _pass_is_superseded(check, run, head_runs):
-            state = "pending"
+                state = JudgmentState.PENDING
+        if state is JudgmentState.PASS and _pass_is_superseded(check, run, head_runs):
+            state = JudgmentState.PENDING
+        raw_link = check.get("details_url") or check.get("html_url")
         judgments.append(
             CheckJudgment(
                 name=name,
@@ -1175,12 +1366,12 @@ def judge_check_runs(  # noqa: C901
                 conclusion=conclusion or status,
                 check_run_id=_as_int(check.get("id")),
                 run_id=run_id,
-                link=check.get("details_url") or check.get("html_url") or None,
+                link=raw_link if isinstance(raw_link, str) and raw_link else None,
                 required=is_required(name),
                 workflow_broken=conclusion == "startup_failure",
                 cancelled=cancelled,
                 run_attempt=_as_int(run.get("run_attempt")) if run is not None else None,
-                run_status=_lower(run.get("status")) if run is not None else "",
+                run_status=RunStatus.from_wire(run.get("status")) if run is not None else RunStatus.NONE,
             )
         )
 
@@ -1198,7 +1389,11 @@ def judge_check_runs(  # noqa: C901
             CheckJudgment(
                 name=str(run.get("name") or key),
                 workflow=key,
-                state="fail" if conclusion == "startup_failure" else "approval_required",
+                state=(
+                    JudgmentState.FAIL
+                    if conclusion == "startup_failure"
+                    else JudgmentState.APPROVAL_REQUIRED
+                ),
                 conclusion=conclusion,
                 check_run_id=None,
                 run_id=run["id"],
@@ -1219,14 +1414,18 @@ def judge_check_runs(  # noqa: C901
             continue
         seen_contexts.add(context)
         raw = _lower(status_item.get("state"))
-        state = (
-            "pass" if raw == "success" else "pending" if raw in {"pending", "expected"} else "fail"
+        status_state = (
+            JudgmentState.PASS
+            if raw == "success"
+            else JudgmentState.PENDING
+            if raw in {"pending", "expected"}
+            else JudgmentState.FAIL
         )
         judgments.append(
             CheckJudgment(
                 name=context,
                 workflow="status",
-                state=state,
+                state=status_state,
                 conclusion=raw,
                 check_run_id=None,
                 run_id=None,
@@ -1245,16 +1444,23 @@ def judge_check_runs(  # noqa: C901
 
     req = [j for j in judgments if j.required]
     real_failure_runs = {
-        j.run_id for j in req if j.state == "fail" and not j.cancelled and j.run_id is not None
+        j.run_id
+        for j in req
+        if j.state is JudgmentState.FAIL and not j.cancelled and j.run_id is not None
     }
     # Fail-fast siblings of a real failure in the same run are not the cause.
     failing = [
         j
         for j in req
-        if j.state == "fail" and not (j.cancelled and j.run_id in real_failure_runs)
+        if j.state is JudgmentState.FAIL
+        and not (j.cancelled and j.run_id in real_failure_runs)
     ]
-    advisory = [j for j in judgments if not j.required and j.state in {"fail", "stale"}]
-    failing_run_ids: dict[str, int] = {}
+    advisory = [
+        j
+        for j in judgments
+        if not j.required and j.state in (JudgmentState.FAIL, JudgmentState.STALE)
+    ]
+    failing_run_ids = RunIdMap()
     for j in failing:
         if j.run_id is None or j.workflow == "status":
             continue
@@ -1262,29 +1468,30 @@ def judge_check_runs(  # noqa: C901
         if held is None or _run_order(runs_by_id[j.run_id]) > _run_order(runs_by_id[held]):
             failing_run_ids[j.workflow] = j.run_id
 
-    if any(j.state == "approval_required" for j in req):
-        state = "approval_required"
+    if any(j.state is JudgmentState.APPROVAL_REQUIRED for j in req):
+        verdict_state = VerdictState.APPROVAL_REQUIRED
     elif failing:
-        state = "fail"
-    elif any(j.state == "stale" for j in req):
-        state = "stale"
-    elif any(j.state == "pending" for j in req):
-        state = "pending"
+        verdict_state = VerdictState.FAIL
+    elif any(j.state is JudgmentState.STALE for j in req):
+        verdict_state = VerdictState.STALE
+    elif any(j.state is JudgmentState.PENDING for j in req):
+        verdict_state = VerdictState.PENDING
     elif missing:
         # #3017: a missing required check with no finished head runs yet stays
         # pending (self-hosted queues and `needs:` gates can register minutes
         # after the push). Only finished head runs prove it will not report.
-        state = "never_reported" if all_runs_done else "pending"
+        verdict_state = VerdictState.NEVER_REPORTED if all_runs_done else VerdictState.PENDING
     elif not judgments:
         # A completed workflow is not evidence that any checks registered on
         # this head. Let the watcher keep waiting within its deadline (#2677).
-        state = "pending"
-    elif not any(j.state == "pass" and j.conclusion != "skipped" for j in req):
+        verdict_state = VerdictState.PENDING
+    elif not any(j.state is JudgmentState.PASS and j.conclusion != "skipped" for j in req):
         # Skips alone prove nothing ran on this head (#1639): the aggregate
         # may not exist yet because it `needs:` still-queued jobs.
-        state = "pending"
+        verdict_state = VerdictState.PENDING
     elif required and require_re is None and any(
-        j.conclusion == "skipped" and not _run_succeeded(runs_by_id.get(j.run_id))
+        j.conclusion == "skipped"
+        and not _run_succeeded(runs_by_id.get(j.run_id) if j.run_id is not None else None)
         for j in req
         if j.name in required
     ):
@@ -1292,14 +1499,14 @@ def judge_check_runs(  # noqa: C901
         # that skipped it finished green: a tier that skips a protected job
         # (bosn's `ci-test` skips `Full CI coverage`) is satisfied, as GitHub
         # treats it, or a ready PR is watched forever (zackees/bosn#360).
-        state = "pending"
+        verdict_state = VerdictState.PENDING
     elif not required and require_re is None and not all_runs_done and head_runs:
         # Without branch protection every check is required, including the
         # ones a queued run has not created yet.
-        state = "pending"
+        verdict_state = VerdictState.PENDING
     else:
-        state = "pass"
-    return Verdict(state, judgments, failing, advisory, failing_run_ids, missing, notes)
+        verdict_state = VerdictState.PASS
+    return Verdict(verdict_state, judgments, failing, advisory, failing_run_ids, missing, notes)
 
 
 def paginate(path: str, key: str) -> list[dict] | None:
@@ -1386,7 +1593,7 @@ def fetch_checks(pr: int, repo: str | None) -> list[CheckRow] | None:
         CheckRow(
             name=str(r.get("name", "")),
             bucket=str(r.get("bucket", "pending")),
-            state=str(r.get("state", "")),
+            state=CheckRowState.from_wire(r.get("state", "")),
             link=r.get("link") or None,
         )
         for r in rows
@@ -1478,9 +1685,25 @@ def _log_failure_reason(source: str, res: GhResult) -> str:
     return f"{source} failed ({first})"
 
 
+class FailureLogResult(NamedTuple):
+    log: str
+    unavailable: str
+
+
+class FailureClassification(NamedTuple):
+    first_error: str
+    label: str | None
+
+
+class FailureClassificationExplained(NamedTuple):
+    first_error: str
+    label: str | None
+    unavailable: str
+
+
 def fetch_failure_log_explained(
     repo: str, run_id: str | None, job_id: str | None
-) -> tuple[str, str]:
+) -> FailureLogResult:
     """`(log, why_unavailable)`: exactly one of the two is non-empty.
 
     Same sources and order as `fetch_failure_log`; the second value names
@@ -1501,7 +1724,7 @@ def fetch_failure_log_explained(
             time.sleep(LOG_EMPTY_RETRY_DELAY_SEC)
             res = gh(*args, timeout=LOG_PROBE_TIMEOUT_SEC)
         if res.ok and res.stdout.strip():
-            return normalize_log(strip_ansi(res.stdout)), ""
+            return FailureLogResult(normalize_log(strip_ansi(res.stdout)), "")
         reasons.append(_log_failure_reason("job log", res))
     if run_id:
         res = gh(
@@ -1509,9 +1732,9 @@ def fetch_failure_log_explained(
             timeout=LOG_PROBE_TIMEOUT_SEC,
         )
         if res.ok and res.stdout.strip():
-            return normalize_log(strip_ansi(res.stdout)), ""
+            return FailureLogResult(normalize_log(strip_ansi(res.stdout)), "")
         reasons.append(_log_failure_reason("run log", res))
-    return "", "; ".join(reasons) or "no job or run id"
+    return FailureLogResult("", "; ".join(reasons) or "no job or run id")
 
 
 def fetch_failure_log(repo: str, run_id: str | None, job_id: str | None) -> str:
@@ -1585,28 +1808,29 @@ def first_error_line(sample: str) -> str:
 
 def classify_failure(
     repo: str, run_id: str | None, job_id: str | None
-) -> tuple[str, str | None]:
+) -> FailureClassification:
     """Read the failing job's log and classify the first error.
 
     Returns (first_error_line, classifier_label).
     """
-    return classify_failure_explained(repo, run_id, job_id)[:2]
+    explained = classify_failure_explained(repo, run_id, job_id)
+    return FailureClassification(explained.first_error, explained.label)
 
 
 def classify_failure_explained(
     repo: str, run_id: str | None, job_id: str | None
-) -> tuple[str, str | None, str]:
+) -> FailureClassificationExplained:
     """`classify_failure` plus why the log was unavailable (`""` if read)."""
     sample, unavailable = fetch_failure_log_explained(repo, run_id, job_id)
     if not sample:
-        return "", None, unavailable
+        return FailureClassificationExplained("", None, unavailable)
     first_err = first_error_line(sample)
     label = None
     for pattern, lbl in CLASSIFIERS:
         if pattern.search(sample):
             label = lbl
             break
-    return first_err, label, ""
+    return FailureClassificationExplained(first_err, label, "")
 
 
 FIRST_ERROR_CAP_CHARS = 1000
@@ -1641,7 +1865,7 @@ class FailureReport:
     def render(self) -> str:
         lines = [
             f"FAIL  {self.check.name}",
-            f"  conclusion: {self.check.state or self.check.bucket}",
+            f"  conclusion: {self.check.state.to_wire() or self.check.bucket}",
         ]
         if self.check.link:
             lines.append(f"  link:       {self.check.link}")
@@ -1673,19 +1897,44 @@ def _is_coderabbit(login: object) -> bool:
     return isinstance(login, str) and login.lower() in CODERABBIT_LOGINS
 
 
+class CodeRabbitProbeState(Enum):
+    DETECTED = "detected"
+    NOT_DETECTED = "not_detected"
+    DEGRADED = "degraded"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+class CodeRabbitState(Enum):
+    QUIET = "quiet"
+    SKIPPED = "skipped"
+    ACTIONABLE = "actionable"
+    DEGRADED = "degraded"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
 @dataclass(frozen=True)
 class CodeRabbitProbe:
-    state: str  # detected | not_detected | degraded
+    state: CodeRabbitProbeState
     sampled_merged_prs: int
 
 
 @dataclass(frozen=True)
 class CodeRabbitObservation:
-    state: str  # quiet | skipped | actionable | degraded
-    reason: str | None = None
+    state: CodeRabbitState
+    detail: str | None = None
     actionable: bool = False
     unresolved_threads: int = 0
     ids: frozenset[int] = frozenset()
+
+    @property
+    def reason(self) -> str | None:
+        return self.detail
 
 
 def probe_coderabbit(repo: str) -> CodeRabbitProbe:
@@ -1693,7 +1942,7 @@ def probe_coderabbit(repo: str) -> CodeRabbitProbe:
         "pr", "list", "--repo", repo, "--state", "merged", "--limit", "5", "--json", "number"
     )
     if not isinstance(recent, list):
-        return CodeRabbitProbe("degraded", 0)
+        return CodeRabbitProbe(CodeRabbitProbeState.DEGRADED, 0)
     sampled = 0
     for item in recent:
         if not isinstance(item, dict) or not isinstance(item.get("number"), int):
@@ -1701,13 +1950,13 @@ def probe_coderabbit(repo: str) -> CodeRabbitProbe:
         sampled += 1
         reviews = gh_json("api", f"repos/{repo}/pulls/{item['number']}/reviews?per_page=100")
         if not isinstance(reviews, list):
-            return CodeRabbitProbe("degraded", sampled)
+            return CodeRabbitProbe(CodeRabbitProbeState.DEGRADED, sampled)
         if any(
             isinstance(review, dict) and _is_coderabbit((review.get("user") or {}).get("login"))
             for review in reviews
         ):
-            return CodeRabbitProbe("detected", sampled)
-    return CodeRabbitProbe("not_detected", sampled)
+            return CodeRabbitProbe(CodeRabbitProbeState.DETECTED, sampled)
+    return CodeRabbitProbe(CodeRabbitProbeState.NOT_DETECTED, sampled)
 
 
 def classify_coderabbit(  # noqa: C901
@@ -1736,7 +1985,7 @@ def classify_coderabbit(  # noqa: C901
                 ids.add(comment["databaseId"])
     if unresolved:
         return CodeRabbitObservation(
-            "actionable",
+            CodeRabbitState.ACTIONABLE,
             actionable=True,
             unresolved_threads=unresolved,
             ids=frozenset(ids),
@@ -1757,10 +2006,10 @@ def classify_coderabbit(  # noqa: C901
             re.IGNORECASE | re.DOTALL,
         )
         if credits:
-            return CodeRabbitObservation("skipped", reason="credits_exhausted")
+            return CodeRabbitObservation(CodeRabbitState.SKIPPED, detail="credits_exhausted")
         if re.search(r"review\s+skipped", body, re.IGNORECASE):
-            return CodeRabbitObservation("skipped", reason="review_skipped")
-    return CodeRabbitObservation("quiet")
+            return CodeRabbitObservation(CodeRabbitState.SKIPPED, detail="review_skipped")
+    return CodeRabbitObservation(CodeRabbitState.QUIET)
 
 
 @dataclass(frozen=True)
@@ -1791,7 +2040,9 @@ def _rollup_check(node: dict) -> CheckRow | None:
             bucket = "cancel"
         else:
             bucket = "fail"
-        return CheckRow(name, bucket, conclusion or status, node.get("detailsUrl") or None)
+        return CheckRow(
+            name, bucket, CheckRowState.from_wire(conclusion or status), node.get("detailsUrl") or None
+        )
     if kind == "StatusContext":
         name = str(node.get("context", ""))
         state = str(node.get("state", "")).upper()
@@ -1802,7 +2053,9 @@ def _rollup_check(node: dict) -> CheckRow | None:
             if state in {"PENDING", "EXPECTED"}
             else "fail"
         )
-        return CheckRow(name, bucket, state, node.get("targetUrl") or None)
+        return CheckRow(
+            name, bucket, CheckRowState.from_wire(state), node.get("targetUrl") or None
+        )
     return None
 
 
@@ -2018,7 +2271,9 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
     repository = (
         ((data or {}).get("data") or {}).get("repository") if isinstance(data, dict) else None
     )
-    pull = repository.get("pullRequest") if isinstance(repository, dict) else None
+    if not isinstance(repository, dict):
+        return None
+    pull = repository.get("pullRequest")
     if not isinstance(pull, dict):
         return None
 
@@ -2071,7 +2326,9 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
     observation: CodeRabbitObservation | None = None
     if include_coderabbit:
         comments_connection = pull.get("comments")
-        if _connection_truncated(comments_connection, from_end=True):
+        if not isinstance(comments_connection, dict) or _connection_truncated(
+            comments_connection, from_end=True
+        ):
             return _snapshot_gap("PR comments truncated (more than 100)")
         threads = _all_node_connection(
             pull_id, "reviewThreads", _THREADS_PAGE_QUERY, pull.get("reviewThreads")
@@ -2095,7 +2352,7 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
                     continue
                 sampled += 1
                 recent_reviews = recent.get("reviews")
-                if _connection_truncated(recent_reviews):
+                if not isinstance(recent_reviews, dict) or _connection_truncated(recent_reviews):
                     return _snapshot_gap("recent PR reviews truncated (more than 100)")
                 reviews = recent_reviews.get("nodes") or []
                 if isinstance(reviews, list) and any(
@@ -2105,12 +2362,17 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
                 ):
                     detected = True
                     break
-            probe = CodeRabbitProbe("detected" if detected else "not_detected", sampled)
+            probe = CodeRabbitProbe(
+                CodeRabbitProbeState.DETECTED if detected else CodeRabbitProbeState.NOT_DETECTED,
+                sampled,
+            )
         else:
-            probe = CodeRabbitProbe("degraded", 0)
+            probe = CodeRabbitProbe(CodeRabbitProbeState.DEGRADED, 0)
         comments = comments_connection.get("nodes") or []
         if not isinstance(comments, list):
-            observation = CodeRabbitObservation("degraded", reason="malformed_payload")
+            observation = CodeRabbitObservation(
+                CodeRabbitState.DEGRADED, detail="malformed_payload"
+            )
         else:
             normalized_comments = [
                 {"user": comment.get("author") or {}, "body": comment.get("body", "")}
@@ -2122,12 +2384,12 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
     return GateSnapshot(
         pr=PRSnapshot(
             number=int(pull.get("number", pr)),
-            state=str(pull.get("state", "UNKNOWN")),
+            state=PRState.from_wire(pull.get("state", "UNKNOWN")),
             mergeable=str(pull.get("mergeable", "UNKNOWN")),
             head_sha=str(pull.get("headRefOid", "")),
             base_ref=str(pull.get("baseRefName", "main")),
             head_ref=str(pull.get("headRefName") or ""),
-            merge_state=str(pull.get("mergeStateStatus") or "UNKNOWN"),
+            merge_state=MergeState.from_wire(pull.get("mergeStateStatus") or "UNKNOWN"),
             merge_pending=bool(pull.get("mergeQueueEntry") or pull.get("autoMergeRequest")),
         ),
         checks=checks,
@@ -2141,7 +2403,7 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
 def fetch_coderabbit(repo: str, pr: int) -> CodeRabbitObservation:
     owner, separator, name = repo.partition("/")
     if not separator or not owner or not name:
-        return CodeRabbitObservation("degraded", reason="invalid_repo")
+        return CodeRabbitObservation(CodeRabbitState.DEGRADED, detail="invalid_repo")
     query = """
 query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
@@ -2167,14 +2429,14 @@ query($owner:String!,$name:String!,$number:Int!){
     )
     comments = gh_json("api", f"repos/{repo}/issues/{pr}/comments?per_page=100")
     if not isinstance(thread_data, dict) or not isinstance(comments, list):
-        return CodeRabbitObservation("degraded", reason="api_error")
+        return CodeRabbitObservation(CodeRabbitState.DEGRADED, detail="api_error")
     threads = (
         (((thread_data.get("data") or {}).get("repository") or {}).get("pullRequest") or {})
         .get("reviewThreads", {})
         .get("nodes", [])
     )
     if not isinstance(threads, list):
-        return CodeRabbitObservation("degraded", reason="malformed_payload")
+        return CodeRabbitObservation(CodeRabbitState.DEGRADED, detail="malformed_payload")
     return classify_coderabbit(threads, comments)
 
 
@@ -2193,12 +2455,29 @@ def newest_coderabbit_status(statuses: list[dict]) -> dict | None:
     return max(enumerate(found), key=lambda item: (_as_int(item[1].get("id")) or 0, -item[0]))[1]
 
 
-def fetch_coderabbit_status(repo: str, sha: str) -> tuple[bool, dict | None]:
+class CodeRabbitStatusRead(NamedTuple):
+    read_ok: bool
+    record: dict | None
+
+
+@dataclass(frozen=True)
+class YamlPathEntry:
+    indent: int
+    key: str
+
+
+@dataclass(frozen=True)
+class CodeRabbitSignature:
+    cr_state: CodeRabbitState
+    detail: str | None
+
+
+def fetch_coderabbit_status(repo: str, sha: str) -> CodeRabbitStatusRead:
     """(read ok, newest `CodeRabbit` status) on one commit (#1332)."""
     data = gh_json("api", f"repos/{repo}/commits/{sha}/statuses?per_page=100")
     if not isinstance(data, list):
-        return False, None
-    return True, newest_coderabbit_status(data)
+        return CodeRabbitStatusRead(False, None)
+    return CodeRabbitStatusRead(True, newest_coderabbit_status(data))
 
 
 def _wall_now() -> float:
@@ -2272,7 +2551,7 @@ def coderabbit_config_disables_auto_review(text: str) -> bool:
     A small reader for exactly that key, block or flow style, so the script
     needs no YAML dependency. Anything it cannot read is "not disabled".
     """
-    path: list[tuple[int, str]] = []
+    path: list[YamlPathEntry] = []
     for raw in text.splitlines():
         line = raw.split(" #", 1)[0].rstrip()
         if not line.strip() or line.lstrip().startswith(("#", "-")):
@@ -2283,16 +2562,16 @@ def coderabbit_config_disables_auto_review(text: str) -> bool:
             continue
         key = key.strip().strip("'\"")
         value = value.strip()
-        while path and path[-1][0] >= indent:
+        while path and path[-1].indent >= indent:
             path.pop()
-        keys = [k for _, k in path] + [key]
+        keys = [entry.key for entry in path] + [key]
         if keys == ["reviews", "auto_review", "enabled"]:
             return value.strip("'\"").lower() in _YAML_FALSE
         if keys == ["reviews", "auto_review"] and value.startswith("{"):
             flow = re.search(r"\benabled\s*:\s*['\"]?(\w+)", value)
             return bool(flow) and flow.group(1).lower() in _YAML_FALSE
         if not value:
-            path.append((indent, key))
+            path.append(YamlPathEntry(indent, key))
     return False
 
 
@@ -2324,7 +2603,7 @@ class ReviewState:
     seen_review_ids: set[int] = field(default_factory=set)
     seen_coderabbit_ids: set[int] = field(default_factory=set)
     initialized: bool = False
-    last_coderabbit_state: tuple[str, str | None] | None = None
+    last_coderabbit_state: CodeRabbitSignature | None = None
 
     def update(self, pr: int, repo: str | None, log: WatchLog | None = None) -> bool:
         repo_arg = repo or _resolve_origin_repo()
@@ -2360,16 +2639,16 @@ class ReviewState:
     ) -> bool:
         coderabbit_actionable = False
         if self.coderabbit_enabled and observation is not None:
-            signature = (observation.state, observation.reason)
+            signature = CodeRabbitSignature(observation.state, observation.reason)
             if signature != self.last_coderabbit_state and log:
-                payload: dict[str, object] = {"state": observation.state}
+                payload: dict[str, JsonValue] = {"state": observation.state.to_wire()}
                 if observation.reason:
                     payload["reason"] = observation.reason
                 if observation.unresolved_threads:
                     payload["unresolved_threads"] = observation.unresolved_threads
                 log.emit("coderabbit", coderabbit=payload)
             self.last_coderabbit_state = signature
-            if observation.state == "skipped":
+            if observation.state is CodeRabbitState.SKIPPED:
                 self.coderabbit_enabled = False
                 self.coderabbit_skipped = True
             if observation.actionable:
@@ -2389,10 +2668,25 @@ class ReviewState:
 # ---------- cancellation ------------------------------------------------------
 
 
+class CancelMode(Enum):
+    RUNS = "runs"
+    JOBS = "jobs"
+    NONE = "none"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: str) -> CancelMode:
+        return cls(value)
+
+
 @dataclass
 class CancelOptions:
     on: set[str]
-    mode: str  # runs | jobs | none
+    mode: CancelMode
     timeout: int
     require: bool
     dry_run: bool
@@ -2422,7 +2716,7 @@ def cancel_pr_runs(  # noqa: C901
     Returns the number of cancel attempts. Failures are surfaced as
     `CANCEL <id> status=…` lines on stdout.
     """
-    if opts.mode == "none":
+    if opts.mode is CancelMode.NONE:
         return 0
     if not head_sha:
         if log:
@@ -2465,15 +2759,15 @@ def cancel_pr_runs(  # noqa: C901
                 if log:
                     log.emit(
                         "cancel_item",
-                        mode=opts.mode,
+                        mode=opts.mode.to_wire(),
                         run_id=rid,
                         status="skipped",
                         reason="out_of_scope",
                     )
                 continue
-            if rid == limit and _keep_failing_run(repo_arg, rid, log, opts.mode):
+            if rid == limit and _keep_failing_run(repo_arg, rid, log, opts.mode.to_wire()):
                 continue
-        if opts.mode == "runs":
+        if opts.mode is CancelMode.RUNS:
             attempts += 1
             if opts.dry_run:
                 print(f"CANCEL  workflow_run={rid} status=DRY-RUN")
@@ -2482,8 +2776,8 @@ def cancel_pr_runs(  # noqa: C901
                 continue
             cancel = gh("api", "-X", "POST", f"repos/{repo_arg}/actions/runs/{rid}/cancel")
             _report_cancel(rid, cancel, opts, log, "runs")
-        elif opts.mode == "jobs":
-            jobs_resp = gh_json("api", f"repos/{repo_arg}/actions/runs/{rid}/jobs?per_page=100")
+        elif opts.mode is CancelMode.JOBS:
+            jobs_resp = gh_json("api", f"repos/{repo_arg}/actions/runs/{rid}/jobs?per_page=100")  # ci-lint: allow GHAPI-001 on exit only: the jobs of a run being cancelled
             if not isinstance(jobs_resp, dict):
                 if log:
                     log.emit(
@@ -2605,10 +2899,20 @@ _GITHUB_PR_URL = re.compile(
 )
 
 
-def github_pr_from_url(url: str) -> tuple[str, int] | None:
+class PrUrlRef(NamedTuple):
+    repo: str
+    number: int
+
+
+class SelectorError(NamedTuple):
+    exit_code: int
+    detail: str
+
+
+def github_pr_from_url(url: str) -> PrUrlRef | None:
     """(`owner/name`, number) of a github.com pull-request URL, or None."""
     match = _GITHUB_PR_URL.match(url.strip())
-    return (f"{match.group(1)}/{match.group(2)}", int(match.group(3))) if match else None
+    return PrUrlRef(f"{match.group(1)}/{match.group(2)}", int(match.group(3))) if match else None
 
 
 def _git_origin_url() -> str | None:
@@ -2658,7 +2962,7 @@ def _resolve_origin_repo() -> str | None:
 
 def resolve_pr_selector(
     selector: str | None, repo: str | None
-) -> tuple[str, int] | tuple[int, str]:
+) -> PrUrlRef | SelectorError:
     """(`owner/name`, PR number) for a PR selector, or (exit code, why).
 
     The selector is what `gh pr checks` accepts: a number, a branch, a PR URL,
@@ -2672,18 +2976,20 @@ def resolve_pr_selector(
             return from_url
     repo = repo or _resolve_origin_repo()
     if not repo:
-        return EXIT_GITHUB_UNREACHABLE, "no repository: pass --repo or add an `origin` remote"
+        return SelectorError(
+            EXIT_GITHUB_UNREACHABLE, "no repository: pass --repo or add an `origin` remote"
+        )
     if selector and selector.isdigit():
-        return repo, int(selector)
+        return PrUrlRef(repo, int(selector))
     branch = selector or _git_line("rev-parse", "--abbrev-ref", "HEAD")
     if not branch or branch == "HEAD":
-        return EXIT_USAGE, "no PR selector and no current branch (detached HEAD?)"
+        return SelectorError(EXIT_USAGE, "no PR selector and no current branch (detached HEAD?)")
     res = gh("pr", "view", branch, "--repo", repo, "--json", "number", "--jq", ".number")
     number = res.stdout.strip()
     if not res.ok or not number.isdigit():
         detail = res.stderr.strip() or f"gh returned {number[:80]!r}"
-        return EXIT_GITHUB_UNREACHABLE, f"no PR for {branch!r} in {repo}: {detail}"
-    return repo, int(number)
+        return SelectorError(EXIT_GITHUB_UNREACHABLE, f"no PR for {branch!r} in {repo}: {detail}")
+    return PrUrlRef(repo, int(number))
 
 
 def _exit_after_cancel(
@@ -2726,7 +3032,7 @@ def _cancel_for_exit(
         else:
             attempts = cancel_pr_runs(pr, repo, head_sha, opts, log, scope=scope)
         if log:
-            log.emit("cancel", trigger=on_label, attempts=attempts, mode=opts.mode)
+            log.emit("cancel", trigger=on_label, attempts=attempts, mode=opts.mode.to_wire())
 
 
 def _finish_exit(code: int, reason: str, log: WatchLog | None = None, **fields: object) -> None:
@@ -2856,9 +3162,30 @@ def _yaml_list(rest: str, lines: list[str], start: int, indent: int) -> list[str
     return items
 
 
-def _block_children(lines: list[str], start: int, indent: int) -> list[tuple[int, str, str]]:
-    """`(index, key, rest)` for the keys one level under the line at `start`."""
-    children = []
+@dataclass(frozen=True)
+class YamlChildLine:
+    index: int
+    key: str
+    rest: str
+
+
+@dataclass
+class TriggerBranchFilter:
+    branches: list[str] | None = None
+    branches_ignore: list[str] | None = None
+
+
+class BaseTriggers(dict[str, list[str]]):
+    """Workflows triggered by a PR or manually dispatchable for a base branch."""
+
+
+class WorkflowTexts(dict[str, str]):
+    """Workflow filename -> decoded YAML text."""
+
+
+def _block_children(lines: list[str], start: int, indent: int) -> list[YamlChildLine]:
+    """Child lines one level under the line at `start`."""
+    children: list[YamlChildLine] = []
     child_indent = None
     for index in range(start + 1, len(lines)):
         line = lines[index]
@@ -2872,12 +3199,15 @@ def _block_children(lines: list[str], start: int, indent: int) -> list[tuple[int
             child_indent = current
         if current == child_indent and ":" in stripped and not stripped.startswith("- "):
             key, _, rest = stripped.partition(":")
-            children.append((index, _yaml_scalar(key), rest))
+            children.append(YamlChildLine(index, _yaml_scalar(key), rest))
     return children
 
 
-def workflow_triggers(text: str) -> dict[str, dict[str, list[str] | None]] | None:
-    """`{event: {"branches": [...]|None, "branches-ignore": [...]|None}}`.
+_BRANCH_FILTER_ATTRS = {"branches": "branches", "branches-ignore": "branches_ignore"}
+
+
+def workflow_triggers(text: str) -> dict[str, TriggerBranchFilter] | None:
+    """`{event: TriggerBranchFilter(branches, branches_ignore)}`.
 
     A line scanner for the common `on:` shapes; `None` when the shape is not
     recognized, which callers treat as "may trigger" so an odd workflow can
@@ -2890,21 +3220,24 @@ def workflow_triggers(text: str) -> dict[str, dict[str, list[str] | None]] | Non
         rest = match.group(3).split(" #", 1)[0].strip()
         if rest:
             names = _yaml_list(rest, lines, index + 1, 0)
-            return {name: {"branches": None, "branches-ignore": None} for name in names}
-        events: dict[str, dict[str, list[str] | None]] = {}
-        for child, event, _rest in _block_children(lines, index, 0):
+            return {name: TriggerBranchFilter() for name in names}
+        events: dict[str, TriggerBranchFilter] = {}
+        for child_entry in _block_children(lines, index, 0):
+            child, event = child_entry.index, child_entry.key
             child_indent = len(lines[child]) - len(lines[child].lstrip())
-            spec: dict[str, list[str] | None] = {"branches": None, "branches-ignore": None}
-            for grand, key, grand_rest in _block_children(lines, child, child_indent):
-                if key in spec:
+            spec = TriggerBranchFilter()
+            for grand_entry in _block_children(lines, child, child_indent):
+                grand, key, grand_rest = grand_entry.index, grand_entry.key, grand_entry.rest
+                attr = _BRANCH_FILTER_ATTRS.get(key)
+                if attr is not None:
                     grand_indent = len(lines[grand]) - len(lines[grand].lstrip())
-                    spec[key] = _yaml_list(grand_rest, lines, grand + 1, grand_indent)
+                    setattr(spec, attr, _yaml_list(grand_rest, lines, grand + 1, grand_indent))
             events[event] = spec
         return events or None
     return None
 
 
-def triggers_for_base(workflows: dict[str, str], base: str) -> dict[str, list[str]]:
+def triggers_for_base(workflows: dict[str, str], base: str) -> BaseTriggers:
     """Which workflows a PR into `base` triggers, and which can be dispatched."""
     pr_workflows: list[str] = []
     dispatchable: list[str] = []
@@ -2918,14 +3251,14 @@ def triggers_for_base(workflows: dict[str, str], base: str) -> dict[str, list[st
         for event in PR_TRIGGER_EVENTS:
             spec = events.get(event)
             if spec is not None and branch_filter_matches(
-                spec["branches"], spec["branches-ignore"], base
+                spec.branches, spec.branches_ignore, base
             ):
                 pr_workflows.append(name)
                 break
-    return {"pr_workflows": pr_workflows, "dispatchable": dispatchable}
+    return BaseTriggers({"pr_workflows": pr_workflows, "dispatchable": dispatchable})
 
 
-def fetch_workflow_texts(repo: str, ref: str) -> dict[str, str] | None:
+def fetch_workflow_texts(repo: str, ref: str) -> WorkflowTexts | None:
     """`{file name: YAML text}` for `.github/workflows` at `ref`; None if unreadable."""
     res = gh("api", f"repos/{repo}/contents/.github/workflows?ref={ref}")
     if not res.ok:
@@ -2936,7 +3269,7 @@ def fetch_workflow_texts(repo: str, ref: str) -> dict[str, str] | None:
         return None
     if not isinstance(entries, list):
         return None
-    texts: dict[str, str] = {}
+    texts = WorkflowTexts()
     for entry in entries:
         name = str(entry.get("name", "")) if isinstance(entry, dict) else ""
         if not name.endswith((".yml", ".yaml")):
@@ -3354,7 +3687,7 @@ def _await_next_poll(
     _sleep_remaining_interval(poll_started, interval)
 
 
-def _sleep_remaining_interval(poll_started: float, interval: int) -> None:
+def _sleep_remaining_interval(poll_started: float, interval: float) -> None:
     remaining = max(0.0, interval - (time.monotonic() - poll_started))
     if remaining:
         time.sleep(remaining)
@@ -3413,12 +3746,12 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
     if snapshot is None:
         _exit_unreachable(f"could not fetch PR #{pr}", log)
         return EXIT_GITHUB_UNREACHABLE
-    if snapshot.state in {"MERGED", "CLOSED"}:
-        print(f"PR-STATE  #{pr} state={snapshot.state}")
+    if snapshot.state in (PRState.MERGED, PRState.CLOSED):
+        print(f"PR-STATE  #{pr} state={snapshot.state.to_wire()}")
         if log:
-            log.emit("pr_state", state=snapshot.state, head_sha=snapshot.head_sha)
-        code = EXIT_GREEN if snapshot.state == "MERGED" else EXIT_PR_CLOSED
-        label = "merged" if snapshot.state == "MERGED" else "closed"
+            log.emit("pr_state", state=snapshot.state.to_wire(), head_sha=snapshot.head_sha)
+        code = EXIT_GREEN if snapshot.state is PRState.MERGED else EXIT_PR_CLOSED
+        label = "merged" if snapshot.state is PRState.MERGED else "closed"
         _exit_after_cancel(code, label, pr, repo, snapshot.head_sha, opts, log)
 
     # Resolve required check names (best-effort).
@@ -3443,7 +3776,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
     # CodeRabbit gate (#1332): when required CI went green on this head, and
     # the green that is only waiting for CodeRabbit to finish the head commit.
     green_since: float | None = None
-    waiting_green: tuple[list[CheckRow], dict[str, int]] | None = None
+    waiting_green: WaitingGreen | None = None
     last_wait_state: str | None = None
     confirm_head: str | None = None
     # `.coderabbit.yaml` turns auto review off: read once, only if CodeRabbit
@@ -3541,13 +3874,16 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
             green_since = None
             last_wait_state = None
             ignored_cancelled_ids.clear()
-        merge_fields = {"mergeable": snapshot.mergeable, "merge_state_status": snapshot.merge_state}
-        if snapshot.state != "OPEN":
-            print(f"PR-STATE  #{pr} state={snapshot.state}")
+        merge_fields = {
+            "mergeable": snapshot.mergeable,
+            "merge_state_status": snapshot.merge_state.to_wire(),
+        }
+        if snapshot.state is not PRState.OPEN:
+            print(f"PR-STATE  #{pr} state={snapshot.state.to_wire()}")
             if log:
-                log.emit("pr_state", state=snapshot.state, head_sha=snapshot.head_sha)
-            code = EXIT_GREEN if snapshot.state == "MERGED" else EXIT_PR_CLOSED
-            label = "merged" if snapshot.state == "MERGED" else "closed"
+                log.emit("pr_state", state=snapshot.state.to_wire(), head_sha=snapshot.head_sha)
+            code = EXIT_GREEN if snapshot.state is PRState.MERGED else EXIT_PR_CLOSED
+            label = "merged" if snapshot.state is PRState.MERGED else "closed"
             _exit_after_cancel(code, label, pr, repo, snapshot.head_sha, opts, log)
         if STALE_READS != stale_before:
             # Below the rate-limit reserve the session broker answered from
@@ -3619,7 +3955,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
                 runs_grace_elapsed=grace_elapsed,
                 ignored_check_run_ids=ignored_cancelled_ids,
             )
-            if verdict.state == "fail" and verdict.cancellation_derived and repo_for_protection:
+            if verdict.state is VerdictState.FAIL and verdict.cancellation_derived and repo_for_protection:
                 newly_ignored = _find_zero_step_cancelled_ids(verdict, repo_for_protection)
                 if newly_ignored:
                     ignored_cancelled_ids.update(newly_ignored)
@@ -3638,7 +3974,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
         pending = [c for c in checks if c.bucket == "pending"]
         failing = [c for c in checks if c.bucket in {"fail", "cancel"}]
         counts = check_counts(checks)
-        if counts["total"] == 0 and (verdict is None or verdict.state == "pending"):
+        if counts["total"] == 0 and (verdict is None or verdict.state is VerdictState.PENDING):
             # A fresh push registers no checks for the first few seconds; an
             # empty rollup must read as "no data yet", never as green.
             if log:
@@ -3648,7 +3984,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
                 no_checks_reasons[snapshot.head_sha] = immediate_no_checks_reason(
                     repo_for_protection, snapshot
                 )
-            if snapshot.mergeable == "CONFLICTING" or snapshot.merge_state == "DIRTY":
+            if snapshot.mergeable == "CONFLICTING" or snapshot.merge_state is MergeState.DIRTY:
                 _exit_conflict(pr, snapshot, log, merge_fields)
             immediate = no_checks_reasons[snapshot.head_sha]
             idle_for = poll_started - idle_since if idle_since is not None else 0.0
@@ -3699,7 +4035,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
                 unjudged_polls += 1
                 why = "check runs unavailable; a rollup failure is never judged without them"
                 print(
-                    f"NOTE  {unjudged[0].name} reads {unjudged[0].state or 'failed'} in the "
+                    f"NOTE  {unjudged[0].name} reads {unjudged[0].state.to_wire() or 'failed'} in the "
                     f"rollup, but {why}; retrying",
                     file=sys.stderr,
                     flush=True,
@@ -3719,30 +4055,37 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
         unjudged_polls = 0
 
         # A conflict never resolves by waiting (#1418).
-        if snapshot.mergeable == "CONFLICTING" or snapshot.merge_state == "DIRTY":
+        if snapshot.mergeable == "CONFLICTING" or snapshot.merge_state is MergeState.DIRTY:
             _exit_conflict(pr, snapshot, log, merge_fields)
 
         if not coderabbit_probe_complete or recheck_coderabbit:
-            probe = gate.coderabbit_probe or CodeRabbitProbe("degraded", 0)
+            probe = gate.coderabbit_probe or CodeRabbitProbe(CodeRabbitProbeState.DEGRADED, 0)
             if (
-                probe.state != "detected"
+                probe.state is not CodeRabbitProbeState.DETECTED
                 and gate.coderabbit is not None
-                and (gate.coderabbit.actionable or gate.coderabbit.state == "skipped")
+                and (
+                    gate.coderabbit.actionable
+                    or gate.coderabbit.state is CodeRabbitState.SKIPPED
+                )
             ):
                 # Current-PR bot output is direct presence evidence even if
                 # the historical five-PR sample degraded.
-                probe = CodeRabbitProbe("detected", probe.sampled_merged_prs)
+                probe = CodeRabbitProbe(
+                    CodeRabbitProbeState.DETECTED, probe.sampled_merged_prs
+                )
             if log:
                 log.emit(
                     "coderabbit",
                     coderabbit={
-                        "state": probe.state,
+                        "state": probe.state.to_wire(),
                         "sampled_merged_prs": probe.sampled_merged_prs,
                     },
                 )
-            if probe.state != "degraded":
+            if probe.state is not CodeRabbitProbeState.DEGRADED:
                 coderabbit_probe_complete = True
-                review_state.coderabbit_enabled = probe.state == "detected"
+                review_state.coderabbit_enabled = (
+                    probe.state is CodeRabbitProbeState.DETECTED
+                )
 
         observation = gate.coderabbit if review_state.coderabbit_enabled else None
         if review_state.update_prefetched(gate.human_review_ids, observation, log):
@@ -3757,7 +4100,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
         # CodeRabbit is active does green make one more request: the head
         # commit's `CodeRabbit` status (#1332).
         checks_green = (
-            verdict.state == "pass"
+            verdict.state is VerdictState.PASS
             if verdict is not None
             else _rollup_checks_green(checks, pending, required_names, require_re)
         )
@@ -3773,7 +4116,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
         if unknown_polls >= MERGEABLE_UNKNOWN_MAX_POLLS:
             print(
                 f"CONFLICT  #{pr} checks green but mergeable stayed UNKNOWN for "
-                f"{unknown_polls} polls (mergeStateStatus={snapshot.merge_state})"
+                f"{unknown_polls} polls (mergeStateStatus={snapshot.merge_state.to_wire()})"
             )
             _finish_exit(EXIT_CONFLICT, "mergeable_unknown", log, **merge_fields)
         if not checks_green:
@@ -3818,7 +4161,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
                     # have posted after this poll's review read. Poll once more
                     # so they are seen (exit 2) before going green.
                     confirm_head = snapshot.head_sha
-                    waiting_green = (failing, counts)
+                    waiting_green = WaitingGreen(failing, counts)
                 elif coderabbit_note is None:
                     wait_state = "pending" if status is not None else (
                         "absent" if read_ok else "unreadable"
@@ -3839,7 +4182,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
                                 wait_cap_sec=round(wait_cap, 2),
                             )
                         last_wait_state = wait_state
-                    waiting_green = (failing, counts)
+                    waiting_green = WaitingGreen(failing, counts)
             if STALE_READS != stale_before:
                 # The CodeRabbit reads above came from the broker's cache:
                 # green waits for a poll that read fresh data.
@@ -3908,7 +4251,10 @@ def _exit_green(
             print(f"FOLLOWING  #{pr} green; waiting for the merge")
             follow_merge(pr, repo, log)
     if log:
-        fields: dict[str, object] = {"mergeable": "MERGEABLE", "checks": counts}
+        fields: dict[str, JsonValue] = {
+            "mergeable": "MERGEABLE",
+            "checks": {k: v for k, v in counts.items()},
+        }
         if coderabbit:
             fields["coderabbit"] = coderabbit
         log.emit("green", **fields)
@@ -3928,7 +4274,7 @@ def _exit_conflict(
 ) -> None:
     print(
         f"CONFLICT  #{pr} mergeable={snapshot.mergeable} "
-        f"mergeStateStatus={snapshot.merge_state}: rebase or merge the base branch"
+        f"mergeStateStatus={snapshot.merge_state.to_wire()}: rebase or merge the base branch"
     )
     _finish_exit(EXIT_CONFLICT, "conflict", log, **merge_fields)
 
@@ -3967,6 +4313,17 @@ def _has_active_head_run(
     return has_active_head_workflow_run(runs, snapshot.head_sha, head_branch=head_branch)
 
 
+@dataclass(frozen=True)
+class WaitingGreen:
+    failing: list[CheckRow]
+    counts: CheckCounts
+
+
+class EmptyRollupDecision(NamedTuple):
+    detail: str | None
+    active_run_seen: bool
+
+
 def _empty_rollup_exit_reason(
     immediate: str | None,
     grace_elapsed: bool,
@@ -3975,7 +4332,7 @@ def _empty_rollup_exit_reason(
     repo: str,
     snapshot: PRSnapshot,
     head_checks: HeadChecks | None,
-) -> tuple[str | None, bool]:
+) -> EmptyRollupDecision:
     """Return `(exit_reason, active_run_seen)` for an empty check rollup (#3017).
 
     Deterministic immediate reasons (`no_workflows`, `no_trigger_for_base`,
@@ -3988,15 +4345,15 @@ def _empty_rollup_exit_reason(
         if head_checks is not None and has_active_head_workflow_run(
             head_checks.workflow_runs, snapshot.head_sha, head_branch=snapshot.head_ref or None
         ):
-            return None, True
-        return immediate, False
+            return EmptyRollupDecision(None, True)
+        return EmptyRollupDecision(immediate, False)
     if not grace_elapsed:
-        return None, False
+        return EmptyRollupDecision(None, False)
     if required_names or require_re is not None:
-        return None, False
+        return EmptyRollupDecision(None, False)
     if _has_active_head_run(repo, snapshot, head_checks):
-        return None, True
-    return "empty_after_grace", False
+        return EmptyRollupDecision(None, True)
+    return EmptyRollupDecision("empty_after_grace", False)
 
 
 def _exit_no_checks(
@@ -4020,17 +4377,19 @@ def _exit_no_checks(
         _finish_exit(EXIT_NEVER_REPORTED, "never_reported", log)
     print(
         f"NO-CHECKS  #{snapshot.number} reason={reason} "
-        f"mergeStateStatus={snapshot.merge_state}"
+        f"mergeStateStatus={snapshot.merge_state.to_wire()}"
     )
     if log:
         log.emit(
             "no_checks",
             reason=reason,
-            merge_state_status=snapshot.merge_state,
+            merge_state_status=snapshot.merge_state.to_wire(),
             mergeable=snapshot.mergeable,
             head_sha=snapshot.head_sha,
         )
-    _finish_exit(EXIT_NO_CHECKS, "no_checks", log, merge_state_status=snapshot.merge_state)
+    _finish_exit(
+        EXIT_NO_CHECKS, "no_checks", log, merge_state_status=snapshot.merge_state.to_wire()
+    )
 
 
 def _exit_if_queued_too_long(
@@ -4084,13 +4443,15 @@ def _act_on_verdict(  # noqa: C901
         print(f"NOTE  {note}", file=sys.stderr)
         if log:
             log.emit("check_note", note=note)
-    if verdict.state == "approval_required":
-        names = [j.name for j in verdict.judgments if j.state == "approval_required"]
+    if verdict.state is VerdictState.APPROVAL_REQUIRED:
+        names = [
+            j.name for j in verdict.judgments if j.state is JudgmentState.APPROVAL_REQUIRED
+        ]
         print(f"APPROVAL-REQUIRED  {', '.join(names)}: a maintainer must approve the run(s)")
         if log:
             log.emit("approval_required", checks=names)
         _finish_exit(EXIT_APPROVAL_REQUIRED, "approval_required", log)
-    if verdict.state == "never_reported":
+    if verdict.state is VerdictState.NEVER_REPORTED:
         print(
             f"NEVER-REPORTED  {', '.join(verdict.missing)}: required but no check run exists "
             "and every workflow run on this head commit has finished"
@@ -4098,13 +4459,17 @@ def _act_on_verdict(  # noqa: C901
         if log:
             log.emit("never_reported", checks=verdict.missing)
         _finish_exit(EXIT_NEVER_REPORTED, "never_reported", log)
-    if verdict.state == "stale":
-        names = [j.name for j in verdict.judgments if j.required and j.state == "stale"]
+    if verdict.state is VerdictState.STALE:
+        names = [
+            j.name
+            for j in verdict.judgments
+            if j.required and j.state is JudgmentState.STALE
+        ]
         print(f"STALE  {', '.join(names)}: GitHub marked the check stale; re-run needed")
         if log:
             log.emit("stale", checks=names)
         _finish_exit(EXIT_STALE, "stale", log)
-    if verdict.state != "fail":
+    if verdict.state is not VerdictState.FAIL:
         return False
 
     if verdict.cancellation_derived:
@@ -4287,22 +4652,58 @@ query($owner: String!, $name: String!, $number: Int!) {
 """
 
 
+class QueueEntryState(Enum):
+    QUEUED = "QUEUED"
+    AWAITING_CHECKS = "AWAITING_CHECKS"
+    MERGEABLE = "MERGEABLE"
+    UNMERGEABLE = "UNMERGEABLE"
+    LOCKED = "LOCKED"
+    UNKNOWN = "UNKNOWN"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: object) -> QueueEntryState | None:
+        if value is None:
+            return None
+        raw = str(value).upper()
+        if not raw:
+            return None
+        for member in cls:
+            if member.value == raw:
+                return member
+        return cls.UNKNOWN
+
+
 @dataclass
 class QueueState:
-    state: str
+    state: PRState
     base_ref: str
     auto_merge: bool
-    entry_state: str | None
+    entry_state: QueueEntryState | None
     position: int | None
     queue_sha: str | None
-    removal_reason: str | None
+    removal_detail: str | None
     removed_at: datetime | None
     # When this entry joined the queue: older merge-group runs belong to an
     # earlier attempt and must not eject it again (#2481).
     enqueued_at: datetime | None = None
 
+    @property
+    def removal_reason(self) -> str | None:
+        return self.removal_detail
 
-def _removal(pr: dict) -> tuple[str | None, datetime | None]:
+
+@dataclass(frozen=True)
+class QueueRemoval:
+    detail: str | None
+    removed_at: datetime | None
+
+
+def _removal(pr: dict) -> QueueRemoval:
     nodes = (pr.get("timelineItems") or {}).get("nodes") or []
     node = nodes[-1] if nodes and isinstance(nodes[-1], dict) else {}
     stamp = node.get("createdAt")
@@ -4310,7 +4711,7 @@ def _removal(pr: dict) -> tuple[str | None, datetime | None]:
     reason = node.get("reason")
     if reason is not None and not isinstance(reason, str):
         raise ValueError("invalid queue removal reason")
-    return (reason.strip() or None) if reason is not None else None, when
+    return QueueRemoval((reason.strip() or None) if reason is not None else None, when)
 
 
 def parse_queue_state(data: object) -> QueueState | None:
@@ -4326,19 +4727,20 @@ def parse_queue_state(data: object) -> QueueState | None:
         return None
     entry = pr.get("mergeQueueEntry") or {}
     try:
-        reason, removed_at = _removal(pr)
+        removal = _removal(pr)
+        reason, removed_at = removal.detail, removal.removed_at
         if removed_at is not None and removed_at.utcoffset() is None:
             return None
     except (ValueError, TypeError, AttributeError):
         return None
     return QueueState(
-        state=str(pr.get("state") or ""),
+        state=PRState.from_wire(pr.get("state") or ""),
         base_ref=str(pr.get("baseRefName") or ""),
         auto_merge=bool(pr.get("autoMergeRequest")),
-        entry_state=entry.get("state") if entry else None,
+        entry_state=QueueEntryState.from_wire(entry.get("state")) if entry else None,
         position=entry.get("position") if entry else None,
         queue_sha=(entry.get("headCommit") or {}).get("oid") if entry else None,
-        removal_reason=reason,
+        removal_detail=reason,
         removed_at=removed_at,
         enqueued_at=_stamp(entry.get("enqueuedAt")) if entry else None,
     )
@@ -4392,9 +4794,36 @@ def fetch_queue_state(repo: str, pr: int) -> QueueState | None:
     return parse_queue_state(data)
 
 
+class MergeGroupRunJobs(NamedTuple):
+    run: dict
+    jobs: list[dict]
+
+
+class FailedMergeGroupJob(NamedTuple):
+    run: dict
+    job: dict
+
+
+@dataclass(frozen=True)
+class QueuePosition:
+    position: int | None
+    entry_state: QueueEntryState
+
+
+@dataclass(frozen=True)
+class RemovalCandidate:
+    removed_at: datetime
+    detail: str
+
+
+class QueueExit(NamedTuple):
+    code: int
+    detail: str
+
+
 def failed_merge_group_job(
-    jobs_by_run: list[tuple[dict, list[dict]]], required: set[str] | None,
-) -> tuple[dict, dict] | None:
+    jobs_by_run: Sequence[MergeGroupRunJobs], required: set[str] | None,
+) -> FailedMergeGroupJob | None:
     """The first required failed job on the queue's commit, with its run."""
     for run, jobs in jobs_by_run:
         for job in jobs:
@@ -4402,11 +4831,13 @@ def failed_merge_group_job(
             name = str(job.get("name") or "")
             if conclusion not in MERGE_GROUP_FAILURES or (required and name not in required):
                 continue
-            return run, job
+            return FailedMergeGroupJob(run, job)
     return None
 
 
-def merge_group_failure(jobs_by_run: list[tuple[dict, list[dict]]], required: set[str] | None) -> str | None:
+def merge_group_failure(
+    jobs_by_run: Sequence[MergeGroupRunJobs], required: set[str] | None
+) -> str | None:
     """The first required failed job on the queue's commit, as `workflow / job`."""
     found = failed_merge_group_job(jobs_by_run, required)
     if found is None:
@@ -4433,14 +4864,14 @@ def _id_text(value: object) -> str | None:
 
 def fetch_merge_group_jobs(
     repo: str, sha: str, since: datetime | None = None,
-) -> list[tuple[dict, list[dict]]]:
+) -> list[MergeGroupRunJobs]:
     data = gh_json("api", f"repos/{repo}/actions/runs?head_sha={sha}&event=merge_group&per_page=100")
     runs = data.get("workflow_runs") if isinstance(data, dict) else None
-    result = []
+    result: list[MergeGroupRunJobs] = []
     for run in current_attempt_runs(runs if isinstance(runs, list) else [], since):
         jobs = gh_json("api", f"repos/{repo}/actions/runs/{run.get('id')}/jobs?per_page=100")
         listed = jobs.get("jobs") if isinstance(jobs, dict) else None
-        result.append((run, listed if isinstance(listed, list) else []))
+        result.append(MergeGroupRunJobs(run, listed if isinstance(listed, list) else []))
     return result
 
 
@@ -4467,27 +4898,27 @@ class MergeFollow:
     required: set[str] | None = None
     required_read: bool = False
     api_failures: int = 0
-    last_queue: tuple[int | None, str] | None = None
+    last_queue: QueuePosition | None = None
     unmergeable_polls: int = 0
-    removal_candidate: tuple[datetime, str] | None = None
+    removal_candidate: RemovalCandidate | None = None
     enqueues: int = 0
     refused: str | None = None
 
 
-def _queue_verdict(q: QueueState, seen: MergeFollow) -> tuple[int, str] | None:
+def _queue_verdict(q: QueueState, seen: MergeFollow) -> QueueExit | None:
     """Exit for a PR state that settles the wait without reading any run."""
-    if q.state == "MERGED":
-        return EXIT_GREEN, "merged"
-    if q.state == "CLOSED":
-        return EXIT_PR_CLOSED, "closed"
+    if q.state is PRState.MERGED:
+        return QueueExit(EXIT_GREEN, "merged")
+    if q.state is PRState.CLOSED:
+        return QueueExit(EXIT_PR_CLOSED, "closed")
     removed_now = q.removed_at is not None and q.removed_at >= seen.started
     if (q.entry_state is None and (seen.enqueued or removed_now)
             and (EXPLICIT_MERGE_WAIT or not q.auto_merge)):
         reason = (q.removal_reason or "").strip()
         if removed_now and q.removed_at is not None and reason and reason.casefold() != "merged":
-            candidate = (q.removed_at, reason)
+            candidate = RemovalCandidate(q.removed_at, reason)
             if seen.removal_candidate == candidate:
-                return EXIT_EJECTED, f"removed from the merge queue: {reason}"
+                return QueueExit(EXIT_EJECTED, f"removed from the merge queue: {reason}")
             seen.removal_candidate = candidate
         else:
             seen.removal_candidate = None
@@ -4496,11 +4927,13 @@ def _queue_verdict(q: QueueState, seen: MergeFollow) -> tuple[int, str] | None:
     seen.removal_candidate = None
     if (not EXPLICIT_MERGE_WAIT and q.entry_state is None and not q.auto_merge
             and not seen.enqueued and seen.polls >= ENQUEUE_GRACE_POLLS):
-        return EXIT_NOT_ENQUEUED, "open, not in the merge queue and not set to auto-merge"
+        return QueueExit(
+            EXIT_NOT_ENQUEUED, "open, not in the merge queue and not set to auto-merge"
+        )
     return None
 
 
-def _merge_group_verdict(repo: str, q: QueueState, seen: MergeFollow) -> tuple[int, str] | None:
+def _merge_group_verdict(repo: str, q: QueueState, seen: MergeFollow) -> QueueExit | None:
     if not q.queue_sha:
         return None
     if not seen.required_read:
@@ -4510,9 +4943,10 @@ def _merge_group_verdict(repo: str, q: QueueState, seen: MergeFollow) -> tuple[i
     failed = merge_group_failure(jobs, seen.required)
     if not failed:
         return None
-    run, job = failed_merge_group_job(jobs, seen.required) or ({}, {})
+    found = failed_merge_group_job(jobs, seen.required)
+    run, job = (found.run, found.job) if found is not None else ({}, {})
     cause = merge_group_cause(repo, run, job)
-    return EXIT_EJECTED, f"required merge-group check failed: {failed}{cause}"
+    return QueueExit(EXIT_EJECTED, f"required merge-group check failed: {failed}{cause}")
 
 
 
@@ -4555,29 +4989,41 @@ _GREEN_CONCLUSIONS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 @dataclass
 class Readiness:
     ready: bool
-    reason: str
+    detail: str
     code: str = ""
     pr_id: str = ""
     head_sha: str = ""
     queued_position: int | None = None
     base_ref: str = ""
 
+    @property
+    def reason(self) -> str:
+        return self.detail
+
 
 _PENDING_STATUS_STATES = {"PENDING", "EXPECTED"}
 
 
-def _status_problem(node: dict) -> tuple[str, str] | None:
+@dataclass(frozen=True)
+class ReadinessProblem:
+    code: str
+    detail: str
+
+
+def _status_problem(node: dict) -> ReadinessProblem | None:
     state = node.get("state")
     if state == "SUCCESS":
         return None
     code = "check-pending" if state in _PENDING_STATUS_STATES else "check-failing"
-    return code, f"required status {node.get('context')} is {state}"
+    return ReadinessProblem(code, f"required status {node.get('context')} is {state}")
 
 
-def _required_check_problem(contexts: dict) -> tuple[str, str] | None:
+def _required_check_problem(contexts: dict) -> ReadinessProblem | None:
     """(NOT-READY code, detail) for the first unready required check, else None."""
     if (contexts.get("pageInfo") or {}).get("hasNextPage"):
-        return "checks-unreadable", "check list truncated; required checks not all readable"
+        return ReadinessProblem(
+            "checks-unreadable", "check list truncated; required checks not all readable"
+        )
     for node in contexts.get("nodes") or []:
         if not isinstance(node, dict) or not node.get("isRequired"):
             continue
@@ -4587,10 +5033,15 @@ def _required_check_problem(contexts: dict) -> tuple[str, str] | None:
                 return problem
             continue
         if node.get("status") != "COMPLETED":
-            return ("check-pending",
-                    f"required check {node.get('name')} is pending ({node.get('status')})")
+            return ReadinessProblem(
+                "check-pending",
+                f"required check {node.get('name')} is pending ({node.get('status')})",
+            )
         if node.get("conclusion") not in _GREEN_CONCLUSIONS:
-            return "check-failing", f"required check {node.get('name')} is {node.get('conclusion')}"
+            return ReadinessProblem(
+                "check-failing",
+                f"required check {node.get('name')} is {node.get('conclusion')}",
+            )
     return None
 
 
@@ -4612,27 +5063,29 @@ def judge_readiness(data: object) -> Readiness:
     head = pr.get("headRefOid")
     gate = _pr_gate_problem(pr)
     if gate:
-        return Readiness(False, gate[1], gate[0], head_sha=str(head or ""))
+        return Readiness(False, gate.detail, gate.code, head_sha=str(head or ""))
     if not head or commit.get("oid") != head:
         return Readiness(False, "head commit checks unreadable", "checks-unreadable")
     problem = _required_check_problem((commit.get("statusCheckRollup") or {}).get("contexts") or {})
     if problem:
-        return Readiness(False, problem[1], problem[0], head_sha=str(head))
+        return Readiness(False, problem.detail, problem.code, head_sha=str(head))
     return Readiness(True, "ready", "ready", pr_id=str(pr.get("id") or ""), head_sha=str(head),
                      base_ref=str(pr.get("baseRefName") or ""))
 
 
-def _pr_gate_problem(pr: dict) -> tuple[str, str] | None:
+def _pr_gate_problem(pr: dict) -> ReadinessProblem | None:
     """(code, detail) when the PR's own state forbids landing it."""
     if pr.get("state") != "OPEN":
-        return "not-open", f"PR is {pr.get('state')}"
+        return ReadinessProblem("not-open", f"PR is {pr.get('state')}")
     if pr.get("isDraft"):
-        return "draft", "draft"
+        return ReadinessProblem("draft", "draft")
     if pr.get("mergeable") == "CONFLICTING":
-        return "conflict", "merge conflict with the base (mergeable=CONFLICTING)"
+        return ReadinessProblem("conflict", "merge conflict with the base (mergeable=CONFLICTING)")
     status = pr.get("mergeStateStatus")
     if status != "CLEAN":
-        return _STATE_CODES.get(str(status), "not-clean"), f"mergeStateStatus={status}"
+        return ReadinessProblem(
+            _STATE_CODES.get(str(status), "not-clean"), f"mergeStateStatus={status}"
+        )
     return None
 
 
@@ -4712,7 +5165,7 @@ def _drop_allows_requeue(pr: int, q: QueueState, seen: MergeFollow) -> bool:
 
 def _enqueue_step(repo: str, pr: int, q: QueueState, seen: MergeFollow) -> bool:
     """With --enqueue-when-ready / --land-when-ready, act on an open, unqueued PR."""
-    if not ((ENQUEUE_WHEN_READY or LAND_WHEN_READY) and q.state == "OPEN"
+    if not ((ENQUEUE_WHEN_READY or LAND_WHEN_READY) and q.state is PRState.OPEN
             and q.entry_state is None):
         return False
     if LAND_WHEN_READY:
@@ -4723,7 +5176,7 @@ def _enqueue_step(repo: str, pr: int, q: QueueState, seen: MergeFollow) -> bool:
                       "refusing to merge directly (could bypass a queue)")
                 seen.refused = "rulesets-unreadable"
             return False
-        if strategy.kind == "direct":
+        if strategy.kind is StrategyKind.DIRECT:
             return maybe_merge_direct(repo, pr, seen)
     if not _drop_allows_requeue(pr, q, seen):
         return False
@@ -4742,9 +5195,31 @@ def _enqueue_step(repo: str, pr: int, q: QueueState, seen: MergeFollow) -> bool:
 # a substitute: `allow_auto_merge` only permits a per-PR request and lands
 # nothing, so this path never relies on it. Unknown policy is refused, never
 # treated as "no queue".
+@dataclass(frozen=True)
+class StrategyKey:
+    repo: str
+    base: str
+
+
+@dataclass(frozen=True)
+class MergeMethodChoice:
+    method: str | None
+    detail: str
+
+
+class FollowBudget(NamedTuple):
+    interval: int
+    deadline: float
+
+
+class HeadBranchDecision(NamedTuple):
+    decision: str
+    detail: str
+
+
 LAND_WHEN_READY = False
 MERGE_METHOD: str | None = None  # explicit --merge-method; None = choose
-_STRATEGY_CACHE: dict[tuple[str, str], Strategy | None] = {}
+_STRATEGY_CACHE: dict[StrategyKey, Strategy | None] = {}
 
 MERGE_QUEUE_PROBE = """
 query($owner: String!, $name: String!, $branch: String!) {
@@ -4753,9 +5228,18 @@ query($owner: String!, $name: String!, $branch: String!) {
 """
 
 
+class StrategyKind(Enum):
+    QUEUE = "queue"
+    DIRECT = "direct"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
 @dataclass
 class Strategy:
-    kind: str  # "queue" | "direct"
+    kind: StrategyKind
     evidence: str
     repo_info: dict
 
@@ -4821,20 +5305,20 @@ def detect_strategy(repo: str, base: str) -> Strategy | None:
     if hits is None or probe is None:
         return None
     if hits:
-        return Strategy("queue", f"merge_queue rule in ruleset {', '.join(hits)}", info)
+        return Strategy(StrategyKind.QUEUE, f"merge_queue rule in ruleset {', '.join(hits)}", info)
     if probe:
         # A queue the rulesets do not explain (classic protection): still a queue.
-        return Strategy("queue", f"mergeQueue({base}) exists outside rulesets", info)
-    return Strategy("direct", f"no active ruleset on {base} has a merge_queue rule; "
+        return Strategy(StrategyKind.QUEUE, f"mergeQueue({base}) exists outside rulesets", info)
+    return Strategy(StrategyKind.DIRECT, f"no active ruleset on {base} has a merge_queue rule; "
                               f"mergeQueue({base}) is null", info)
 
 
 def cached_strategy(repo: str, base: str) -> Strategy | None:
-    key = (repo, base)
+    key = StrategyKey(repo, base)
     if key not in _STRATEGY_CACHE:
         strategy = detect_strategy(repo, base)
         if strategy is not None:
-            print(f"STRATEGY {strategy.kind}  {repo}@{base}: {strategy.evidence}")
+            print(f"STRATEGY {strategy.kind.to_wire()}  {repo}@{base}: {strategy.evidence}")
             _STRATEGY_CACHE[key] = strategy
         return strategy
     return _STRATEGY_CACHE[key]
@@ -4852,22 +5336,27 @@ def _history_uses_merge_commits(repo: str, base: str) -> bool:
 
 def choose_merge_method(
     repo: str, base: str, info: dict, explicit: str | None,
-) -> tuple[str | None, str]:
-    """(method, why); method None means refuse with `why`."""
+) -> MergeMethodChoice:
+    """Chosen merge method and explanation; method None means refuse."""
     allowed = [m for m, flag in _METHOD_FLAGS.items() if info.get(flag)]
     if explicit:
         if explicit in allowed:
-            return explicit, f"--merge-method {explicit}"
-        return None, f"--merge-method {explicit} not allowed by {repo} (allows {allowed or 'none'})"
+            return MergeMethodChoice(explicit, f"--merge-method {explicit}")
+        return MergeMethodChoice(
+            None,
+            f"--merge-method {explicit} not allowed by {repo} (allows {allowed or 'none'})",
+        )
     if not allowed:
-        return None, f"{repo} allows no merge method"
+        return MergeMethodChoice(None, f"{repo} allows no merge method")
     if "squash" in allowed:
-        return "squash", "squash allowed (preferred)"
+        return MergeMethodChoice("squash", "squash allowed (preferred)")
     if len(allowed) == 1:
-        return allowed[0], f"only {allowed[0]} allowed"
+        return MergeMethodChoice(allowed[0], f"only {allowed[0]} allowed")
     merge = _history_uses_merge_commits(repo, base)
-    return ("merge" if merge else "rebase"), (
-        f"history convention of {base}: {'merge commits' if merge else 'linear'}")
+    return MergeMethodChoice(
+        "merge" if merge else "rebase",
+        f"history convention of {base}: {'merge commits' if merge else 'linear'}",
+    )
 
 
 def merge_pr_direct(repo: str, pr: int, head_sha: str, method: str) -> str | None:
@@ -4891,10 +5380,12 @@ def maybe_merge_direct(repo: str, pr: int, seen: MergeFollow) -> bool:
     ready = fetch_readiness(repo, pr)
     if not ready.ready:
         return _refuse(pr, seen, ready.code, ready.reason)
-    strategy = _STRATEGY_CACHE.get((repo, ready.base_ref)) if ready.base_ref else None
+    strategy = _STRATEGY_CACHE.get(StrategyKey(repo, ready.base_ref)) if ready.base_ref else None
     info = strategy.repo_info if strategy else (gh_json("api", f"repos/{repo}") or {})
-    method, why = choose_merge_method(repo, ready.base_ref, info if isinstance(info, dict) else {},
-                                      MERGE_METHOD)
+    chosen = choose_merge_method(
+        repo, ready.base_ref, info if isinstance(info, dict) else {}, MERGE_METHOD
+    )
+    method, why = chosen.method, chosen.detail
     if method is None:
         return _refuse(pr, seen, "method-not-allowed", why)
     sha = merge_pr_direct(repo, pr, ready.head_sha, method)
@@ -4950,34 +5441,45 @@ def _read_queue(repo: str, pr: int, seen: MergeFollow, log: WatchLog | None) -> 
     return q
 
 
-def _poll_queue(repo: str, pr: int, seen: MergeFollow, log: WatchLog | None) -> tuple[int, str] | None:
+def _poll_queue(repo: str, pr: int, seen: MergeFollow, log: WatchLog | None) -> QueueExit | None:
     q = _read_queue(repo, pr, seen, log)
     if q is None or _enqueue_step(repo, pr, q, seen):
         return None
     verdict = _queue_verdict(q, seen)
     if verdict is None and (EXPLICIT_MERGE_WAIT or ENQUEUE_WHEN_READY or LAND_WHEN_READY):
-        seen.unmergeable_polls = seen.unmergeable_polls + 1 if q.entry_state == "UNMERGEABLE" else 0
+        seen.unmergeable_polls = (
+            seen.unmergeable_polls + 1 if q.entry_state is QueueEntryState.UNMERGEABLE else 0
+        )
         if seen.unmergeable_polls >= 2:
-            return EXIT_UNMERGEABLE, ("queue entry remained UNMERGEABLE (conflict against the "
-                                      "merge-group result); not re-enqueued")
+            return QueueExit(
+                EXIT_UNMERGEABLE,
+                "queue entry remained UNMERGEABLE (conflict against the "
+                "merge-group result); not re-enqueued",
+            )
     if not EXPLICIT_MERGE_WAIT:
         verdict = verdict or _merge_group_verdict(repo, q, seen)
     if verdict is None and q.entry_state is not None:
-        current = (q.position, q.entry_state)
+        current = QueuePosition(q.position, q.entry_state)
         if not seen.enqueued or (EXPLICIT_MERGE_WAIT and current != seen.last_queue):
-            print(f"ENQUEUED  #{pr} position={q.position} state={q.entry_state}")
+            print(f"ENQUEUED  #{pr} position={q.position} state={q.entry_state.to_wire()}")
         seen.last_queue = current
         seen.enqueued = True
     elif q.entry_state is None:
         seen.last_queue = None
     if log:
-        log.emit("queue", state=q.state, entry=q.entry_state, position=q.position,
-                 queue_sha=q.queue_sha, auto_merge=q.auto_merge)
+        log.emit(
+            "queue",
+            state=q.state.to_wire(),
+            entry=q.entry_state.to_wire() if q.entry_state is not None else None,
+            position=q.position,
+            queue_sha=q.queue_sha,
+            auto_merge=q.auto_merge,
+        )
     return verdict
 
 
 # (interval, monotonic deadline) of this watch, shared with the merge follower.
-FOLLOW: tuple[int, float] = (20, 0.0)
+FOLLOW: FollowBudget = FollowBudget(20, 0.0)
 # `--no-merge-wait` clears it: green on the PR's checks ends the watch.
 MERGE_WAIT = True
 EXPLICIT_MERGE_WAIT = False
@@ -5015,7 +5517,7 @@ ENABLE_DELETE_ON_MERGE = "gh api -X PATCH repos/{repo} -F delete_branch_on_merge
 
 
 def head_branch_decision(view: dict, setting: object, ref_sha: str | None,
-                         stacked: list[int], keep: bool) -> tuple[str, str]:
+                         stacked: list[int], keep: bool) -> HeadBranchDecision:
     """Pure: ("delete" | "keep" | "gone", reason) for a merged PR's head branch.
 
     Deletes only a same-repo head that still points at the merged head commit,
@@ -5023,20 +5525,32 @@ def head_branch_decision(view: dict, setting: object, ref_sha: str | None,
     branch = view.get("headRefName") or ""
     labels = {(lbl or {}).get("name") for lbl in view.get("labels") or []}
     if keep or KEEP_BRANCH_LABEL in labels:
-        return "keep", "kept on request (--keep-branch / keep-branch label)"
+        return HeadBranchDecision("keep", "kept on request (--keep-branch / keep-branch label)")
     if view.get("isCrossRepository"):
-        return "keep", "head is in a fork"
+        return HeadBranchDecision("keep", "head is in a fork")
     if ref_sha is None:
-        return "gone", "not found (already deleted)"
+        return HeadBranchDecision("gone", "not found (already deleted)")
     if setting is True:
-        return "keep", "GitHub deletes it (delete_branch_on_merge on)"
+        return HeadBranchDecision("keep", "GitHub deletes it (delete_branch_on_merge on)")
     if ref_sha != view.get("headRefOid"):
-        return "keep", f"moved after the merge ({ref_sha[:12]}); holds unmerged work"
+        return HeadBranchDecision(
+            "keep", f"moved after the merge ({ref_sha[:12]}); holds unmerged work"
+        )
     if stacked:
-        return "keep", "base of open PR " + ", ".join(f"#{n}" for n in stacked)
+        return HeadBranchDecision("keep", "base of open PR " + ", ".join(f"#{n}" for n in stacked))
     if not branch:
-        return "keep", "head branch unknown"
-    return "delete", "merged at its exact head"
+        return HeadBranchDecision("keep", "head branch unknown")
+    return HeadBranchDecision("delete", "merged at its exact head")
+
+
+def _stacked_pr_numbers(raw: object) -> list[int]:
+    if not isinstance(raw, list):
+        return []
+    return [
+        num
+        for item in raw
+        if isinstance(item, dict) and (num := _as_int(item.get("number"))) is not None
+    ]
 
 
 def after_merge_branch(repo: str, pr: int) -> None:
@@ -5056,8 +5570,8 @@ def after_merge_branch(repo: str, pr: int) -> None:
         ref = gh_json("api", f"repos/{repo}/git/ref/heads/{branch}")
         ref_sha = ((ref or {}).get("object") or {}).get("sha") if isinstance(ref, dict) else None
         stacked_raw = gh_json("pr", "list", "--repo", repo, "--state", "open", "--base", branch,
-                              "--json", "number")
-        stacked = [p.get("number") for p in stacked_raw or [] if isinstance(p, dict)]
+                              "--json", "number")  # ci-lint: allow GHAPI-001 once per merge, after the watch ended
+        stacked = _stacked_pr_numbers(stacked_raw)
         action, why = head_branch_decision(view, setting, ref_sha, stacked, KEEP_BRANCH)
         if action == "delete":
             res = gh("api", "-X", "DELETE", f"repos/{repo}/git/refs/heads/{branch}")
@@ -5311,7 +5825,7 @@ def _resolve_cancel_options(ns: argparse.Namespace) -> CancelOptions:
         parts.add("fail")
     return CancelOptions(
         on=parts,
-        mode="none" if (ns.no_cancel or not parts) else ns.cancel_mode,
+        mode=CancelMode.NONE if (ns.no_cancel or not parts) else CancelMode.from_wire(ns.cancel_mode),
         timeout=ns.cancel_timeout,
         require=ns.require_cancel,
         dry_run=ns.dry_run_cancel,
@@ -5402,7 +5916,7 @@ def _ghd_result(code: int, stdout: str, log: WatchLog) -> WatchExit | None:
         log.emit("ghd_fallback", reason=reason, ghd_exit=code)
         return None
     verdict = _GHD_EXITS.get((code, outcome)) if isinstance(outcome, str) else None
-    if verdict is None:
+    if verdict is None or not isinstance(outcome, str):
         print(f"GITHUB-UNREACHABLE  ghd pr-wait returned exit {code} without a known result")
         verdict, outcome = WatchExit.GITHUB_UNREACHABLE, "github_unreachable"
     else:
@@ -5454,11 +5968,11 @@ def main(argv: list[str] | None = None) -> int:
     if ns.triggers_for_base is not None:
         return _print_triggers(ns.repo, ns.triggers_for_base)
     opts = _resolve_cancel_options(ns)
-    resolved = resolve_pr_selector(ns.pr, ns.repo)
-    if isinstance(resolved[0], int):
-        print(f"UNRESOLVED  {resolved[1]}", file=sys.stderr)
-        return resolved[0]
-    repo, pr_number = resolved
+    first, second = resolve_pr_selector(ns.pr, ns.repo)
+    if not isinstance(first, str) or not isinstance(second, int):
+        print(f"UNRESOLVED  {second}", file=sys.stderr)
+        return first if isinstance(first, int) else EXIT_GITHUB_UNREACHABLE
+    repo, pr_number = first, second
     log = WatchLog.create(pr_number, repo)
     # Honor an env override for testing.
     if os.environ.get("CLUD_PR_MERGE_WATCH_DRY_RUN") == "1":
@@ -5480,7 +5994,7 @@ def main(argv: list[str] | None = None) -> int:
                 return delegated
             if time.monotonic() >= deadline:
                 _finish_exit(EXIT_TIMEOUT, "timeout", log)
-        FOLLOW = (ns.interval, deadline)
+        FOLLOW = FollowBudget(ns.interval, deadline)
         MERGE_WAIT = ns.merge_wait
         LAND_WHEN_READY = ns.land_when_ready
         MERGE_METHOD = ns.merge_method

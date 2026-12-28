@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import copy
 import shlex
-from typing import Any
+from collections.abc import Sequence
+from dataclasses import dataclass
 
 import pytest
 
-from tests.harness.harness import Harness
+from tests.harness.harness import Harness, JsonMapping, MockScript, WireObject
 from tests.harness.test_grind_plan_only import (
+    TrackSpec,
     _after,
     _bash,
     _classify,
@@ -28,49 +30,61 @@ from tests.harness.test_grind_plan_only import (
 )
 
 
-def run_plan() -> dict[str, Any]:
-    return {
-        "session_repo": "FastLED/FastLED",
-        "goals": [
-            {
-                "id": "reld-208",
-                "repo": "zackees/reld",
-                "main": "main",
-                "checkout": "worktree",
-                "blockers": [],
-            },
-            {
-                "id": "reld-209",
-                "repo": "zackees/reld",
-                "main": "main",
-                "blockers": [{"goal": "reld-208", "when": "merged"}],
-            },
-            {
-                "id": "4642",
-                "repo": "FastLED/FastLED",
-                "main": "master",
-                "checkout": "local",
-                "blockers": [
-                    {
-                        "goal": "reld-209",
-                        "when": "released",
-                        "check": "gh release view --repo zackees/reld v0.9.0",
-                    }
-                ],
-            },
-            {
-                "id": "4641",
-                "repo": "FastLED/FastLED",
-                "main": "master",
-                "blockers": [{"goal": "4642", "when": "merged"}],
-            },
-        ],
-        "proposed_goals": [],
-        "risks": [],
-    }
+class _RunPlan(WireObject):
+    """Orchestration run-plan wire payload."""
 
 
-def invalid_plan(case: str) -> tuple[dict[str, Any], str]:
+@dataclass(frozen=True)
+class _InvalidPlan:
+    plan: _RunPlan
+    reason: str
+
+
+def run_plan() -> _RunPlan:
+    return _RunPlan(
+        {
+            "session_repo": "FastLED/FastLED",
+            "goals": [
+                {
+                    "id": "reld-208",
+                    "repo": "zackees/reld",
+                    "main": "main",
+                    "checkout": "worktree",
+                    "blockers": [],
+                },
+                {
+                    "id": "reld-209",
+                    "repo": "zackees/reld",
+                    "main": "main",
+                    "blockers": [{"goal": "reld-208", "when": "merged"}],
+                },
+                {
+                    "id": "4642",
+                    "repo": "FastLED/FastLED",
+                    "main": "master",
+                    "checkout": "local",
+                    "blockers": [
+                        {
+                            "goal": "reld-209",
+                            "when": "released",
+                            "check": "gh release view --repo zackees/reld v0.9.0",
+                        }
+                    ],
+                },
+                {
+                    "id": "4641",
+                    "repo": "FastLED/FastLED",
+                    "main": "master",
+                    "blockers": [{"goal": "4642", "when": "merged"}],
+                },
+            ],
+            "proposed_goals": [],
+            "risks": [],
+        }
+    )
+
+
+def invalid_plan(case: str) -> _InvalidPlan:
     plan = copy.deepcopy(run_plan())
     goals = plan["goals"]
     if case == "cycle":
@@ -95,7 +109,7 @@ def invalid_plan(case: str) -> tuple[dict[str, Any], str]:
         assert case == "sister-local"
         goals[0]["checkout"] = "local"
         reason = "goal reld-208: a sister repo must use a worktree"
-    return plan, reason
+    return _InvalidPlan(plan=plan, reason=reason)
 
 
 @pytest.mark.parametrize(
@@ -111,10 +125,11 @@ def invalid_plan(case: str) -> tuple[dict[str, Any], str]:
     ],
 )
 def test_invalid_orchestration_stops_before_planning(harness: Harness, case: str) -> None:
-    plan, reason = invalid_plan(case)
+    invalid = invalid_plan(case)
+    plan, reason = invalid.plan, invalid.reason
     _seed(harness, [101])
     _plan_phase(harness)
-    script = _script(harness, [101], [_structured(_classify({101: ("bug", None)}, {}))])
+    script = _script(harness, [101], [_structured(_classify({101: TrackSpec("bug")}, {}))])
     script["roles"][-1]["steps"][0]["tool_use"]["input"]["args"]["orchestration"] = plan
     before = harness.git("status", "--porcelain")
     result = harness.run(
@@ -131,30 +146,36 @@ def test_invalid_orchestration_stops_before_planning(harness: Harness, case: str
     assert harness.read_gh_state()["issues"]["101"]["state"] == "open"
 
 
-def orchestrator_script(steps: list[dict[str, Any]]) -> dict[str, Any]:
-    return {
-        "default_text": "DONE",
-        "roles": [
-            {"name": "orchestrator", "match": "You are the /grind orchestrator.", "steps": steps},
-            {
-                "name": "main",
-                "steps": [
-                    {
-                        "tool_use": {
-                            "name": "Agent",
-                            "input": {
-                                "subagent_type": "grind-orchestrator",
-                                "description": "Inspect the run graph",
-                                "prompt": "Inspect the supplied goals without changing files.",
-                                "run_in_background": False,
-                            },
-                        }
-                    },
-                    {"text": "INSPECTED"},
-                ],
-            },
-        ],
-    }
+def orchestrator_script(steps: Sequence[JsonMapping]) -> MockScript:
+    return MockScript(
+        {
+            "default_text": "DONE",
+            "roles": [
+                {
+                    "name": "orchestrator",
+                    "match": "You are the /grind orchestrator.",
+                    "steps": steps,
+                },
+                {
+                    "name": "main",
+                    "steps": [
+                        {
+                            "tool_use": {
+                                "name": "Agent",
+                                "input": {
+                                    "subagent_type": "grind-orchestrator",
+                                    "description": "Inspect the run graph",
+                                    "prompt": "Inspect the supplied goals without changing files.",
+                                    "run_in_background": False,
+                                },
+                            }
+                        },
+                        {"text": "INSPECTED"},
+                    ],
+                },
+            ],
+        }
+    )
 
 
 def test_orchestrator_router_call_is_readonly(harness: Harness) -> None:
@@ -247,7 +268,7 @@ def test_valid_orchestration_allows_readonly_planning(harness: Harness) -> None:
     """A valid graph must still reach classification; rejection is selective."""
     _seed(harness, [101])
     _plan_phase(harness)
-    script = _script(harness, [101], [_structured(_classify({101: ("bug", None)}, {}))])
+    script = _script(harness, [101], [_structured(_classify({101: TrackSpec("bug")}, {}))])
     args = script["roles"][-1]["steps"][0]["tool_use"]["input"]["args"]
     args["orchestration"] = {
         "session_repo": "o/r",
@@ -375,7 +396,7 @@ def test_codex_bridge_grind_orchestration_smoke(harness: Harness) -> None:
 
     _seed(harness, [101])
     _plan_phase(harness)
-    script = _script(harness, [101], [_structured(_classify({101: ("bug", None)}, {}))])
+    script = _script(harness, [101], [_structured(_classify({101: TrackSpec("bug")}, {}))])
     workflow_step = script["roles"][-1]["steps"][0]
     script["roles"].insert(
         0,

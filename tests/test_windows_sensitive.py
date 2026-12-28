@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from ci import ci_matrix
-from ci.ci_matrix import resolve_tier, selected, with_auto_windows
+from ci.ci_matrix import Mode, resolve_tier, selected, with_auto_windows
+from ci.ci_types import StrMap
 from ci.windows_sensitive import (
     WINDOWS_SENSITIVE_PATHS,
     python_test_hazards,
@@ -140,7 +141,7 @@ def test_each_incident_pr_would_have_selected_windows(number: int) -> None:
     reasons = windows_reasons(files, no_files)
     assert reasons, number
     tier = resolve_tier("pull_request", "", "")
-    assert with_auto_windows(tier, "pull_request", reasons) == "windows"
+    assert with_auto_windows(tier, "pull_request", reasons) is Mode.WINDOWS
 
 
 def test_the_2683_test_alone_would_have_selected_windows() -> None:
@@ -160,40 +161,40 @@ def test_the_2827_test_would_have_selected_windows() -> None:
     ("event", "labels", "reasons", "expected"),
     [
         # A changed hook file selects Windows without a label.
-        ("pull_request", "", ["x"], "windows"),
+        ("pull_request", "", ["x"], Mode.WINDOWS),
         # A docs-only PR stays minimal.
-        ("pull_request", "", [], "minimal"),
+        ("pull_request", "", [], Mode.MINIMAL),
         # Labels still work, with or without a sensitive change.
-        ("pull_request", "ci-windows", [], "windows"),
-        ("pull_request", "ci-windows", ["x"], "windows"),
-        ("pull_request", "ci-test", ["x"], "extended"),
-        ("pull_request", "ci-full", ["x"], "full"),
+        ("pull_request", "ci-windows", [], Mode.WINDOWS),
+        ("pull_request", "ci-windows", ["x"], Mode.WINDOWS),
+        ("pull_request", "ci-test", ["x"], Mode.EXTENDED),
+        ("pull_request", "ci-full", ["x"], Mode.FULL),
         # macOS + Windows needs both native sets: only full has them.
-        ("pull_request", "ci-macos", ["x"], "full"),
-        ("pull_request", "ci-macos", [], "macos"),
+        ("pull_request", "ci-macos", ["x"], Mode.FULL),
+        ("pull_request", "ci-macos", [], Mode.MACOS),
         # The queue and main pushes stay minimal: the PR already proved it.
-        ("merge_group", "", ["x"], "minimal"),
-        ("push", "", ["x"], "minimal"),
+        ("merge_group", "", ["x"], Mode.MINIMAL),
+        ("push", "", ["x"], Mode.MINIMAL),
     ],
 )
 def test_auto_windows_decision(event, labels, reasons, expected) -> None:
     tier = resolve_tier(event, "", labels)
-    assert with_auto_windows(tier, event, reasons) == expected
+    assert with_auto_windows(tier, event, reasons) is expected
 
 
 def test_auto_windows_selects_the_same_lanes_as_the_label() -> None:
-    auto = with_auto_windows("minimal", "pull_request", ["x"])
+    auto = with_auto_windows(Mode.MINIMAL, "pull_request", ["x"])
     assert selected(auto) == selected(resolve_tier("pull_request", "", "ci-windows"))
 
 
-def _run_main(tmp_path, monkeypatch, capsys, changed: list[str]) -> dict[str, str]:
+def _run_main(tmp_path, monkeypatch, capsys, changed: list[str]) -> StrMap:
     listing = tmp_path / "changed-files.txt"
     listing.write_text("\n".join(changed) + "\n", encoding="utf-8")
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     monkeypatch.chdir(tmp_path)
     assert ci_matrix.main(["--event-name", "pull_request", "--changed-files", str(listing)]) == 0
     lines = capsys.readouterr().out.splitlines()
-    return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("::"))
+    return StrMap(line.split("=", 1) for line in lines if "=" in line and not line.startswith("::"))
 
 
 def test_main_emits_windows_mode_for_a_hook_change(tmp_path, monkeypatch, capsys) -> None:

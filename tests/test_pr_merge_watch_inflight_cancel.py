@@ -80,7 +80,7 @@ def _cancel(watcher, monkeypatch, jobs: list[dict] | None) -> list[int]:
         return watcher.GhResult(0, "", "")
 
     monkeypatch.setattr(watcher, "gh", fake_gh)
-    opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
+    opts = watcher.CancelOptions({"fail"}, watcher.CancelMode.RUNS, 30, False, False, True, False)
     watcher.cancel_pr_runs(13, REPO, SHA, opts, None, scope={WORKFLOW: FAILING_RUN})
     return cancelled
 

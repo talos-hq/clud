@@ -49,7 +49,9 @@ import sys
 import threading
 import time
 import urllib.request
-from typing import Any
+from typing import TypeAlias
+
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 # Tight cap — hook callers must never wait on a stuck daemon.
 HTTP_TIMEOUT_SEC = 2.0
@@ -72,15 +74,17 @@ STDIN_READ_IDLE_TIMEOUT_SEC = _float_env("CLUD_TELEMETRY_STDIN_IDLE_TIMEOUT_SEC"
 STDIN_READ_DEADLINE_SEC = _float_env("CLUD_TELEMETRY_STDIN_DEADLINE_SEC", 2.0)
 
 
-def _cmd_summary(payload: dict[str, Any]) -> str:
+def _cmd_summary(payload: dict[str, JsonValue]) -> str:
     """Pick the most useful one-line summary for the `cmd` field.
 
     The daemon's `TelemetryIngest` schema has a single `cmd: String`
     field; we lossy-summarize tool-specific input down to something a
     human reading the dashboard's per-PID table can scan at a glance.
     """
-    tool_name = payload.get("tool_name", "?")
-    tool_input = payload.get("tool_input") or {}
+    raw_tool_name = payload.get("tool_name", "?")
+    tool_name = raw_tool_name if isinstance(raw_tool_name, str) else str(raw_tool_name)
+    raw_input = payload.get("tool_input")
+    tool_input: dict[str, JsonValue] = raw_input if isinstance(raw_input, dict) else {}
 
     if tool_name == "Bash":
         return f"Bash: {tool_input.get('command', '')}"

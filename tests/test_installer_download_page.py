@@ -6,11 +6,14 @@ import json
 import os
 import shutil
 import stat
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from ci.ci_types import StrMap
 from ci.platforms import IS_WINDOWS
 from installer import site
 from installer.site import render_page
@@ -319,7 +322,7 @@ def test_detection_table_maps_every_agent_to_the_right_asset_or_none() -> None:
 MAC_ASSUMPTION_STATUS = "Detected: macOS · assuming Apple Silicon (aarch64) — most Macs since 2020."
 
 
-def run_node(program: str, *args: str) -> object:
+def run_node(program: str, *args: str) -> Any:
     node = shutil.which("node")
     assert node, "node is required to test the download page's detection script"
     done = run_process(
@@ -386,10 +389,17 @@ d.start(nav, doc).then(() => {
 """
 
 
-def page_rows() -> list[dict[str, str]]:
+def page_rows() -> list[StrMap]:
     base = f"https://github.com/talos-hq/clud/releases/download/{VERSION}"
     return [
-        {"os": o, "arch": a, "filename": f"clud-{VERSION}-{t}", "url": f"{base}/clud-{VERSION}-{t}"}
+        StrMap(
+            {
+                "os": o,
+                "arch": a,
+                "filename": f"clud-{VERSION}-{t}",
+                "url": f"{base}/clud-{VERSION}-{t}",
+            }
+        )
         for (o, a), t in TRIPLES.items()
     ]
 
@@ -444,10 +454,11 @@ class Page(HTMLParser):
 
     def handle_starttag(self, tag, attrs) -> None:
         values = dict(attrs)
-        if values.get("id"):
-            self.ids.add(values["id"])
+        elem_id = values.get("id")
+        if elem_id:
+            self.ids.add(elem_id)
         if tag == "option" and values.get("value"):
-            self.options.append(values)
+            self.options.append({k: v for k, v in values.items() if v is not None})
         self._in_script = tag == "script"
 
     def handle_data(self, data) -> None:
@@ -493,10 +504,12 @@ class Assets(HTMLParser):
     def handle_starttag(self, tag, attrs) -> None:
         values = dict(attrs)
         for name in ("src", "srcset", "poster", "data"):
-            if values.get(name):
-                self.fetched.append(values[name])
-        if tag == "link" and values.get("href"):
-            self.fetched.append(values["href"])
+            attr_val = values.get(name)
+            if attr_val:
+                self.fetched.append(attr_val)
+        href = values.get("href")
+        if tag == "link" and href:
+            self.fetched.append(href)
 
 
 def test_page_is_self_contained_with_no_external_assets() -> None:
@@ -722,10 +735,16 @@ def test_install_sh_installs_verified_binary(tmp_path) -> None:
     assert not (tmp_path / "home" / ".profile").exists()
 
 
-def _fetches(calls: list[str]) -> tuple[str, str]:
+@dataclass(frozen=True)
+class _FetchCalls:
+    binary: str
+    sums: str
+
+
+def _fetches(calls: list[str]) -> _FetchCalls:
     (binary,) = [c for c in calls if "clud-2.8.56-x86_64-unknown-linux-musl" in c]
     (sums,) = [c for c in calls if c.endswith("/SHA256SUMS")]
-    return binary, sums
+    return _FetchCalls(binary=binary, sums=sums)
 
 
 @posix_only
@@ -743,11 +762,11 @@ def test_install_sh_draws_the_download_bar_where_progress_points(tmp_path) -> No
         env={"CLUD_INSTALL_PROGRESS": str(bar)},
     )
     assert done.returncode == 0, done.stderr
-    binary, checksums = _fetches(calls)
-    assert "--progress-bar" in binary.split()
-    assert "-s" not in binary.split()
-    assert "-fsSL" not in binary.split()
-    assert "--progress-bar" not in checksums.split()
+    fetched = _fetches(calls)
+    assert "--progress-bar" in fetched.binary.split()
+    assert "-s" not in fetched.binary.split()
+    assert "-fsSL" not in fetched.binary.split()
+    assert "--progress-bar" not in fetched.sums.split()
     assert "100.0%" in bar.read_text(encoding="utf-8")
     assert "100.0%" not in done.stdout + done.stderr
 
@@ -761,7 +780,7 @@ def test_install_sh_download_is_quiet_without_a_visible_terminal(tmp_path, progr
     env = {} if progress is None else {"CLUD_INSTALL_PROGRESS": progress}
     done, calls = run_install(tmp_path, ["--version", "2.8.56"], sums=sums, digest=digest, env=env)
     assert done.returncode == 0, done.stderr
-    binary, _ = _fetches(calls)
+    binary = _fetches(calls).binary
     assert "--progress-bar" not in binary.split()
     assert "100.0%" not in done.stdout + done.stderr
 
@@ -909,7 +928,13 @@ DIGEST = "c" * 64
 SUMS = f"{DIGEST}  ./{ASSET}\n"
 
 
-def fake_clud(tmp_path: Path, check_exit: int, setup_exit: int = 0) -> tuple[str, Path]:
+@dataclass(frozen=True)
+class _FakeClud:
+    body: str
+    log: Path
+
+
+def fake_clud(tmp_path: Path, check_exit: int, setup_exit: int = 0) -> _FakeClud:
     """A stand-in clud binary: logs its argv and stdin, answers --check."""
     log = tmp_path / "clud-calls.log"
     body = (
@@ -919,11 +944,12 @@ def fake_clud(tmp_path: Path, check_exit: int, setup_exit: int = 0) -> tuple[str
         f"exit {setup_exit}; fi\n"
         "exit 0\n"
     )
-    return body, log
+    return _FakeClud(body=body, log=log)
 
 
 def install_with(tmp_path: Path, answer: str | None, check_exit: int, args=(), **kw):
-    body, log = fake_clud(tmp_path, check_exit, **kw)
+    fake = fake_clud(tmp_path, check_exit, **kw)
+    body, log = fake.body, fake.log
     env = {"STUB_BINARY": body}
     if answer is not None:
         tty = tmp_path / "tty"
@@ -1049,7 +1075,14 @@ def test_download_names_and_same_origin_bytes() -> None:
 def test_recommendation_uses_same_origin_and_clean_filename(facts, os_name, arch, filename) -> None:
     rows = page_rows()
     for row in rows:
-        row["downloadUrl"] = site.download_path(row)
+        download = site.NativeDownload(
+            os=row["os"],
+            arch=row["arch"],
+            flavor=row.get("flavor", "native"),
+            filename=row["filename"],
+            url=row.get("url", ""),
+        )
+        row["downloadUrl"] = site.download_path(download)
         row["downloadName"] = "clud.exe" if row["os"] == "windows" else "clud"
     script = FAKE_DOM.replace("status: els[", "download: els.recommended.download, status: els[")
     got = run_node(script, json.dumps(rows), json.dumps(facts))
@@ -1110,13 +1143,13 @@ def test_universal_macos_row_is_recommended_on_every_mac_without_a_cpu_guess() -
 
 def test_site_reads_the_stapled_disk_image_from_the_release_and_verifies_it() -> None:
     row = site.macos_installer(dmg_release(), VERSION, lambda url: UDIF)
-    assert row == {
-        "os": "darwin",
-        "arch": "universal",
-        "flavor": "installer",
-        "filename": f"clud-{VERSION}-macos.dmg",
-        "url": DMG_URL,
-    }
+    assert row == site.NativeDownload(
+        os="darwin",
+        arch="universal",
+        flavor="installer",
+        filename=f"clud-{VERSION}-macos.dmg",
+        url=DMG_URL,
+    )
     # A release from before #2863 has no disk image: the page keeps its rows.
     assert site.macos_installer([{"tag_name": VERSION, "assets": []}], VERSION, None) is None
     with pytest.raises(ValueError, match="digest"):

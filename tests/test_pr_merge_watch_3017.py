@@ -43,12 +43,20 @@ class Clock:
 
 def opts(watcher):
     return watcher.CancelOptions(
-        {"fail", "review", "closed"}, "runs", 30, False, False, True, False
+        {"fail", "review", "closed"}, watcher.CancelMode.RUNS, 30, False, False, True, False
     )
 
 
-def snap(watcher, head="aaa111", base="main", mergeable="MERGEABLE", merge_state="CLEAN"):
-    return watcher.PRSnapshot(4409, "OPEN", mergeable, head, base, "feat", merge_state)
+def snap(watcher, head="aaa111", base="main", mergeable="MERGEABLE", merge_state=None):
+    return watcher.PRSnapshot(
+        4409,
+        watcher.PRState.OPEN,
+        mergeable,
+        head,
+        base,
+        "feat",
+        watcher.MergeState.CLEAN if merge_state is None else merge_state,
+    )
 
 
 def gate(watcher, checks=(), *, head="aaa111", runs=None, check_runs=None):
@@ -59,8 +67,8 @@ def gate(watcher, checks=(), *, head="aaa111", runs=None, check_runs=None):
         pr=snap(watcher, head=head),
         checks=list(checks),
         human_review_ids=frozenset(),
-        coderabbit_probe=watcher.CodeRabbitProbe("not_detected", 0),
-        coderabbit=watcher.CodeRabbitObservation("quiet"),
+        coderabbit_probe=watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.NOT_DETECTED, 0),
+        coderabbit=watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET),
         head_checks=head_checks,
     )
 
@@ -244,7 +252,7 @@ def test_ruleset_required_check_empty_rollup_past_grace_waits_until_green(
         elapsed = env["clock"].now - 1000.0
         if elapsed < 120:
             return gate(watcher, runs=[], check_runs=[]) if with_rest else gate(watcher)
-        row = watcher.CheckRow("CI summary", "pass", "SUCCESS")
+        row = watcher.CheckRow("CI summary", "pass", watcher.CheckRowState.SUCCESS)
         if with_rest:
             run_obj = {
                 "id": 900,
@@ -293,9 +301,9 @@ def test_rollup_fallback_with_missing_required_check_stays_pending(
 
     def gates(_n):
         elapsed = env["clock"].now - 1000.0
-        rows = [watcher.CheckRow("lint", "pass", "SUCCESS")]
+        rows = [watcher.CheckRow("lint", "pass", watcher.CheckRowState.SUCCESS)]
         if elapsed >= 100:
-            rows.append(watcher.CheckRow("CI summary", "pass", "SUCCESS"))
+            rows.append(watcher.CheckRow("CI summary", "pass", watcher.CheckRowState.SUCCESS))
         return gate(watcher, rows)
 
     env["set_gates"](gates)
@@ -346,7 +354,7 @@ def test_active_workflow_run_blocks_empty_after_grace_until_checks_register(
             if via_rest_fallback:
                 return gate(watcher)
             return gate(watcher, runs=[active_run], check_runs=[])
-        row = watcher.CheckRow("linux", "pass", "SUCCESS")
+        row = watcher.CheckRow("linux", "pass", watcher.CheckRowState.SUCCESS)
         done_run = {**active_run, "status": "completed", "conclusion": "success"}
         check_obj = {
             "id": 22,

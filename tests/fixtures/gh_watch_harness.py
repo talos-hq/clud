@@ -6,19 +6,20 @@ import importlib.util
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 WATCHER = ROOT / "crates/clud-bin/assets/tools/github/pr_merge_watch.py"
 spec = importlib.util.spec_from_file_location("gh_watch_harness_watcher", WATCHER)
 assert spec is not None
 assert spec.loader is not None
-watcher = importlib.util.module_from_spec(spec)
+watcher: Any = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = watcher
 spec.loader.exec_module(watcher)
 
 scenario = os.environ["GH_WATCH_SCENARIO"]
 cancel_log = Path(os.environ["GH_WATCH_CANCEL_LOG"])
-snapshot = watcher.PRSnapshot(123, "OPEN", "MERGEABLE", "abc123", "main")
+snapshot = watcher.PRSnapshot(123, watcher.PRState.OPEN, "MERGEABLE", "abc123", "main")
 watcher.PRSnapshot.fetch = lambda *_args: snapshot
 watcher.fetch_required_check_names = lambda *_args: None if scenario == "no_checks" else {"linux"}
 watcher.emit_progress_report = lambda *_args, **_kwargs: None
@@ -78,31 +79,34 @@ SCOPE_HEAD = watcher.HeadChecks(
 def gate(*_args, **_kwargs):
     if scenario == "fail":
         checks = [
-            watcher.CheckRow("linux", "fail", "FAILURE"),
-            watcher.CheckRow("macos", "pending", "IN_PROGRESS"),
+            watcher.CheckRow("linux", "fail", watcher.CheckRowState.FAILURE),
+            watcher.CheckRow("macos", "pending", watcher.CheckRowState.IN_PROGRESS),
         ]
-        coderabbit = watcher.CodeRabbitObservation("quiet")
+        coderabbit = watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET)
     elif scenario == "review":
-        checks = [watcher.CheckRow("linux", "pass", "SUCCESS")]
+        checks = [watcher.CheckRow("linux", "pass", watcher.CheckRowState.SUCCESS)]
         coderabbit = watcher.CodeRabbitObservation(
-            "actionable", actionable=True, unresolved_threads=1, ids=frozenset({91})
+            watcher.CodeRabbitState.ACTIONABLE,
+            actionable=True,
+            unresolved_threads=1,
+            ids=frozenset({91}),
         )
     elif scenario in {"green", "scope"}:
-        checks = [watcher.CheckRow("linux", "pass", "SUCCESS")]
+        checks = [watcher.CheckRow("linux", "pass", watcher.CheckRowState.SUCCESS)]
         if scenario == "scope":
-            checks.append(watcher.CheckRow("macos", "pending", "IN_PROGRESS"))
-        coderabbit = watcher.CodeRabbitObservation("quiet")
+            checks.append(watcher.CheckRow("macos", "pending", watcher.CheckRowState.IN_PROGRESS))
+        coderabbit = watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET)
     elif scenario == "timeout":
-        checks = [watcher.CheckRow("linux", "pending", "IN_PROGRESS")]
-        coderabbit = watcher.CodeRabbitObservation("quiet")
+        checks = [watcher.CheckRow("linux", "pending", watcher.CheckRowState.IN_PROGRESS)]
+        coderabbit = watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET)
     else:
         checks = []
-        coderabbit = watcher.CodeRabbitObservation("quiet")
+        coderabbit = watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET)
     return watcher.GateSnapshot(
         pr=snapshot,
         checks=checks,
         human_review_ids=frozenset(),
-        coderabbit_probe=watcher.CodeRabbitProbe("not_detected", 0),
+        coderabbit_probe=watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.NOT_DETECTED, 0),
         coderabbit=coderabbit,
         head_checks=(
             FAILING_HEAD if scenario == "fail" else SCOPE_HEAD if scenario == "scope" else None

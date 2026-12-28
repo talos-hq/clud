@@ -40,6 +40,7 @@ import json
 import os
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 # Bounded stdout (#1676, docs/architecture/bounded-output.md): a result over
@@ -91,8 +92,14 @@ def is_test_path(path: Path) -> bool:
     return False
 
 
-def discover_python_files(roots: list[Path], exclude: list[str]) -> tuple[list[Path], list[Path]]:
-    """Return (src_files, test_files). Both lists are absolute paths."""
+@dataclass(frozen=True)
+class DiscoveredFiles:
+    src_files: list[Path]
+    test_files: list[Path]
+
+
+def discover_python_files(roots: list[Path], exclude: list[str]) -> DiscoveredFiles:
+    """Return discovered source and test files as absolute paths."""
     src: list[Path] = []
     tests: list[Path] = []
     excluded = [Path(e).resolve() for e in exclude]
@@ -109,7 +116,7 @@ def discover_python_files(roots: list[Path], exclude: list[str]) -> tuple[list[P
                 tests.append(f)
             else:
                 src.append(f)
-    return src, tests
+    return DiscoveredFiles(src, tests)
 
 
 def _under_any(path: Path, parents: list[Path]) -> bool:
@@ -134,7 +141,7 @@ def run_vulture(
     test-only references don't save src symbols from being flagged — we
     post-filter to drop any items whose file is in test_files.
     """
-    from vulture import Vulture
+    from vulture import Vulture  # pyright: ignore[reportMissingImports]
 
     v = Vulture(verbose=False)
     paths = [str(p) for p in src_files + test_files]
@@ -212,7 +219,8 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     roots = [Path(p) for p in args.paths]
-    src_files, test_files = discover_python_files(roots, args.exclude)
+    discovered = discover_python_files(roots, args.exclude)
+    src_files, test_files = discovered.src_files, discovered.test_files
     if not src_files:
         print(
             json.dumps(

@@ -17,13 +17,34 @@ from __future__ import annotations
 
 from typing import Any
 
+
+class IssueRecord(dict[str, Any]):
+    """Fake GitHub issue wire payload."""
+
+
+class IssueMap(dict[str, IssueRecord]):
+    """Fake GitHub issues indexed by string issue number."""
+
+
+class PrRecord(dict[str, Any]):
+    """Fake GitHub pull-request wire payload."""
+
+
+class PrMap(dict[str, PrRecord]):
+    """Fake GitHub pull requests indexed by head branch."""
+
+
+class GhState(dict[str, Any]):
+    """Fake GitHub world state serialized to `gh-state.json`."""
+
+
 # The marker /grind writes into the sub-meta issues it creates (with the
 # `grind:meta` label); see the /grind skill's regroup step.
 GRIND_MARKER = "<!-- grind:v1 -->"
 # These suites script the planner, editor, reviewer and integrator roles, so
 # their grind-run calls opt into the staged pipeline; the default worker
 # pipeline (#2873) is covered offline by tests/test_grind_worker_stacking_2873.py.
-STAGED: dict[str, Any] = {"pipeline": "staged"}
+STAGED: dict[str, str] = {"pipeline": "staged"}
 
 
 def _issue(
@@ -32,38 +53,42 @@ def _issue(
     *,
     labels: list[str] | None = None,
     parent: int | None = None,
-) -> dict[str, Any]:
-    return {
-        "title": title,
-        "body": body,
-        "state": "open",
-        "labels": list(labels or []),
-        "comments": [],
-        "sub_issues": [],
-        "parent": parent,
-    }
+) -> IssueRecord:
+    return IssueRecord(
+        {
+            "title": title,
+            "body": body,
+            "state": "open",
+            "labels": list(labels or []),
+            "comments": [],
+            "sub_issues": [],
+            "parent": parent,
+        }
+    )
 
 
-def _world(issues: dict[int, dict[str, Any]]) -> dict[str, Any]:
+def _world(issues: dict[int, IssueRecord]) -> GhState:
     """Wrap `issues`, filling each parent's `sub_issues` from the children."""
     for number, issue in sorted(issues.items()):
         parent = issue["parent"]
         if parent is not None:
             issues[parent]["sub_issues"].append({"number": number, "state": issue["state"]})
-    return {
-        "repo": "o/r",
-        "default_branch": "main",
-        "issues": {str(n): issue for n, issue in issues.items()},
-        "prs": [],
-        "next_id": 1000,
-    }
+    return GhState(
+        {
+            "repo": "o/r",
+            "default_branch": "main",
+            "issues": {str(n): issue for n, issue in issues.items()},
+            "prs": [],
+            "next_id": 1000,
+        }
+    )
 
 
-def single_change() -> dict[str, Any]:
+def single_change() -> GhState:
     return _world({1: _issue("fix the typo in README", "README says 'teh'; make it 'the'.")})
 
 
-def multi_part() -> dict[str, Any]:
+def multi_part() -> GhState:
     body = (
         "Several parts:\n\n"
         "1. add a --verbose flag\n"
@@ -73,14 +98,14 @@ def multi_part() -> dict[str, Any]:
     return _world({1: _issue("verbose mode", body)})
 
 
-def meta_with_sub_issues(n: int = 3) -> dict[str, Any]:
+def meta_with_sub_issues(n: int = 3) -> GhState:
     issues = {1: _issue("meta: cleanup", "Tracked as sub-issues.")}
     for i in range(n):
         issues[2 + i] = _issue(f"cleanup part {i + 1}", f"do part {i + 1}", parent=1)
     return _world(issues)
 
 
-def task_list_meta() -> dict[str, Any]:
+def task_list_meta() -> GhState:
     body = "Task list:\n\n- [ ] #2\n- [ ] #3\n- [ ] #4\n"
     return _world(
         {
@@ -92,12 +117,12 @@ def task_list_meta() -> dict[str, Any]:
     )
 
 
-def issue_list(numbers: tuple[int, ...] = (7, 8, 9)) -> dict[str, Any]:
+def issue_list(numbers: tuple[int, ...] = (7, 8, 9)) -> GhState:
     """Unrelated open issues and no meta issue (``/grind 7 8 9``)."""
     return _world({n: _issue(f"task {n}", f"do {n}") for n in numbers})
 
 
-def mixed() -> dict[str, Any]:
+def mixed() -> GhState:
     """Meta #1 whose native sub-issues are two bugs (#2, #3) and two parts
     of one feature (#4, #5, #5 building on #4). Holds exactly #1-#5."""
     return _world(
@@ -131,7 +156,7 @@ def mixed() -> dict[str, Any]:
     )
 
 
-def regroupable() -> dict[str, Any]:
+def regroupable() -> GhState:
     issues = {1: _issue("meta: backlog", "A flat backlog across two themes.")}
     number = 2
     for theme in ("docs", "cli"):
@@ -141,7 +166,7 @@ def regroupable() -> dict[str, Any]:
     return _world(issues)
 
 
-def with_user_sub_meta() -> dict[str, Any]:
+def with_user_sub_meta() -> GhState:
     return _world(
         {
             1: _issue("meta: top", "Top-level meta."),
@@ -153,7 +178,7 @@ def with_user_sub_meta() -> dict[str, Any]:
     )
 
 
-def with_grind_sub_meta() -> dict[str, Any]:
+def with_grind_sub_meta() -> GhState:
     return _world(
         {
             1: _issue("meta: top", "Top-level meta."),

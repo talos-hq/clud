@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 TOOL_DIR = Path(__file__).resolve().parents[1] / "crates" / "clud-bin" / "assets" / "tools" / "edit"
 
 
-def _load():
+def _load() -> Any:
     if str(TOOL_DIR) not in sys.path:
         sys.path.insert(0, str(TOOL_DIR))
     import edit

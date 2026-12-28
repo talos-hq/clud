@@ -58,13 +58,35 @@ import itertools
 import json
 import re
 import shlex
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ci.ci_types import StrIntMap
 from tests import process
-from tests.harness.harness import Harness, RunResult
-from tests.harness.test_grind_meta_of_metas import PREVIOUS, V1, _regroup
-from tests.harness.worlds import STAGED, _issue, meta_with_sub_issues, mixed, regroupable
+from tests.harness.harness import (
+    GoalItem,
+    Harness,
+    JsonMapping,
+    MockExpect,
+    MockRole,
+    MockStep,
+    MutableJsonMapping,
+    RunResult,
+    WireObject,
+)
+from tests.harness.test_grind_meta_of_metas import PREVIOUS, V1, IssueGroup, _regroup
+from tests.harness.worlds import (
+    STAGED,
+    GhState,
+    IssueMap,
+    PrRecord,
+    _issue,
+    meta_with_sub_issues,
+    mixed,
+    regroupable,
+)
 
 MARK = {
     "prework": "You are the /grind prework role",
@@ -80,54 +102,67 @@ FOLLOWUP = "grind:followup"
 OK = {"is_error": False}
 
 
-def _structured(value: dict[str, Any]) -> dict[str, Any]:
-    return {"tool_use": {"name": "StructuredOutput", "input": value}}
+@dataclass(frozen=True)
+class _QuestionChoice:
+    """One AskUserQuestion prompt: question text, header, and option labels."""
+
+    question: str
+    header: str
+    options: list[str]
 
 
-def _bash(command: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+def _structured(value: JsonMapping) -> MockStep:
+    return MockStep({"tool_use": {"name": "StructuredOutput", "input": value}})
 
 
-def _write(path: Path, content: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Write", "input": {"file_path": str(path), "content": content}}}
+def _bash(command: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+    )
 
 
-def _after(expect: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def _write(path: Path, content: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Write", "input": {"file_path": str(path), "content": content}}}
+    )
+
+
+def _after(expect: JsonMapping, step: JsonMapping) -> MockStep:
     """`step`, first checking the previous step's tool results."""
-    return {**step, "expect": expect}
+    return MockStep({**step, "expect": expect})
 
 
-def _saw(text: str) -> dict[str, Any]:
-    return {"is_error": False, "content_contains": text}
+def _saw(text: str) -> MockExpect:
+    return MockExpect({"is_error": False, "content_contains": text})
 
 
-def _chain(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _chain(steps: Sequence[JsonMapping]) -> list[MockStep]:
     """Each step after the first expects the previous one to have succeeded,
     unless it already carries its own expectation."""
-    return [s if i == 0 or "expect" in s else _after(OK, s) for i, s in enumerate(steps)]
+    return [MockStep(s) if i == 0 or "expect" in s else _after(OK, s) for i, s in enumerate(steps)]
 
 
-def _role(
-    name: str, role: str, prompt: str | list[str], steps: list[dict[str, Any]]
-) -> dict[str, Any]:
-    return {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": steps}
+def _role(name: str, role: str, prompt: str | list[str], steps: Sequence[JsonMapping]) -> MockRole:
+    return MockRole(
+        {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": list(steps)}
+    )
 
 
-def _ask(*questions: tuple[str, str, list[str]]) -> dict[str, Any]:
+def _ask(*questions: _QuestionChoice) -> MockStep:
     """One AskUserQuestion call: (question, header, option labels) each."""
     qs = [
         {
-            "question": q,
-            "header": header,
+            "question": q.question,
+            "header": q.header,
             "multiSelect": False,
-            "options": [{"label": o, "description": o} for o in options],
+            "options": [{"label": o, "description": o} for o in q.options],
         }
-        for q, header, options in questions
+        for q in questions
     ]
-    return {"tool_use": {"name": "AskUserQuestion", "input": {"questions": qs}}}
+    return MockStep({"tool_use": {"name": "AskUserQuestion", "input": {"questions": qs}}})
 
 
-def _workflow_steps(args: dict[str, Any]) -> list[dict[str, Any]]:
+def _workflow_steps(args: JsonMapping) -> list[MockStep]:
     """Launch `grind-run`, then end the turn until its completion notification.
 
     The step after these two runs on the notification turn. Its `expect` can
@@ -135,16 +170,18 @@ def _workflow_steps(args: dict[str, Any]) -> list[dict[str, Any]]:
     carries no `content_contains` check.
     """
     return [
-        {
-            "tool_use": {
-                "name": "Workflow",
-                "input": {
-                    "name": "grind-run",
-                    "args": {**STAGED, **args},
-                },
+        MockStep(
+            {
+                "tool_use": {
+                    "name": "Workflow",
+                    "input": {
+                        "name": "grind-run",
+                        "args": {**STAGED, **args},
+                    },
+                }
             }
-        },
-        {"text": "grind-run is running in the background; waiting for it to finish"},
+        ),
+        MockStep({"text": "grind-run is running in the background; waiting for it to finish"}),
     ]
 
 
@@ -166,9 +203,9 @@ def _prompt(result: RunResult, role: str) -> str:
     return _text(result.first_request(role).get("messages"))
 
 
-def _first(result: RunResult) -> dict[str, int]:
+def _first(result: RunResult) -> StrIntMap:
     """Each scripted role's first request number, i.e. the order agents started."""
-    seen: dict[str, int] = {}
+    seen = StrIntMap()
     for r in result.requests:
         seen[r["role"]] = min(seen.get(r["role"], r["n"]), r["n"])
     return seen
@@ -188,12 +225,12 @@ def _calls(h: Harness, *head: str) -> list[list[str]]:
     return [c for c in h.read_gh_state().get("calls", []) if c[: len(head)] == list(head)]
 
 
-def _pr(h: Harness, number: int) -> dict[str, Any]:
-    return next(p for p in h.read_gh_state()["prs"] if p["number"] == number)
+def _pr(h: Harness, number: int) -> PrRecord:
+    return PrRecord(next(p for p in h.read_gh_state()["prs"] if p["number"] == number))
 
 
-def _issues(h: Harness) -> dict[str, dict[str, Any]]:
-    return h.read_gh_state()["issues"]
+def _issues(h: Harness) -> IssueMap:
+    return IssueMap(h.read_gh_state()["issues"])
 
 
 def _origin(h: Harness, rev: str) -> str:
@@ -209,7 +246,7 @@ def _run_path(h: Harness) -> Path:
     return h.run_facts_path()
 
 
-def _write_run(h: Harness, facts: dict[str, Any]) -> None:
+def _write_run(h: Harness, facts: JsonMapping) -> None:
     run = _run_path(h)
     run.parent.mkdir(parents=True, exist_ok=True)
     run.write_text(json.dumps(facts), encoding="utf-8")
@@ -245,7 +282,7 @@ def _all_goal_roles_ran(result: RunResult, goals: list[str]) -> None:
 # ---- scripted roles ------------------------------------------------------------
 
 
-def _prework(meta: str, run_id: str) -> dict[str, Any]:
+def _prework(meta: str, run_id: str) -> MockRole:
     url = f"https://github.com/o/r/issues/{meta}#issuecomment-1000"
     steps = [
         _bash(f"gh issue comment {meta} --repo o/r --body '{PLAN_MARKER}{run_id} -->'"),
@@ -255,8 +292,8 @@ def _prework(meta: str, run_id: str) -> dict[str, Any]:
 
 
 def _bug_roles(
-    h: Harness, goal: str, pr: int, *, problems: list[dict[str, Any]] | None = None
-) -> list[dict[str, Any]]:
+    h: Harness, goal: str, pr: int, *, problems: Sequence[JsonMapping] | None = None
+) -> list[MockRole]:
     """One bug goal: worked in the user's checkout, PR into main with `Closes #N`."""
     branch = f"grind/{goal}"
     repo = str(h.repo)
@@ -269,9 +306,9 @@ def _bug_roles(
         "tasks": [{"id": "t1", "files": [f"{goal}.txt"], "instructions": f"fix {goal}"}],
     }
     write = {"file_path": f"{repo}/{goal}.txt", "content": f"{goal}\n"}
-    work: dict[str, Any] = {"files_touched": [f"{goal}.txt"], "summary": "fixed"}
+    work = WireObject({"files_touched": [f"{goal}.txt"], "summary": "fixed"})
     if problems:
-        work["problems"] = problems
+        work["problems"] = list(problems)
     git = f"git -C {repo}"
     push = (
         f"{git} switch -q main && {git} switch -q -c {branch} && "
@@ -312,8 +349,8 @@ def _bug_roles(
     ]
 
 
-def _goals(ids: list[str]) -> list[dict[str, str]]:
-    return [{"id": g, "title": f"child {g}", "brief": f"do {g}"} for g in ids]
+def _goals(ids: list[str]) -> list[GoalItem]:
+    return [GoalItem({"id": g, "title": f"child {g}", "brief": f"do {g}"}) for g in ids]
 
 
 # ---- scenario 1: a meta issue of unrelated bugs --------------------------------
@@ -374,8 +411,10 @@ def test_e2e_1_bugs_only_each_lands_on_main_and_the_meta_is_not_hand_closed(
             _bash(f"gh api repos/o/r/issues/{S1_META}/sub_issues"),
             # The one question round: no merge-policy question (no feature stage).
             _ask(
-                ("Run mode?", "Mode", ["Sequential", "Parallel"]),
-                ("Where do problems go?", "Problems", ["New issue per problem", "Comment"]),
+                _QuestionChoice("Run mode?", "Mode", ["Sequential", "Parallel"]),
+                _QuestionChoice(
+                    "Where do problems go?", "Problems", ["New issue per problem", "Comment"]
+                ),
             ),
             _after(_saw("New issue per problem"), launch),
             wait,
@@ -384,7 +423,7 @@ def test_e2e_1_bugs_only_each_lands_on_main_and_the_meta_is_not_hand_closed(
             {"text": "GRIND_DONE: 4 bugs merged, 1 follow-up filed"},
         ]
     )
-    roles: list[dict[str, Any]] = [_prework(S1_META, S1_RUN)]
+    roles: list[MockRole] = [_prework(S1_META, S1_RUN)]
     for g in S1_BUGS:
         roles += _bug_roles(h, g, prs[g], problems=[S1_PROBLEM] if g == "3" else None)
     script = {"default_text": "OK", "roles": [*roles, {"name": "main", "steps": main_steps}]}
@@ -475,8 +514,8 @@ def _feature_roles(
     feature_pr: int,
     closes: str,
     merge_main: bool = False,
-    problems: list[dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
+    problems: Sequence[JsonMapping] | None = None,
+) -> list[MockRole]:
     """One feature goal, worked in the feature worktree, PR into the feature branch."""
     branch = f"grind/{goal}"
     at = f"Goal {goal}:"
@@ -489,13 +528,13 @@ def _feature_roles(
         "tasks": [{"id": "t1", "files": [f"{goal}.txt"], "instructions": f"build {goal}"}],
     }
     write = {"file_path": f"{checkout}/{goal}.txt", "content": f"{goal}\n"}
-    work: dict[str, Any] = {"files_touched": [f"{goal}.txt"], "summary": "built"}
+    work = WireObject({"files_touched": [f"{goal}.txt"], "summary": "built"})
     if problems:
-        work["problems"] = problems
+        work["problems"] = list(problems)
     git = f"git -C {checkout}"
     # One GitHub/remote mutation per command (#1979): only `git push && gh pr
     # create` may share one, so merging main in is its own step.
-    integrate: list[dict[str, Any]] = []
+    integrate: list[MockStep] = []
     if merge_main:
         integrate.append(
             _bash(
@@ -556,7 +595,7 @@ def _feature_roles(
     ]
 
 
-def _feature_lander() -> dict[str, Any]:
+def _feature_lander() -> MockRole:
     steps = [
         _bash(f"gh pr ready {S2_FEATURE_PR}"),
         _after(OK, _bash(f"gh pr merge {S2_FEATURE_PR} --merge")),
@@ -675,7 +714,7 @@ def test_e2e_2_prompt_feature_auto_merge_bugs_first_then_one_feature_merge_commi
             # One GitHub mutation per command (#1979).
             *[_bash(command) for command in route],
             _ask(
-                (
+                _QuestionChoice(
                     "Your checkout has uncommitted changes. What should grind do?",
                     "Dirty repo",
                     [
@@ -685,12 +724,14 @@ def test_e2e_2_prompt_feature_auto_merge_bugs_first_then_one_feature_merge_commi
                         "Abort",
                     ],
                 ),
-                (
+                _QuestionChoice(
                     "What happens to the feature PR when every feature goal has landed?",
                     "Merge",
                     ["Auto-merge when done (Recommended)", "Decide later", "Comment only"],
                 ),
-                ("Where do problems go?", "Problems", ["New issue per problem", "Comment"]),
+                _QuestionChoice(
+                    "Where do problems go?", "Problems", ["New issue per problem", "Comment"]
+                ),
             ),
             _after(_saw("Stash it"), _bash(f"git -C {repo} stash push -q -u -m {S2_STASH}")),
             _bash(draft),
@@ -702,7 +743,7 @@ def test_e2e_2_prompt_feature_auto_merge_bugs_first_then_one_feature_merge_commi
             {"text": "GRIND_DONE: 2 bugs merged, feature PR merged"},
         ]
     )
-    roles: list[dict[str, Any]] = [_prework(S2_META, S2_RUN), _feature_lander()]
+    roles: list[MockRole] = [_prework(S2_META, S2_RUN), _feature_lander()]
     for g in S2_BUGS:
         roles += _bug_roles(h, g, bug_prs[g])
     for g in S2_FEATURES:
@@ -827,7 +868,10 @@ S3_F1 = "10"
 S3_F2 = "11"
 S3_FEATURE = f"grind/meta-{S3_F1}-{S3_RUN}"
 S3_FEATURE_PR = 101
-S3_GROUPS = [("docs", [int(n) for n in S3_DOCS]), ("cli", [int(n) for n in S3_CLI])]
+S3_GROUPS = [
+    IssueGroup("docs", [int(n) for n in S3_DOCS]),
+    IssueGroup("cli", [int(n) for n in S3_CLI]),
+]
 S3_REGROUP_Q = (
     "Regroup #1 into a meta of metas? bugs: #12 #13 #14 #15 "
     "· F1 docs: #2 #3 #4 #5 · F2 cli: #6 #7 #8 #9"
@@ -842,7 +886,7 @@ S3_REPORT = (
 S3_REPORT2 = f"GRIND_DONE: 1 bug merged; feature PR #{S3_FEATURE_PR} for #1 is still open"
 
 
-def _move(state: dict[str, Any], child: int, parent: int) -> None:
+def _move(state: MutableJsonMapping, child: int, parent: int) -> None:
     """Reparent `child` under `parent`, both directions kept consistent."""
     issues = state["issues"]
     old = issues[str(child)]["parent"]
@@ -853,7 +897,7 @@ def _move(state: dict[str, Any], child: int, parent: int) -> None:
     issues[str(parent)]["sub_issues"].append({"number": child, "state": "open"})
 
 
-def _messy_epic() -> dict[str, Any]:
+def _messy_epic() -> GhState:
     """`regroupable()` (docs #2-#5, cli #6-#9 under #1), plus the user's own
     sub-metas #10 (holding #2, #3) and #11 (holding #6, #7), and bugs #12-#15."""
     state = regroupable()
@@ -870,24 +914,26 @@ def _messy_epic() -> dict[str, Any]:
     return state
 
 
-def _s3_plan(run_id: str, stages: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
-    return {
-        "schema": "grind-plan/v1",
-        "run_id": run_id,
-        "meta": int(S3_TOP),
-        "repo": "o/r",
-        "main": "main",
-        "mode": "sequential",
-        "preflight": {"action": "none", "branch": "main"},
-        "structure": "meta_of_metas",
-        "stages": stages,
-        "problem_reporting": "issue",
-        "models": {},
-        "ci": False,
-        "scripts": {},
-        "rules": {"stuck_bug": "block_dependents_only", "no_overlap": "bugs_only"},
-        **extra,
-    }
+def _s3_plan(run_id: str, stages: Sequence[JsonMapping], **extra: Any) -> WireObject:
+    return WireObject(
+        {
+            "schema": "grind-plan/v1",
+            "run_id": run_id,
+            "meta": int(S3_TOP),
+            "repo": "o/r",
+            "main": "main",
+            "mode": "sequential",
+            "preflight": {"action": "none", "branch": "main"},
+            "structure": "meta_of_metas",
+            "stages": list(stages),
+            "problem_reporting": "issue",
+            "models": {},
+            "ci": False,
+            "scripts": {},
+            "rules": {"stuck_bug": "block_dependents_only", "no_overlap": "bugs_only"},
+            **extra,
+        }
+    )
 
 
 def _saw_goal(result: RunResult, goal: str) -> list[str]:
@@ -914,7 +960,8 @@ def test_e2e_3_regrouped_epic_decide_later_one_feature_then_bugs_only(  # noqa: 
     h = harness
     h.write_gh_state(_messy_epic())
     before = h.read_gh_state()
-    cmds, undo, where = _regroup(before, S3_GROUPS)
+    regroup = _regroup(before, S3_GROUPS)
+    cmds, undo, where = regroup.commands, regroup.undo, regroup.where
     # The user's two sub-metas are reused in place as F1 and F2; nothing new.
     assert where == {"docs": int(S3_F1), "cli": int(S3_F2)}, where
     # The router's feature setup for F1 (see the module docstring): the
@@ -982,14 +1029,16 @@ def test_e2e_3_regrouped_epic_decide_later_one_feature_then_bugs_only(  # noqa: 
             _bash(f"gh api repos/o/r/issues/{S3_TOP}/sub_issues"),
             # The one question round: regroup, feature pick, merge policy, problems.
             _ask(
-                (S3_REGROUP_Q, "Regroup", ["Regroup", "Keep as is (simple schedule)"]),
-                (S3_PICK_Q, "Feature", ["docs (Recommended)", "cli"]),
-                (
+                _QuestionChoice(
+                    S3_REGROUP_Q, "Regroup", ["Regroup", "Keep as is (simple schedule)"]
+                ),
+                _QuestionChoice(S3_PICK_Q, "Feature", ["docs (Recommended)", "cli"]),
+                _QuestionChoice(
                     S3_MERGE_Q,
                     "Merge",
                     ["Auto-merge when done (Recommended)", "Decide later", "Comment only"],
                 ),
-                (S3_PROBLEMS_Q, "Problems", ["New issue per problem", "Comment"]),
+                _QuestionChoice(S3_PROBLEMS_Q, "Problems", ["New issue per problem", "Comment"]),
             ),
             _after(_saw("Decide later"), _write(_run_path(h), json.dumps(run, indent=1))),
             *[_bash(c) for c in cmds],
@@ -998,7 +1047,7 @@ def test_e2e_3_regrouped_epic_decide_later_one_feature_then_bugs_only(  # noqa: 
             {"text": S3_REPORT},
         ]
     )
-    roles: list[dict[str, Any]] = [_prework(S3_TOP, S3_RUN)]
+    roles: list[MockRole] = [_prework(S3_TOP, S3_RUN)]
     for g in S3_BUGS:
         roles += _bug_roles(h, g, bug_prs[g])
     for g in S3_DOCS:
@@ -1143,14 +1192,16 @@ def test_e2e_3_regrouped_epic_decide_later_one_feature_then_bugs_only(  # noqa: 
             # with no feature stage, no merge-policy question.
             _after(
                 _saw(S3_FEATURE),
-                _ask((S3_PROBLEMS_Q, "Problems", ["New issue per problem", "Comment"])),
+                _ask(
+                    _QuestionChoice(S3_PROBLEMS_Q, "Problems", ["New issue per problem", "Comment"])
+                ),
             ),
             _after(_saw("New issue per problem"), _write(_run_path(h), json.dumps(run2, indent=1))),
             *_workflow_steps(args2),
             {"text": S3_REPORT2},
         ]
     )
-    roles2: list[dict[str, Any]] = [_prework(S3_TOP, S3_RUN2), *_bug_roles(h, S3_BUG2, bug2_pr)]
+    roles2: list[MockRole] = [_prework(S3_TOP, S3_RUN2), *_bug_roles(h, S3_BUG2, bug2_pr)]
     script2 = {"default_text": "OK", "roles": [*roles2, {"name": "main", "steps": main_steps2}]}
     result2 = h.run(
         "start grind",

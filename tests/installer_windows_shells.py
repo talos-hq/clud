@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import json
 import shutil
+from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
+from ci.ci_types import EnvDict, StrMap
 from tests.process import CREATE_NEW_CONSOLE, TimeoutExpired
 from tests.process import run as run_process
+
+
+@dataclass(frozen=True)
+class WindowsShellCommand:
+    shell: str
+    argv: list[str]
 
 
 def git_bash_executable(git: Path) -> Path:
@@ -21,11 +29,13 @@ def git_bash_executable(git: Path) -> Path:
     return bash
 
 
-def windows_shell_commands() -> dict[str, list[str]]:
+def windows_shell_commands() -> list[WindowsShellCommand]:
     """Resolve shell executables before replacing the inherited runner PATH."""
-    resolved = {name: shutil.which(name) for name in ("powershell.exe", "pwsh.exe", "cmd.exe")}
-    for name, executable in resolved.items():
+    resolved: dict[str, str] = {}
+    for name in ("powershell.exe", "pwsh.exe", "cmd.exe"):
+        executable = shutil.which(name)
         assert executable, f"required installer acceptance shell is missing: {name}"
+        resolved[name] = executable
     git = shutil.which("git.exe")
     assert git, "Git for Windows is required for Git Bash installer acceptance"
     bash = git_bash_executable(Path(git))
@@ -37,37 +47,49 @@ def windows_shell_commands() -> dict[str, list[str]]:
         "[Console]::Error.WriteLine('installer shell probe: clud resolved'); "
         "Write-Output $c.Source; & $c.Source --version; exit $LASTEXITCODE"
     )
-    return {
-        "powershell-5.1": [
-            resolved["powershell.exe"],
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            powershell_lookup,
-        ],
-        "powershell-7": [
-            resolved["pwsh.exe"],
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            powershell_lookup,
-        ],
-        "cmd": [
-            resolved["cmd.exe"],
-            "/d",
-            "/c",
-            "chcp 65001 >nul && where.exe clud && clud --version",
-        ],
-        "git-bash": [
-            str(bash),
-            "--login",
-            "-c",
-            'cygpath -w "$(command -v clud)"; clud --version',
-        ],
-    }
+    return [
+        WindowsShellCommand(
+            "powershell-5.1",
+            [
+                resolved["powershell.exe"],
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                powershell_lookup,
+            ],
+        ),
+        WindowsShellCommand(
+            "powershell-7",
+            [
+                resolved["pwsh.exe"],
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                powershell_lookup,
+            ],
+        ),
+        WindowsShellCommand(
+            "cmd",
+            [
+                resolved["cmd.exe"],
+                "/d",
+                "/c",
+                "chcp 65001 >nul && where.exe clud && clud --version",
+            ],
+        ),
+        WindowsShellCommand(
+            "git-bash",
+            [
+                str(bash),
+                "--login",
+                "-c",
+                'cygpath -w "$(command -v clud)"; clud --version',
+            ],
+        ),
+    ]
 
 
-def persisted_windows_environment(env: dict[str, str]) -> dict[str, str]:
+def persisted_windows_environment(env: dict[str, str]) -> EnvDict:
     """Read registry PATH once, without nesting one tested shell inside another."""
     launcher = shutil.which("pwsh.exe")
     assert launcher, "PowerShell 7 is required for installer acceptance"
@@ -89,19 +111,19 @@ def persisted_windows_environment(env: dict[str, str]) -> dict[str, str]:
     path = json.loads(result.stdout.decode("utf-8-sig"))
     assert isinstance(path, str), path
     assert path, path
-    fresh = {key: value for key, value in env.items() if key.upper() != "PATH"}
+    fresh = EnvDict({key: value for key, value in env.items() if key.upper() != "PATH"})
     fresh["PATH"] = path
     return fresh
 
 
-def assert_windows_shell_activation(
-    env: dict[str, str], destination: Path, version: str
-) -> dict[str, str]:
+def assert_windows_shell_activation(env: dict[str, str], destination: Path, version: str) -> StrMap:
     """Launch each shell directly with independently reconstructed registry PATH."""
     commands = windows_shell_commands()
     fresh = persisted_windows_environment(env)
-    evidence = {}
-    for shell, command in commands.items():
+    evidence = StrMap()
+    for item in commands:
+        shell = item.shell
+        command = item.argv
         # Fresh Windows PowerShell 5.1 intermittently exceeds 30 seconds on
         # the native ARM runner. Keep a bounded cold-start allowance without
         # retries or relaxing the exact path/version assertions below.

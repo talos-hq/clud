@@ -23,7 +23,7 @@ from typing import Any
 
 from tests import process
 from tests.harness.harness import Harness
-from tests.harness.worlds import _issue, _world
+from tests.harness.worlds import IssueMap, _issue, _world
 
 META = "100"
 RUN_ID = "1f3a"
@@ -79,8 +79,8 @@ def _reconcile(h: Harness) -> Any:
     return result
 
 
-def _issues(h: Harness) -> dict[str, Any]:
-    return h.read_gh_state()["issues"]
+def _issues(h: Harness) -> IssueMap:
+    return IssueMap(h.read_gh_state()["issues"])
 
 
 def _merge_feature(h: Harness) -> None:

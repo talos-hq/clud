@@ -136,7 +136,8 @@ def facts_file() -> Path | None:
 
 def task_files(facts: dict, root: Path) -> set[Path] | None:
     """Every file a recorded task in `root` owns, or None when no task is recorded there."""
-    entries = facts.get("repos") if isinstance(facts.get("repos"), list) else [facts]
+    repos = facts.get("repos")
+    entries = repos if isinstance(repos, list) else [facts]
     owned: set[Path] | None = None
     for entry in entries:
         tasks = entry.get("tasks") if isinstance(entry, dict) else None
@@ -185,7 +186,11 @@ def crlf_variant(search: str, current: str) -> str | None:
     return candidate if candidate in current else None
 
 
-def plan(blocks: list[Block], cwd: Path, allowed: set[Path] | None) -> dict[Path, str]:
+class PlannedFiles(dict[Path, str]):
+    """Target file path -> patched content map."""
+
+
+def plan(blocks: list[Block], cwd: Path, allowed: set[Path] | None) -> PlannedFiles:
     """The new content of every touched file; raises before anything is written."""
     contents: dict[Path, str | None] = {}
     for block in blocks:
@@ -214,11 +219,11 @@ def plan(blocks: list[Block], cwd: Path, allowed: set[Path] | None) -> dict[Path
                 2,
             )
         contents[target] = current.replace(search, replace, 1)
-    return {path: text for path, text in contents.items() if text is not None}
+    return PlannedFiles({path: text for path, text in contents.items() if text is not None})
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="patch.py", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(prog="patch.py", description=(__doc__ or "").split("\n")[0])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("patch", nargs="?", type=Path)
     args = parser.parse_args(argv)

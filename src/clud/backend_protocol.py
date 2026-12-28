@@ -1,11 +1,28 @@
+# pyright: strict
 """Typed boundary for clud's local backend protocol."""
 
 import json
 from dataclasses import asdict, dataclass
 from enum import Enum
-from typing import TypeVar
+from typing import TypeVar, cast
 
 _T = TypeVar("_T")
+
+
+class WirePayload(dict[str, object]):
+    """JSON object crossing the local daemon HTTP boundary (PY-002)."""
+
+
+@dataclass(frozen=True)
+class DaemonInfo:
+    endpoint: "DaemonEndpoint"
+    version: str | None
+
+
+@dataclass(frozen=True)
+class LimitedBoardPage:
+    page: "BoardPage"
+    skipped: int
 
 
 @dataclass(frozen=True)
@@ -15,10 +32,9 @@ class DaemonEndpoint:
 
     @classmethod
     def from_discovery(cls, payload: object) -> "DaemonEndpoint":
-        if not isinstance(payload, dict):
-            raise ValueError("expected an API discovery object")
-        base_url = payload.get("base_url")
-        token = payload.get("token")
+        fields = _fields(payload, "an API discovery")
+        base_url = fields.get("base_url")
+        token = fields.get("token")
         if not isinstance(base_url, str) or not base_url:
             raise ValueError("API discovery requires a nonempty base_url")
         if not isinstance(token, str) or not token:
@@ -26,40 +42,63 @@ class DaemonEndpoint:
         return cls(base_url, token)
 
     @classmethod
-    def from_daemon_info(cls, payload: object) -> tuple["DaemonEndpoint", str | None]:
-        """Parse ``daemon.json`` into ``(DaemonEndpoint, version)``."""
-        if not isinstance(payload, dict):
-            raise ValueError("expected a daemon.json object")
-        port = payload.get("dashboard_port")
-        token = payload.get("api_token")
+    def from_daemon_info(cls, payload: object) -> DaemonInfo:
+        """Parse ``daemon.json`` into ``DaemonInfo(endpoint, version)``."""
+        fields = _fields(payload, "a daemon.json")
+        port = fields.get("dashboard_port")
+        token = fields.get("api_token")
         if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
             raise ValueError("daemon.json requires a valid dashboard_port")
         if not isinstance(token, str) or not token:
             raise ValueError("daemon.json requires a nonempty api_token")
-        version = payload.get("version")
-        return (
-            cls(f"http://127.0.0.1:{port}", token),
-            version if isinstance(version, str) and version else None,
+        version = fields.get("version")
+        return DaemonInfo(
+            endpoint=cls(f"http://127.0.0.1:{port}", token),
+            version=version if isinstance(version, str) and version else None,
         )
 
     def __repr__(self) -> str:
         return f"DaemonEndpoint(base_url={self.base_url!r}, token=<redacted>)"
 
 
-class HttpMethod(str, Enum):
+class HttpMethod(Enum):
     GET = "GET"
     POST = "POST"
     DELETE = "DELETE"
 
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
 
-class Backend(str, Enum):
+
+class Backend(Enum):
     CLAUDE = "claude"
     CODEX = "codex"
     ANTIGRAVITY = "antigravity"
 
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
 
-class SessionOrigin(str, Enum):
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: str) -> "Backend":
+        return cls(value)
+
+
+class SessionOrigin(Enum):
     MCP = "mcp"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+# stringly: edge
+def _serialize_wire(value: object) -> object:
+    if isinstance(value, Enum):
+        return value.value
+    return value
 
 
 @dataclass(frozen=True)
@@ -72,8 +111,15 @@ class CreateSession:
     model: str | None = None
     board_parent: str | None = None
 
-    def to_wire(self) -> dict[str, object]:
-        return {key: value for key, value in asdict(self).items() if value is not None}
+    # stringly: edge
+    def to_wire(self) -> WirePayload:
+        return WirePayload(
+            {
+                key: _serialize_wire(value)
+                for key, value in asdict(self).items()
+                if value is not None
+            }
+        )
 
 
 @dataclass(frozen=True)
@@ -81,8 +127,8 @@ class SubmitTurn:
     message: str
     interrupt_running: bool = False
 
-    def to_wire(self) -> dict[str, object]:
-        return asdict(self)
+    def to_wire(self) -> WirePayload:
+        return WirePayload(asdict(self))
 
 
 @dataclass(frozen=True)
@@ -104,13 +150,13 @@ class SubmittedTurn:
 
 
 def _required_text(payload: object, key: str) -> str:
-    value = payload.get(key) if isinstance(payload, dict) else None
+    value = cast(dict[object, object], payload).get(key) if isinstance(payload, dict) else None
     if not isinstance(value, str) or not value:
         raise ValueError(f"expected nonempty {key}")
     return value
 
 
-class SessionState(str, Enum):
+class SessionState(Enum):
     STARTING = "starting"
     RUNNING = "running"
     INTERRUPTING = "interrupting"
@@ -122,8 +168,12 @@ class SessionState(str, Enum):
     def terminal(self) -> bool:
         return self in (SessionState.FAILED, SessionState.TERMINATED)
 
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
 
-class TurnState(str, Enum):
+
+class TurnState(Enum):
     STARTING = "starting"
     RUNNING = "running"
     COMPLETED = "completed"
@@ -134,6 +184,10 @@ class TurnState(str, Enum):
     @property
     def terminal(self) -> bool:
         return self not in (TurnState.STARTING, TurnState.RUNNING)
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
 
 
 @dataclass(frozen=True)
@@ -157,21 +211,36 @@ class TurnRecord:
             created_at_ms=_optional(fields, "created_at_ms", int),
         )
 
-    def to_summary(self) -> dict[str, object]:
-        return {key: value for key, value in asdict(self).items() if value is not None}
+    # stringly: edge
+    def to_summary(self) -> WirePayload:
+        return WirePayload(
+            {
+                key: _serialize_wire(value)
+                for key, value in asdict(self).items()
+                if value is not None
+            }
+        )
 
 
-class InjectionKind(str, Enum):
+class InjectionKind(Enum):
     DIRECTIVE = "directive"
     NOTE = "note"
 
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
 
-class InjectionState(str, Enum):
+
+class InjectionState(Enum):
     QUEUED = "queued"
     DELIVERING = "delivering"
     DELIVERED = "delivered"
     FAILED = "failed"
     SUPERSEDED = "superseded"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
 
 
 @dataclass(frozen=True)
@@ -201,13 +270,16 @@ class InjectionRecord:
             or self.superseded_by_seq is not None
         )
 
-    def to_summary(self) -> dict[str, object]:
-        return {
-            "seq": self.seq,
-            "from": self.sender,
-            "state": self.state,
-            "superseded_by_seq": self.superseded_by_seq,
-        }
+    # stringly: edge
+    def to_summary(self) -> WirePayload:
+        return WirePayload(
+            {
+                "seq": self.seq,
+                "from": self.sender,
+                "state": self.state.to_wire(),
+                "superseded_by_seq": self.superseded_by_seq,
+            }
+        )
 
 
 @dataclass(frozen=True)
@@ -249,20 +321,21 @@ class UnreadableSession:
     error: str
 
 
-def _fields(payload: object, subject: str) -> dict[str, object]:
+def _fields(payload: object, subject: str) -> WirePayload:
     if not isinstance(payload, dict):
         raise ValueError(f"expected {subject} object")
-    return payload
+    raw = cast(dict[object, object], payload)
+    return WirePayload({str(k): v for k, v in raw.items()})
 
 
-def _array(fields: dict[str, object], key: str) -> list[object]:
+def _array(fields: WirePayload, key: str) -> list[object]:
     values = fields.get(key, [])
     if not isinstance(values, list):
         raise ValueError(f"expected {key} array")
-    return values
+    return cast(list[object], values)
 
 
-def _optional(fields: dict[str, object], key: str, kind: type[_T]) -> _T | None:
+def _optional(fields: WirePayload, key: str, kind: type[_T]) -> _T | None:
     value = fields.get(key)
     if value is None:
         return None
@@ -271,9 +344,17 @@ def _optional(fields: dict[str, object], key: str, kind: type[_T]) -> _T | None:
     return value
 
 
-class EventKind(str, Enum):
+class EventKind(Enum):
     RAW_JSONL = "raw_jsonl"
     BACKEND_RESULT = "backend_result"
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: str) -> "EventKind | None":
+        try:
+            return cls(value)
+        except ValueError:
+            return None
 
 
 @dataclass(frozen=True)
@@ -285,6 +366,7 @@ class BackendResult:
     usage: object
     has_usage: bool
 
+    # stringly: edge
     @classmethod
     def from_wire(cls, payload: object) -> "BackendResult":
         fields = _fields(payload, "backend result")
@@ -305,20 +387,22 @@ class SessionEvent:
     turn_id: str | None
     raw_line: str | None
     result: BackendResult | None
-    wire: dict[str, object]
+    wire: WirePayload
 
+    # stringly: edge
     @classmethod
     def from_wire(cls, payload: object) -> "SessionEvent":
         fields = _fields(payload, "event")
-        kind = _required_text(fields, "kind")
+        kind = EventKind.from_wire(_required_text(fields, "kind"))
         data = fields.get("data")
         raw_line = None
         result = None
         if isinstance(data, dict):
-            if kind == EventKind.RAW_JSONL:
-                raw_line = _optional(data, "line", str)
-            elif kind == EventKind.BACKEND_RESULT:
-                result = BackendResult.from_wire(data)
+            data_fields = _fields(cast(object, data), "event data")
+            if kind is EventKind.RAW_JSONL:
+                raw_line = _optional(data_fields, "line", str)
+            elif kind is EventKind.BACKEND_RESULT:
+                result = BackendResult.from_wire(data_fields)
         return cls(_optional(fields, "turn_id", str), raw_line, result, fields)
 
     @property
@@ -333,6 +417,7 @@ class SessionEvent:
             return ()
         return ProviderText.from_line(self.raw_line).fragments
 
+    # stringly: edge
     def antigravity_text_delta(self) -> str | None:
         """Streamed text delta from an Antigravity `step_update` agent response."""
         if self.raw_line is None:
@@ -344,13 +429,16 @@ class SessionEvent:
         if payload.get("event") != "step_update":
             return None
         update = payload.get("step_update")
-        if not isinstance(update, dict) or update.get("step_type") != "agent_response":
+        if not isinstance(update, dict):
             return None
-        delta = update.get("text_delta")
+        update_map = cast(dict[object, object], update)
+        if update_map.get("step_type") != "agent_response":
+            return None
+        delta = update_map.get("text_delta")
         return delta if isinstance(delta, str) and delta else None
 
 
-class ProviderEventKind(str, Enum):
+class ProviderEventKind(Enum):
     RESULT = "result"
     ASSISTANT = "assistant"
     ITEM_COMPLETED = "item.completed"
@@ -360,6 +448,49 @@ class ProviderEventKind(str, Enum):
 class ProviderText:
     fragments: tuple[str, ...] = ()
 
+    # stringly: edge
+    @classmethod
+    def _from_result(cls, payload: WirePayload) -> "ProviderText":
+        result = payload.get("result")
+        if isinstance(result, dict):
+            result_map = cast(dict[object, object], result)
+            result = result_map.get("result") or result_map.get("text")
+        return cls((result,)) if isinstance(result, str) else cls()
+
+    # stringly: edge
+    @classmethod
+    def _from_item_completed(cls, payload: WirePayload) -> "ProviderText":
+        item = payload.get("item")
+        if isinstance(item, dict):
+            item_map = cast(dict[object, object], item)
+            if item_map.get("type") == "agent_message":
+                text = item_map.get("text")
+                if isinstance(text, str):
+                    return cls((text,))
+        return cls()
+
+    # stringly: edge
+    @classmethod
+    def _from_content(cls, payload: WirePayload) -> "ProviderText":
+        message = payload.get("message")
+        content = (
+            cast(dict[object, object], message).get("content")
+            if isinstance(message, dict)
+            else None
+        )
+        if not isinstance(content, list):
+            return cls()
+        texts: list[str] = []
+        for block in cast(list[object], content):
+            if isinstance(block, dict):
+                block_map = cast(dict[object, object], block)
+                if block_map.get("type") == "text":
+                    text_val = block_map.get("text")
+                    if isinstance(text_val, str):
+                        texts.append(text_val)
+        return cls(tuple(texts))
+
+    # stringly: edge
     @classmethod
     def from_line(cls, line: str) -> "ProviderText":
         try:
@@ -368,30 +499,10 @@ class ProviderText:
         except (TypeError, ValueError):
             return cls()
         if kind is ProviderEventKind.RESULT:
-            result = payload.get("result")
-            if isinstance(result, dict):
-                result = result.get("result") or result.get("text")
-            return cls((result,)) if isinstance(result, str) else cls()
+            return cls._from_result(payload)
         if kind is ProviderEventKind.ITEM_COMPLETED:
-            item = payload.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
-                text = item.get("text")
-                if isinstance(text, str):
-                    return cls((text,))
-            return cls()
-        message = payload.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, list):
-            return cls()
-        return cls(
-            tuple(
-                block["text"]
-                for block in content
-                if isinstance(block, dict)
-                and block.get("type") == "text"
-                and isinstance(block.get("text"), str)
-            )
-        )
+            return cls._from_item_completed(payload)
+        return cls._from_content(payload)
 
 
 @dataclass(frozen=True)
@@ -418,7 +529,7 @@ class CollectedEvents:
     retention_gap: bool
     truncated: bool = False
 
-    def to_wire_events(self) -> list[dict[str, object]]:
+    def to_wire_events(self) -> list[WirePayload]:
         return [event.wire for event in self.events]
 
 
@@ -431,10 +542,13 @@ class InjectTurn:
     kind: InjectionKind
     ticket: str | None = None
 
-    def to_wire(self) -> dict[str, object]:
+    # stringly: edge
+    def to_wire(self) -> WirePayload:
         fields = asdict(self)
         fields["from"] = fields.pop("sender")
-        return {key: value for key, value in fields.items() if value is not None}
+        return WirePayload(
+            {key: _serialize_wire(value) for key, value in fields.items() if value is not None}
+        )
 
 
 @dataclass(frozen=True)
@@ -465,8 +579,15 @@ class InjectionReply:
             error=_optional(fields, "error", str),
         )
 
-    def to_wire(self) -> dict[str, object]:
-        return {key: value for key, value in asdict(self).items() if value is not None}
+    # stringly: edge
+    def to_wire(self) -> WirePayload:
+        return WirePayload(
+            {
+                key: _serialize_wire(value)
+                for key, value in asdict(self).items()
+                if value is not None
+            }
+        )
 
 
 @dataclass(frozen=True)
@@ -478,8 +599,9 @@ class ApiError:
     def from_wire(cls, payload: object) -> "ApiError":
         if not isinstance(payload, dict):
             return cls("error", payload)
-        code = payload.get("code")
-        return cls(code if isinstance(code, str) else "error", payload.get("message", payload))
+        fields = _fields(cast(object, payload), "api error")
+        code = fields.get("code")
+        return cls(code if isinstance(code, str) else "error", fields.get("message", fields))
 
 
 @dataclass(frozen=True)
@@ -488,8 +610,24 @@ class BoardPost:
     sender: str
     body: str
 
-    def to_wire(self) -> dict[str, object]:
-        return {"to": self.to, "from": self.sender, "body": self.body}
+    def to_wire(self) -> WirePayload:
+        return WirePayload({"to": self.to, "from": self.sender, "body": self.body})
+
+
+class AgentState(Enum):
+    ACTIVE = "active"
+    IDLE = "idle"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: str | None) -> "AgentState | None":
+        if not value:
+            return None
+        return cls(value)
 
 
 @dataclass(frozen=True)
@@ -497,14 +635,15 @@ class AgentCard:
     parent: str | None = None
     cwd: str | None = None
     worktree: str | None = None
-    kind: str | None = None
+    agent_type: str | None = None
     repo: str | None = None
     branch: str | None = None
     working_on: str | None = None
-    state: str | None = None
+    state: AgentState | None = None
     lease_remaining_ms: int | None = None
     idle_ms: int | None = None
 
+    # stringly: edge
     @classmethod
     def from_wire(cls, payload: object) -> "AgentCard":
         fields = _fields(payload, "agent card")
@@ -512,19 +651,34 @@ class AgentCard:
             parent=_optional(fields, "parent", str),
             cwd=_optional(fields, "cwd", str),
             worktree=_optional(fields, "worktree", str),
-            kind=_optional(fields, "kind", str),
+            agent_type=_optional(fields, "kind", str),
             repo=_optional(fields, "repo", str),
             branch=_optional(fields, "branch", str),
             working_on=_optional(fields, "working_on", str),
-            state=_optional(fields, "state", str),
+            state=AgentState.from_wire(_optional(fields, "state", str)),
             lease_remaining_ms=_optional(fields, "lease_remaining_ms", int),
             idle_ms=_optional(fields, "idle_ms", int),
         )
 
-    def to_summary(self) -> dict[str, object]:
-        return {
-            key: value for key, value in asdict(self).items() if value is not None and value != ""
-        }
+    # stringly: edge
+    def to_summary(self) -> WirePayload:
+        raw = WirePayload(
+            {
+                "parent": self.parent,
+                "cwd": self.cwd,
+                "worktree": self.worktree,
+                "kind": self.agent_type,
+                "repo": self.repo,
+                "branch": self.branch,
+                "working_on": self.working_on,
+                "state": self.state.to_wire() if self.state is not None else None,
+                "lease_remaining_ms": self.lease_remaining_ms,
+                "idle_ms": self.idle_ms,
+            }
+        )
+        return WirePayload(
+            {key: value for key, value in raw.items() if value is not None and value != ""}
+        )
 
 
 @dataclass(frozen=True)
@@ -538,8 +692,8 @@ class AgentUpdate:
     branch: str | None = None
     lease_ttl_ms: int | None = None
 
-    def to_wire(self) -> dict[str, object]:
-        return {key: value for key, value in asdict(self).items() if value is not None}
+    def to_wire(self) -> WirePayload:
+        return WirePayload({key: value for key, value in asdict(self).items() if value is not None})
 
 
 @dataclass(frozen=True)
@@ -552,23 +706,22 @@ class RepoLocation:
 @dataclass(frozen=True)
 class BoardMessage:
     to: str | None
-    wire: dict[str, object]
+    wire: WirePayload
+    broadcast: bool = False
 
+    # stringly: edge
     @classmethod
     def from_wire(cls, payload: object) -> "BoardMessage":
         fields = _fields(payload, "board message")
-        return cls(_optional(fields, "to", str), fields)
-
-    @property
-    def broadcast(self) -> bool:
-        return self.to == "all"
+        to = _optional(fields, "to", str)
+        return cls(to=to, wire=fields, broadcast=(to == "all"))
 
 
 @dataclass(frozen=True)
 class BoardPage:
     messages: tuple[BoardMessage, ...]
     next_cursor: int
-    wire: dict[str, object]
+    wire: WirePayload
 
     @classmethod
     def from_wire(cls, payload: object, cursor: int) -> "BoardPage":
@@ -577,18 +730,18 @@ class BoardPage:
         messages = tuple(map(BoardMessage.from_wire, _array(fields, "messages")))
         return cls(messages, cursor if next_cursor is None else next_cursor, fields)
 
-    def with_broadcast_limit(self, cap: int) -> tuple["BoardPage", int]:
+    def with_broadcast_limit(self, cap: int) -> LimitedBoardPage:
         if cap < 0:
-            return self, 0
+            return LimitedBoardPage(self, 0)
         skipped = sum(message.broadcast for message in self.messages) - cap
         if skipped <= 0:
-            return self, 0
+            return LimitedBoardPage(self, 0)
         remaining = skipped
-        kept = []
+        kept: list[BoardMessage] = []
         for message in self.messages:
             if message.broadcast and remaining:
                 remaining -= 1
             else:
                 kept.append(message)
-        wire = {**self.wire, "messages": [message.wire for message in kept]}
-        return BoardPage(tuple(kept), self.next_cursor, wire), skipped
+        wire = WirePayload({**self.wire, "messages": [message.wire for message in kept]})
+        return LimitedBoardPage(BoardPage(tuple(kept), self.next_cursor, wire), skipped)

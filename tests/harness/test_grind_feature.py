@@ -30,11 +30,22 @@ step, so an expectation about a command sits on the step after it.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from tests.harness.harness import Harness, RunResult
-from tests.harness.worlds import STAGED, _issue, _world
+from ci.ci_types import StrIntMap
+from tests.harness.harness import (
+    Harness,
+    JsonMapping,
+    MockExpect,
+    MockRole,
+    MockScript,
+    MockStep,
+    RunResult,
+    WireObject,
+)
+from tests.harness.worlds import STAGED, PrRecord, _issue, _world
 
 MARK = {
     "planner": "You are the /grind planner",
@@ -53,27 +64,29 @@ GOALS = ["102", "103"]
 OK = {"is_error": False}
 
 
-def _structured(value: dict[str, Any]) -> dict[str, Any]:
-    return {"tool_use": {"name": "StructuredOutput", "input": value}}
+def _structured(value: JsonMapping) -> MockStep:
+    return MockStep({"tool_use": {"name": "StructuredOutput", "input": value}})
 
 
-def _bash(command: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+def _bash(command: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+    )
 
 
-def _after(expect: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def _after(expect: JsonMapping, step: JsonMapping) -> MockStep:
     """`step`, first checking the previous step's tool results."""
-    return {**step, "expect": expect}
+    return MockStep({**step, "expect": expect})
 
 
-def _denied(text: str) -> dict[str, Any]:
-    return {"is_error": True, "content_contains": text}
+def _denied(text: str) -> MockExpect:
+    return MockExpect({"is_error": True, "content_contains": text})
 
 
-def _role(
-    name: str, role: str, prompt: str | list[str], steps: list[dict[str, Any]]
-) -> dict[str, Any]:
-    return {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": steps}
+def _role(name: str, role: str, prompt: str | list[str], steps: Sequence[JsonMapping]) -> MockRole:
+    return MockRole(
+        {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": list(steps)}
+    )
 
 
 def _wt(h: Harness) -> Path:
@@ -98,7 +111,7 @@ def _seed(
     h: Harness,
     *,
     router: bool = False,
-    pr_extra: dict[str, Any] | None = None,
+    pr_extra: JsonMapping | None = None,
     move_main: bool = False,
 ) -> None:
     """Meta #100 with feature children 102, 103; the feature set up unless `router`."""
@@ -170,8 +183,8 @@ def _goal_roles(
     *,
     mode: str,
     merge_main: bool = False,
-    lander: list[dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
+    lander: Sequence[JsonMapping] | None = None,
+) -> list[MockRole]:
     """One feature goal's planner, worker, reviewer, integrator and lander."""
     branch = f"grind/{goal}"
     repo = str(h.repo)
@@ -200,7 +213,7 @@ def _goal_roles(
     git = f"git -C {checkout}"
     # One GitHub/remote mutation per command (#1979): only `git push && gh pr
     # create` may share one, so merging main in is its own step.
-    integrate: list[dict[str, Any]] = []
+    integrate: list[MockStep] = []
     if merge_main:
         integrate.append(
             _bash(
@@ -219,7 +232,7 @@ def _goal_roles(
         f"gh pr create --title {goal} --head {branch} --base {FEATURE} --body 'Refs #{goal}'",
     ]
     url = f"https://github.com/o/r/pull/{branch}"
-    land = lander or [
+    land: Sequence[JsonMapping] = lander or [
         _bash(f"gh pr merge {branch} --merge"),
         _after(OK, _bash(_record(goal))),
         _after(OK, _structured({"verdict": "merged", "summary": "green"})),
@@ -257,34 +270,36 @@ def _goal_roles(
     ]
 
 
-def _feature_lander(steps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    steps = steps or [
+def _feature_lander(steps: Sequence[JsonMapping] | None = None) -> MockRole:
+    resolved: Sequence[JsonMapping] = steps or [
         _bash(f"gh pr ready {PR}"),
         _after(OK, _bash(f"gh pr merge {PR} --merge")),
         _after(OK, _structured({"status": "merged", "summary": "feature merged"})),
     ]
-    return _role("lander:feature", "lander", "for the FEATURE PR", steps)
+    return _role("lander:feature", "lander", "for the FEATURE PR", resolved)
 
 
 def _script(
     h: Harness,
-    roles: list[dict[str, Any]],
+    roles: Sequence[JsonMapping],
     *,
     mode: str,
     merge: str,
-    pre: list[dict[str, Any]],
-    post: list[dict[str, Any]],
-) -> dict[str, Any]:
-    args: dict[str, Any] = {
-        "repo": str(h.repo),
-        "github_repo": "o/r",
-        "main": "main",
-        "mode": mode,
-        "meta": META,
-        "goals": [{"id": g, "title": f"child {g}", "brief": f"do {g}"} for g in GOALS],
-        "feature": {"branch": FEATURE, "worktree": str(_wt(h)), "pr": PR_URL},
-        "feature_merge": merge,
-    }
+    pre: Sequence[JsonMapping],
+    post: Sequence[JsonMapping],
+) -> MockScript:
+    args = WireObject(
+        {
+            "repo": str(h.repo),
+            "github_repo": "o/r",
+            "main": "main",
+            "mode": mode,
+            "meta": META,
+            "goals": [{"id": g, "title": f"child {g}", "brief": f"do {g}"} for g in GOALS],
+            "feature": {"branch": FEATURE, "worktree": str(_wt(h)), "pr": PR_URL},
+            "feature_merge": merge,
+        }
+    )
     workflow = {
         "tool_use": {
             "name": "Workflow",
@@ -295,7 +310,7 @@ def _script(
         }
     }
     steps = [*pre, _after(OK, workflow) if pre else workflow, *post, {"text": "GRIND_DONE"}]
-    return {"default_text": "OK", "roles": [*roles, {"name": "main", "steps": steps}]}
+    return MockScript({"default_text": "OK", "roles": [*roles, {"name": "main", "steps": steps}]})
 
 
 # ---- helpers -------------------------------------------------------------------
@@ -316,9 +331,9 @@ def _prompt(result: RunResult, role: str) -> str:
     return _text(result.first_request(role).get("messages"))
 
 
-def _first(result: RunResult) -> dict[str, int]:
+def _first(result: RunResult) -> StrIntMap:
     """Each scripted role's first request number, i.e. the order agents started."""
-    seen: dict[str, int] = {}
+    seen = StrIntMap()
     for r in result.requests:
         seen[r["role"]] = min(seen.get(r["role"], r["n"]), r["n"])
     return seen
@@ -334,12 +349,12 @@ def _told(result: RunResult) -> str:
     return json.dumps(seen, ensure_ascii=False) + result.stdout
 
 
-def _pr(h: Harness, number: str) -> dict[str, Any]:
-    return next(p for p in h.read_gh_state()["prs"] if str(p["number"]) == number)
+def _pr(h: Harness, number: str) -> PrRecord:
+    return PrRecord(next(p for p in h.read_gh_state()["prs"] if str(p["number"]) == number))
 
 
-def _goal_pr(h: Harness, goal: str) -> dict[str, Any]:
-    return next(p for p in h.read_gh_state()["prs"] if p.get("head") == f"grind/{goal}")
+def _goal_pr(h: Harness, goal: str) -> PrRecord:
+    return PrRecord(next(p for p in h.read_gh_state()["prs"] if p.get("head") == f"grind/{goal}"))
 
 
 def _calls(h: Harness, *head: str) -> list[list[str]]:
@@ -364,9 +379,9 @@ def _attempted(result: RunResult, agent_type: str, needle: str) -> bool:
     )
 
 
-def _goals(h: Harness, mode: str, **kw: Any) -> list[dict[str, Any]]:
+def _goals(h: Harness, mode: str, **kw: Any) -> list[MockRole]:
     landers = kw.pop("landers", {})
-    roles: list[dict[str, Any]] = []
+    roles: list[MockRole] = []
     for g in GOALS:
         roles += _goal_roles(h, g, mode=mode, lander=landers.get(g), **kw)
     return roles
@@ -374,14 +389,14 @@ def _goals(h: Harness, mode: str, **kw: Any) -> list[dict[str, Any]]:
 
 def _run(
     h: Harness,
-    roles: list[dict[str, Any]],
+    roles: Sequence[JsonMapping],
     *,
     mode: str = "sequential",
     merge: str = "decide_later",
     router: bool = False,
-    pr_extra: dict[str, Any] | None = None,
+    pr_extra: JsonMapping | None = None,
     move_main: bool = False,
-    post: list[dict[str, Any]] | None = None,
+    post: Sequence[JsonMapping] | None = None,
 ) -> RunResult:
     _seed(h, router=router, pr_extra=pr_extra, move_main=move_main)
     _run_facts(h, mode=mode, merge=merge)

@@ -25,24 +25,37 @@ from ci.run_tests_plan import compute_run_tests_plan, compute_timeout_minutes
 from ci.workflow_plan_dsl import serialize_typed_plan
 
 
-def _plan_input(**overrides: object) -> CiPlanInput:
-    base: dict[str, object] = {
-        "mode": CiMode.MINIMAL,
-        "event_name": "pull_request",
-        "ref": "refs/pull/42/merge",
-        "candidate_sha": "",
-        "source_ref": "a" * 40,
-        "pool_eligible": True,
-        "dell_pool": True,
-        "dylints_changed": False,
-        "skip_lint": False,
-        "reuse": False,
-        "run_linux_integration": False,
-        "run_linux_harness": False,
-        "run_hosted_macos_arm": False,
-    }
-    base.update(overrides)
-    return CiPlanInput(**base)  # type: ignore[arg-type]
+def _plan_input(
+    *,
+    mode: CiMode = CiMode.MINIMAL,
+    event_name: str = "pull_request",
+    ref: str = "refs/pull/42/merge",
+    candidate_sha: str = "",
+    source_ref: str = "a" * 40,
+    pool_eligible: bool = True,
+    dell_pool: bool = True,
+    dylints_changed: bool = False,
+    skip_lint: bool = False,
+    reuse: bool = False,
+    run_linux_integration: bool = False,
+    run_linux_harness: bool = False,
+    run_hosted_macos_arm: bool = False,
+) -> CiPlanInput:
+    return CiPlanInput(
+        mode=mode,
+        event_name=event_name,
+        ref=ref,
+        candidate_sha=candidate_sha,
+        source_ref=source_ref,
+        pool_eligible=pool_eligible,
+        dell_pool=dell_pool,
+        dylints_changed=dylints_changed,
+        skip_lint=skip_lint,
+        reuse=reuse,
+        run_linux_integration=run_linux_integration,
+        run_linux_harness=run_linux_harness,
+        run_hosted_macos_arm=run_hosted_macos_arm,
+    )
 
 
 def test_ci_plan_minimal_pr_selects_only_linux_x64_and_lint() -> None:

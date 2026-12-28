@@ -36,6 +36,7 @@ import re
 import shutil
 import sys
 import time
+from dataclasses import dataclass
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
@@ -73,7 +74,13 @@ def shell_words(command: str) -> list[str]:
     return [shell, "-lc", command]
 
 
-def run_once(command: str, timeout: float) -> tuple[int, str]:
+@dataclass(frozen=True)
+class RunOutput:
+    code: int
+    output: str
+
+
+def run_once(command: str, timeout: float) -> RunOutput:
     """Run `command`; return its exit code and combined output.
 
     A command that never finishes reports code 124 and a marker, so a hung
@@ -90,10 +97,10 @@ def run_once(command: str, timeout: float) -> tuple[int, str]:
             timeout=timeout,
         )
     except (TimeoutError, TimeoutExpired):
-        return EXIT_TIMEOUT, f"<command still running after {timeout:.0f}s>"
+        return RunOutput(EXIT_TIMEOUT, f"<command still running after {timeout:.0f}s>")
     except OSError as exc:
-        return EXIT_START, f"<command failed to start: {exc}>"
-    return result.returncode, (result.stdout or "") + (result.stderr or "")
+        return RunOutput(EXIT_START, f"<command failed to start: {exc}>")
+    return RunOutput(result.returncode, (result.stdout or "") + (result.stderr or ""))
 
 
 def digest(text: str) -> str:
@@ -144,7 +151,8 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     started = time.monotonic()
     polls = 1
-    code, output = run_once(args.cmd, RUN_TIMEOUT)
+    run = run_once(args.cmd, RUN_TIMEOUT)
+    code, output = run.code, run.output
     baseline = digest(output)
     if args.match is not None and args.match.search(output):
         print(f"matched on the first run (exit {code}):")
@@ -161,7 +169,8 @@ def main(argv: list[str]) -> int:
             return EXIT_TIMEOUT
         time.sleep(min(args.interval, remaining))
         polls += 1
-        code, output = run_once(args.cmd, RUN_TIMEOUT)
+        run = run_once(args.cmd, RUN_TIMEOUT)
+        code, output = run.code, run.output
         if code == EXIT_START:
             print(f"could not run the command: {bounded(output, args.max_bytes)}")
             return EXIT_START

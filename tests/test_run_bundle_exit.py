@@ -15,10 +15,12 @@ from __future__ import annotations
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from ci import platforms as host_platform
 from ci import run_bundle
+from ci.ci_types import EnvDict
 from ci.run_bundle import (
     _pytest_ok,
     describe_pytest_exit,
@@ -137,22 +139,30 @@ def test_pytest_junit_path_is_under_the_uploaded_logs_dir() -> None:
     assert pytest_junit_path("unit").name == "pytest-unit.xml"
 
 
+@dataclass(frozen=True)
+class _StreamedCall:
+    argv: list[str]
+    env: EnvDict
+    log_path: Path
+
+
 def test_run_pytest_records_junit_and_progress(monkeypatch) -> None:
     """Ordinary failures get JUnit; abrupt exits leave the progress journal.
 
     The flags precede caller extras so a caller can override the JUnit options.
     """
-    captured: list[tuple[list[str], dict[str, str], Path]] = []
+    captured: list[_StreamedCall] = []
 
     def fake(argv: list[str], env: dict[str, str], log_path: Path) -> int:
-        captured.append((list(argv), env, log_path))
+        captured.append(_StreamedCall(list(argv), EnvDict(env), log_path))
         return 0
 
     monkeypatch.setattr(run_bundle, "run_streamed", fake)
 
     env = {"CLUD_INTEGRATION_TESTS": "1"}
     assert run_pytest("integration", env, ["-v"], suite="integration") == 0
-    argv, passed_env, log_path = captured[0]
+    call = captured[0]
+    argv, passed_env, log_path = call.argv, call.env, call.log_path
 
     junit_flag = f"--junitxml={pytest_junit_path('integration')}"
     assert junit_flag in argv

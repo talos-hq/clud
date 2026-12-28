@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import StrMap
 from ci.platforms import IS_WINDOWS
 from tests.process import run as run_process
 from tests.test_installer_native_entry import (
@@ -17,7 +18,7 @@ from tests.test_installer_native_entry import (
 )
 
 
-def install_commands(env: dict[str, str]) -> dict[str, str]:
+def install_commands(env: dict[str, str]) -> StrMap:
     result = run_process(
         [str(clud_binary()), "--installer", "--install-current", "--yes", "--no-modify-path"],
         env=env,
@@ -34,7 +35,7 @@ def install_commands(env: dict[str, str]) -> dict[str, str]:
         "Git Bash",
         "Command Prompt (new shell in this terminal)",
     }
-    commands = {}
+    commands = StrMap()
     for line in result.stderr.decode("utf-8").splitlines():
         label, separator, command = line.partition(": ")
         if separator and label in labels:

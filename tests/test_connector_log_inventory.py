@@ -12,9 +12,10 @@ from bench.connector_logs.inventory import (
     safe_error_labels,
     safe_http_status,
 )
+from ci.ci_types import JsonValue
 
 
-def write_jsonl(path: Path, records: list[dict[str, object]]) -> None:
+def write_jsonl(path: Path, records: list[dict[str, JsonValue]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         "".join(f"{json.dumps(record)}\n" for record in records),
@@ -22,7 +23,7 @@ def write_jsonl(path: Path, records: list[dict[str, object]]) -> None:
     )
 
 
-def assistant(cwd: Path, timestamp: str, model: str) -> dict[str, object]:
+def assistant(cwd: Path, timestamp: str, model: str) -> dict[str, JsonValue]:
     return {
         "type": "assistant",
         "cwd": str(cwd),

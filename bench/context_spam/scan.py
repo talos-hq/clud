@@ -233,7 +233,7 @@ def print_polls(groups: list[PollGroup], minimum: int, top: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("report", choices=["families", "polls"])
     parser.add_argument("paths", nargs="*", default=["~/.claude/projects"])
     parser.add_argument("--families", default=GH_POLL_FAMILIES, help="polls: family regex")

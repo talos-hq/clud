@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -53,6 +54,12 @@ def pull(number=42, state="OPEN", draft=False, merge="CLEAN", review="APPROVED",
     }
 
 
+class _GhReply(NamedTuple):
+    returncode: int
+    stdout: str
+    stderr: str
+
+
 @pytest.fixture
 def stub_gh(pr_status, monkeypatch):
     """Answer `gh pr view N` from a dict instead of the network.
@@ -63,14 +70,14 @@ def stub_gh(pr_status, monkeypatch):
     """
     records: dict = {}
 
-    def fake_gh(*args: str) -> tuple[int, str, str]:
+    def fake_gh(*args: str) -> _GhReply:
         number = args[args.index("view") + 1] if "view" in args else ""
         record = records.get(number)
         if record is None:
-            return 1, "", f"GraphQL: no pull request {number}.\n"
+            return _GhReply(1, "", f"GraphQL: no pull request {number}.\n")
         if isinstance(record, dict) and "error" in record:
-            return record.get("code", 1), "", record["error"] + "\n"
-        return 0, json.dumps(record) + "\n", ""
+            return _GhReply(record.get("code", 1), "", record["error"] + "\n")
+        return _GhReply(0, json.dumps(record) + "\n", "")
 
     monkeypatch.setattr(pr_status, "gh", fake_gh)
 

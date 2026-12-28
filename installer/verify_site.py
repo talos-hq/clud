@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -18,41 +19,78 @@ from installer.releases_manifest import (
     is_valid_https_url,
     is_valid_pages_download_url,
 )
-from installer.site import CATALOG_HREF, DETECT_SCRIPT, download_path, select_native_downloads
+from installer.site import (
+    CATALOG_HREF,
+    DETECT_SCRIPT,
+    NativeDownload,
+    download_path,
+    select_native_downloads,
+)
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True)
+class OptionLink:
+    value: str
+    download_url: str
+
+
+@dataclass(frozen=True)
+class _VerifiedReleasePackages:
+    names: set[str]
+    urls: set[str]
+
+
+@dataclass(frozen=True)
+class _VerifiedReleaseEntry:
+    version: str
+    release_url: str
+    package_urls: set[str]
+
+
+@dataclass(frozen=True)
+class _VerifiedReleasesManifest:
+    allowed_hrefs: set[str]
+    required_hrefs: set[str]
 
 
 class Links(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.hrefs: list[str] = []
-        self.native: list[dict[str, str]] = []
-        self.options: list[tuple[str, str]] = []
-        self._current: dict[str, str] | None = None
+        self.native: list[NativeDownload] = []
+        self.options: list[OptionLink] = []
+        self._current: NativeDownload | None = None
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+    def handle_starttag(self, tag: str, attrs) -> None:
         if tag == "option":
             values = dict(attrs)
             if value := values.get("value"):
-                self.options.append((value, values.get("data-download-url") or ""))
+                self.options.append(OptionLink(value, values.get("data-download-url") or ""))
         if tag == "a":
             values = dict(attrs)
             href = values.get("href")
             if href:
                 self.hrefs.append(href)
             if "native-download" in (values.get("class") or "").split():
-                self._current = {
-                    "url": href or "",
-                    "os": values.get("data-os") or "",
-                    "arch": values.get("data-arch") or "",
-                    "flavor": values.get("data-flavor") or "",
-                    "filename": "",
-                }
+                self._current = NativeDownload(
+                    url=href or "",
+                    os=values.get("data-os") or "",
+                    arch=values.get("data-arch") or "",
+                    flavor=values.get("data-flavor") or "",
+                    filename="",
+                )
 
     def handle_data(self, data: str) -> None:
         if self._current is not None:
-            self._current["filename"] += data
+            self._current = NativeDownload(
+                url=self._current.url,
+                os=self._current.os,
+                arch=self._current.arch,
+                flavor=self._current.flavor,
+                filename=self._current.filename + data,
+            )
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "a" and self._current is not None:
@@ -62,30 +100,30 @@ class Links(HTMLParser):
 
 def verify_download_links(page_links: Links, catalog: dict, version: str) -> None:
     downloads = select_native_downloads(catalog)
-    local = [{**row, "url": download_path(row)} for row in downloads]
+    local = [row.with_url(download_path(row)) for row in downloads]
     # The optional universal disk image is verified by site.macos_installer.
     # It is served by GitHub Releases and is absent from the v1 catalog.
-    if page_links.native and page_links.native[0]["flavor"] == "installer":
+    if page_links.native and page_links.native[0].flavor == "installer":
         installer = page_links.native[0]
         filename = f"clud-{version}-macos.dmg"
         base = "https://github.com/talos-hq/clud/releases/download"
         urls = {f"{base}/{tag}/{filename}" for tag in (version, f"v{version}")}
-        if installer["url"] not in urls or installer != {
-            "os": "darwin",
-            "arch": "universal",
-            "flavor": "installer",
-            "filename": filename,
-            "url": installer["url"],
-        }:
+        if installer.url not in urls or installer != NativeDownload(
+            os="darwin",
+            arch="universal",
+            flavor="installer",
+            filename=filename,
+            url=installer.url,
+        ):
             raise ValueError(f"invalid macOS installer download link: {installer}")
         local.insert(0, installer)
         downloads.insert(0, installer)
     if page_links.native != local:
         raise ValueError(f"native download links differ from catalog: {page_links.native}")
-    options = [(row["url"], link["url"]) for row, link in zip(downloads, local, strict=True)]
+    options = [OptionLink(row.url, link.url) for row, link in zip(downloads, local, strict=True)]
     if page_links.options != options:
         raise ValueError(f"platform dropdown differs from catalog: {page_links.options}")
-    allowed_links = {row["url"] for row in local}
+    allowed_links = {row.url for row in local}
     allowed_links.update(
         (
             CATALOG_HREF,
@@ -99,7 +137,7 @@ def verify_download_links(page_links: Links, catalog: dict, version: str) -> Non
             raise ValueError(f"page link is absent from catalog or site guidance: {href}")
 
 
-def _verify_release_packages(version: str, packages: object) -> tuple[set[str], set[str]]:
+def _verify_release_packages(version: str, packages: object) -> _VerifiedReleasePackages:
     if not isinstance(packages, list) or not packages:
         raise ValueError(f"releases manifest entry {version} has no packages")
     seen_names: set[str] = set()
@@ -113,6 +151,7 @@ def _verify_release_packages(version: str, packages: object) -> tuple[set[str], 
             not isinstance(name, str)
             or not name
             or name in seen_names
+            or not isinstance(url, str)
             or not is_valid_https_url(url)
             or not isinstance(size, int)
             or isinstance(size, bool)
@@ -124,13 +163,13 @@ def _verify_release_packages(version: str, packages: object) -> tuple[set[str], 
         seen_names.add(name)
         urls.add(url)
         if (pages_url := pkg.get("pages_url")) is not None:
-            if not is_valid_pages_download_url(pages_url):
+            if not isinstance(pages_url, str) or not is_valid_pages_download_url(pages_url):
                 raise ValueError(f"invalid pages_url in {version}: {name}")
             urls.add(pages_url)
-    return seen_names, urls
+    return _VerifiedReleasePackages(names=seen_names, urls=urls)
 
 
-def _verify_release_entry(rel: object, seen_versions: set[str]) -> tuple[str, str, set[str]]:
+def _verify_release_entry(rel: object, seen_versions: set[str]) -> _VerifiedReleaseEntry:
     if not isinstance(rel, dict):
         raise ValueError("invalid release entry in releases manifest")
     version = rel.get("version")
@@ -146,17 +185,20 @@ def _verify_release_entry(rel: object, seen_versions: set[str]) -> tuple[str, st
         or not isinstance(published_at, str)
         or len(published_at) < 20
         or not published_at.endswith("Z")
+        or not isinstance(release_url, str)
         or not is_valid_https_url(release_url)
     ):
         raise ValueError(f"invalid or duplicate release entry in releases manifest: {version}")
     seen_versions.add(version)
-    _names, pkg_urls = _verify_release_packages(version, rel.get("packages"))
-    return version, release_url, pkg_urls
+    verified_pkgs = _verify_release_packages(version, rel.get("packages"))
+    return _VerifiedReleaseEntry(
+        version=version, release_url=release_url, package_urls=verified_pkgs.urls
+    )
 
 
 def _verify_releases_manifest(
     manifest: object, expected_version: str
-) -> tuple[set[str], set[str]]:
+) -> _VerifiedReleasesManifest:
     if not isinstance(manifest, dict):
         raise ValueError("releases manifest header or latest-stable pointer is invalid")
     channels = manifest.get("channels")
@@ -177,20 +219,21 @@ def _verify_releases_manifest(
     required_hrefs: set[str] = set()
     seen_versions: set[str] = set()
     for rel in releases:
-        version, release_url, pkg_urls = _verify_release_entry(rel, seen_versions)
-        allowed_hrefs.add(release_url)
-        allowed_hrefs.update(pkg_urls)
-        required_hrefs.add(release_url)
+        entry = _verify_release_entry(rel, seen_versions)
+        allowed_hrefs.add(entry.release_url)
+        allowed_hrefs.update(entry.package_urls)
+        required_hrefs.add(entry.release_url)
         required_hrefs.update(pkg["url"] for pkg in rel["packages"])
     if expected_version not in seen_versions:
         raise ValueError("latest-stable release is absent from releases manifest")
-    return allowed_hrefs, required_hrefs
+    return _VerifiedReleasesManifest(allowed_hrefs=allowed_hrefs, required_hrefs=required_hrefs)
 
 
 def verify_releases_site(site: Path, expected_version: str) -> None:
     """Verify ``releases/manifest.json`` and ``releases/index.html`` against latest stable."""
     manifest = json.loads((site / "releases" / "manifest.json").read_text(encoding="utf-8"))
-    allowed_hrefs, required_hrefs = _verify_releases_manifest(manifest, expected_version)
+    verified = _verify_releases_manifest(manifest, expected_version)
+    allowed_hrefs, required_hrefs = verified.allowed_hrefs, verified.required_hrefs
     page = (site / "releases" / "index.html").read_text(encoding="utf-8")
     if expected_version not in page:
         raise ValueError("releases page does not show latest-stable version")

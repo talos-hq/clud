@@ -14,11 +14,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+from ci import symbols
 
-from ci import symbols  # noqa: E402
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def _stage_elf_from_target(

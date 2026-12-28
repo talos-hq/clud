@@ -121,11 +121,11 @@ def test_resolve_and_install_tar_and_offline_reuse(tmp_path: Path, monkeypatch) 
 
     # Offline reuse finds the same verified binary without fetching.
     found = tool.resolve_existing(tmp_path, "linux-x64")
-    assert found == (driver, "managed", "0.57.2")
+    assert found == tool.ResolvedDriver(driver, "managed", "0.57.2")
 
     # Removing active.json still finds the verified managed copy via .clud-pin scan.
     tool.active_state_path(tmp_path).unlink()
-    assert tool.resolve_existing(tmp_path, "linux-x64", "cua-driver") == (
+    assert tool.resolve_existing(tmp_path, "linux-x64", "cua-driver") == tool.ResolvedDriver(
         driver,
         "managed",
         "0.57.2",

@@ -11,18 +11,32 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from models.manifest import (
     FAMILIES,
     VALID_EFFORTS,
+    FamilyMap,
+    JsonValue,
     is_valid_codex_model_id,
     merge_manifest,
     validate_manifest,
 )
-from models.publish import OPENROUTER_MODELS, POLICY_PATH, load_policy, observed_model_ids
+from models.publish import (
+    OPENROUTER_MODELS,
+    POLICY_PATH,
+    SelectionPolicy,
+    load_policy,
+    observed_model_ids,
+)
+
+
+@dataclass(frozen=True)
+class CodexSectionResult:
+    section: dict[str, JsonValue]
+    families: FamilyMap
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVER_SETTINGS_PATH = ROOT / "crates/clud-bin/assets/server-settings.json"
@@ -32,55 +46,71 @@ CODEX_MODELS_PATH = ROOT / "crates/clud-bin/assets/codex-models.json"
 def build_codex_section(
     observed_ids: set[str],
     *,
-    policy: dict[str, Any],
-    existing_codex: dict[str, Any] | None = None,
+    policy: SelectionPolicy,
+    existing_codex: dict[str, JsonValue] | None = None,
     checked_at: str,
     default_family: str | None = None,
     default_model: str | None = None,
     default_effort: str | None = None,
-) -> tuple[dict[str, Any], dict[str, str]]:
+) -> CodexSectionResult:
     """Compute the updated ``sections.codex`` object and family map."""
-    previous_families = {}
-    if isinstance(existing_codex, dict) and isinstance(existing_codex.get("families"), dict):
-        previous_families = {
-            k: v
-            for k, v in existing_codex["families"].items()
-            if k in FAMILIES and isinstance(v, str)
-        }
-    previous = {"families": previous_families} if previous_families else None
+    previous_families: dict[str, JsonValue] = {}
+    if isinstance(existing_codex, dict):
+        raw_families = existing_codex.get("families")
+        if isinstance(raw_families, dict):
+            previous_families = {
+                k: v
+                for k, v in raw_families.items()
+                if k in FAMILIES and isinstance(v, str)
+            }
+    previous: dict[str, JsonValue] | None = (
+        {"families": previous_families} if previous_families else None
+    )
     explicit_family = (default_family or "").strip()
     explicit_model = (default_model or "").strip()
-    effective_family = explicit_family or policy.get("default_codex_family")
+    effective_family = explicit_family or policy.default_codex_family
     effective_model = explicit_model or (
-        None if explicit_family else policy.get("default_codex_model")
+        None if explicit_family else policy.default_codex_model
     )
-    effective_effort = (default_effort or "").strip() or policy.get("default_codex_effort")
+    effective_effort = (default_effort or "").strip() or policy.default_codex_effort
     document = merge_manifest(
         previous,
         observed_ids,
         checked_at=checked_at,
         trigger="manual",
-        blocked_ids=policy.get("blocked_chatgpt_backend_models", ()),
+        blocked_ids=policy.blocked_chatgpt_backend_models,
         default_family=effective_family,
         default_model=effective_model,
         default_effort=effective_effort,
     )
     validate_manifest(document)
-    codex_default = document["defaults"]["codex"]
-    ordered_families = {
-        family: document["families"][family]
+    defaults_doc = document["defaults"]
+    assert isinstance(defaults_doc, dict)
+    codex_default = defaults_doc["codex"]
+    assert isinstance(codex_default, dict)
+    families_doc = document["families"]
+    assert isinstance(families_doc, dict)
+    ordered_families = FamilyMap(
+        {
+            family: str(families_doc[family])
+            for family in ("astra", "sol", "terra", "luna")
+            if family in families_doc
+        }
+    )
+    ordered_families_wire: dict[str, JsonValue] = {
+        family: families_doc[family]
         for family in ("astra", "sol", "terra", "luna")
-        if family in document["families"]
+        if family in families_doc
     }
-    section = {
+    section: dict[str, JsonValue] = {
         "default_model": codex_default["model"],
         "default_effort": codex_default["effort"],
-        "families": ordered_families,
+        "families": ordered_families_wire,
     }
-    return section, ordered_families
+    return CodexSectionResult(section=section, families=ordered_families)
 
 
-def rewrite_server_settings(document_text: str, codex_section: dict[str, Any]) -> str:
+def rewrite_server_settings(document_text: str, codex_section: dict[str, JsonValue]) -> str:
     """Return ``document_text`` with only ``sections.codex`` replaced."""
     document = json.loads(document_text)
     if not isinstance(document, dict) or not isinstance(document.get("sections"), dict):
@@ -150,7 +180,7 @@ def main(argv: list[str] | None = None) -> int:
             .isoformat(timespec="seconds")
             .replace("+00:00", "Z")
         )
-        codex_section, families = build_codex_section(
+        built = build_codex_section(
             observed,
             policy=policy,
             existing_codex=existing_codex,
@@ -159,6 +189,7 @@ def main(argv: list[str] | None = None) -> int:
             default_model=default_model,
             default_effort=default_effort,
         )
+        codex_section, families = built.section, built.families
         updated_settings = rewrite_server_settings(original_settings, codex_section)
         # Only persist policy changes after the full build & validation succeeded.
         policy_changed = False

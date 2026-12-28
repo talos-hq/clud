@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled
@@ -22,8 +23,8 @@ CLAUDE_SOLDR_HOOK = ROOT / ".claude" / "hooks" / "check-soldr.py"
 CODEX_SOLDR_HOOK = ROOT / ".codex" / "hooks" / "check-soldr.py"
 
 
-def _hook_env(home: Path) -> dict[str, str]:
-    env = os.environ.copy()
+def _hook_env(home: Path) -> EnvDict:
+    env = EnvDict(os.environ)
     env["HOME"] = str(home)
     env["USERPROFILE"] = str(home)
     env["CLUD_HOOK_STDIN_IDLE_TIMEOUT_SEC"] = "0.05"
@@ -95,6 +96,8 @@ def _run_hook_with_open_stdin(
     proc.stdin.close()
     stdout = proc.stdout.read()
     stderr = proc.stderr.read()
+    assert isinstance(stdout, str)
+    assert isinstance(stderr, str)
     return process.CompletedProcess(proc.args, returncode, stdout, stderr)
 
 

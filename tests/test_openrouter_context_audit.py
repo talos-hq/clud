@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 
 import pytest
 
@@ -84,7 +85,14 @@ def test_openrouter_context_retry_detects_same_size_body_changes() -> None:
         audit_retry(first, retry)
 
 
-def scripted_requests(*, escaped: bool = False) -> tuple[list[dict], list[str], list[dict]]:
+@dataclass(frozen=True)
+class _ScriptedRequests:
+    rows: list[dict]
+    payloads: list[str]
+    calls: list[dict]
+
+
+def scripted_requests(*, escaped: bool = False) -> _ScriptedRequests:
     payloads = (
         ['OUTPUT_0: quotes " and backslash \\ and newline\n雪🙂', "OUTPUT_1: same line\nsame line"]
         if escaped
@@ -121,7 +129,7 @@ def scripted_requests(*, escaped: bool = False) -> tuple[list[dict], list[str], 
                     },
                 ]
             )
-    return rows, payloads, calls
+    return _ScriptedRequests(rows=rows, payloads=payloads, calls=calls)
 
 
 def check_scripted(
@@ -144,8 +152,8 @@ def check_scripted(
 
 
 def test_openrouter_context_preserves_escaped_unicode_and_legitimate_repeated_output() -> None:
-    rows, payloads, calls = scripted_requests(escaped=True)
-    assert check_scripted(rows, payloads, calls)["request_count"] == 3
+    scripted = scripted_requests(escaped=True)
+    assert check_scripted(scripted.rows, scripted.payloads, scripted.calls)["request_count"] == 3
 
 
 @pytest.mark.parametrize(
@@ -163,7 +171,8 @@ def test_openrouter_context_preserves_escaped_unicode_and_legitimate_repeated_ou
     ],
 )
 def test_openrouter_context_rejects_hidden_content_and_reordered_history(mutation: str) -> None:
-    rows, payloads, calls = scripted_requests()
+    scripted = scripted_requests()
+    rows, payloads, calls = scripted.rows, scripted.payloads, scripted.calls
     if mutation == "unknown_block":
         rows[1]["messages"][0]["content"].append(
             {"type": "image", "source": {"data": "unrequested context"}}

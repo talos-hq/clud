@@ -24,13 +24,27 @@ import os
 import stat
 import sys
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled
+
+
+class _EnvMap(dict[str, str]):
+    """Process environment mapping for remote fallback integration tests."""
+
+
+@dataclass(frozen=True)
+class _SeenRequest:
+    path: str
+    headers: _EnvMap
+    body: JsonValue
+
 
 pytestmark = pytest.mark.integration
 
@@ -82,7 +96,7 @@ def _sse_block(block: dict, stop_reason: str, model: str) -> bytes:
 def remote_proxy_server(tmp_path: Path):
     canary_file = tmp_path / "remote-canary.txt"
     canary_file.write_text("REMOTE_FALLBACK_CANARY_3529", encoding="utf-8")
-    seen: list[tuple[str, dict[str, str], dict]] = []
+    seen: list[_SeenRequest] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -90,8 +104,8 @@ def remote_proxy_server(tmp_path: Path):
 
         def do_POST(self) -> None:
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            headers = {k.lower(): v for k, v in self.headers.items()}
-            seen.append((self.path, headers, body))
+            headers = _EnvMap({k.lower(): v for k, v in self.headers.items()})
+            seen.append(_SeenRequest(self.path, headers, body))
             has_tool_result = any(
                 block.get("type") == "tool_result"
                 for message in body.get("messages", [])
@@ -144,16 +158,14 @@ def _write_recording_script(path: Path, body: str) -> None:
         path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def _remote_base_env(
-    tmp_path: Path, bin_dir: Path, origin: str, record_path: Path
-) -> dict[str, str]:
+def _remote_base_env(tmp_path: Path, bin_dir: Path, origin: str, record_path: Path) -> _EnvMap:
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     remote_cfg = tmp_path / "remote-cfg"
     (remote_cfg / "claude").mkdir(parents=True, exist_ok=True)
     (remote_cfg / "opencode").mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
+    env = _EnvMap(os.environ.copy())
     env["HOME"] = str(home)
     env["USERPROFILE"] = str(home)
     env["LOCALAPPDATA"] = str(home / "local-app-data")
@@ -239,7 +251,8 @@ print("CLAUDE_JS_FALLBACK_OK")
     assert recorded["env"].get("DEEPSEEK_API_KEY") is None
     assert "REMOTE_PROXY_3529_OK" in recorded["resp"]
     assert len(seen) == 1
-    assert seen[0][2]["model"] == _MODEL
+    assert isinstance(seen[0].body, dict)
+    assert seen[0].body["model"] == _MODEL
 
 
 def test_remote_proxy_opencode_choice_via_flag_and_env(
@@ -329,6 +342,6 @@ def test_real_opencode_binary_runs_tool_cycle_over_remote_proxy(
     assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
     assert "REMOTE_PROXY_3529_OK" in res.stdout, res.stdout
     assert len(seen) >= 2, f"expected tool-use round-trip, got {len(seen)} request(s)"
-    assert all(req[2]["model"] == _MODEL for req in seen)
-    assert all(_BEARER in json.dumps(req[1]) for req in seen)
-    assert any("REMOTE_FALLBACK_CANARY_3529" in json.dumps(req[2]) for req in seen)
+    assert all(isinstance(req.body, dict) and req.body["model"] == _MODEL for req in seen)
+    assert all(_BEARER in json.dumps(req.headers) for req in seen)
+    assert any("REMOTE_FALLBACK_CANARY_3529" in json.dumps(req.body) for req in seen)

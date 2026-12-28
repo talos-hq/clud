@@ -32,9 +32,13 @@ VERSION = re.compile(r"\d+\.\d+\.\d+")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
-def parse_sums(text: str) -> dict[str, str]:
+class ChecksumMap(dict[str, str]):
+    """Mapping of release asset filename to lowercase SHA-256 hex digest."""
+
+
+def parse_sums(text: str) -> ChecksumMap:
     """Map asset name -> sha256 from `sha256sum` output (`./` and `*` prefixes allowed)."""
-    sums: dict[str, str] = {}
+    sums = ChecksumMap()
     for line in text.splitlines():
         parts = line.split()
         if len(parts) != 2:

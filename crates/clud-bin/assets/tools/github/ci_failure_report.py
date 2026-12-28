@@ -25,6 +25,7 @@ import shlex
 import stat
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
@@ -50,7 +51,37 @@ def clean(line: str) -> str:
     return "".join(c if c.isprintable() or c == "\t" else "?" for c in line)
 
 
-def bounded_parts(lines: list[str]) -> tuple[str, int]:
+@dataclass(frozen=True)
+class BoundedText:
+    text: str
+    shown: int
+
+
+@dataclass(frozen=True)
+class PanicScan:
+    names: set[str]
+    omitted: bool
+
+
+@dataclass(frozen=True)
+class PassedScan:
+    passed: set[str]
+    ambiguous: bool
+
+
+@dataclass(frozen=True)
+class DiagnosticScan:
+    lines: list[str]
+    omitted: bool
+
+
+@dataclass(frozen=True)
+class JobLogTarget:
+    log_path: str
+    host: str | None
+
+
+def bounded_parts(lines: list[str]) -> BoundedText:
     """Return bounded text and the count of source lines actually shown."""
     output: list[str] = []
     size = 0
@@ -67,11 +98,11 @@ def bounded_parts(lines: list[str]) -> tuple[str, int]:
         size += len(encoded) + 1
     if omitted:
         output.append("[truncated; inspect the saved artifact for more]")
-    return "\n".join(output), min(len(output) - int(omitted), len(lines))
+    return BoundedText("\n".join(output), min(len(output) - int(omitted), len(lines)))
 
 
 def bounded(lines: list[str]) -> str:
-    return bounded_parts(lines)[0]
+    return bounded_parts(lines).text
 
 
 def log_lines(stream):
@@ -92,7 +123,7 @@ def log_lines(stream):
         yield position, clean(line) + (" [line truncated]" if truncated else "")
 
 
-def panic_names(stream) -> tuple[set[str], bool]:
+def panic_names(stream) -> PanicScan:
     names: set[str] = set()
     omitted = False
     for _, line in log_lines(stream):
@@ -103,10 +134,10 @@ def panic_names(stream) -> tuple[set[str], bool]:
                 names.add(name)
             else:
                 omitted = True
-    return names, omitted
+    return PanicScan(names, omitted)
 
 
-def passed_names(stream, candidates: set[str]) -> tuple[set[str], bool]:
+def passed_names(stream, candidates: set[str]) -> PassedScan:
     passed: set[str] = set()
     failed: set[str] = set()
     for _, line in log_lines(stream):
@@ -117,10 +148,10 @@ def passed_names(stream, candidates: set[str]) -> tuple[set[str], bool]:
         failure = NEXTEST_FAIL.match(text)
         if failure and failure.group(1) in candidates:
             failed.add(failure.group(1))
-    return passed, bool(passed & failed)
+    return PassedScan(passed, bool(passed & failed))
 
 
-def diagnostic_lines(stream, candidates: set[str], passed: set[str]) -> tuple[list[str], bool]:
+def diagnostic_lines(stream, candidates: set[str], passed: set[str]) -> DiagnosticScan:
     selected: list[str] = []
     generic: list[str] = []
     remaining = 0
@@ -151,18 +182,19 @@ def diagnostic_lines(stream, candidates: set[str], passed: set[str]) -> tuple[li
             selected.append(line)
         else:
             omitted = True
-    return selected or generic, omitted
+    return DiagnosticScan(selected or generic, omitted)
 
 
 def summarize_stream(stream) -> str:
-    candidates, panics_omitted = panic_names(stream)
-    passed, ambiguous = passed_names(stream, candidates)
-    lines, omitted = diagnostic_lines(stream, candidates, passed)
-    if ambiguous:
+    panic_scan = panic_names(stream)
+    passed_scan = passed_names(stream, panic_scan.names)
+    diag_scan = diagnostic_lines(stream, panic_scan.names, passed_scan.passed)
+    lines = diag_scan.lines
+    if passed_scan.ambiguous:
         lines.append("[panic attribution is ambiguous across test binaries; inspect the artifact]")
     if not lines:
         lines = ["No actionable diagnostic recognized; inspect the saved raw log."]
-    if panics_omitted or omitted:
+    if panic_scan.omitted or diag_scan.omitted:
         lines.append("[truncated: additional possible diagnostics are in the saved artifact]")
     return bounded(lines)
 
@@ -369,9 +401,9 @@ def print_range(path: Path, start: int, count: int) -> None:
                 lines.append(f"{number} [byte {position}]: {line}")
     if not lines:
         raise ValueError("requested range is beyond the artifact")
-    text, shown = bounded_parts(lines)
-    print(text)
-    next_line = start + shown
+    part = bounded_parts(lines)
+    print(part.text)
+    next_line = start + part.shown
     print(f"Continue at line {next_line}: --artifact {quote_path(path)} --start-line {next_line}")
     print("For a truncated line, use its byte offset with --byte-offset.")
 
@@ -392,7 +424,7 @@ def print_bytes(path: Path, offset: int, count: int) -> None:
     )
 
 
-def read_job(repo: str, run: int, job: int) -> tuple[str, str | None]:
+def read_job(repo: str, run: int, job: int) -> JobLogTarget:
     parts = repo.split("/")
     if len(parts) not in (2, 3) or not all(
         re.fullmatch(r"[A-Za-z0-9_.:-]+", part) for part in parts
@@ -410,7 +442,7 @@ def read_job(repo: str, run: int, job: int) -> tuple[str, str | None]:
         raise ValueError(f"job status is {metadata.get('status')!s}; log may be incomplete")
     if metadata.get("conclusion") not in ("failure", "cancelled", "timed_out", "startup_failure"):
         raise ValueError("job is not a completed failed job")
-    return path + "/logs", host
+    return JobLogTarget(path + "/logs", host)
 
 
 def nonempty_log(stream) -> bool:
@@ -472,7 +504,8 @@ def main(argv: list[str] | None = None) -> int:
             unsaved = None
         except (ValueError, OSError) as exc:
             unsaved = clean(str(exc))[:500]
-        log_path, host = read_job(args.repo, args.run, args.job)
+        target = read_job(args.repo, args.run, args.job)
+        log_path, host = target.log_path, target.host
         if unsaved is not None:
             return print_unsaved(log_path, host, unsaved)
         try:

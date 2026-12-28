@@ -3,11 +3,12 @@
 import json
 from pathlib import Path
 
+from ci.ci_types import EnvDict
 from tests.test_hello import _run
 
 
-def _env(home: Path) -> dict[str, str]:
-    return {"HOME": str(home), "USERPROFILE": str(home)}
+def _env(home: Path) -> EnvDict:
+    return EnvDict({"HOME": str(home), "USERPROFILE": str(home)})
 
 
 def test_gc_keep_adds_lists_and_removes_a_path(tmp_path: Path) -> None:

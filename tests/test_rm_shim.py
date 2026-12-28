@@ -8,11 +8,13 @@ import shlex
 import shutil
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import psutil
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_MACOS, IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled
@@ -31,8 +33,16 @@ def binary(name: str) -> Path:
     return candidate
 
 
+@dataclass(frozen=True)
+class _RmWorld:
+    shim: Path
+    home: Path
+    env: EnvDict
+    log: Path
+
+
 @pytest.fixture
-def world(tmp_path: Path) -> tuple[Path, Path, dict[str, str], Path]:
+def world(tmp_path: Path) -> _RmWorld:
     if IS_WINDOWS:
         pytest.skip("POSIX fixture")
     shim_dir = tmp_path / "shim"
@@ -51,7 +61,7 @@ def world(tmp_path: Path) -> tuple[Path, Path, dict[str, str], Path]:
         encoding="utf-8",
     )
     stub.chmod(0o755)
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     env.update(
         HOME=str(home),
         USERPROFILE=str(home),
@@ -61,7 +71,7 @@ def world(tmp_path: Path) -> tuple[Path, Path, dict[str, str], Path]:
     )
     # The floor is session-only (#1546): these cases run inside a session.
     env.update(session_env(binary("clud-shim"), shim_dir))
-    return shim, home, env, log
+    return _RmWorld(shim=shim, home=home, env=env, log=log)
 
 
 def run(shim: Path, env: dict[str, str], *args: str, cwd: Path | None = None):
@@ -75,8 +85,8 @@ def run(shim: Path, env: dict[str, str], *args: str, cwd: Path | None = None):
     )
 
 
-def test_unsafe_session_hands_catastrophic_rm_to_the_real_binary(world) -> None:
-    shim, home, env, log = world
+def test_unsafe_session_hands_catastrophic_rm_to_the_real_binary(world: _RmWorld) -> None:
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     protected = run(shim, env, "-rf", str(home))
     assert protected.returncode == 2, protected
     assert not log.exists()
@@ -319,41 +329,40 @@ def _assert_no_daemon_left(home: Path) -> None:
     if not info.is_file():
         return
     pid = json.loads(info.read_text(encoding="utf-8"))["pid"]
-    deadline = time.monotonic() + scaled(10)
+    wait_s = scaled(10)
+    assert wait_s is not None
+    deadline = time.monotonic() + wait_s
     while psutil.pid_exists(pid) and time.monotonic() < deadline:
         time.sleep(0.1)
     assert not psutil.pid_exists(pid), f"daemon {pid} outlived the test"
 
 
 @pytest.mark.parametrize("operand", ["/", "/.", "//", "/./", "/.."])
-def test_root_is_refused_without_handoff(world, operand: str) -> None:
-    shim, _, env, log = world
-    result = run(shim, env, "-rf", operand)
+def test_root_is_refused_without_handoff(world: _RmWorld, operand: str) -> None:
+    result = run(world.shim, world.env, "-rf", operand)
     assert result.returncode == 2, result
     assert json.loads(result.stdout)["decision"] == "deny"
-    assert not log.exists()
+    assert not world.log.exists()
 
 
 @pytest.mark.parametrize("operand", ["/usr", "/etc", "/home", "/tmp", "/var", "/nix", "/opt"])
-def test_top_level_is_refused_without_handoff(world, operand: str) -> None:
-    shim, _, env, log = world
-    result = run(shim, env, "-rf", operand)
+def test_top_level_is_refused_without_handoff(world: _RmWorld, operand: str) -> None:
+    result = run(world.shim, world.env, "-rf", operand)
     assert result.returncode == 2, result
     assert "top-level" in json.loads(result.stdout)["reason"]
-    assert not log.exists()
+    assert not world.log.exists()
 
 
 @pytest.mark.parametrize("operand", [".", "..", "./", "../", "child/.", "child/.."])
-def test_current_and_parent_are_refused_without_handoff(world, operand: str) -> None:
-    shim, _, env, log = world
-    result = run(shim, env, "-rf", operand)
+def test_current_and_parent_are_refused_without_handoff(world: _RmWorld, operand: str) -> None:
+    result = run(world.shim, world.env, "-rf", operand)
     assert result.returncode == 2, result
     assert "current or parent directory" in json.loads(result.stdout)["reason"]
-    assert not log.exists()
+    assert not world.log.exists()
 
 
-def test_home_and_mixed_batch_are_refused_atomically(world) -> None:
-    shim, home, env, log = world
+def test_home_and_mixed_batch_are_refused_atomically(world: _RmWorld) -> None:
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     safe = home / "safe"
     safe.mkdir()
     operands = (str(home), str(home) + "/", str(home) + "/.")
@@ -364,8 +373,8 @@ def test_home_and_mixed_batch_are_refused_atomically(world) -> None:
         assert not log.exists()
 
 
-def test_symlink_with_trailing_slash_and_no_preserve_root_are_refused(world) -> None:
-    shim, home, env, log = world
+def test_symlink_with_trailing_slash_and_no_preserve_root_are_refused(world: _RmWorld) -> None:
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     link = home.parent / "link"
     link.symlink_to("/", target_is_directory=True)
     for args in (("-rf", str(link) + "/"), ("-rf", "--no-preserve-root", "x")):
@@ -374,8 +383,8 @@ def test_symlink_with_trailing_slash_and_no_preserve_root_are_refused(world) -> 
         assert not log.exists()
 
 
-def test_handoff_is_the_first_real_executable_after_shim(world) -> None:
-    shim, home, env, log = world
+def test_handoff_is_the_first_real_executable_after_shim(world: _RmWorld) -> None:
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     env["PATH"] = os.pathsep.join((str(shim.parent), str(shim.parent), str(log.parent / "stub")))
     result = run(shim, env, "-rf", str(home / "missing"))
     assert result.returncode == 0, result
@@ -384,8 +393,8 @@ def test_handoff_is_the_first_real_executable_after_shim(world) -> None:
     assert args == [*prefix, "-rf", str(home / "missing")]
 
 
-def test_handoff_ignores_a_recording_rm_before_the_shim(world, tmp_path: Path) -> None:
-    shim, home, env, log = world
+def test_handoff_ignores_a_recording_rm_before_the_shim(world: _RmWorld, tmp_path: Path) -> None:
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     before_dir = tmp_path / "before"
     before_dir.mkdir()
     before_log = tmp_path / "before.log"
@@ -402,8 +411,10 @@ def test_handoff_ignores_a_recording_rm_before_the_shim(world, tmp_path: Path) -
     assert json.loads(log.read_text(encoding="utf-8"))[-1] == str(home / "missing")
 
 
-def test_handoff_refuses_when_shim_directory_is_not_on_path(world, tmp_path: Path) -> None:
-    shim, home, env, log = world
+def test_handoff_refuses_when_shim_directory_is_not_on_path(
+    world: _RmWorld, tmp_path: Path
+) -> None:
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     env["PATH"] = os.pathsep.join((str(tmp_path / "stub"), "/usr/bin"))
     result = run(shim, env, "-rf", str(home / "missing"))
     assert result.returncode == 2, result
@@ -411,8 +422,8 @@ def test_handoff_refuses_when_shim_directory_is_not_on_path(world, tmp_path: Pat
     assert not log.exists()
 
 
-def test_handoff_injects_guard_flags_even_when_names_follow_double_dash(world) -> None:
-    shim, _, env, log = world
+def test_handoff_injects_guard_flags_even_when_names_follow_double_dash(world: _RmWorld) -> None:
+    shim, env, log = world.shim, world.env, world.log
     result = run(shim, env, "--", "--preserve-root=all", "--one-file-system")
     assert result.returncode == 0, result
     args = json.loads(log.read_text(encoding="utf-8"))
@@ -425,8 +436,8 @@ def test_handoff_injects_guard_flags_even_when_names_follow_double_dash(world) -
     ]
 
 
-def test_busybox_handoff_does_not_receive_gnu_only_flags(world, tmp_path: Path) -> None:
-    shim, home, env, log = world
+def test_busybox_handoff_does_not_receive_gnu_only_flags(world: _RmWorld, tmp_path: Path) -> None:
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     stub_dir = tmp_path / "stub"
     applet = stub_dir / "busybox"
     applet.write_text(
@@ -442,8 +453,8 @@ def test_busybox_handoff_does_not_receive_gnu_only_flags(world, tmp_path: Path) 
     assert json.loads(log.read_text(encoding="utf-8")) == ["-rf", str(home / "missing")]
 
 
-def test_no_handoff_is_refused(world) -> None:
-    shim, home, env, log = world
+def test_no_handoff_is_refused(world: _RmWorld) -> None:
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     env["PATH"] = str(shim.parent)
     result = run(shim, env, "-rf", str(home / "missing"))
     assert result.returncode == 2, result
@@ -451,8 +462,8 @@ def test_no_handoff_is_refused(world) -> None:
     assert not log.exists()
 
 
-def test_real_handoff_deletes_outside_session_roots_in_disposable_world(world) -> None:
-    shim, home, env, _ = world
+def test_real_handoff_deletes_outside_session_roots_in_disposable_world(world: _RmWorld) -> None:
+    shim, home, env = world.shim, world.home, world.env
     env["PATH"] = os.pathsep.join((str(shim.parent), "/usr/bin", "/bin"))
     target = home / ".cache" / "probe"
     target.parent.mkdir()
@@ -462,8 +473,8 @@ def test_real_handoff_deletes_outside_session_roots_in_disposable_world(world) -
     assert not target.exists()
 
 
-def test_missing_and_relative_parent_match_native_behavior(world) -> None:
-    shim, home, env, _ = world
+def test_missing_and_relative_parent_match_native_behavior(world: _RmWorld) -> None:
+    shim, home, env = world.shim, world.home, world.env
     env["PATH"] = os.pathsep.join((str(shim.parent), "/usr/bin", "/bin"))
     sub = home / "sub"
     sub.mkdir()
@@ -477,8 +488,8 @@ def test_missing_and_relative_parent_match_native_behavior(world) -> None:
     assert "No such file" in missing.stderr
 
 
-def test_all_visible_home_children_are_refused_as_one_batch(world) -> None:
-    shim, home, env, log = world
+def test_all_visible_home_children_are_refused_as_one_batch(world: _RmWorld) -> None:
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     children = [home / name for name in ("a", "b", "c")]
     for child in children:
         child.write_text("keep", encoding="utf-8")
@@ -488,8 +499,8 @@ def test_all_visible_home_children_are_refused_as_one_batch(world) -> None:
     assert not log.exists()
 
 
-def test_partial_visible_home_children_are_allowed(world) -> None:
-    shim, home, env, log = world
+def test_partial_visible_home_children_are_allowed(world: _RmWorld) -> None:
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     children = [home / name for name in ("a", "b", "c")]
     for child in children:
         child.write_text("keep", encoding="utf-8")
@@ -499,8 +510,8 @@ def test_partial_visible_home_children_are_allowed(world) -> None:
     assert handed_off[-2:] == [str(child) for child in children[:2]]
 
 
-def test_each_call_writes_one_child_audit_record(world) -> None:
-    shim, home, env, _ = world
+def test_each_call_writes_one_child_audit_record(world: _RmWorld) -> None:
+    shim, home, env = world.shim, world.home, world.env
     missing = str(home / "missing")
     allowed = run(shim, env, "-rf", missing)
     denied = run(shim, env, "-rf", "/")
@@ -516,20 +527,20 @@ def test_each_call_writes_one_child_audit_record(world) -> None:
     assert records[1]["handoff"] is None
 
 
-def _without_session(env: dict[str, str]) -> dict[str, str]:
+def _without_session(env: dict[str, str]) -> EnvDict:
     from tests.shim_env import session_key_names
 
     names = session_key_names(binary("clud-shim"))
-    return {key: value for key, value in env.items() if key not in names}
+    return EnvDict({key: value for key, value in env.items() if key not in names})
 
 
-def test_outside_a_session_rm_passes_through_without_floor_or_audit(world) -> None:
+def test_outside_a_session_rm_passes_through_without_floor_or_audit(world: _RmWorld) -> None:
     """#1546: with no valid session the alias is the next `rm`, unmodified.
 
     PATH holds only the shim and the recording stub, so the refused-in-session
     operand below can reach nothing but the recorder.
     """
-    shim, home, env, log = world
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     env = _without_session(env)
     env["PATH"] = os.pathsep.join((str(shim.parent), str(log.parent / "stub")))
     result = run(shim, env, "-rf", str(home))
@@ -539,8 +550,8 @@ def test_outside_a_session_rm_passes_through_without_floor_or_audit(world) -> No
     assert not (home / ".clud" / "state" / "logs" / ("r" + "m")).exists()
 
 
-def test_stale_session_alias_dir_passes_through(world, tmp_path: Path) -> None:
-    shim, home, env, log = world
+def test_stale_session_alias_dir_passes_through(world: _RmWorld, tmp_path: Path) -> None:
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     env["PATH"] = os.pathsep.join((str(shim.parent), str(log.parent / "stub")))
     env["CLUD_RM_SHIM_DIR"] = str(tmp_path / "gone")
     result = run(shim, env, "-rf", str(home / "missing"))
@@ -556,8 +567,8 @@ _OLD_CORPUS = json.loads(
 
 
 @pytest.mark.parametrize("case", _OLD_CORPUS, ids=[case["id"] for case in _OLD_CORPUS])
-def test_old_stub_corpus_maps_to_new_floor_and_hook(world, case: dict) -> None:
-    shim, home, env, log = world
+def test_old_stub_corpus_maps_to_new_floor_and_hook(world: _RmWorld, case: dict) -> None:
+    shim, home, env, log = world.shim, world.home, world.env, world.log
     argv = [str(home) if arg == "$" + "HOME" else arg for arg in case["argv"]]
     result = run(shim, env, *argv)
     assert result.returncode == (2 if case["decision"] == "deny" else 0), (case, result)

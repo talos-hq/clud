@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.message import Message
 from pathlib import Path
 from urllib.error import HTTPError
 
@@ -57,17 +59,24 @@ def test_evaluate_drift_respects_grace_window() -> None:
     assert "2.8.85" in report.summary
 
 
+@dataclass(frozen=True)
+class _ApiCall:
+    method: str
+    path: str
+    body: dict | None
+
+
 class FakeGitHub:
     def __init__(self, *, latest_tag: str, open_issues: list[dict] | None = None) -> None:
         self.latest_tag = latest_tag
         self.open_issues = list(open_issues or [])
-        self.calls: list[tuple[str, str, dict | None]] = []
+        self.calls: list[_ApiCall] = []
 
     def __call__(self, path: str, *, method: str = "GET", body: dict | None = None):
-        self.calls.append((method, path, body))
+        self.calls.append(_ApiCall(method, path, body))
         if path == "releases/latest":
             if not self.latest_tag:
-                raise HTTPError(path, 404, "Not Found", {}, None)
+                raise HTTPError(path, 404, "Not Found", Message(), None)
             return {
                 "tag_name": self.latest_tag,
                 "draft": False,
@@ -78,14 +87,18 @@ class FakeGitHub:
         if path.startswith("issues?"):
             return list(self.open_issues)
         if method == "POST" and path == "labels":
+            assert body is not None
             return {"name": body["name"]}
         if method == "POST" and path == "issues":
+            assert body is not None
             created = {"number": 9999, "title": body["title"], "body": body["body"]}
             self.open_issues.append(created)
             return created
         if method == "POST" and path.endswith("/comments"):
+            assert body is not None
             return {"id": 1, "body": body["body"]}
         if method == "PATCH" and path.startswith("issues/"):
+            assert body is not None
             self.open_issues.clear()
             return {"state": body["state"]}
         raise AssertionError(f"unexpected call: {method} {path}")
@@ -107,10 +120,12 @@ def test_reconcile_opens_updates_and_closes_single_pinned_issue(
         sha="a" * 40,
     )
     assert report.alarm_due
-    created = [c for c in gh.calls if c[0] == "POST" and c[1] == "issues"]
+    created = [c for c in gh.calls if c.method == "POST" and c.path == "issues"]
     assert len(created) == 1
-    assert "2.8.86" in created[0][2]["body"]
-    assert "2.8.78" in created[0][2]["body"]
+    created_body = created[0].body
+    assert created_body is not None
+    assert "2.8.86" in created_body["body"]
+    assert "2.8.78" in created_body["body"]
 
     # Second drifted run comments on the existing issue instead of creating a duplicate.
     release_drift.reconcile(
@@ -121,8 +136,10 @@ def test_reconcile_opens_updates_and_closes_single_pinned_issue(
         repo="talos-hq/clud",
         sha="b" * 40,
     )
-    assert len([c for c in gh.calls if c[0] == "POST" and c[1] == "issues"]) == 1
-    assert len([c for c in gh.calls if c[0] == "POST" and c[1] == "issues/9999/comments"]) == 1
+    assert len([c for c in gh.calls if c.method == "POST" and c.path == "issues"]) == 1
+    assert (
+        len([c for c in gh.calls if c.method == "POST" and c.path == "issues/9999/comments"]) == 1
+    )
 
     # Once release catches up, the alarm closes the open issue cleanly.
     gh.latest_tag = "2.8.86"
@@ -136,7 +153,11 @@ def test_reconcile_opens_updates_and_closes_single_pinned_issue(
     )
     assert not resolved.drifted
     assert any(
-        c[0] == "PATCH" and c[1] == "issues/9999" and c[2]["state"] == "closed" for c in gh.calls
+        c.method == "PATCH"
+        and c.path == "issues/9999"
+        and c.body is not None
+        and c.body["state"] == "closed"
+        for c in gh.calls
     )
 
 

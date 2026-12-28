@@ -15,13 +15,21 @@ step, so an expectation about a command sits on the step after it.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from tests import process
-from tests.harness.harness import Harness, RunResult
+from tests.harness.harness import (
+    Harness,
+    JsonMapping,
+    MockScript,
+    MockStep,
+    RunResult,
+    WireObject,
+)
 
 OK = {"is_error": False}
 MARK = {
@@ -30,16 +38,22 @@ MARK = {
 }
 
 
-def _bash(command: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Bash", "input": {"command": command, "description": "rm"}}}
+class _TrashEntry(WireObject):
+    """One `.clud-rm.json` trash manifest record."""
 
 
-def _after(expect: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
-    return {**step, "expect": expect}
+def _bash(command: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Bash", "input": {"command": command, "description": "rm"}}}
+    )
 
 
-def _main(steps: list[dict[str, Any]]) -> dict[str, Any]:
-    return {"default_text": "OK", "roles": [{"name": "main", "steps": steps}]}
+def _after(expect: JsonMapping, step: JsonMapping) -> MockStep:
+    return MockStep({**step, "expect": expect})
+
+
+def _main(steps: Sequence[JsonMapping]) -> MockScript:
+    return MockScript({"default_text": "OK", "roles": [{"name": "main", "steps": list(steps)}]})
 
 
 def _no_notes(result: RunResult) -> None:
@@ -56,12 +70,12 @@ def _denials(result: RunResult) -> list[Any]:
     ]
 
 
-def _trash(h: Harness) -> list[dict[str, Any]]:
+def _trash(h: Harness) -> list[_TrashEntry]:
     root = h.home / ".clud" / "trash"
     if not root.is_dir():
         return []
     return [
-        json.loads((entry / ".clud-rm.json").read_text(encoding="utf-8"))
+        _TrashEntry(json.loads((entry / ".clud-rm.json").read_text(encoding="utf-8")))
         for entry in sorted(root.iterdir())
         if (entry / ".clud-rm.json").is_file()
     ]
@@ -288,17 +302,19 @@ def test_grind_worker_and_integrator_have_their_own_roots(harness: Harness) -> N
         {"mode": "sequential", "tasks": [{"worktree": str(h.repo), "files": ["src/cache/mod.rs"]}]}
     )
 
-    def agent(kind: str) -> dict[str, Any]:
-        return {
-            "tool_use": {
-                "name": "Agent",
-                "input": {
-                    "subagent_type": f"grind-{kind}",
-                    "description": f"rm {kind}",
-                    "prompt": f"RMTEST {kind}",
-                },
+    def agent(kind: str) -> MockStep:
+        return MockStep(
+            {
+                "tool_use": {
+                    "name": "Agent",
+                    "input": {
+                        "subagent_type": f"grind-{kind}",
+                        "description": f"rm {kind}",
+                        "prompt": f"RMTEST {kind}",
+                    },
+                }
             }
-        }
+        )
 
     worker = {
         "name": "worker",

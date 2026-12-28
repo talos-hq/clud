@@ -29,10 +29,21 @@ step, so an expectation about a command sits on the step after it.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
-from tests.harness.harness import Harness, RunResult
-from tests.harness.worlds import STAGED, _issue, _world
+from ci.ci_types import StrIntMap
+from tests.harness.harness import (
+    GoalItem,
+    Harness,
+    JsonMapping,
+    MockRole,
+    MockStep,
+    RunResult,
+    WireObject,
+)
+from tests.harness.worlds import STAGED, IssueRecord, PrMap, _issue, _world
 
 MARK = {
     "prework": "You are the /grind prework role",
@@ -51,45 +62,55 @@ PLAN_URL = f"https://github.com/o/r/issues/{META}#issuecomment-1000"
 OK = {"is_error": False}
 
 
-def _structured(value: dict[str, Any]) -> dict[str, Any]:
-    return {"tool_use": {"name": "StructuredOutput", "input": value}}
+@dataclass(frozen=True)
+class _TrackRun:
+    result: RunResult
+    meta_before: IssueRecord
 
 
-def _bash(command: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+def _structured(value: JsonMapping) -> MockStep:
+    return MockStep({"tool_use": {"name": "StructuredOutput", "input": value}})
 
 
-def _after(expect: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def _bash(command: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+    )
+
+
+def _after(expect: JsonMapping, step: JsonMapping) -> MockStep:
     """`step`, first checking the previous step's tool results."""
-    return {**step, "expect": expect}
+    return MockStep({**step, "expect": expect})
 
 
-def _role(
-    name: str, role: str, prompt: str | list[str], steps: list[dict[str, Any]]
-) -> dict[str, Any]:
-    return {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": steps}
+def _role(name: str, role: str, prompt: str | list[str], steps: Sequence[JsonMapping]) -> MockRole:
+    return MockRole(
+        {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": list(steps)}
+    )
 
 
 def _branch(goal: str) -> str:
     return f"grind/goal-{goal}"
 
 
-def _workflow(args: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "tool_use": {
-            "name": "Workflow",
-            "input": {
-                "name": "grind-run",
-                "args": {**STAGED, **args},
-            },
+def _workflow(args: JsonMapping) -> MockStep:
+    return MockStep(
+        {
+            "tool_use": {
+                "name": "Workflow",
+                "input": {
+                    "name": "grind-run",
+                    "args": {**STAGED, **args},
+                },
+            }
         }
-    }
+    )
 
 
 # ---- world ---------------------------------------------------------------------
 
 
-def _seed(h: Harness, children: list[str]) -> dict[str, Any]:
+def _seed(h: Harness, children: list[str]) -> IssueRecord:
     """Meta #100 with `children` as native sub-issues; returns the meta issue."""
     issues = {int(META): _issue("meta: backlog", "Tracked as sub-issues.")}
     for n in children:
@@ -102,49 +123,55 @@ def _seed(h: Harness, children: list[str]) -> dict[str, Any]:
     run.write_text(json.dumps(facts), encoding="utf-8")
     exclude = h.repo / ".git" / "info" / "exclude"
     exclude.write_text(exclude.read_text(encoding="utf-8") + ".clud/\n", encoding="utf-8")
-    return h.read_gh_state()["issues"][META]
+    return IssueRecord(h.read_gh_state()["issues"][META])
 
 
-def _plan(bugs: list[str], features: list[str], depends: dict[str, list[str]]) -> dict[str, Any]:
-    stages: list[dict[str, Any]] = []
+def _plan(bugs: list[str], features: list[str], depends: dict[str, list[str]]) -> WireObject:
+    stages: list[WireObject] = []
     if bugs:
-        stages.append({"stage": "bugs", "base": "main", "children": [int(b) for b in bugs]})
+        stages.append(
+            WireObject({"stage": "bugs", "base": "main", "children": [int(b) for b in bugs]})
+        )
     if features:
         stages.append(
-            {
-                "stage": "feature",
-                "group": "auth rework",
-                "sub_meta": None,
-                "branch": FEATURE,
-                "base": FEATURE,
-                "children": [int(f) for f in features],
-                "depends_on_bugs": depends,
-            }
+            WireObject(
+                {
+                    "stage": "feature",
+                    "group": "auth rework",
+                    "sub_meta": None,
+                    "branch": FEATURE,
+                    "base": FEATURE,
+                    "children": [int(f) for f in features],
+                    "depends_on_bugs": depends,
+                }
+            )
         )
-    return {
-        "schema": "grind-plan/v1",
-        "run_id": RUN_ID,
-        "meta": int(META),
-        "repo": "o/r",
-        "main": "main",
-        "mode": "sequential",
-        "preflight": {"action": "none", "branch": "main"},
-        "structure": "simple",
-        "stages": stages,
-        "deferred_groups": [],
-        "feature_merge": "later" if features else None,
-        "problem_reporting": "issue",
-        "models": {},
-        "ci": False,
-        "scripts": {},
-        "rules": {"stuck_bug": "block_dependents_only", "no_overlap": "bugs_only"},
-    }
+    return WireObject(
+        {
+            "schema": "grind-plan/v1",
+            "run_id": RUN_ID,
+            "meta": int(META),
+            "repo": "o/r",
+            "main": "main",
+            "mode": "sequential",
+            "preflight": {"action": "none", "branch": "main"},
+            "structure": "simple",
+            "stages": stages,
+            "deferred_groups": [],
+            "feature_merge": "later" if features else None,
+            "problem_reporting": "issue",
+            "models": {},
+            "ci": False,
+            "scripts": {},
+            "rules": {"stuck_bug": "block_dependents_only", "no_overlap": "bugs_only"},
+        }
+    )
 
 
 # ---- scripted roles ------------------------------------------------------------
 
 
-def _prework() -> dict[str, Any]:
+def _prework() -> MockRole:
     steps = [
         _bash(f"gh issue comment {META} --repo o/r --body '{MARKER}{RUN_ID} -->'"),
         _after(OK, _structured({"posted": True, "plan_url": PLAN_URL, "part_urls": [PLAN_URL]})),
@@ -152,7 +179,7 @@ def _prework() -> dict[str, Any]:
     return _role("prework", "prework", "/grind-prework", steps)
 
 
-def _goal(h: Harness, goal: str, *, feature: bool, stuck: bool = False) -> list[dict[str, Any]]:
+def _goal(h: Harness, goal: str, *, feature: bool, stuck: bool = False) -> list[MockRole]:
     """One goal's planner, worker, reviewer, integrator and lander."""
     repo = str(h.repo)
     branch = _branch(goal)
@@ -218,25 +245,25 @@ def _goal(h: Harness, goal: str, *, feature: bool, stuck: bool = False) -> list[
     ]
 
 
-def _goals(ids: list[str]) -> list[dict[str, Any]]:
-    return [{"id": g, "title": f"child {g}", "brief": f"do {g}"} for g in ids]
+def _goals(ids: list[str]) -> list[GoalItem]:
+    return [GoalItem({"id": g, "title": f"child {g}", "brief": f"do {g}"}) for g in ids]
 
 
 def _main(
     h: Harness,
-    plan: dict[str, Any],
+    plan: JsonMapping,
     bugs: list[str],
     features: list[str],
     stuck: list[str],
-) -> dict[str, Any]:
+) -> MockRole:
     """The router: the bug-stage call, then (with features) setup and the
     feature-stage call. Each launch ends the turn; the next step runs when
     that call's notification arrives."""
     repo = str(h.repo)
     common = {"repo": repo, "main": "main", "mode": "sequential", "meta": META, "plan": plan}
-    steps: list[dict[str, Any]] = [
+    steps: list[MockStep] = [
         _workflow({**common, "goals": _goals(bugs), "base": "main"}),
-        {"text": "bug stage running"},
+        MockStep({"text": "bug stage running"}),
     ]
     if features:
         setup = " && ".join(
@@ -270,10 +297,10 @@ def _main(
                     }
                 ),
             ),
-            {"text": "feature stage running"},
+            MockStep({"text": "feature stage running"}),
         ]
-    steps.append({"text": "GRIND_DONE"})
-    return {"name": "main", "steps": steps}
+    steps.append(MockStep({"text": "GRIND_DONE"}))
+    return MockRole({"name": "main", "steps": steps})
 
 
 def _run(
@@ -283,7 +310,7 @@ def _run(
     *,
     depends: dict[str, list[str]] | None = None,
     stuck: list[str] | None = None,
-) -> tuple[RunResult, dict[str, Any]]:
+) -> _TrackRun:
     stuck = stuck or []
     meta_before = _seed(h, sorted([*bugs, *features], key=int))
     plan = _plan(bugs, features, depends or {})
@@ -295,7 +322,7 @@ def _run(
     script = {"default_text": "OK", "roles": [*roles, _main(h, plan, bugs, features, stuck)]}
     result = h.run("start grind", script, timeout=900)
     assert result.returncode == 0, result.stdout[-3000:]
-    return result, meta_before
+    return _TrackRun(result=result, meta_before=meta_before)
 
 
 # ---- helpers -------------------------------------------------------------------
@@ -315,15 +342,15 @@ def _prompt(result: RunResult, role: str) -> str:
     return _text(result.first_request(role).get("messages"))
 
 
-def _first(result: RunResult) -> dict[str, int]:
-    seen: dict[str, int] = {}
+def _first(result: RunResult) -> StrIntMap:
+    seen = StrIntMap()
     for r in result.requests:
         seen[r["role"]] = min(seen.get(r["role"], r["n"]), r["n"])
     return seen
 
 
-def _last(result: RunResult) -> dict[str, int]:
-    seen: dict[str, int] = {}
+def _last(result: RunResult) -> StrIntMap:
+    seen = StrIntMap()
     for r in result.requests:
         seen[r["role"]] = max(seen.get(r["role"], r["n"]), r["n"])
     return seen
@@ -351,8 +378,8 @@ def _main_turn(result: RunResult, turn: int) -> int:
     )
 
 
-def _prs(h: Harness) -> dict[str, dict[str, Any]]:
-    return {p["head"]: p for p in h.read_gh_state().get("prs", [])}
+def _prs(h: Harness) -> PrMap:
+    return PrMap({p["head"]: p for p in h.read_gh_state().get("prs", [])})
 
 
 def _origin_heads(h: Harness) -> list[str]:
@@ -365,7 +392,7 @@ def _plan_comments(h: Harness) -> list[list[str]]:
     return [c for c in calls if c[:2] == ["issue", "comment"] and any(MARKER in w for w in c)]
 
 
-def _meta_unchanged(h: Harness, before: dict[str, Any]) -> None:
+def _meta_unchanged(h: Harness, before: JsonMapping) -> None:
     """H7: title, body and sub-issue list are as the user wrote them."""
     after = h.read_gh_state()["issues"][META]
     assert (after["title"], after["body"]) == (before["title"], before["body"]), after
@@ -379,7 +406,8 @@ def _meta_unchanged(h: Harness, before: dict[str, Any]) -> None:
 
 def test_t1_all_bugs_land_on_main_and_no_feature_branch_exists(harness: Harness) -> None:
     bugs = ["101", "102", "103"]
-    result, before = _run(harness, bugs, [])
+    run = _run(harness, bugs, [])
+    result, before = run.result, run.meta_before
     _no_notes(result)
     prs = _prs(harness)
     issues = harness.read_gh_state()["issues"]
@@ -402,7 +430,8 @@ def test_t1_all_bugs_land_on_main_and_no_feature_branch_exists(harness: Harness)
 def test_t2_all_feature_skips_the_bug_stage(harness: Harness) -> None:
     features = ["101", "102"]
     main_before = harness.git("rev-parse", "main", cwd=harness.origin)
-    result, before = _run(harness, [], features)
+    run = _run(harness, [], features)
+    result, before = run.result, run.meta_before
     _no_notes(result)
     first = _first(result)
     # The bug-stage call only posted the plan: prework, and no goal agent,
@@ -426,7 +455,8 @@ def test_t2_all_feature_skips_the_bug_stage(harness: Harness) -> None:
 
 def test_t3_t6_mixed_bugs_land_before_the_feature_branch_is_cut(harness: Harness) -> None:
     bugs, features = ["101", "103"], ["102", "104"]
-    result, before = _run(harness, bugs, features, depends={"104": ["103"]})
+    run = _run(harness, bugs, features, depends={"104": ["103"]})
+    result, before = run.result, run.meta_before
     _no_notes(result)
     first, last = _first(result), _last(result)
     cut = _main_turn(result, 2)
@@ -467,7 +497,8 @@ def test_t3_t6_mixed_bugs_land_before_the_feature_branch_is_cut(harness: Harness
 
 def test_t5_stuck_bug_blocks_only_its_dependents_across_calls(harness: Harness) -> None:
     bugs, features = ["101", "103"], ["102", "104"]
-    result, before = _run(harness, bugs, features, depends={"104": ["103"]}, stuck=["103"])
+    run = _run(harness, bugs, features, depends={"104": ["103"]}, stuck=["103"])
+    result, before = run.result, run.meta_before
     prs = _prs(harness)
     assert prs[_branch("101")]["state"] == "MERGED"
     assert prs[_branch("103")]["state"] == "OPEN", prs[_branch("103")]

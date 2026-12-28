@@ -13,12 +13,14 @@ import shutil
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from running_process import PseudoTerminalProcess
 from running_process.compat import TimeoutExpired
 
+from ci.ci_types import EnvDict, JsonValue
 from ci.platforms import IS_MACOS, IS_WINDOWS, host_machine
 from tests._timeouts import scaled
 from tests.process import run as run_process
@@ -68,8 +70,8 @@ def assert_fresh_shell_lookup(shell: str, env: dict[str, str], installed: Path) 
         assert fresh.stdout.splitlines() == [os.fsencode(installed), version]
 
 
-def isolated_env(home: Path) -> dict[str, str]:
-    env = os.environ.copy()
+def isolated_env(home: Path) -> EnvDict:
+    env = EnvDict(os.environ)
     env["HOME"] = str(home)
     # A loaded runner can take longer than the 15 s default to start a login shell.
     env["CLUD_INSTALLER_SHELL_PROBE_SECS"] = "120"
@@ -632,23 +634,47 @@ def test_zsh_custom_zdotdir_activation(tmp_path: Path) -> None:
     assert_fresh_shell_lookup(shell, env, home / ".local" / "bin" / "clud")
 
 
-def _host_os_arch() -> tuple[str, str]:
+@dataclass(frozen=True)
+class _HostPlatform:
+    os_name: str
+    arch: str
+
+
+@dataclass(frozen=True)
+class _FileDigest:
+    sha256: str
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class _CatalogRow:
+    filename: str
+    row: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class _LoopbackCatalog:
+    manifest_bytes: bytes
+    filename: str
+
+
+def _host_os_arch() -> _HostPlatform:
     os_name = "windows" if IS_WINDOWS else "darwin" if IS_MACOS else "linux"
     arch_raw = host_machine().lower()
     arch = {"amd64": "x86_64", "x86_64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}.get(
         arch_raw, arch_raw
     )
-    return os_name, arch
+    return _HostPlatform(os_name=os_name, arch=arch)
 
 
-def _hash_file_sha256(path: Path) -> tuple[str, int]:
+def _hash_file_sha256(path: Path) -> _FileDigest:
     digest = hashlib.sha256()
     size = 0
     with path.open("rb") as handle:
         while chunk := handle.read(256 * 1024):
             digest.update(chunk)
             size += len(chunk)
-    return digest.hexdigest(), size
+    return _FileDigest(sha256=digest.hexdigest(), size_bytes=size)
 
 
 def _catalog_row(
@@ -657,10 +683,10 @@ def _catalog_row(
     version: str,
     size_bytes: int,
     sha256: str,
-) -> tuple[str, dict]:
+) -> _CatalogRow:
     if os_name == "windows":
         filename = f"clud-{version}-{arch}-pc-windows-msvc.exe"
-        row: dict = {"platform": {"os": "windows", "arch": arch}}
+        row: dict[str, JsonValue] = {"platform": {"os": "windows", "arch": arch}}
     elif os_name == "darwin":
         filename = f"clud-{version}-{arch}-apple-darwin"
         row = {"platform": {"os": "darwin", "arch": arch}}
@@ -678,7 +704,7 @@ def _catalog_row(
         "urls": [f"https://github.com/talos-hq/clud/releases/download/{version}/{filename}"],
         "provides": ["clud"],
     }
-    return filename, row
+    return _CatalogRow(filename=filename, row=row)
 
 
 def _build_loopback_catalog(
@@ -688,7 +714,7 @@ def _build_loopback_catalog(
     host_arch: str,
     size_bytes: int,
     sha256: str,
-) -> tuple[bytes, str]:
+) -> _LoopbackCatalog:
     targets = [
         ("windows", "x86_64"),
         ("windows", "aarch64"),
@@ -704,12 +730,11 @@ def _build_loopback_catalog(
         is_host = (os_name, arch) == (host_os, host_arch)
         row_size = size_bytes if is_host else 64
         row_sha = sha256 if is_host else "0" * 64
-        fname, row = _catalog_row(os_name, arch, older_version, row_size, row_sha)
+        older_entry = _catalog_row(os_name, arch, older_version, row_size, row_sha)
         if is_host:
-            selected_filename = fname
-        older_rows.append(row)
-        _, newer_row = _catalog_row(os_name, arch, newer_version, 64, "0" * 64)
-        newer_rows.append(newer_row)
+            selected_filename = older_entry.filename
+        older_rows.append(older_entry.row)
+        newer_rows.append(_catalog_row(os_name, arch, newer_version, 64, "0" * 64).row)
     document = {
         "$schema": "https://zackees.github.io/manifest.json/v1/manifest.schema.json",
         "kind": "Catalog",
@@ -730,18 +755,22 @@ def _build_loopback_catalog(
             },
         ],
     }
-    return json.dumps(document).encode("utf-8"), selected_filename
+    return _LoopbackCatalog(
+        manifest_bytes=json.dumps(document).encode("utf-8"), filename=selected_filename
+    )
 
 
 @contextmanager
 def _loopback_installer_fixture(binary: Path, older_version: str):
-    host_os, host_arch = _host_os_arch()
-    sha256, size_bytes = _hash_file_sha256(binary)
+    host = _host_os_arch()
+    digest = _hash_file_sha256(binary)
+    size_bytes = digest.size_bytes
     major = int(older_version.split(".", 1)[0])
     newer_version = f"{major + 1}.0.0"
-    manifest_bytes, filename = _build_loopback_catalog(
-        older_version, newer_version, host_os, host_arch, size_bytes, sha256
+    catalog = _build_loopback_catalog(
+        older_version, newer_version, host.os_name, host.arch, size_bytes, digest.sha256
     )
+    manifest_bytes, filename = catalog.manifest_bytes, catalog.filename
     asset_path = f"/releases/download/{older_version}/{filename}"
     requested_paths: list[str] = []
 
@@ -880,7 +909,14 @@ def test_running_windows_target_remains_valid(installer_target) -> None:
     assert not destination.with_suffix(".clud-backup").exists()
 
 
-def _spawn_posix_pty(argv: list[str], env: dict[str, str]) -> tuple[int, int, list]:
+@dataclass(frozen=True)
+class _SpawnedPosixPty:
+    pid: int
+    master: int
+    original: list
+
+
+def _spawn_posix_pty(argv: list[str], env: dict[str, str]) -> _SpawnedPosixPty:
     """Open a POSIX PTY, snapshot its cooked termios, and fork/exec `argv`."""
     master, slave = pty.openpty()
     # Capture initial cooked termios BEFORE fork so the child cannot enter raw
@@ -900,18 +936,21 @@ def _spawn_posix_pty(argv: list[str], env: dict[str, str]) -> tuple[int, int, li
         except BaseException:
             os._exit(127)
     os.close(slave)
-    return pid, master, original
+    return _SpawnedPosixPty(pid=pid, master=master, original=original)
 
 
 @pytest.mark.skipif(IS_WINDOWS, reason="requires a POSIX PTY")
 def test_explicit_menu_escape_restores_posix_terminal(tmp_path: Path) -> None:
     home = tmp_path / "home"
     binary = str(clud_binary())
-    pid, master, original = _spawn_posix_pty([binary, "--installer"], isolated_env(home))
+    spawned = _spawn_posix_pty([binary, "--installer"], isolated_env(home))
+    pid, master, original = spawned.pid, spawned.master, spawned.original
     output = bytearray()
     sent = False
     status = None
-    deadline = time.monotonic() + scaled(15)
+    budget = scaled(15)
+    assert budget is not None
+    deadline = time.monotonic() + budget
     try:
         while time.monotonic() < deadline:
             readable, _, _ = select.select([master], [], [], 0.05)
@@ -932,7 +971,7 @@ def test_explicit_menu_escape_restores_posix_terminal(tmp_path: Path) -> None:
         assert status is not None, output.decode(errors="replace")
         assert os.waitstatus_to_exitcode(status) == 130, output.decode(errors="replace")
         assert termios.tcgetattr(master) == original
-        assert_crlf(output)
+        assert_crlf(bytes(output))
         assert not home.exists()
     finally:
         if status is None:
@@ -943,7 +982,7 @@ def test_explicit_menu_escape_restores_posix_terminal(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not IS_WINDOWS, reason="requires Windows ConPTY")
 def test_explicit_menu_escape_through_conpty(tmp_path: Path) -> None:
-    from winpty import PtyProcess
+    from winpty import PtyProcess  # pyright: ignore[reportMissingImports]
 
     home = tmp_path / "home"
     process = PtyProcess.spawn(
@@ -953,7 +992,9 @@ def test_explicit_menu_escape_through_conpty(tmp_path: Path) -> None:
     )
     output = ""
     sent = False
-    deadline = time.monotonic() + scaled(15)
+    budget = scaled(15)
+    assert budget is not None
+    deadline = time.monotonic() + budget
     try:
         while time.monotonic() < deadline:
             readable, _, _ = select.select([process.fileobj], [], [], 0.05)

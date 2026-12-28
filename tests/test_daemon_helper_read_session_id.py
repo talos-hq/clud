@@ -171,7 +171,7 @@ def test_daemon_runtime_profile_helpers_honor_timeout_scale(
 
     start = now[0]
     with pytest.raises(AssertionError):
-        profile._wait_for_identities_exit([(1, 1)], timeout=10.0)
+        profile._wait_for_identities_exit([profile._ProcessIdentity(1, 1)], timeout=10.0)
     assert now[0] - start >= 60.0, "expected _wait_for_identities_exit to scale 10s by 6x"
 
 

@@ -50,6 +50,8 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_BYTES = 8192
@@ -67,7 +69,19 @@ class SliceError(Exception):
         self.code = code
 
 
-def parse_range(text: str) -> tuple[int, int | None]:
+@dataclass(frozen=True)
+class LineSpec:
+    start: int
+    end: int | None
+
+
+@dataclass(frozen=True, order=True)
+class LineRange:
+    start: int
+    end: int
+
+
+def parse_range(text: str) -> LineSpec:
     match = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d*)\s*)?", text)
     if not match:
         raise SliceError(f"--lines expects A-B, A or A-: {text!r}", 1)
@@ -75,30 +89,30 @@ def parse_range(text: str) -> tuple[int, int | None]:
     if start < 1:
         raise SliceError(f"--lines is 1-based: {text!r}", 1)
     if match.group(2) is None:
-        return (start, start)
+        return LineSpec(start, start)
     if match.group(2) == "":
-        return (start, None)
+        return LineSpec(start, None)
     end = int(match.group(2))
     if end < start:
         raise SliceError(f"--lines range is empty: {text!r}", 1)
-    return (start, end)
+    return LineSpec(start, end)
 
 
-def merge(ranges: list[tuple[int, int | None]], total: int) -> list[tuple[int, int]]:
+def merge(ranges: Sequence[LineSpec | LineRange], total: int) -> list[LineRange]:
     """Clamp to the file and merge touching or overlapping ranges."""
-    bounded: list[tuple[int, int]] = []
-    for start, end in ranges:
-        first = min(start, total) if total else start
-        last = total if end is None else min(end, total)
+    bounded: list[LineRange] = []
+    for item in ranges:
+        first = min(item.start, total) if total else item.start
+        last = total if item.end is None else min(item.end, total)
         if last < first:
             continue
-        bounded.append((first, last))
-    merged: list[tuple[int, int]] = []
-    for start, end in sorted(bounded):
-        if merged and start <= merged[-1][1] + 1:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        bounded.append(LineRange(first, last))
+    merged: list[LineRange] = []
+    for item in sorted(bounded):
+        if merged and item.start <= merged[-1].end + 1:
+            merged[-1] = LineRange(merged[-1].start, max(merged[-1].end, item.end))
         else:
-            merged.append((start, end))
+            merged.append(item)
     return merged
 
 
@@ -137,9 +151,9 @@ def check_bounds(args: argparse.Namespace) -> str | None:
     return None
 
 
-def select(args: argparse.Namespace, lines: list[str], total: int) -> list[tuple[int, int]]:
+def select(args: argparse.Namespace, lines: list[str], total: int) -> list[LineRange]:
     """The merged ranges to print: `--lines`, `--grep` windows, or a head window."""
-    selected: list[tuple[int, int]] | None = None
+    selected: list[LineRange] | None = None
     if args.lines:
         selected = merge([parse_range(spec) for spec in args.lines], total)
     if args.grep is not None:
@@ -151,19 +165,19 @@ def select(args: argparse.Namespace, lines: list[str], total: int) -> list[tuple
         if not hits:
             raise SliceError(f"file has no line matching {args.grep!r}", 3)
         windows = [
-            (max(1, hit - args.context), min(total, hit + args.context))
+            LineRange(max(1, hit - args.context), min(total, hit + args.context))
             for hit in hits[: args.max_hits]
         ]
         merged = merge(windows, total)
         selected = merged if selected is None else merge(selected + merged, total)
     if selected is None:
         head = DEFAULT_HEAD if args.head is None else args.head
-        selected = merge([(1, head)], total)
+        selected = merge([LineRange(1, head)], total)
     return selected
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="slice.py", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(prog="slice.py", description=(__doc__ or "").split("\n")[0])
     parser.add_argument("file", type=Path)
     parser.add_argument("--lines", action="append", default=[], metavar="A-B")
     parser.add_argument("--grep", metavar="PAT")
@@ -193,7 +207,7 @@ def main(argv: list[str]) -> int:
     out: list[str] = []
     spent = 0
     omitted_hits = 0
-    wanted = sum(end - start + 1 for start, end in selected)
+    wanted = sum(item.end - item.start + 1 for item in selected)
     if args.grep is not None:
         match_count = sum(1 for line in lines if re.search(args.grep, line))
         omitted_hits = max(0, match_count - args.max_hits)
@@ -203,18 +217,18 @@ def main(argv: list[str]) -> int:
     out.append(header)
     spent += len(header.encode("utf-8")) + 1
     shown = 0
-    cuts: list[tuple[int, int]] = []
-    for index, (start, end) in enumerate(selected):
+    cuts: list[LineRange] = []
+    for index, item in enumerate(selected):
         # Equal share per range: a long range cannot starve the shorter ones.
         remaining = len(selected) - index
         quota = max(1, (args.max_bytes - spent) // remaining)
         range_spent = 0
-        for number in range(start, end + 1):
+        for number in range(item.start, item.end + 1):
             text = clamp(lines[number - 1], args.max_line)
             row = f"{number}| {text}"
             cost = len(row.encode("utf-8")) + 1
             if range_spent + cost > quota and range_spent:
-                cuts.append((number, end))
+                cuts.append(LineRange(number, item.end))
                 break
             out.append(row)
             range_spent += cost
@@ -223,10 +237,10 @@ def main(argv: list[str]) -> int:
 
     truncated = bool(cuts) or omitted_hits > 0
     if cuts:
-        first, last = cuts[0]
+        first_cut = cuts[0]
         out.append(
             f"# slice: truncated at {args.max_bytes} B — {shown} of {wanted} selected lines shown; "
-            f"continue with --lines {first}-{last} ({len(cuts)} range(s) cut)"
+            f"continue with --lines {first_cut.start}-{first_cut.end} ({len(cuts)} range(s) cut)"
         )
     if omitted_hits:
         shown_hits = args.max_hits + omitted_hits

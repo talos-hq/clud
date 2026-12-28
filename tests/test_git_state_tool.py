@@ -3,7 +3,20 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class _GitOutput:
+    rc: int
+    stdout: str
+
+    def __iter__(self) -> Iterator[int | str]:
+        yield self.rc
+        yield self.stdout
+
 
 TOOL_DIR = Path(__file__).resolve().parents[1] / "crates" / "clud-bin" / "assets" / "tools" / "git"
 
@@ -11,7 +24,7 @@ TOOL_DIR = Path(__file__).resolve().parents[1] / "crates" / "clud-bin" / "assets
 def _load():
     if str(TOOL_DIR) not in sys.path:
         sys.path.insert(0, str(TOOL_DIR))
-    import state
+    import state  # pyright: ignore[reportMissingImports]
 
     return state
 
@@ -118,17 +131,19 @@ def test_files_cap_trims_an_untracked_flood() -> None:
 def test_all_lifts_the_caps_but_never_unbounds_the_commit_range() -> None:
     seen: list[tuple[str, ...]] = []
 
-    def fake_git(*args: str) -> tuple[int, str]:
+    def fake_git(*args: str) -> _GitOutput:
         seen.append(args)
         if args[0] == "status":
-            return 0, STATUS
+            return _GitOutput(0, STATUS)
         if args[0] == "log":
-            return 0, "abc fix\ndef feat\n012 chore\n"
+            return _GitOutput(0, "abc fix\ndef feat\n012 chore\n")
         if args[0] == "stash":
-            return 0, "stash@{0} a\nstash@{1} b\nstash@{2} c\nstash@{3} d\nstash@{4} e\n"
+            return _GitOutput(
+                0, "stash@{0} a\nstash@{1} b\nstash@{2} c\nstash@{3} d\nstash@{4} e\n"
+            )
         if args[0] == "worktree":
-            return 0, "worktree /r\nHEAD aa\nbranch refs/heads/main\n"
-        return 0, ""
+            return _GitOutput(0, "worktree /r\nHEAD aa\nbranch refs/heads/main\n")
+        return _GitOutput(0, "")
 
     original = state.git
     state.git = fake_git
@@ -149,14 +164,14 @@ def test_the_page_never_touches_the_network(monkeypatch) -> None:
     """
     calls: list[tuple[str, ...]] = []
 
-    def fake_git(*args: str) -> tuple[int, str]:
+    def fake_git(*args: str) -> _GitOutput:
         calls.append(args)
         return {
-            "status": (0, STATUS),
-            "log": (0, "abc fix\n"),
-            "stash": (0, ""),
-            "worktree": (0, ""),
-        }.get(args[0], (0, ""))
+            "status": _GitOutput(0, STATUS),
+            "log": _GitOutput(0, "abc fix\n"),
+            "stash": _GitOutput(0, ""),
+            "worktree": _GitOutput(0, ""),
+        }.get(args[0], _GitOutput(0, ""))
 
     monkeypatch.setattr(state, "git", fake_git)
     for argv in ([], ["--all"], ["--commits", "0"], ["--json"]):
@@ -170,9 +185,9 @@ def test_the_page_never_touches_the_network(monkeypatch) -> None:
 def test_a_zero_commit_request_skips_git_log(monkeypatch) -> None:
     calls: list[tuple[str, ...]] = []
 
-    def fake_git(*args: str) -> tuple[int, str]:
+    def fake_git(*args: str) -> _GitOutput:
         calls.append(args)
-        return (0, STATUS) if args[0] == "status" else (0, "")
+        return _GitOutput(0, STATUS) if args[0] == "status" else _GitOutput(0, "")
 
     monkeypatch.setattr(state, "git", fake_git)
     assert state.main(["--commits", "0"]) == 0

@@ -41,9 +41,13 @@ def _synthetic(path: Path, platform_tag: str = "manylinux_2_17_x86_64") -> Path:
     return wheel
 
 
-def _infos(wheel: Path) -> dict[str, zipfile.ZipInfo]:
+class _ZipInfoMap(dict[str, zipfile.ZipInfo]):
+    """Mapping from archive member path to its `ZipInfo` record."""
+
+
+def _infos(wheel: Path) -> _ZipInfoMap:
     with zipfile.ZipFile(wheel) as archive:
-        return {info.filename: info for info in archive.infolist()}
+        return _ZipInfoMap({info.filename: info for info in archive.infolist()})
 
 
 def _assert_scripts_keep_metadata(wheel: Path) -> None:
@@ -210,11 +214,19 @@ def test_wheel_smoke_matrix_covers_every_native_linux_and_macos_release_wheel() 
     # TEST-006 (#3423): Linux release wheels smoke via `wheel_smoke_matrix()`;
     # macOS release wheel smoke is consolidated into `macos-release-attest` on `macos-15`.
     include = wheel_smoke_matrix()["include"]
-    assert {entry["target"] for entry in include} == {
+    assert isinstance(include, list)
+    entries = [entry for entry in include if isinstance(entry, dict)]
+    assert len(entries) == len(include)
+    targets = [entry["target"] for entry in entries if isinstance(entry["target"], str)]
+    assert len(targets) == len(entries)
+    assert set(targets) == {
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
     }
-    assert all(entry["artifact"].startswith("wheels-") for entry in include)
+    assert all(
+        isinstance(entry["artifact"], str) and entry["artifact"].startswith("wheels-")
+        for entry in entries
+    )
     release = (
         Path(__file__).resolve().parents[1] / ".github" / "workflows" / "auto-release.yml"
     ).read_text(encoding="utf-8")

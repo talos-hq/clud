@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 import tomllib
@@ -111,11 +113,18 @@ def _action_input_default(source_name: str, text: str, input_name: str) -> str:
     )
 
 
+@dataclass(frozen=True)
+class _SetupSoldrStep:
+    source_name: str
+    ref: str
+    version: str
+
+
 def _setup_soldr_steps_in_text(  # noqa: C901
     source_name: str, text: str
-) -> list[tuple[str, str, str]]:
+) -> list[_SetupSoldrStep]:
     """Parse setup-soldr steps and resolve a composite input's default."""
-    steps: list[tuple[str, str, str]] = []
+    steps: list[_SetupSoldrStep] = []
     lines = text.splitlines()
     uses_pattern = re.compile(
         r"^(?P<indent> *)(?P<dash>-\s+)?uses:\s*"
@@ -180,18 +189,18 @@ def _setup_soldr_steps_in_text(  # noqa: C901
                     break
 
         version = version or "action default"
-        steps.append((source_name, uses.group("ref"), version))
+        steps.append(_SetupSoldrStep(source_name, uses.group("ref"), version))
     return steps
 
 
-def _setup_soldr_steps() -> list[tuple[str, str, str]]:
-    """Every `forge-ci/setup-soldr` step as (workflow name, action ref, version).
+def _setup_soldr_steps() -> list[_SetupSoldrStep]:
+    """Every `forge-ci/setup-soldr` step with its workflow name, action ref, and version.
 
     Parsed without a YAML dependency, but indentation still matters. A version
     must either be literal or forwarded from a composite-action input with a
     literal default. An unrelated ``env.version`` must not satisfy the guard.
     """
-    steps: list[tuple[str, str, str]] = []
+    steps: list[_SetupSoldrStep] = []
     for path in _setup_soldr_sources():
         text = path.read_text(encoding="utf-8")
         source_name = path.relative_to(ROOT).as_posix()
@@ -211,7 +220,7 @@ jobs:
           cache: true
 """
     assert _setup_soldr_steps_in_text("bad.yml", workflow) == [
-        ("bad.yml", "v0.9.66", "action default")
+        _SetupSoldrStep("bad.yml", "v0.9.66", "action default")
     ]
 
 
@@ -241,10 +250,10 @@ def test_soldr_release_policy_moves_in_lockstep() -> None:
     """
     steps = _setup_soldr_steps()
     assert steps, "no forge-ci/setup-soldr steps found in .github"
-    assert [name for name, _, _ in steps] == [".github/actions/setup-build/action.yml"]
+    assert [step.source_name for step in steps] == [".github/actions/setup-build/action.yml"]
 
     expected = _backend_soldr_policy()
-    drift = [(name, version) for name, _, version in steps if version != "action default"]
+    drift = [(step.source_name, step.version) for step in steps if step.version != "action default"]
     installed = _install_script_soldr()
     if installed != expected:
         drift.append(("install", installed))
@@ -258,7 +267,7 @@ def test_soldr_release_policy_moves_in_lockstep() -> None:
     # The setup-soldr *action* ref (major tag v0 or a 40-char commit SHA) is
     # decoupled from the soldr *tool* version, which is what the lockstep above
     # enforces. All call sites must still agree on one ref.
-    action_pins = {ref for _, ref, _ in steps}
+    action_pins = {step.ref for step in steps}
     assert len(action_pins) == 1, f"setup-soldr action refs disagree: {sorted(action_pins)}"
     pin = next(iter(action_pins))
     assert pin == "v0" or re.fullmatch(r"[0-9a-f]{40}", pin), (
@@ -411,7 +420,7 @@ def test_bridge_fixture_skips_cleanly_when_mcp_sdk_is_absent(
     monkeypatch.setitem(sys.modules, "mcp", None)
     monkeypatch.setitem(sys.modules, "anyio", None)
     with pytest.raises(pytest.skip.Exception):
-        next(root_conftest.bridge.__wrapped__(monkeypatch))
+        next(cast(Any, root_conftest.bridge).__wrapped__(monkeypatch))
 
 
 def test_setup_soldr_uses_its_current_repository() -> None:

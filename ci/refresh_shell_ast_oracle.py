@@ -299,7 +299,9 @@ def main(argv: list[str] | None = None) -> int:
         print("no paired Bash calls found; is the shim log populated?", file=sys.stderr)
         return 1
     random.seed(SEED)
-    sample = sorted(random.sample(records, min(RECORDS, len(records))), key=lambda r: r["command"])
+    sample = sorted(
+        random.sample(records, min(RECORDS, len(records))), key=lambda r: str(r["command"])
+    )
     write_fixture(scrub(sample), args.floor, args.out)
     print(f"wrote {len(sample)} records to {args.out}")
     return 0

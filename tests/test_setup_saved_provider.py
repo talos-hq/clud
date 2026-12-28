@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
+from ci.ci_types import EnvDict, JsonValue
 from tests import process
 
 # A well-formed, obviously fake key, assembled so scanners do not flag it.
@@ -14,7 +16,13 @@ FAKE_KEY = "sk-or-v1-" + "0123456789abcdef" * 4
 SOURCE_FIELDS = ("provider_source", "harness_source")
 
 
-def _world(tmp_path: Path) -> tuple[str, dict[str, str]]:
+@dataclass(frozen=True)
+class _SetupWorld:
+    binary: str
+    env: EnvDict
+
+
+def _world(tmp_path: Path) -> _SetupWorld:
     binary = os.environ.get("CLUD_TEST_BINARY")
     assert binary, "run with the built CI bundle"
     home = tmp_path / "home"
@@ -23,11 +31,13 @@ def _world(tmp_path: Path) -> tuple[str, dict[str, str]]:
     # Setup finds Claude Code at its native install location and installs nothing.
     for name in ("claude", "claude.exe"):
         (bin_dir / name).write_bytes(b"fake frontend")
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(("CLUD_", "HERMES_")) and key != "OPENROUTER_API_KEY"
-    }
+    env = EnvDict(
+        {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(("CLUD_", "HERMES_")) and key != "OPENROUTER_API_KEY"
+        }
+    )
     env.update(
         {
             "HOME": str(home),
@@ -43,7 +53,7 @@ def _world(tmp_path: Path) -> tuple[str, dict[str, str]]:
             "CLUD_TEST_SECRET_STORE_DIR": str(tmp_path / "vault"),
         }
     )
-    return binary, env
+    return _SetupWorld(binary=binary, env=env)
 
 
 def _run(binary: str, args: list[str], env: dict[str, str], cwd: Path) -> str:
@@ -54,7 +64,7 @@ def _run(binary: str, args: list[str], env: dict[str, str], cwd: Path) -> str:
     return result.stdout
 
 
-def _route(stdout: str) -> dict[str, object]:
+def _route(stdout: str) -> dict[str, JsonValue]:
     plan = json.loads(stdout)
     for field in SOURCE_FIELDS:
         assert field in plan, sorted(plan)
@@ -63,20 +73,22 @@ def _route(stdout: str) -> dict[str, object]:
 
 
 def test_bare_launch_after_openrouter_setup_matches_the_openrouter_flag(tmp_path: Path) -> None:
-    binary, env = _world(tmp_path)
+    world = _world(tmp_path)
     repo = tmp_path / "repo"
     repo.mkdir()
     setup = _run(
-        binary,
+        world.binary,
         ["setup", "--yes", "--provider", "openrouter"],
-        {**env, "OPENROUTER_API_KEY": FAKE_KEY},
+        {**world.env, "OPENROUTER_API_KEY": FAKE_KEY},
         repo,
     )
     assert "default set to openrouter" in setup, setup
     assert FAKE_KEY not in setup
 
-    bare = _route(_run(binary, ["--dry-run", "-p", "hello"], env, repo))
-    flagged = _route(_run(binary, ["--dry-run", "--openrouter", "-p", "hello"], env, repo))
+    bare = _route(_run(world.binary, ["--dry-run", "-p", "hello"], world.env, repo))
+    flagged = _route(
+        _run(world.binary, ["--dry-run", "--openrouter", "-p", "hello"], world.env, repo)
+    )
 
     assert bare["model_provider"] == "openrouter", bare
     assert bare == flagged

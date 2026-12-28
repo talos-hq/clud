@@ -1,3 +1,4 @@
+# pyright: strict
 """Did a lockfile or toolchain file change on this push?
 
 zackees/ci.yml CACHE-004: ``[flow.main]`` declares ``pre-prune = true``, which
@@ -24,6 +25,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from typing import cast
 
 from ci import process
 
@@ -41,7 +43,7 @@ def push_base() -> str | None:
         return None
     if not isinstance(event, dict):
         return None
-    before = event.get("before")
+    before = cast(dict[object, object], event).get("before")
     if not isinstance(before, str) or not re.fullmatch(r"[0-9a-f]{40}", before):
         return None
     return before if before != "0" * 40 else None

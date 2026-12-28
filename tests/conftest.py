@@ -236,11 +236,10 @@ def session_rm_path(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPa
 
     tmp_path = request.getfixturevalue("tmp_path")
     suffix = ".exe" if IS_WINDOWS else ""
-    clud = os.environ.get("CLUD_TEST_BINARY")
-    hook = os.environ.get("CLUD_TEST_BLOCK_BAD_CMD_BINARY")
+    anchor = os.environ.get("CLUD_TEST_BINARY") or os.environ.get("CLUD_TEST_BLOCK_BAD_CMD_BINARY")
     sibling = (
-        Path(clud or hook).with_name("clud-shim" + suffix)
-        if clud or hook
+        Path(anchor).with_name("clud-shim" + suffix)
+        if anchor
         else Path(__file__).resolve().parents[1] / "target/debug" / ("clud-shim" + suffix)
     )
     assert sibling.is_file(), f"build packaged shim for hook tests: {sibling}"

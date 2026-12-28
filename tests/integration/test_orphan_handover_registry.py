@@ -31,7 +31,7 @@ def test_detached_session_registers_daemon_pid_in_handover_registry(
 ) -> None:
     state_dir = tmp_path / "daemon-state"
     env = daemon_env(mock_env, state_dir)
-    proc, _session_id = launch_detached(
+    launched = launch_detached(
         clud_binary,
         env,
         "--codex",
@@ -41,6 +41,7 @@ def test_detached_session_registers_daemon_pid_in_handover_registry(
         "--mock-sleep-ms",
         "3000",
     )
+    proc = launched.proc
     try:
         registry_path = state_dir / "handover-registry.json"
         # Registration is synchronous with session creation, but the client

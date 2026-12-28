@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from tests import process
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -151,8 +152,8 @@ def test_every_workflow_role_receives_the_selected_repository(
         assert words[words.index("--repo") + 1] == "fork/project", command
 
 
-def isolated_env(tmp_path: Path) -> dict[str, str]:
-    env = {key: value for key, value in os.environ.items() if not key.startswith("CLUD_")}
+def isolated_env(tmp_path: Path) -> EnvDict:
+    env = EnvDict({key: value for key, value in os.environ.items() if not key.startswith("CLUD_")})
     env.update(
         HOME=str(tmp_path),
         USERPROFILE=str(tmp_path),

@@ -35,7 +35,7 @@ class TestDaemonCentralizedCleanup:
         state_dir = tmp_path / "daemon-state"
         tree_log = tmp_path / "subprocess-tree.jsonl"
         env = daemon_env(mock_env, state_dir)
-        proc, session_id = launch_daemonized(
+        launched = launch_daemonized(
             clud_binary,
             env,
             "--codex",
@@ -47,6 +47,7 @@ class TestDaemonCentralizedCleanup:
             "--mock-spawn-tree-log",
             str(tree_log),
         )
+        proc, session_id = launched.proc, launched.session_id
         metadata = session_metadata(state_dir, session_id)
         proc.kill()
         proc.wait(timeout=10)
@@ -70,7 +71,7 @@ class TestDaemonCentralizedCleanup:
         state_dir = tmp_path / "daemon-state"
         tree_log = tmp_path / "pty-tree.jsonl"
         env = daemon_env(mock_env, state_dir)
-        proc, session_id = launch_daemonized(
+        launched = launch_daemonized(
             clud_binary,
             env,
             "--pty",
@@ -82,6 +83,7 @@ class TestDaemonCentralizedCleanup:
             "--mock-spawn-tree-log",
             str(tree_log),
         )
+        proc, session_id = launched.proc, launched.session_id
         metadata = session_metadata(state_dir, session_id)
         proc.kill()
         proc.wait(timeout=10)
@@ -98,7 +100,7 @@ class TestDaemonSessionHardening:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -108,6 +110,7 @@ class TestDaemonSessionHardening:
             "--mock-sleep-ms",
             "3000",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT) == 0
             # `read_session_id` already consumed the "session ... running
@@ -145,7 +148,7 @@ class TestDaemonSessionHardening:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -156,6 +159,7 @@ class TestDaemonSessionHardening:
             "--mock-sleep-ms",
             "5000",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT) == 0
             result = process.run(
@@ -178,7 +182,7 @@ class TestDaemonSessionHardening:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -188,6 +192,7 @@ class TestDaemonSessionHardening:
             "--mock-sleep-ms",
             "3000",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT) == 0
             report = attach_for_report(
@@ -207,7 +212,7 @@ class TestDaemonSessionHardening:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -217,6 +222,7 @@ class TestDaemonSessionHardening:
             "--mock-sleep-ms",
             "30000",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT) == 0
             # The detached foreground client can exit before the daemon writes
@@ -245,7 +251,7 @@ class TestDaemonSessionHardening:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        _, session_id_1 = launch_detached(
+        session_id_1 = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -254,8 +260,8 @@ class TestDaemonSessionHardening:
             "--",
             "--mock-sleep-ms",
             "30000",
-        )
-        _, session_id_2 = launch_detached(
+        ).session_id
+        session_id_2 = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -264,7 +270,7 @@ class TestDaemonSessionHardening:
             "--",
             "--mock-sleep-ms",
             "30000",
-        )
+        ).session_id
         try:
             # Each detached launch returns before its daemon session may be
             # persisted, so `kill --all` must retry until they are visible (#759).
@@ -292,7 +298,7 @@ class TestDaemonSessionHardening:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--name",
@@ -304,6 +310,7 @@ class TestDaemonSessionHardening:
             "--mock-sleep-ms",
             "3000",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT) == 0
 
@@ -325,7 +332,7 @@ class TestDaemonSessionHardening:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--name",
@@ -337,6 +344,7 @@ class TestDaemonSessionHardening:
             "--mock-sleep-ms",
             "10000",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT) == 0
             # `list` is a daemon-facing view: poll until this new record lands.
@@ -357,7 +365,7 @@ class TestDaemonSessionHardening:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -367,6 +375,7 @@ class TestDaemonSessionHardening:
             "--mock-sleep-ms",
             "3000",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT) == 0
             # Use first 10 chars of session_id as prefix
@@ -388,7 +397,7 @@ class TestDaemonSessionHardening:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--name",
@@ -400,6 +409,7 @@ class TestDaemonSessionHardening:
             "--mock-sleep-ms",
             "30000",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT) == 0
             # Name resolution depends on the same asynchronously persisted record.
@@ -418,7 +428,7 @@ class TestDaemonSessionHardening:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
         # Create first session
-        proc1, session_id_1 = launch_detached(
+        launched1 = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -428,10 +438,11 @@ class TestDaemonSessionHardening:
             "--mock-sleep-ms",
             "5000",
         )
+        proc1, session_id_1 = launched1.proc, launched1.session_id
         assert wait_for_exit(proc1, timeout=DETACH_EXIT_TIMEOUT) == 0
         time.sleep(0.2)
         # Create second session (most recent)
-        proc2, session_id_2 = launch_detached(
+        launched2 = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -441,6 +452,7 @@ class TestDaemonSessionHardening:
             "--mock-sleep-ms",
             "3000",
         )
+        proc2, session_id_2 = launched2.proc, launched2.session_id
         assert wait_for_exit(proc2, timeout=DETACH_EXIT_TIMEOUT) == 0
         try:
             # attach --last should get the second session
@@ -466,7 +478,7 @@ class TestDaemonSessionHardening:
         # session must NOT show up as "running" in `clud list`.
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -478,6 +490,7 @@ class TestDaemonSessionHardening:
             "--mock-sleep-ms",
             "0",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=10) == 0
 

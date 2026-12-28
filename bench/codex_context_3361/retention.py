@@ -34,7 +34,12 @@ def grade(before, recovered, actions, pending, reread_tokens=()):
     """Score blinded fact-value mappings and a ledger spanning a simulated restart."""
     expected = {f["id"]: f.get("updated", f.get("fact")) for f in retention_seeded_facts()}
     workflow = multi_step_workflow_fixture()
-    required = [t["id"] for t in workflow["tasks"] if t["status"] == "pending"]
+    raw_tasks = workflow["tasks"]
+    required = [
+        t["id"]
+        for t in (raw_tasks if isinstance(raw_tasks, list) else [])
+        if isinstance(t, dict) and t.get("status") == "pending"
+    ]
     report = score_retention_response(
         dict(
             recalled_fact_ids=[k for k, v in before.items() if expected.get(k) == v],

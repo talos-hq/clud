@@ -136,13 +136,13 @@ def _install(monkeypatch, api, method=None):
 
 def _q(**kw):
     base = dict(
-        state="OPEN",
+        state=w.PRState.OPEN,
         base_ref="main",
         auto_merge=False,
         entry_state=None,
         position=None,
         queue_sha=None,
-        removal_reason=None,
+        removal_detail=None,
         removed_at=None,
     )
     return w.QueueState(**{**base, **kw})
@@ -158,30 +158,30 @@ def _seen():
 def test_detect_queue_from_merge_queue_rule(monkeypatch, capsys) -> None:
     _install(monkeypatch, Api(rulesets=[QUEUE_RULESET], queue=True))
     s = w.cached_strategy("o/r", "main")
-    assert s.kind == "queue"
+    assert s.kind is w.StrategyKind.QUEUE
     assert "11:main" in capsys.readouterr().out
 
 
 def test_detect_direct_without_rulesets(monkeypatch, capsys) -> None:
     _install(monkeypatch, Api())
-    assert w.cached_strategy("o/r", "main").kind == "direct"
+    assert w.cached_strategy("o/r", "main").kind is w.StrategyKind.DIRECT
     assert "STRATEGY direct" in capsys.readouterr().out
 
 
 def test_detect_direct_with_ruleset_lacking_queue(monkeypatch) -> None:
     _install(monkeypatch, Api(rulesets=[PLAIN_RULESET]))
-    assert w.cached_strategy("o/r", "main").kind == "direct"
+    assert w.cached_strategy("o/r", "main").kind is w.StrategyKind.DIRECT
 
 
 def test_ruleset_on_other_branch_does_not_count(monkeypatch) -> None:
     other = {**QUEUE_RULESET, "conditions": {"ref_name": {"include": ["refs/heads/release"]}}}
     _install(monkeypatch, Api(rulesets=[other]))
-    assert w.cached_strategy("o/r", "main").kind == "direct"
+    assert w.cached_strategy("o/r", "main").kind is w.StrategyKind.DIRECT
 
 
 def test_queue_outside_rulesets_still_queue(monkeypatch) -> None:
     _install(monkeypatch, Api(queue=True))
-    assert w.cached_strategy("o/r", "main").kind == "queue"
+    assert w.cached_strategy("o/r", "main").kind is w.StrategyKind.QUEUE
 
 
 def test_unreadable_rulesets_refuse_never_direct(monkeypatch, capsys) -> None:
@@ -205,7 +205,9 @@ def test_queue_strategy_enqueues_on_green(monkeypatch, capsys) -> None:
 
 def test_queue_noop_when_already_queued(monkeypatch) -> None:
     api = _install(monkeypatch, Api(rulesets=[QUEUE_RULESET], queue=True))
-    assert not w._enqueue_step("o/r", 7, _q(entry_state="QUEUED", position=1), _seen())
+    assert not w._enqueue_step(
+        "o/r", 7, _q(entry_state=w.QueueEntryState.QUEUED, position=1), _seen()
+    )
     assert api.enqueues() == []
 
 
@@ -225,8 +227,8 @@ def test_timeout_drop_is_reenqueued_bounded(monkeypatch, capsys) -> None:
     seen = _seen()
     assert w._enqueue_step("o/r", 7, _q(), seen)
     later = seen.started + timedelta(seconds=5)
-    assert w._enqueue_step("o/r", 7, _q(removal_reason="CHECKS_TIMED_OUT", removed_at=later), seen)
-    again = _q(removal_reason="CHECKS_TIMED_OUT", removed_at=later + timedelta(seconds=5))
+    assert w._enqueue_step("o/r", 7, _q(removal_detail="CHECKS_TIMED_OUT", removed_at=later), seen)
+    again = _q(removal_detail="CHECKS_TIMED_OUT", removed_at=later + timedelta(seconds=5))
     assert not w._enqueue_step("o/r", 7, again, seen)
     out = capsys.readouterr().out
     assert len(api.enqueues()) == 2
@@ -239,7 +241,7 @@ def test_real_drop_is_not_reenqueued(monkeypatch, capsys) -> None:
     seen = _seen()
     assert w._enqueue_step("o/r", 7, _q(), seen)
     later = seen.started + timedelta(seconds=5)
-    assert not w._enqueue_step("o/r", 7, _q(removal_reason="FAILED_CHECKS", removed_at=later), seen)
+    assert not w._enqueue_step("o/r", 7, _q(removal_detail="FAILED_CHECKS", removed_at=later), seen)
     assert len(api.enqueues()) == 1
     assert "DROPPED  #7" in capsys.readouterr().out
 
@@ -249,7 +251,7 @@ def test_unmergeable_queue_entry_reported_not_retried(monkeypatch) -> None:
     monkeypatch.setattr(
         w,
         "fetch_queue_state",
-        lambda repo, pr: _q(entry_state="UNMERGEABLE", position=1, queue_sha=HEAD),
+        lambda repo, pr: _q(entry_state=w.QueueEntryState.UNMERGEABLE, position=1, queue_sha=HEAD),
     )
     monkeypatch.setattr(w, "EXPLICIT_MERGE_WAIT", True)
     seen = _seen()

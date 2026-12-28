@@ -20,14 +20,22 @@ ROOT = Path(__file__).resolve().parent.parent
 @dataclass(frozen=True)
 class BannedPattern:
     pattern: str
-    reason: str
+    detail: str
+
+    @property
+    def reason(self) -> str:
+        return self.detail
 
 
 @dataclass(frozen=True)
 class ImportViolation:
     line: int
     text: str
-    reason: str
+    detail: str
+
+    @property
+    def reason(self) -> str:
+        return self.detail
 
 
 @dataclass(frozen=True)

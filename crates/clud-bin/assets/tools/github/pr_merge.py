@@ -85,6 +85,8 @@ def _pr(repo: str, number: int) -> dict:
         "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}",
     )
     try:
+        if not isinstance(payload, dict):
+            raise ValueError("invalid payload")
         pr = payload["data"]["repository"]["pullRequest"]
         if not isinstance(pr, dict) or not isinstance(pr["id"], str) or not pr["id"]:
             raise ValueError("invalid PR")
@@ -100,6 +102,8 @@ def _has_queue(repo: str, base: str) -> bool:
         "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"base={base}",
     )
     try:
+        if not isinstance(payload, dict):
+            raise ValueError("invalid payload")
         queue = payload["data"]["repository"]["mergeQueue"]
         if queue is not None and (
             not isinstance(queue, dict) or not isinstance(queue.get("id"), str) or not queue["id"]
@@ -162,6 +166,8 @@ def submit(repo: str, number: int, sha: str, ready: bool = False) -> str:
         "-f", f"id={pr['id']}", "-f", f"sha={sha}",
     )
     try:
+        if not isinstance(result, dict):
+            raise ValueError("invalid result")
         entry = result["data"]["enqueuePullRequest"]["mergeQueueEntry"]["id"]
         if not isinstance(entry, str) or not entry:
             raise ValueError("invalid queue entry")

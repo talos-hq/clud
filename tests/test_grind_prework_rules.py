@@ -10,7 +10,16 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class _AgentCall:
+    role: str
+    label: str
+    prompt: str
+
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = "crates/clud-bin/assets/workflows/grind-run.js"
@@ -44,14 +53,14 @@ def test_prework_role_is_registered_in_every_place() -> None:
         assert role in listed.group(1), role
 
 
-def _agent_calls(src: str) -> Iterator[tuple[str, str, str]]:
+def _agent_calls(src: str) -> Iterator[_AgentCall]:
     """(role, label, prompt source) for each `agent(` call in the workflow."""
     for match in re.finditer(r"\bagent\(", src):
         end = src.find("opts(", match.end())
         assert end != -1, src[match.start() : match.start() + 300]
         head = re.match(r"opts\('(\w+)',\s*(\S+?),", src[end:])
         assert head, src[end : end + 120]
-        yield head.group(1), head.group(2), src[match.end() : end]
+        yield _AgentCall(role=head.group(1), label=head.group(2), prompt=src[match.end() : end])
 
 
 def test_every_agent_after_prework_is_told_the_plan_url() -> None:
@@ -59,13 +68,13 @@ def test_every_agent_after_prework_is_told_the_plan_url() -> None:
     # carries the plan comment URL, through ctx(g) or PLAN_URL directly. Only
     # the plan-only classify pass and prework itself run before it exists.
     calls = list(_agent_calls(_read(WORKFLOW)))
-    assert {role for role, _, _ in calls} >= {"prework", *ROLES}, calls
+    assert {call.role for call in calls} >= {"prework", *ROLES}, calls
     assert "${ctx(g)}" in _read(WORKFLOW).split("const handoffOf = ")[1].split("\n")[0]
-    for role, label, prompt in calls:
+    for call in calls:
         # A chaperone's prompt starts with its handoff, which holds ctx(g).
-        if role in ("prework", "chaperone", "watcher", "fixer") or label == "'classify'":
+        if call.role in ("prework", "chaperone", "watcher", "fixer") or call.label == "'classify'":
             continue
-        assert "ctx(" in prompt or "PLAN_URL" in prompt, (role, label)
+        assert "ctx(" in call.prompt or "PLAN_URL" in call.prompt, (call.role, call.label)
 
 
 def test_plan_bodies_are_shell_inert_and_capped() -> None:

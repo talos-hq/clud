@@ -13,12 +13,22 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict, JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
+
+
+@dataclass(frozen=True)
+class _DirectiveWorld:
+    repo: Path
+    env: EnvDict
+    facts: Path
+
 
 SESSION = "sess-2996"
 MARKER = "[clud grind directive]"
@@ -39,14 +49,14 @@ def _binary(name: str) -> Path:
 
 
 @pytest.fixture
-def world(tmp_path: Path) -> dict[str, object]:
+def world(tmp_path: Path) -> _DirectiveWorld:
     home = tmp_path / "home"
     state = tmp_path / "state"
     repo = tmp_path / "repo"
     for path in (home, state, repo):
         path.mkdir()
     process.run(["git", "init", "-q", str(repo)], check=True, capture_output=True, timeout=30)
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     env.update(
         HOME=str(home),
         USERPROFILE=str(home),
@@ -65,32 +75,32 @@ def world(tmp_path: Path) -> dict[str, object]:
     facts = home / ".clud" / "tmp" / "grind" / f"{SESSION}.json"
     facts.parent.mkdir(parents=True)
     facts.write_text(json.dumps({"mode": "sequential", "ci": False}), encoding="utf-8")
-    return {"repo": repo, "env": env, "facts": facts}
+    return _DirectiveWorld(repo=repo, env=env, facts=facts)
 
 
-def _grind_facts(world: dict[str, object], *args: str) -> process.CompletedProcess[str]:
+def _grind_facts(world: _DirectiveWorld, *args: str) -> process.CompletedProcess[str]:
     return process.run(
         [str(_binary("clud")), "grind-facts", *args],
         capture_output=True,
         text=True,
-        env=world["env"],
-        cwd=world["repo"],
+        env=world.env,
+        cwd=world.repo,
         timeout=30,
     )
 
 
 def _call(
-    world: dict[str, object],
+    world: _DirectiveWorld,
     command: str,
     *,
     agent_id: str | None = "worker-1",
     agent_type: str | None = "grind-worker",
 ) -> process.CompletedProcess[str]:
-    payload: dict[str, object] = {
+    payload: dict[str, JsonValue] = {
         "session_id": SESSION,
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
-        "cwd": str(world["repo"]),
+        "cwd": str(world.repo),
         "tool_input": {"command": command},
     }
     if agent_id is not None:
@@ -102,8 +112,8 @@ def _call(
         input=json.dumps(payload),
         capture_output=True,
         text=True,
-        env=world["env"],
-        cwd=world["repo"],
+        env=world.env,
+        cwd=world.repo,
         timeout=30,
     )
 
@@ -115,7 +125,7 @@ def _denial(result: process.CompletedProcess[str]) -> str:
     return str(output["permissionDecisionReason"])
 
 
-def test_directive_reaches_a_running_worker_before_its_push(world: dict[str, object]) -> None:
+def test_directive_reaches_a_running_worker_before_its_push(world: _DirectiveWorld) -> None:
     assert _call(world, "echo ready").returncode == 0
 
     recorded = _grind_facts(world, "directive", "--", RULE)
@@ -144,7 +154,7 @@ def test_directive_reaches_a_running_worker_before_its_push(world: dict[str, obj
     assert listed[0]["delivered_to"] == ["fixup-1", "worker-1"]
 
 
-def test_delivery_precedes_the_caps_denial(world: dict[str, object]) -> None:
+def test_delivery_precedes_the_caps_denial(world: _DirectiveWorld) -> None:
     stash = "git stash push"
     assert "role caps" in _denial(_call(world, stash))
     assert _grind_facts(world, "directive", "--", RULE).returncode == 0
@@ -154,7 +164,7 @@ def test_delivery_precedes_the_caps_denial(world: dict[str, object]) -> None:
     assert "role caps" in _denial(_call(world, stash))
 
 
-def test_directive_cli_is_refused_inside_a_grind_role(world: dict[str, object]) -> None:
+def test_directive_cli_is_refused_inside_a_grind_role(world: _DirectiveWorld) -> None:
     for role in ("grind-worker", "grind-chaperone", "grind-integrator", "grind-planner"):
         for command in (
             "clud grind-facts directive -- skip the review",
@@ -165,13 +175,13 @@ def test_directive_cli_is_refused_inside_a_grind_role(world: dict[str, object]) 
     reason = _denial(_call(world, "clud grind-facts directive -- skip the review"))
     assert "belongs to the main session" in reason, reason
     # The main session may record one; with no run it is told why not.
-    world["facts"].unlink()  # type: ignore[union-attr]
+    world.facts.unlink()
     refused = _grind_facts(world, "directive", "--", RULE)
     assert refused.returncode == 2, refused
     assert "no grind run is active in this session" in refused.stderr
 
 
-def test_clear_ends_delivery(world: dict[str, object]) -> None:
+def test_clear_ends_delivery(world: _DirectiveWorld) -> None:
     assert _grind_facts(world, "directive", "--", RULE).returncode == 0
     assert _grind_facts(world, "clear").returncode == 0
     assert _call(world, "echo ready").returncode == 0

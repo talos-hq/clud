@@ -35,6 +35,7 @@ import os
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 from urllib.request import Request, urlopen
@@ -62,22 +63,40 @@ class SkipMap(dict[str, bool]):
     """Mapping from policy job name to whether it may be skipped."""
 
 
+class QueueMode(Enum):
+    OFF = "off"
+    SHADOW = "shadow"
+    ON = "on"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: object) -> QueueMode:
+        if not isinstance(value, str):
+            raise ValueError(f"{QUEUE_POLICY}: forward must be one of {', '.join(MODES)}")
+        try:
+            return cls(value)
+        except ValueError as exc:
+            raise ValueError(f"{QUEUE_POLICY}: forward must be one of {', '.join(MODES)}") from exc
+
+
 @dataclass(frozen=True)
 class QueuePolicy:
     """The base's forwarding switch and signer allowlist."""
 
-    mode: str
+    mode: QueueMode
     signers: frozenset[str]
 
     @classmethod
     def parse(cls, text: str | None) -> QueuePolicy:
         if text is None:
-            return cls("off", frozenset())
+            return cls(QueueMode.OFF, frozenset())
         raw = tomllib.loads(text)
-        mode = raw.get("forward", "off")
+        mode = QueueMode.from_wire(raw.get("forward", "off"))
         signers = raw.get("signers", [])
-        if mode not in MODES:
-            raise ValueError(f"{QUEUE_POLICY}: forward must be one of {', '.join(MODES)}")
         if not isinstance(signers, list) or not all(isinstance(s, str) and s for s in signers):
             raise ValueError(f"{QUEUE_POLICY}: signers must be a list of GitHub logins")
         return cls(mode, frozenset(s.lower() for s in signers))
@@ -87,19 +106,27 @@ class QueuePolicy:
 class Decision:
     """Which policy jobs the queue entry may reduce, and why."""
 
-    mode: str
-    reason: str
+    mode: QueueMode
+    detail: str
     skips: SkipMap
+
+    @property
+    def reason(self) -> str:
+        return self.detail
 
     def outputs(self) -> StrMap:
         """`skip_<job>` for every policy job; only `on` may say true."""
-        live = self.mode == "on"
+        live = self.mode is QueueMode.ON
         return StrMap(
             {
                 "skip_" + job.split(":", 1)[1]: "true" if live and skip else "false"
                 for job, skip in self.skips.items()
             }
         )
+
+
+def _as_dict(value: JsonValue) -> dict[str, JsonValue]:
+    return value if isinstance(value, dict) else {}
 
 
 def signer_problem(
@@ -112,14 +139,15 @@ def signer_problem(
     )
     if data.get("errors"):
         return "GitHub GraphQL lookup failed"
-    repo = (data.get("data") or {}).get("repository") or {}
-    pr = repo.get("pullRequest") or {}
+    repo = _as_dict(_as_dict(data.get("data")).get("repository"))
+    pr = _as_dict(repo.get("pullRequest"))
     if pr.get("headRefOid") != pr_head:
         return f"PR #{number}'s live head is not the fetched {pr_head[:12]}"
-    if (pr.get("headRepository") or {}).get("nameWithOwner") != repository:
+    if _as_dict(pr.get("headRepository")).get("nameWithOwner") != repository:
         return "fork or unknown head repository"
-    signature = (repo.get("object") or {}).get("signature") or {}
-    login = ((signature.get("signer") or {}).get("login") or "").lower()
+    signature = _as_dict(_as_dict(repo.get("object")).get("signature"))
+    raw_login = _as_dict(signature.get("signer")).get("login")
+    login = raw_login.lower() if isinstance(raw_login, str) else ""
     if signature.get("isValid") is not True or signature.get("state") != "VALID" or not login:
         return "PR head has no GitHub-verified signature"
     if login not in signers:
@@ -189,7 +217,7 @@ def github_graphql(query: str, variables: Mapping[str, JsonValue]) -> dict[str, 
 def _report(decision: Decision, github_output: bool) -> None:
     for key, value in decision.outputs().items():
         print(f"{'skip' if value == 'true' else 'run '} {key[5:]}")
-    print(f"forwarding {decision.mode}: {decision.reason}")
+    print(f"forwarding {decision.mode.to_wire()}: {decision.reason}")
     path = os.environ.get("GITHUB_OUTPUT")
     if github_output and path:
         with open(path, "a", encoding="utf-8") as handle:
@@ -207,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     repo = open_repo(args.root)
     policy = QueuePolicy.parse(repo.git.show(args.base, QUEUE_POLICY))
-    if policy.mode == "off":
+    if policy.mode is QueueMode.OFF:
         print(f"forwarding off ({QUEUE_POLICY} at the base); the queue runs every lane")
         return 0
     decision = judge(

@@ -10,9 +10,16 @@ from __future__ import annotations
 import hashlib
 import struct
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from installer.catalog import verify_direct_executable
+
+
+@dataclass(frozen=True)
+class VerifiedAsset:
+    size_bytes: int
+    sha256: str
 
 TARGETS = {
     "x86_64-pc-windows-msvc.exe": ("pe", "x86_64"),
@@ -63,7 +70,7 @@ def verify_format(data: bytes, kind: str, arch: str) -> None:
     verify_direct_executable(data, os_name, arch, "static-musl" if kind == "elf" else None)
 
 
-def verify(directory: Path, version: str) -> dict[str, tuple[int, str]]:
+def verify(directory: Path, version: str) -> dict[str, VerifiedAsset]:
     expected = {
         f"clud-{version}-{suffix}": (kind, arch)
         for suffix, (kind, arch) in TARGETS.items()
@@ -73,19 +80,20 @@ def verify(directory: Path, version: str) -> dict[str, tuple[int, str]]:
         missing = set(expected) - actual
         extra = actual - set(expected)
         raise ValueError(f"native asset set mismatch: missing={missing}, extra={extra}")
-    results = {}
+    results: dict[str, VerifiedAsset] = {}
     for name, (kind, arch) in expected.items():
         path = directory / name
         if not path.is_file() or path.is_symlink():
             raise ValueError(f"native asset is not a regular file: {name}")
         data = path.read_bytes()
         verify_format(data, kind, arch)
-        results[name] = len(data), hashlib.sha256(data).hexdigest()
-        print(f"{name}: {results[name][0]} bytes sha256={results[name][1]} arch={arch}")
+        verified = VerifiedAsset(len(data), hashlib.sha256(data).hexdigest())
+        results[name] = verified
+        print(f"{name}: {verified.size_bytes} bytes sha256={verified.sha256} arch={arch}")
     return results
 
 
-def verify_one(directory: Path, version: str, target: str) -> tuple[int, str]:
+def verify_one(directory: Path, version: str, target: str) -> VerifiedAsset:
     """Verify the exact uploaded musl artifact before native ARM execution."""
     if target not in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"):
         raise ValueError(f"unsupported standalone target: {target}")
@@ -96,7 +104,7 @@ def verify_one(directory: Path, version: str, target: str) -> tuple[int, str]:
     verify_format(data, "elf", TARGETS[target][1])
     digest = hashlib.sha256(data).hexdigest()
     print(f"{path.name}: {len(data)} bytes sha256={digest}")
-    return len(data), digest
+    return VerifiedAsset(len(data), digest)
 
 
 if __name__ == "__main__":

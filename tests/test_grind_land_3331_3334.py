@@ -15,9 +15,10 @@ These execute the production `grind-run.js` in the controlled host
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
 
+from ci.ci_types import JsonValue
 from tests.test_grind_worker_stacking_2873 import (
     FIXED,
     GREEN,
@@ -106,24 +107,33 @@ def test_a_draft_stack_root_lands_and_its_dependent_is_rebased_not_failed(
     assert _goal(out, "B")["merged"] is True
 
 
-def _feature(tmp_path: Path, children: list[str]) -> dict[str, Any]:
-    return {
-        "feature": {"branch": "grind/meta-1-x", "worktree": str(tmp_path), "pr": "77"},
-        "plan": {
-            "schema": "grind-plan/v1",
-            "run_id": "x",
-            "meta": "1",
-            "repo": "o/r",
-            "stages": [{"stage": "feature", "group": "x", "children": children}],
-        },
-        "feature_merge": "auto",
-    }
+def _probe_feature(
+    tmp_path: Path,
+    script: Mapping[str, Sequence[JsonValue]],
+    children: list[str],
+) -> dict:
+    return _ok(
+        probe(
+            tmp_path,
+            script,
+            goals=tuple(children),
+            feature={"branch": "grind/meta-1-x", "worktree": str(tmp_path), "pr": "77"},
+            plan={
+                "schema": "grind-plan/v1",
+                "run_id": "x",
+                "meta": "1",
+                "repo": "o/r",
+                "stages": [{"stage": "feature", "group": "x", "children": list(children)}],
+            },
+            feature_merge="auto",
+        )
+    )
 
 
 def test_a_feature_goal_pr_is_readied_before_it_merges_into_the_feature_branch(
     tmp_path: Path,
 ) -> None:
-    out = _ok(probe(tmp_path, {}, goals=("g1",), **_feature(tmp_path, ["g1"])))
+    out = _probe_feature(tmp_path, {}, ["g1"])
     watch = _prompts(out, "chaperone:g1")[0]
     ready = watch.index("gh pr ready")
     merge = watch.index("gh pr merge <n> --merge")
@@ -134,18 +144,15 @@ def test_a_feature_goal_pr_is_readied_before_it_merges_into_the_feature_branch(
 
 
 def test_auto_never_lands_the_feature_pr_while_a_goal_has_not_landed(tmp_path: Path) -> None:
-    out = _ok(
-        probe(
-            tmp_path,
-            {
-                "work:g1": [_pushed("g1")],
-                "work:g2": [_pushed("h2")],
-                "chaperone:g1": [MERGED],
-                "chaperone:g2": [_verdict("stuck", failure_log="closed")],
-            },
-            goals=("g1", "g2"),
-            **_feature(tmp_path, ["g1", "g2"]),
-        )
+    out = _probe_feature(
+        tmp_path,
+        {
+            "work:g1": [_pushed("g1")],
+            "work:g2": [_pushed("h2")],
+            "chaperone:g1": [MERGED],
+            "chaperone:g2": [_verdict("stuck", failure_log="closed")],
+        },
+        ["g1", "g2"],
     )
     assert not _calls(out, "land:feature")
     feature = out["result"]["feature"]
@@ -155,15 +162,12 @@ def test_auto_never_lands_the_feature_pr_while_a_goal_has_not_landed(tmp_path: P
 
 
 def test_auto_never_lands_an_empty_feature_pr(tmp_path: Path) -> None:
-    covered = {"status": "covered", "covered_by": "#5", "summary": "covered"}
-    out = _ok(
-        probe(
-            tmp_path,
-            {"work:g1": [covered]},
-            goals=("g1",),
-            **_feature(tmp_path, ["g1"]),
-        )
-    )
+    covered: dict[str, JsonValue] = {
+        "status": "covered",
+        "covered_by": "#5",
+        "summary": "covered",
+    }
+    out = _probe_feature(tmp_path, {"work:g1": [covered]}, ["g1"])
     assert not _calls(out, "land:feature")
     note = out["result"]["feature"]["note"]
     assert "no goal landed" in note
@@ -172,18 +176,15 @@ def test_auto_never_lands_an_empty_feature_pr(tmp_path: Path) -> None:
 def test_auto_lands_the_feature_pr_once_every_goal_landed_after_checking_its_diff(
     tmp_path: Path,
 ) -> None:
-    out = _ok(
-        probe(
-            tmp_path,
-            {
-                "work:g1": [_pushed("g1")],
-                "work:g2": [_pushed("h2")],
-                "chaperone:g1": [MERGED],
-                "chaperone:g2": [MERGED],
-            },
-            goals=("g1", "g2"),
-            **_feature(tmp_path, ["g1", "g2"]),
-        )
+    out = _probe_feature(
+        tmp_path,
+        {
+            "work:g1": [_pushed("g1")],
+            "work:g2": [_pushed("h2")],
+            "chaperone:g1": [MERGED],
+            "chaperone:g2": [MERGED],
+        },
+        ["g1", "g2"],
     )
     land = _prompts(out, "land:feature")
     assert len(land) == 1

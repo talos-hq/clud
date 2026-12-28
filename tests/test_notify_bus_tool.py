@@ -8,8 +8,10 @@ import importlib.util
 import json
 import os
 import socket
+import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,7 +25,10 @@ TOOL = Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/tools/notif
 
 def _load():
     spec = importlib.util.spec_from_file_location("notify_bus", TOOL)
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -112,6 +117,12 @@ def test_refuses_missing_or_wrong_token(broker, capsys):
     assert "refused: wrong token" in capsys.readouterr().err
 
 
+@dataclass(frozen=True)
+class _FsOp:
+    kind: str
+    mode: int | None = None
+
+
 @pytest.mark.skipif(IS_WINDOWS, reason="POSIX creation mode contract")
 def test_private_writer_requests_mode_and_replaces_content_atomically(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -119,17 +130,17 @@ def test_private_writer_requests_mode_and_replaces_content_atomically(
     destination = tmp_path / "bus.addr"
     destination.write_text("old")
     temporary = destination.with_name(f"bus.addr.{os.getpid()}.tmp")
-    operations: list[tuple[str, int | None]] = []
+    operations: list[_FsOp] = []
 
     def record_open(path: Path, flags: int, mode: int) -> int:
         assert path == temporary
         assert flags & os.O_CREAT
-        operations.append(("open", mode))
+        operations.append(_FsOp("open", mode))
         return os.open(path, flags, mode)
 
     def record_chmod(path: Path, mode: int) -> None:
         assert destination.read_text() == "old"
-        operations.append(("chmod", mode))
+        operations.append(_FsOp("chmod", mode))
         os.chmod(path, mode)
 
     def record_replace(source: Path, target: Path) -> None:
@@ -137,7 +148,7 @@ def test_private_writer_requests_mode_and_replaces_content_atomically(
         assert target == destination
         assert destination.read_text() == "old"
         assert source.read_text() == "new"
-        operations.append(("replace", None))
+        operations.append(_FsOp("replace", None))
         os.replace(source, target)
 
     # Patch only this tool's OS binding, preserving real filesystem operations.
@@ -149,7 +160,7 @@ def test_private_writer_requests_mode_and_replaces_content_atomically(
         ),
     )
     bus._write_private(destination, "new")
-    assert operations == [("open", 0o600), ("chmod", 0o600), ("replace", None)]
+    assert operations == [_FsOp("open", 0o600), _FsOp("chmod", 0o600), _FsOp("replace", None)]
     assert destination.read_text() == "new"
     assert not temporary.exists()
     if not IS_WINDOWS:
@@ -285,6 +296,7 @@ def _assert_windows_owner_dacl(destination, kernel, security):
         assert allow.mask == 0x1F01FF  # file GENERIC_ALL mapped to FILE_ALL_ACCESS
         user = bus._windows_user_sid(kernel, security)
         sid = ctypes.cast(user, ctypes.POINTER(w.LPVOID))[0]
+        assert ace.value is not None
         assert equal_sid(ace.value + AllowAce.sid_start.offset, sid)
     finally:
         assert not free(descriptor)

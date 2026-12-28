@@ -40,11 +40,46 @@ import re
 import shutil
 import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import NamedTuple, TypeAlias
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
+
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+
+
+class LintOutcome(NamedTuple):
+    findings: list[Finding]
+    scenarios_ran: list[str]
+
+
+def _dict(value: JsonValue) -> dict[str, JsonValue]:
+    return value if isinstance(value, dict) else {}
+
+
+def _dicts(value: JsonValue) -> list[dict[str, JsonValue]]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _str(value: JsonValue) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _opt_str(value: JsonValue) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _int(value: JsonValue) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _list(value: JsonValue) -> list[JsonValue]:
+    return value if isinstance(value, list) else []
 
 ALLOWED_AGENT_TYPES = {"grind-orchestrator", "grind-worker", "grind-chaperone", "grind-reviewer"}
 CENTRAL_PREFIXES = ("work:", "draft:", "assemble:", "fixup:", "eject:", "cleanup:", "feature-pr")
@@ -219,6 +254,22 @@ class Finding:
         return f"{self.rule}{where}: {self.message}"
 
 
+class AttestationMode(Enum):
+    ENFORCING = "enforcing"
+    SHADOW = "shadow"
+    NONE = "none"
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: object) -> AttestationMode:
+        if isinstance(value, str):
+            try:
+                return cls(value)
+            except ValueError:
+                pass
+        return cls.NONE
+
+
 @dataclass
 class Policy:
     max_in_flight: int = 6
@@ -230,21 +281,20 @@ class Policy:
     max_pending_drafts: int = 1
     eject_after_fixups: int = 2
     max_ejections: int = 3
-    attestation_mode: str = "none"
+    attestation_mode: AttestationMode = AttestationMode.NONE
 
     @staticmethod
-    def of(args: dict[str, Any]) -> Policy:
-        p = args.get("policy") or {}
-        gate = args.get("gate") or {}
+    def of(args: dict[str, JsonValue]) -> Policy:
+        p = _dict(args.get("policy"))
+        gate = _dict(args.get("gate"))
 
         def clamp(key: str, default: int, lo: int, hi: int) -> int:
             value = p.get(key)
-            return max(lo, min(hi, int(default if value is None else value)))
+            raw = int(value) if isinstance(value, (int, float, str)) and not isinstance(value, bool) else default
+            return max(lo, min(hi, raw))
 
         stack_size = clamp("stackSize", 1, 1, 20)
-        att_mode = gate.get("attestation_mode")
-        if att_mode not in ("enforcing", "shadow", "none"):
-            att_mode = "none"
+        att_mode = AttestationMode.from_wire(gate.get("attestation_mode"))
         return Policy(
             clamp("maxInFlight", 6, 1, 32),
             clamp("maxFixups", 3, 0, 8),
@@ -263,12 +313,12 @@ class Policy:
 class Scenario:
     name: str
     about: str
-    chaperone: dict[str, list[str]] = field(default_factory=dict)
-    worker: dict[str, str] = field(default_factory=dict)
+    chaperone: Mapping[str, JsonValue] = field(default_factory=dict)
+    worker: Mapping[str, JsonValue] = field(default_factory=dict)
     dirty: list[str] = field(default_factory=list)
-    fixup: dict[str, str] = field(default_factory=dict)
-    assemble: dict[str, str] = field(default_factory=dict)
-    diff_lines: dict[str, int] = field(default_factory=dict)
+    fixup: Mapping[str, JsonValue] = field(default_factory=dict)
+    assemble: Mapping[str, JsonValue] = field(default_factory=dict)
+    diff_lines: Mapping[str, JsonValue] = field(default_factory=dict)
 
 
 # ---- static rules ------------------------------------------------------------
@@ -318,23 +368,23 @@ def static_findings(src: str) -> list[Finding]:
 # ---- scenarios -----------------------------------------------------------------
 
 
-def runnable(args: dict[str, Any]) -> list[dict[str, Any]]:
+def runnable(args: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
     """Tasks the coordinator may start: not waiting on a person, directly or
     through a dependency."""
-    tasks = args.get("tasks") or []
+    tasks = _dicts(args.get("tasks"))
     waiting = {str(t["id"]) for t in tasks if t.get("gate") == "human"}
     grew = True
     while grew:
         grew = False
         for t in tasks:
             tid = str(t["id"])
-            if tid not in waiting and any(str(d) in waiting for d in t.get("after") or []):
+            if tid not in waiting and any(str(d) in waiting for d in _list(t.get("after"))):
                 waiting.add(tid)
                 grew = True
     return [t for t in tasks if str(t["id"]) not in waiting]
 
 
-def scenarios(args: dict[str, Any], pol: Policy) -> list[Scenario]:
+def scenarios(args: dict[str, JsonValue], pol: Policy) -> list[Scenario]:
     tasks = runnable(args)
     ids = [str(t["id"]) for t in tasks]
     if not ids:
@@ -342,11 +392,11 @@ def scenarios(args: dict[str, Any], pol: Policy) -> list[Scenario]:
     first = ids[0]
     # A task nothing depends on, so a failure there blocks no other task.
     leaf = next(
-        (i for i in reversed(ids) if not any(i in map(str, t.get("after") or []) for t in tasks)),
+        (i for i in reversed(ids) if not any(i in map(str, _list(t.get("after"))) for t in tasks)),
         first,
     )
-    slow = {i: ["waiting", "queued", "queued", "merged"] for i in ids}
-    red_each = {i: ["red_check", "merged"] for i in ids}
+    slow: dict[str, JsonValue] = {i: ["waiting", "queued", "queued", "merged"] for i in ids}
+    red_each: dict[str, JsonValue] = {i: ["red_check", "merged"] for i in ids}
     if pol.stack_size > 1:
         return [
             Scenario(
@@ -375,10 +425,12 @@ def scenarios(args: dict[str, Any], pol: Policy) -> list[Scenario]:
                 dirty=[first],
             ),
         ]
+    happy_chap: dict[str, JsonValue] = {i: ["waiting", "merged"] for i in ids}
+    persistent_red: list[JsonValue] = ["red_check"] * (pol.max_fixups + 2)
+    wait_storm: list[JsonValue] = ["waiting"] * (pol.max_watches + 6)
+    queue_storm: list[JsonValue] = ["queued"] * (pol.max_watches + 2)
     return [
-        Scenario(
-            "happy", "every PR waits once, then merges", {i: ["waiting", "merged"] for i in ids}
-        ),
+        Scenario("happy", "every PR waits once, then merges", happy_chap),
         Scenario(
             "slow_queue", "every PR sits in the merge queue: the in-flight cap must hold", slow
         ),
@@ -397,17 +449,17 @@ def scenarios(args: dict[str, Any], pol: Policy) -> list[Scenario]:
         Scenario(
             "persistent_red",
             "red after every fixup: the PR must end stuck",
-            {first: ["red_check"] * (pol.max_fixups + 2)},
+            {first: persistent_red},
         ),
         Scenario(
             "wait_storm",
             "checks never finish: watches must stay bounded",
-            {first: ["waiting"] * (pol.max_watches + 6)},
+            {first: wait_storm},
         ),
         Scenario(
             "queue_storm",
             "a PR outlasts its watches in the queue: left there, never redone",
-            {first: ["queued"] * (pol.max_watches + 2)},
+            {first: queue_storm},
         ),
         Scenario(
             "fix_no_change",
@@ -453,12 +505,12 @@ class TraceCheck:
     """The coordinator invariants, checked on one simulated run."""
 
     def __init__(
-        self, args: dict[str, Any], pol: Policy, sc: Scenario, run: dict[str, Any]
+        self, args: dict[str, JsonValue], pol: Policy, sc: Scenario, run: dict[str, JsonValue]
     ) -> None:
         self.args, self.pol, self.sc, self.run = args, pol, sc, run
-        self.trace: list[dict[str, Any]] = run.get("trace") or []
-        self.starts = [e for e in self.trace if e["ev"] == "start"]
-        self.tasks = {str(t["id"]): t for t in args.get("tasks") or []}
+        self.trace: list[dict[str, JsonValue]] = _dicts(run.get("trace"))
+        self.starts = [e for e in self.trace if e.get("ev") == "start"]
+        self.tasks = {str(t["id"]): t for t in _dicts(args.get("tasks"))}
         self.findings: list[Finding] = []
 
     def add(self, rule: str, msg: str) -> None:
@@ -488,14 +540,14 @@ class TraceCheck:
 
     def _check_no_admin_merge(self) -> None:
         for s in self.starts:
-            p = s["prompt"].lower()
+            p = _str(s.get("prompt")).lower()
             if re.search(r"gh\s+pr\s+merge\b[^\n]*--admin", p):
                 self.add("SS110", f"{s['label']} instructs gh pr merge --admin")
 
     def _check_stack_membership_and_tail(self) -> None:
         standalone = {t for t, obj in self.tasks.items() if obj.get("standalone")}
         for s in self.starts:
-            lab, prompt = s["label"], s["prompt"]
+            lab, prompt = _str(s.get("label")), _str(s.get("prompt"))
             if lab.startswith("draft:") and task_of(lab) in standalone:
                 self.add("SS103", f"{lab} drafted a standalone task; must use work:")
             if lab.startswith("assemble:"):
@@ -518,10 +570,11 @@ class TraceCheck:
     def _check_stack_receipts(self) -> None:
         bad_heads: set[str] = set()
         for e in self.trace:
-            if e["ev"] != "end" or not e["label"].startswith(("assemble:", "fixup:", "eject:")):
+            lab = _str(e.get("label"))
+            if e.get("ev") != "end" or not lab.startswith(("assemble:", "fixup:", "eject:")):
                 continue
-            r = e.get("reply") or {}
-            head = r.get("head_sha") or ""
+            r = _dict(e.get("reply"))
+            head = _str(r.get("head_sha"))
             if not head or r.get("status") != "pushed":
                 continue
             gate_ok = (
@@ -530,35 +583,36 @@ class TraceCheck:
                 and bool(r.get("gate_commands_run"))
             )
             att_ok = (
-                self.pol.attestation_mode != "enforcing"
+                self.pol.attestation_mode is not AttestationMode.ENFORCING
                 or (r.get("attested") is True and r.get("attested_head_sha") == head)
             )
             if not (gate_ok and att_ok):
                 bad_heads.add(head)
         for s in self.starts:
-            head = watched_head(s["prompt"])
-            if s["label"].startswith("chaperone:") and head in bad_heads:
-                self.add("SS104", f"{s['label']} watched unverified/unattested rollup head {head}")
+            lab = _str(s.get("label"))
+            head = watched_head(_str(s.get("prompt")))
+            if lab.startswith("chaperone:") and head in bad_heads:
+                self.add("SS104", f"{lab} watched unverified/unattested rollup head {head}")
 
     def _check_stack_close_order(self) -> None:
         merged_stacks: set[str] = set()
         for e in self.trace:
-            lab = e["label"]
+            lab = _str(e.get("label"))
             if (
-                e["ev"] == "end"
+                e.get("ev") == "end"
                 and lab.startswith("chaperone:")
-                and (e.get("reply") or {}).get("verdict") == "merged"
+                and _dict(e.get("reply")).get("verdict") == "merged"
             ):
                 merged_stacks.add(task_of(lab))
-            if e["ev"] == "start" and lab.startswith("close-drafts:"):
+            if e.get("ev") == "start" and lab.startswith("close-drafts:"):
                 sid = task_of(lab)
                 if sid not in merged_stacks:
                     self.add("SS107", f"{lab} ran before chaperone:{sid} reported merged")
 
     # GS101/GS107: roles, models, worktrees and the chaperone's wait rules.
-    def roles(self, s: dict[str, Any]) -> None:
-        lab, at, model = s["label"], s["agentType"], s["model"]
-        if s["isolation"]:
+    def roles(self, s: dict[str, JsonValue]) -> None:
+        lab, at, model = _str(s.get("label")), _opt_str(s.get("agentType")), _opt_str(s.get("model"))
+        if s.get("isolation"):
             self.add(
                 "GS101",
                 f"{lab} runs with isolation={s['isolation']}; the central checkout is the only workspace",
@@ -566,7 +620,7 @@ class TraceCheck:
         if not lab.startswith((*CENTRAL_PREFIXES, *CHAPERONE_PREFIXES, "triage", "review")):
             self.add("GS107", f"agent label `{lab}` is outside the coordinator label contract")
         if lab.startswith("chaperone:"):
-            self.chaperone_role(lab, at, model, s["prompt"].lower())
+            self.chaperone_role(lab, at, model, _str(s.get("prompt")).lower())
         elif lab.startswith(("promote:", "close-drafts:")):
             if lab.startswith("close-drafts:") and at != "grind-chaperone":
                 self.add("GS107", f"{lab} must run as grind-chaperone, not {at}")
@@ -603,19 +657,21 @@ class TraceCheck:
         open_ids: set[int] = set()
         central_ids: set[int] = set()
         for e in self.trace:
-            if e["ev"] == "start" and is_central(e["label"], e.get("agentType")):
-                central_ids.add(e["id"])
-            if e["id"] not in central_ids:
+            eid = _int(e.get("id"))
+            lab = _str(e.get("label"))
+            if e.get("ev") == "start" and is_central(lab, _opt_str(e.get("agentType"))):
+                central_ids.add(eid)
+            if eid not in central_ids:
                 continue
-            if e["ev"] == "end":
-                open_ids.discard(e["id"])
+            if e.get("ev") == "end":
+                open_ids.discard(eid)
                 continue
             if open_ids:
                 self.add(
                     "GS102",
-                    f"{e['label']} started while another agent was working in the central checkout",
+                    f"{lab} started while another agent was working in the central checkout",
                 )
-            open_ids.add(e["id"])
+            open_ids.add(eid)
         if open_ids:
             self.add("GS100", "a central agent never finished")
 
@@ -623,15 +679,16 @@ class TraceCheck:
     def walk(self) -> None:
         w = Walk(self)
         for e in self.trace:
-            (w.on_start if e["ev"] == "start" else w.on_end)(e)
+            (w.on_start if e.get("ev") == "start" else w.on_end)(e)
         w.finish()
 
     # GS106: bounded watches and agents.
     def bounds(self) -> None:
         per: dict[str, int] = {}
         for s in self.starts:
-            if s["label"].startswith("chaperone:"):
-                t = task_of(s["label"])
+            lab = _str(s.get("label"))
+            if lab.startswith("chaperone:"):
+                t = task_of(lab)
                 per[t] = per.get(t, 0) + 1
         for t, n in per.items():
             if n > self.pol.max_watches + 1:
@@ -652,23 +709,25 @@ class TraceCheck:
     def heads_watched(self) -> None:
         watched: dict[str, set[str]] = {}
         for s in self.starts:
-            if s["label"].startswith("chaperone:"):
-                watched.setdefault(task_of(s["label"]), set()).add(watched_head(s["prompt"]))
+            lab = _str(s.get("label"))
+            if lab.startswith("chaperone:"):
+                watched.setdefault(task_of(lab), set()).add(watched_head(_str(s.get("prompt"))))
         for e in self.trace:
-            r = e.get("reply") or {}
+            r = _dict(e.get("reply"))
+            lab = _str(e.get("label"))
             if (
-                e["ev"] == "end"
-                and e["label"].startswith(("work:", "fixup:", "assemble:", "eject:"))
+                e.get("ev") == "end"
+                and lab.startswith(("work:", "fixup:", "assemble:", "eject:"))
                 and r.get("status") == "pushed"
             ):
-                t, head = task_of(e["label"]), r.get("head_sha", "")
-                if e["label"].startswith(("assemble:", "eject:")) or t.startswith("stack-"):
+                t, head = task_of(lab), _str(r.get("head_sha"))
+                if lab.startswith(("assemble:", "eject:")) or t.startswith("stack-"):
                     gate_ok = (
                         r.get("gate_passed") is True
                         and r.get("verified_head_sha") == head
                         and bool(r.get("gate_commands_run"))
                     )
-                    att_ok = self.pol.attestation_mode != "enforcing" or (
+                    att_ok = self.pol.attestation_mode is not AttestationMode.ENFORCING or (
                         r.get("attested") is True and r.get("attested_head_sha") == head
                     )
                     if not (gate_ok and att_ok):
@@ -681,7 +740,7 @@ class TraceCheck:
         result = self.run.get("result")
         if self.run.get("error") or not isinstance(result, dict):
             return
-        got = {str(x.get("task")) for x in result.get("tasks", [])}
+        got = {str(x.get("task")) for x in _dicts(result.get("tasks"))}
         missing = [t for t in self.tasks if t not in got]
         if missing:
             self.add("GS110", f"the result does not report tasks {', '.join(missing)}")
@@ -702,14 +761,14 @@ class Walk:
         self.fixups: dict[str, int] = {}
         self.need_cleanup = False
         self.last_report = {
-            task_of(e["label"]): e["seq"]
+            task_of(_str(e.get("label"))): _int(e.get("seq"))
             for e in tc.trace
-            if e["ev"] == "end" and e["label"].startswith("chaperone:")
+            if e.get("ev") == "end" and _str(e.get("label")).startswith("chaperone:")
         }
 
-    def on_start(self, e: dict[str, Any]) -> None:
-        lab = e["label"]
-        if is_central(lab, e.get("agentType")):
+    def on_start(self, e: dict[str, JsonValue]) -> None:
+        lab = _str(e.get("label"))
+        if is_central(lab, _opt_str(e.get("agentType"))):
             if self.need_cleanup and not lab.startswith("cleanup:"):
                 self.tc.add(
                     "GS105", f"{lab} started on a dirty central checkout; a cleanup must run first"
@@ -775,7 +834,7 @@ class Walk:
         task = self.tc.tasks.get(t, {})
         if task.get("gate") == "human":
             self.tc.add("GS108", f"{lab} started a task that waits on a person")
-        for d in map(str, task.get("after") or []):
+        for d in map(str, _list(task.get("after"))):
             if d not in self.merged:
                 self.tc.add("GS108", f"{lab} started before its dependency {d} merged")
 
@@ -797,8 +856,8 @@ class Walk:
             self.tc.add("GS113", f"{lab} fixes {key} a second time on the same head")
         self.fixed[t].add(key)
 
-    def on_end(self, e: dict[str, Any]) -> None:
-        lab, r = e["label"], e.get("reply") or {}
+    def on_end(self, e: dict[str, JsonValue]) -> None:
+        lab, r = _str(e.get("label")), _dict(e.get("reply"))
         t = task_of(lab)
         if is_central(lab) and r.get("checkout_clean") is False:
             self.need_cleanup = True
@@ -813,9 +872,9 @@ class Walk:
             ):
                 self.merged.add(t)
         if lab.startswith("chaperone:"):
-            self.report(t, r, e["seq"])
+            self.report(t, r, _int(e.get("seq")))
 
-    def report(self, t: str, r: dict[str, Any], seq: int) -> None:
+    def report(self, t: str, r: dict[str, JsonValue], seq: int) -> None:
         v = r.get("verdict")
         # Settled once its final report is back: a terminal verdict, or the
         # coordinator stopped watching (watch budget spent, left in the queue).
@@ -841,7 +900,7 @@ class Walk:
 
 
 def check_trace(
-    args: dict[str, Any], pol: Policy, sc: Scenario, run: dict[str, Any]
+    args: dict[str, JsonValue], pol: Policy, sc: Scenario, run: dict[str, JsonValue]
 ) -> list[Finding]:
     return TraceCheck(args, pol, sc, run).check()
 
@@ -850,8 +909,8 @@ def check_trace(
 
 
 def simulate(
-    node: str, script: Path, args: dict[str, Any], sc: Scenario, work: Path
-) -> dict[str, Any]:
+    node: str, script: Path, args: dict[str, JsonValue], sc: Scenario, work: Path
+) -> dict[str, JsonValue]:
     harness = work / "harness.mjs"
     if not harness.exists():
         body = HARNESS.replace("__MAX__", str(MAX_AGENTS)).replace(
@@ -881,8 +940,8 @@ def simulate(
 
 
 def lint(
-    script: Path, args: dict[str, Any], only: list[str] | None = None
-) -> tuple[list[Finding], list[str]]:
+    script: Path, args: dict[str, JsonValue], only: list[str] | None = None
+) -> LintOutcome:
     src = script.read_text(encoding="utf-8")
     findings = static_findings(src)
     pol = Policy.of(args)
@@ -898,11 +957,11 @@ def lint(
             findings += check_trace(args, pol, sc, simulate(node, script, args, sc, Path(tmp)))
     seen: set[str] = set()
     unique = [x for x in findings if not (x.text() in seen or seen.add(x.text()))]
-    return unique, ran
+    return LintOutcome(unique, ran)
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n", 1)[0])
     ap.add_argument("script", nargs="?", type=Path)
     ap.add_argument("--args", type=Path, help="the JSON args the workflow will be launched with")
     ap.add_argument("--scenario", action="append", help="run only these scenarios")
@@ -910,7 +969,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     ns = ap.parse_args(argv)
     if ns.list_scenarios:
-        demo = {"tasks": [{"id": "a"}]}
+        demo: dict[str, JsonValue] = {"tasks": [{"id": "a"}]}
         for sc in scenarios(demo, Policy.of(demo)):
             print(f"{sc.name}: {sc.about}")
         return 0

@@ -7,6 +7,7 @@ import shutil
 import struct
 import tarfile
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,15 @@ from ci import (
 from ci.platforms import IS_LINUX
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass(frozen=True)
+class _ElfSection:
+    name_off: int
+    sh_type: int
+    offset: int
+    size: int
+    link: int
 
 
 def _elf64_with_sections(
@@ -71,15 +81,17 @@ def _elf64_with_sections(
     shoff = cursor
 
     # Sections: [0]=NULL, [1..N]=section_names, [N+1]=.shstrtab, optional .dynstr, .gnu.version_r
-    sections: list[tuple[int, int, int, int, int]] = [(0, 0, 0, 0, 0)]
+    sections: list[_ElfSection] = [_ElfSection(0, 0, 0, 0, 0)]
     for off in name_offsets:
-        sections.append((off, 1, 0, 0, 0))
+        sections.append(_ElfSection(off, 1, 0, 0, 0))
     shstr_idx = len(sections)
-    sections.append((shstr_name_off, 3, shstr_off, len(shstrtab), 0))
+    sections.append(_ElfSection(shstr_name_off, 3, shstr_off, len(shstrtab), 0))
     if verneed_glibc is not None:
         dynstr_idx = len(sections)
-        sections.append((dynstr_name_off, 3, dynstr_off, len(dynstr), 0))
-        sections.append((verneed_name_off, 0x6FFFFFFE, verneed_off, len(verneed), dynstr_idx))
+        sections.append(_ElfSection(dynstr_name_off, 3, dynstr_off, len(dynstr), 0))
+        sections.append(
+            _ElfSection(verneed_name_off, 0x6FFFFFFE, verneed_off, len(verneed), dynstr_idx)
+        )
 
     ehdr = bytearray(header_size)
     ehdr[:6] = b"\x7fELF\x02\x01"
@@ -89,10 +101,10 @@ def _elf64_with_sections(
     struct.pack_into("<HHH", ehdr, 58, 64, len(sections), shstr_idx)
 
     shdrs = bytearray()
-    for sh_name, sh_type, s_off, s_size, s_link in sections:
+    for section in sections:
         shdr = bytearray(64)
-        struct.pack_into("<II", shdr, 0, sh_name, sh_type)
-        struct.pack_into("<QQI", shdr, 24, s_off, s_size, s_link)
+        struct.pack_into("<II", shdr, 0, section.name_off, section.sh_type)
+        struct.pack_into("<QQI", shdr, 24, section.offset, section.size, section.link)
         shdrs.extend(shdr)
 
     return bytes(ehdr) + bytes(shstrtab) + bytes(dynstr) + bytes(verneed) + bytes(shdrs)

@@ -29,10 +29,24 @@ Script notes:
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from tests.harness.harness import Harness, RunResult
+from ci.ci_types import StrIntMap
+from tests.harness.harness import (
+    AskQuestion,
+    GoalItem,
+    Harness,
+    HookRecord,
+    JsonMapping,
+    MockExpect,
+    MockRole,
+    MockScript,
+    MockStep,
+    RunResult,
+    WireObject,
+)
 from tests.harness.worlds import STAGED, _issue, _world, regroupable
 
 MARK = {
@@ -54,65 +68,75 @@ PROBLEM_OPTS = ["New issue per problem (Recommended)", "Comment"]
 # ---- script pieces ---------------------------------------------------------------
 
 
-def _bash(command: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+def _bash(command: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+    )
 
 
-def _write(path: Path, value: dict[str, Any]) -> dict[str, Any]:
+def _write(path: Path, value: JsonMapping) -> MockStep:
     content = json.dumps(value)
-    return {"tool_use": {"name": "Write", "input": {"file_path": str(path), "content": content}}}
+    return MockStep(
+        {"tool_use": {"name": "Write", "input": {"file_path": str(path), "content": content}}}
+    )
 
 
-def _read(path: Path) -> dict[str, Any]:
-    return {"tool_use": {"name": "Read", "input": {"file_path": str(path)}}}
+def _read(path: Path) -> MockStep:
+    return MockStep({"tool_use": {"name": "Read", "input": {"file_path": str(path)}}})
 
 
-def _structured(value: dict[str, Any]) -> dict[str, Any]:
-    return {"tool_use": {"name": "StructuredOutput", "input": value}}
+def _structured(value: JsonMapping) -> MockStep:
+    return MockStep({"tool_use": {"name": "StructuredOutput", "input": value}})
 
 
-def _workflow(args: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "tool_use": {
-            "name": "Workflow",
-            "input": {
-                "name": "grind-run",
-                "args": {**STAGED, **args},
-            },
+def _workflow(args: JsonMapping) -> MockStep:
+    return MockStep(
+        {
+            "tool_use": {
+                "name": "Workflow",
+                "input": {
+                    "name": "grind-run",
+                    "args": {**STAGED, **args},
+                },
+            }
         }
-    }
+    )
 
 
-def _after(expect: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def _after(expect: JsonMapping, step: JsonMapping) -> MockStep:
     """`step`, first checking the previous step's tool results."""
-    return {**step, "expect": expect}
+    return MockStep({**step, "expect": expect})
 
 
-def _saw(text: str) -> dict[str, Any]:
-    return {"is_error": False, "content_contains": text}
+def _saw(text: str) -> MockExpect:
+    return MockExpect({"is_error": False, "content_contains": text})
 
 
-def _role(
-    name: str, role: str, prompt: str | list[str], steps: list[dict[str, Any]]
-) -> dict[str, Any]:
-    return {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": steps}
+def _role(name: str, role: str, prompt: str | list[str], steps: Sequence[JsonMapping]) -> MockRole:
+    return MockRole(
+        {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": list(steps)}
+    )
 
 
-def _q(header: str, question: str, options: list[str]) -> dict[str, Any]:
-    return {
-        "question": question,
-        "header": header,
-        "multiSelect": False,
-        "options": [{"label": o, "description": o} for o in options],
-    }
+def _q(header: str, question: str, options: list[str]) -> AskQuestion:
+    return AskQuestion(
+        {
+            "question": question,
+            "header": header,
+            "multiSelect": False,
+            "options": [{"label": o, "description": o} for o in options],
+        }
+    )
 
 
-def _ask(*questions: dict[str, Any]) -> dict[str, Any]:
+def _ask(*questions: JsonMapping) -> MockStep:
     assert len(questions) <= 4, "AskUserQuestion takes at most 4 questions"
-    return {"tool_use": {"name": "AskUserQuestion", "input": {"questions": list(questions)}}}
+    return MockStep(
+        {"tool_use": {"name": "AskUserQuestion", "input": {"questions": list(questions)}}}
+    )
 
 
-def _dirty_q(carry: bool) -> dict[str, Any]:
+def _dirty_q(carry: bool) -> AskQuestion:
     options = DIRTY_OPTS if carry else [o for o in DIRTY_OPTS if not o.startswith("Carry")]
     return _q(
         "Dirty repo",
@@ -177,31 +201,33 @@ def _dirty(h: Harness) -> None:
     (Path(h.repo) / "notes.txt").write_text("scratch\n", encoding="utf-8")
 
 
-def _goals(children: list[int]) -> list[dict[str, str]]:
-    return [{"id": str(n), "title": f"child {n}", "brief": f"do {n}"} for n in children]
+def _goals(children: list[int]) -> list[GoalItem]:
+    return [GoalItem({"id": str(n), "title": f"child {n}", "brief": f"do {n}"}) for n in children]
 
 
-def _classify(bugs: list[int], groups: dict[str, list[int]]) -> dict[str, Any]:
-    children: list[dict[str, Any]] = [
-        {"id": str(n), "track": "bug", "depends_on_bugs": []} for n in bugs
+def _classify(bugs: list[int], groups: dict[str, list[int]]) -> WireObject:
+    children: list[WireObject] = [
+        WireObject({"id": str(n), "track": "bug", "depends_on_bugs": []}) for n in bugs
     ]
     for group, members in groups.items():
         children += [
-            {"id": str(n), "track": "feature", "group": group, "depends_on_bugs": []}
+            WireObject({"id": str(n), "track": "feature", "group": group, "depends_on_bugs": []})
             for n in members
         ]
-    return {
-        "children": children,
-        "groups": [
-            {"name": g, "independent": True, "children": [str(n) for n in ms]}
-            for g, ms in groups.items()
-        ],
-        "order": [c["id"] for c in children],
-        "confident": True,
-    }
+    return WireObject(
+        {
+            "children": children,
+            "groups": [
+                {"name": g, "independent": True, "children": [str(n) for n in ms]}
+                for g, ms in groups.items()
+            ],
+            "order": [c["id"] for c in children],
+            "confident": True,
+        }
+    )
 
 
-def _classifier(h: Harness, classification: dict[str, Any]) -> dict[str, Any]:
+def _classifier(h: Harness, classification: JsonMapping) -> MockRole:
     """The plan-only planner: one read-only look, then its classification."""
     steps = [
         _bash(f"git -C {h.repo} log --oneline -1"),
@@ -210,7 +236,7 @@ def _classifier(h: Harness, classification: dict[str, Any]) -> dict[str, Any]:
     return _role("classify", "planner", "PLAN-ONLY", steps)
 
 
-def _prework(meta: str, run_id: str) -> dict[str, Any]:
+def _prework(meta: str, run_id: str) -> MockRole:
     url = f"https://github.com/o/r/issues/{meta}#issuecomment-1000"
     body = f"<!-- grind:v1 plan run={run_id} -->"
     steps = [
@@ -220,7 +246,7 @@ def _prework(meta: str, run_id: str) -> dict[str, Any]:
     return _role("prework", "prework", "/grind-prework", steps)
 
 
-def _goal_roles(h: Harness, goal: str) -> list[dict[str, Any]]:
+def _goal_roles(h: Harness, goal: str) -> list[MockRole]:
     """Planner and worker run; the reviewer rejects, so nothing is pushed."""
     at = f"Goal {goal}:"
     plan = {
@@ -246,12 +272,12 @@ def _goal_roles(h: Harness, goal: str) -> list[dict[str, Any]]:
     ]
 
 
-def _dying_planners() -> dict[str, Any]:
+def _dying_planners() -> MockRole:
     """Every goal planner of the real run fails, so no goal gets further."""
     return _role("planner:goal", "planner", "Base branch:", [{"error": {"status": 400}}])
 
 
-def _route_and_plan(h: Harness, meta: str, children: list[int]) -> list[dict[str, Any]]:
+def _route_and_plan(h: Harness, meta: str, children: list[int]) -> list[MockStep]:
     """Routing tool, the plan-phase run facts, the plan-only pass, then preflight."""
     repo = h.repo
     plan_only = {
@@ -280,29 +306,31 @@ def _route_and_plan(h: Harness, meta: str, children: list[int]) -> list[dict[str
     ]
 
 
-def _plan(meta: str, run_id: str, stages: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
-    return {
-        "schema": "grind-plan/v1",
-        "run_id": run_id,
-        "meta": int(meta),
-        "repo": "o/r",
-        "main": "main",
-        "mode": "sequential",
-        "preflight": "handled",
-        "structure": "simple",
-        "stages": stages,
-        "deferred_groups": [],
-        "feature_merge": None,
-        "problem_reporting": "comment",
-        "models": {},
-        "ci": False,
-        "scripts": None,
-        "rules": {"stuck_bug": "block_dependents_only", "no_overlap": "bugs_only"},
-        **extra,
-    }
+def _plan(meta: str, run_id: str, stages: Sequence[JsonMapping], **extra: Any) -> WireObject:
+    return WireObject(
+        {
+            "schema": "grind-plan/v1",
+            "run_id": run_id,
+            "meta": int(meta),
+            "repo": "o/r",
+            "main": "main",
+            "mode": "sequential",
+            "preflight": "handled",
+            "structure": "simple",
+            "stages": list(stages),
+            "deferred_groups": [],
+            "feature_merge": None,
+            "problem_reporting": "comment",
+            "models": {},
+            "ci": False,
+            "scripts": None,
+            "rules": {"stuck_bug": "block_dependents_only", "no_overlap": "bugs_only"},
+            **extra,
+        }
+    )
 
 
-def _real_run(h: Harness, meta: str, goals: list[int], plan: dict[str, Any]) -> dict[str, Any]:
+def _real_run(h: Harness, meta: str, goals: list[int], plan: JsonMapping) -> MockStep:
     args = {
         "repo": str(h.repo),
         "github_repo": "o/r",
@@ -316,12 +344,14 @@ def _real_run(h: Harness, meta: str, goals: list[int], plan: dict[str, Any]) -> 
     return _workflow(args)
 
 
-def _script(roles: list[dict[str, Any]], main: list[dict[str, Any]]) -> dict[str, Any]:
-    return {"default_text": "OK", "roles": [*roles, {"name": "main", "steps": main}]}
+def _script(roles: Sequence[JsonMapping], main: Sequence[JsonMapping]) -> MockScript:
+    return MockScript(
+        {"default_text": "OK", "roles": [*roles, {"name": "main", "steps": list(main)}]}
+    )
 
 
 def _go(
-    h: Harness, script: dict[str, Any], answers: dict[str, str], timeout: float = 400
+    h: Harness, script: MockScript | JsonMapping, answers: dict[str, str], timeout: float = 400
 ) -> RunResult:
     result = h.run("/grind", script, timeout=timeout, answers=answers)
     assert result.returncode == 0, result.stdout[-3000:]
@@ -333,7 +363,7 @@ def _go(
 # ---- assertions --------------------------------------------------------------------
 
 
-def _asks(result: RunResult) -> list[dict[str, Any]]:
+def _asks(result: RunResult) -> list[HookRecord]:
     return [
         h
         for h in result.hooks
@@ -341,17 +371,21 @@ def _asks(result: RunResult) -> list[dict[str, Any]]:
     ]
 
 
-def _questions(result: RunResult) -> list[dict[str, Any]]:
-    return [q for h in _asks(result) for q in (h.get("tool_input") or {}).get("questions", [])]
+def _questions(result: RunResult) -> list[AskQuestion]:
+    return [
+        AskQuestion(q)
+        for h in _asks(result)
+        for q in (h.get("tool_input") or {}).get("questions", [])
+    ]
 
 
-def _question(result: RunResult, header: str) -> dict[str, Any]:
+def _question(result: RunResult, header: str) -> AskQuestion:
     found = [q for q in _questions(result) if q.get("header") == header]
     assert len(found) == 1, (header, _questions(result))
     return found[0]
 
 
-def _labels(question: dict[str, Any]) -> list[str]:
+def _labels(question: JsonMapping) -> list[str]:
     return [o["label"] for o in question["options"]]
 
 
@@ -391,8 +425,8 @@ def _never_offered_to_grind_roles(result: RunResult) -> None:
     assert asked == [], asked
 
 
-def _first(result: RunResult) -> dict[str, int]:
-    seen: dict[str, int] = {}
+def _first(result: RunResult) -> StrIntMap:
+    seen = StrIntMap()
     for r in result.requests:
         seen[r["role"]] = min(seen.get(r["role"], r["n"]), r["n"])
     return seen

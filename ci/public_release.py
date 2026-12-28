@@ -384,7 +384,8 @@ def verify_prerelease_command(tag: str, native_dir: Path, prior_path: Path, outp
     version = tag.removeprefix("v")
     expected = verify_native_assets(native_dir, version)
     expected_assets = {
-        name: ExpectedAsset(size=size, digest=digest) for name, (size, digest) in expected.items()
+        name: ExpectedAsset(size=verified.size_bytes, digest=verified.sha256)
+        for name, verified in expected.items()
     }
     release = release_by_tag(tag)
     snapshot = {**prior, **require_prerelease(release, tag, expected_assets)}
@@ -393,8 +394,9 @@ def verify_prerelease_command(tag: str, native_dir: Path, prior_path: Path, outp
     for asset in release["assets"]:
         if asset["name"] not in expected:
             continue
-        data = public_bytes(asset["browser_download_url"], expected[asset["name"]][0])
-        if (len(data), hashlib.sha256(data).hexdigest()) != expected[asset["name"]]:
+        verified = expected[asset["name"]]
+        data = public_bytes(asset["browser_download_url"], verified.size_bytes)
+        if len(data) != verified.size_bytes or hashlib.sha256(data).hexdigest() != verified.sha256:
             raise ValueError(f"anonymous public asset differs from final bytes: {asset['name']}")
     catalog_url = next(
         asset["browser_download_url"]

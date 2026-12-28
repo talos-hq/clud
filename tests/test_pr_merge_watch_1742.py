@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -94,25 +95,42 @@ def _stale_checks() -> list[dict]:
 
 def _gate(watcher, head_checks):
     rollup = [
-        watcher.CheckRow("build", "cancel", "CANCELLED", _link(STALE_RUN, 1)),
-        watcher.CheckRow(AGGREGATE, "fail", "FAILURE", _link(STALE_RUN, 2)),
-        watcher.CheckRow("build", "pending", "IN_PROGRESS", _link(LIVE_RUN, 3)),
+        watcher.CheckRow("build", "cancel", watcher.CheckRowState.CANCELLED, _link(STALE_RUN, 1)),
+        watcher.CheckRow(AGGREGATE, "fail", watcher.CheckRowState.FAILURE, _link(STALE_RUN, 2)),
+        watcher.CheckRow("build", "pending", watcher.CheckRowState.IN_PROGRESS, _link(LIVE_RUN, 3)),
     ]
     return watcher.GateSnapshot(
-        pr=watcher.PRSnapshot(1624, "OPEN", "MERGEABLE", SHA, "main", "feat", "BLOCKED"),
+        pr=watcher.PRSnapshot(
+            1624,
+            watcher.PRState.OPEN,
+            "MERGEABLE",
+            SHA,
+            "main",
+            "feat",
+            watcher.MergeState.BLOCKED,
+        ),
         checks=rollup,
         human_review_ids=frozenset(),
-        coderabbit_probe=watcher.CodeRabbitProbe("not_detected", 0),
-        coderabbit=watcher.CodeRabbitObservation("quiet"),
+        coderabbit_probe=watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.NOT_DETECTED, 0),
+        coderabbit=watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET),
         head_checks=head_checks,
     )
 
 
-def _drive(watcher, monkeypatch, gates: list) -> tuple[int, list, int]:
+@dataclass(frozen=True)
+class _DriveResult:
+    code: int
+    cancels: list
+    polls: int
+
+
+def _drive(watcher, monkeypatch, gates: list) -> _DriveResult:
     monkeypatch.setattr(
         watcher.PRSnapshot,
         "fetch",
-        lambda *_a: watcher.PRSnapshot(1624, "OPEN", "MERGEABLE", SHA, "main", "feat"),
+        lambda *_a: watcher.PRSnapshot(
+            1624, watcher.PRState.OPEN, "MERGEABLE", SHA, "main", "feat"
+        ),
     )
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *_a: None)
     monkeypatch.setattr(watcher, "emit_progress_report", lambda *_a, **_k: None)
@@ -132,10 +150,11 @@ def _drive(watcher, monkeypatch, gates: list) -> tuple[int, list, int]:
         return gates[index]
 
     monkeypatch.setattr(watcher, "fetch_gate_snapshot", fetch_gate)
-    opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
+    opts = watcher.CancelOptions({"fail"}, watcher.CancelMode.RUNS, 30, False, False, True, False)
     with pytest.raises(SystemExit) as exc:
         watcher.watch(watcher.WatchConfig(1624, REPO, 20, 3600, None, opts, None))
-    return exc.value.code, cancels, polls["n"]
+    assert isinstance(exc.value.code, int)
+    return _DriveResult(exc.value.code, cancels, polls["n"])
 
 
 def test_stale_aggregate_in_the_rollup_fallback_never_cancels_the_live_run(
@@ -156,26 +175,26 @@ def test_stale_aggregate_in_the_rollup_fallback_never_cancels_the_live_run(
         _runs("completed", "success"),
     )
 
-    code, cancels, polls = _drive(
+    result = _drive(
         watcher,
         monkeypatch,
         [_gate(watcher, None), _gate(watcher, live_running), _gate(watcher, live_green)],
     )
 
-    assert cancels == []
-    assert code == watcher.EXIT_GREEN
-    assert polls == 3
+    assert result.cancels == []
+    assert result.code == watcher.EXIT_GREEN
+    assert result.polls == 3
 
 
 def test_rollup_failure_without_run_data_never_becomes_a_verdict(watcher, monkeypatch) -> None:
     """A rollup cannot tell a superseded run's check from a live one, so it
     never decides a failure: persistent missing run data is `unreachable`,
     and nothing is cancelled."""
-    code, cancels, polls = _drive(watcher, monkeypatch, [_gate(watcher, None)])
+    result = _drive(watcher, monkeypatch, [_gate(watcher, None)])
 
-    assert cancels == []
-    assert code == watcher.EXIT_GITHUB_UNREACHABLE
-    assert polls == watcher.MAX_CONSECUTIVE_API_FAILURES
+    assert result.cancels == []
+    assert result.code == watcher.EXIT_GITHUB_UNREACHABLE
+    assert result.polls == watcher.MAX_CONSECUTIVE_API_FAILURES
 
 
 def test_judged_stale_aggregate_keeps_watching_and_cancels_nothing(watcher) -> None:
@@ -188,6 +207,6 @@ def test_judged_stale_aggregate_keeps_watching_and_cancels_nothing(watcher) -> N
         None,
         head_branch="feat",
     )
-    assert verdict.state == "pending"
+    assert verdict.state is watcher.VerdictState.PENDING
     assert verdict.failing == []
     assert verdict.failing_run_ids == {}

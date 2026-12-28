@@ -85,7 +85,7 @@ def test_artifact_write_failure_still_truncates(tool, capsys, tmp_path, monkeypa
 
 def test_pr_merge_watch_caps_a_giant_first_error_line():
     pmw = _load("pr_merge_watch", TOOLS / "github" / "pr_merge_watch.py")
-    check = pmw.CheckRow(name="unit", state="FAILURE", bucket="fail", link="")
+    check = pmw.CheckRow(name="unit", state=pmw.CheckRowState.FAILURE, bucket="fail", link="")
     giant = "error: " + "z" * 50_000
     rendered = pmw.FailureReport(check, "123", giant, None).render()
     assert len(rendered) < 4096

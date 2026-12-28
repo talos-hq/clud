@@ -4,11 +4,44 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
+
+from ci.ci_types import JsonValue
+from tests.harness.harness import JsonMapping, ToolResultBlock, WireObject
+
+
+@dataclass(frozen=True)
+class ContextText:
+    """One expected or observed message text entry attributed to a role."""
+
+    role: str
+    text: str
+
+
+@dataclass(frozen=True)
+class HistoryEntry:
+    """One canonicalized content block in the append-only conversation prefix."""
+
+    role: str
+    block: dict[str, JsonValue]
+
+
+class MessageRecord(WireObject):
+    """One Anthropic API message entry."""
+
+
+class ContentBlock(WireObject):
+    """One content block inside a message."""
+
+
+class AuditReport(WireObject):
+    """Summary metrics returned by `audit_context`."""
 
 
 def audit_context(
-    requests: list[dict[str, Any]],
+    requests: Sequence[JsonMapping],
     *,
     instruction_marker: str,
     output_markers: list[str],
@@ -17,11 +50,11 @@ def audit_context(
     forbidden_markers: tuple[str, ...] = (),
     history_counts: list[int] | None = None,
     expected_payloads: list[str] | None = None,
-    extra_context_texts: dict[int, list[tuple[str, str]]] | None = None,
-    expected_tool_calls: list[dict[str, Any]] | None = None,
+    extra_context_texts: dict[int, list[ContextText]] | None = None,
+    expected_tool_calls: Sequence[JsonMapping] | None = None,
     extra_assistant_texts: dict[int, list[str]] | None = None,
     instruction_sections: list[str] | None = None,
-) -> dict[str, Any]:
+) -> AuditReport:
     """Reject duplicates and unaccounted growth, including unchanged-history replay."""
     expected = (
         history_counts if history_counts is not None else list(range(len(output_markers) + 1))
@@ -30,11 +63,11 @@ def audit_context(
     first = requests[0]["context_bytes"]
     assert first["request"] <= initial_budget, "initial context exceeds its reviewed budget"
     previous_bytes = first["request"]
-    previous_results: dict[str, Any] = {}
+    previous_results: dict[str, JsonValue] = {}
     previous_ids: list[str] = []
-    previous_history: list[tuple[str, Any]] = []
+    previous_history: list[HistoryEntry] = []
     baseline_context = _message_context(requests[0])
-    sizes = []
+    sizes: list[dict[str, int]] = []
     for turn, request in enumerate(requests):
         history_count = expected[turn]
         measured = request["context_bytes"]
@@ -83,18 +116,27 @@ def audit_context(
                 "unexplained context growth"
             )
         previous_bytes = measured["request"]
-        sizes.append({key: measured[key] for key in ("request", "system", "tools", "messages")})
-    return {
-        "request_count": len(requests),
-        "cumulative_request_bytes": sum(x["request"] for x in sizes),
-        "initial_request_bytes": sizes[0]["request"],
-        "requests": sizes,
-    }
+        sizes.append(
+            {
+                "request": measured["request"],
+                "system": measured["system"],
+                "tools": measured["tools"],
+                "messages": measured["messages"],
+            }
+        )
+    return AuditReport(
+        {
+            "request_count": len(requests),
+            "cumulative_request_bytes": sum(x["request"] for x in sizes),
+            "initial_request_bytes": sizes[0]["request"],
+            "requests": sizes,
+        }
+    )
 
 
-def _tool_results(request: dict[str, Any]) -> list[dict[str, Any]]:
+def _tool_results(request: JsonMapping) -> list[ToolResultBlock]:
     return [
-        block
+        ToolResultBlock(block)
         for message in request.get("messages", [])
         if isinstance(message.get("content"), list)
         for block in message["content"]
@@ -102,18 +144,16 @@ def _tool_results(request: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _check_history_prefix(
-    request: dict[str, Any], previous: list[tuple[str, Any]]
-) -> list[tuple[str, Any]]:
-    history = []
+def _check_history_prefix(request: JsonMapping, previous: list[HistoryEntry]) -> list[HistoryEntry]:
+    history: list[HistoryEntry] = []
     for message in request["messages"]:
         content = message["content"]
         blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
         for block in blocks:
             history.append(
-                (
-                    message["role"],
-                    {key: value for key, value in block.items() if key != "cache_control"},
+                HistoryEntry(
+                    role=message["role"],
+                    block={key: value for key, value in block.items() if key != "cache_control"},
                 )
             )
     assert history[: len(previous)] == previous, (
@@ -134,23 +174,23 @@ def _texts(content: Any) -> list[str]:
     ]
 
 
-def _message_context(request: dict[str, Any]) -> list[tuple[str, str]]:
+def _message_context(request: JsonMapping) -> list[ContextText]:
     return [
-        (message["role"], text)
+        ContextText(role=message["role"], text=text)
         for message in request.get("messages", [])
         if message.get("role") in {"user", "system"}
         for text in _texts(message.get("content"))
     ]
 
 
-def _check_repeated_text(request: dict[str, Any]) -> None:
+def _check_repeated_text(request: JsonMapping) -> None:
     texts = _texts(request.get("system_blocks", request.get("system")))
-    texts.extend(text for _, text in _message_context(request))
+    texts.extend(entry.text for entry in _message_context(request))
     assert len(texts) == len(set(texts)), "context block was repeated"
 
 
 def _check_outputs(
-    results: list[dict[str, Any]],
+    results: Sequence[JsonMapping],
     markers: list[str],
     count: int,
     payloads: list[str] | None,
@@ -174,7 +214,7 @@ def _check_outputs(
         )
 
 
-def audit_retry(first: dict[str, Any], retry: dict[str, Any]) -> None:
+def audit_retry(first: JsonMapping, retry: JsonMapping) -> None:
     assert (
         first["context_bytes"]["body_fingerprint"] == retry["context_bytes"]["body_fingerprint"]
     ), "retry changed the received request body"
@@ -182,9 +222,9 @@ def audit_retry(first: dict[str, Any], retry: dict[str, Any]) -> None:
     assert first["context_bytes"] == retry["context_bytes"], "retry changed context metrics"
 
 
-def _check_instruction_sections(request: dict[str, Any], sections: list[str]) -> None:
+def _check_instruction_sections(request: JsonMapping, sections: list[str]) -> None:
     texts = _texts(request.get("system_blocks", request.get("system")))
-    texts.extend(text for _, text in _message_context(request))
+    texts.extend(entry.text for entry in _message_context(request))
     for section in sections:
         assert sum(text.count(section) for text in texts) == 1, (
             "instruction section repeated or lost"
@@ -199,8 +239,8 @@ def _check_instruction_sections(request: dict[str, Any], sections: list[str]) ->
 
 
 def _check_assistant_history(
-    request: dict[str, Any],
-    expected: list[dict[str, Any]],
+    request: JsonMapping,
+    expected: Sequence[JsonMapping],
     expected_texts: list[str],
 ) -> None:
     messages = [message for message in request["messages"] if message.get("role") == "assistant"]
@@ -215,7 +255,7 @@ def _check_assistant_history(
         if isinstance(block, dict) and block.get("type") == "tool_use"
     ]
     assert len(calls) == len(expected), "unexpected assistant tool calls"
-    assert [{"name": call["name"], "input": call["input"]} for call in calls] == expected, (
+    assert [{"name": call["name"], "input": call["input"]} for call in calls] == list(expected), (
         "assistant tool inputs changed or contain unrelated context"
     )
     assert [call["id"] for call in calls] == [
@@ -224,7 +264,7 @@ def _check_assistant_history(
     _check_tool_sequence(request, calls)
 
 
-def _check_tool_sequence(request: dict[str, Any], calls: list[dict[str, Any]]) -> None:
+def _check_tool_sequence(request: JsonMapping, calls: Sequence[JsonMapping]) -> None:
     sequence = [
         (block["type"], block.get("id", block.get("tool_use_id")))
         for message in request["messages"]
@@ -237,7 +277,7 @@ def _check_tool_sequence(request: dict[str, Any], calls: list[dict[str, Any]]) -
     ], "scripted tool call/result chronology changed"
 
 
-def _check_message_shapes(request: dict[str, Any]) -> None:
+def _check_message_shapes(request: JsonMapping) -> None:
     fields = {
         "text": {"type", "text", "cache_control"},
         "tool_use": {"type", "id", "name", "input", "cache_control"},
@@ -259,7 +299,7 @@ def _check_message_shapes(request: dict[str, Any]) -> None:
             assert kind != "tool_result" or role == "user", "unexpected tool result role"
 
 
-def _check_cache_control(block: dict[str, Any]) -> None:
+def _check_cache_control(block: JsonMapping) -> None:
     if "cache_control" in block:
         assert block["cache_control"] in [
             {"type": "ephemeral"},
@@ -268,7 +308,7 @@ def _check_cache_control(block: dict[str, Any]) -> None:
         ], "unexpected cache-control context"
 
 
-def _check_assistant_blocks(messages: list[dict[str, Any]]) -> None:
+def _check_assistant_blocks(messages: Sequence[JsonMapping]) -> None:
     fields = {
         "text": {"type", "text", "cache_control"},
         "tool_use": {"type", "id", "name", "input", "cache_control"},

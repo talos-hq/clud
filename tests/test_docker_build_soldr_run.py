@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+
+from ci.ci_types import JsonValue
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -61,13 +64,18 @@ def test_non_cargo_commands_are_unchanged() -> None:
 
 
 def test_run_uses_running_process_with_inherited_output(monkeypatch, tmp_path: Path) -> None:
+    @dataclass(frozen=True)
+    class _ObservedCall:
+        argv: list[str]
+        kwargs: dict[str, JsonValue]
+
     module = _load_module()
-    observed: list[tuple[list[str], dict]] = []
+    observed: list[_ObservedCall] = []
 
     monkeypatch.setattr(module, "cmd_up", lambda _path: 0)
 
     def fake_run(argv: list[str], **kwargs):
-        observed.append((argv, kwargs))
+        observed.append(_ObservedCall(argv=argv, kwargs=kwargs))
         return SimpleNamespace(returncode=0, stdout=None, stderr=None)
 
     monkeypatch.setattr(module.RunningProcess, "run", fake_run)
@@ -75,8 +83,8 @@ def test_run_uses_running_process_with_inherited_output(monkeypatch, tmp_path: P
     name = module._container_name(tmp_path)
     assert module.cmd_run(tmp_path, ["sh", "-c", "work"]) == 0
     assert observed == [
-        (
-            ["docker", "exec", "-w", "/src", name, "sh", "-c", "work"],
-            {"check": False, "capture_output": False, "text": True, "timeout": 3600},
+        _ObservedCall(
+            argv=["docker", "exec", "-w", "/src", name, "sh", "-c", "work"],
+            kwargs={"check": False, "capture_output": False, "text": True, "timeout": 3600},
         )
     ]

@@ -7,12 +7,13 @@ import json
 import re
 from typing import Any
 
+from ci.ci_types import StrMap
 from tests.harness.harness import RunResult
 from tests.harness.test_workflow_gate_evidence import _message_texts
 
 
-def workflow_notices(result: RunResult) -> dict[str, str]:
-    notices = {}
+def workflow_notices(result: RunResult) -> StrMap:
+    notices = StrMap()
     for row in result.requests:
         if row.get("role") != "main":
             continue

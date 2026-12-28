@@ -12,39 +12,40 @@ next request (the script's `expect`) sees the same.
 
 from __future__ import annotations
 
-from typing import Any
-
-from tests.harness.harness import Harness, RunResult, tool_result_text, tool_results
+from tests.harness.harness import Harness, MockScript, RunResult, tool_result_text, tool_results
 
 DENIED = "Git worktrees are off for this session"
 
 
-def _worktree_script(harness: Harness, *, expect_error: bool, done: str) -> dict[str, Any]:
+def _worktree_script(harness: Harness, *, expect_error: bool, done: str) -> MockScript:
     destination = harness.home / ".clud" / "worktrees" / "repo-wt-e2e"
-    return {
-        "default_text": done,
-        "roles": [
-            {
-                "name": "main",
-                "steps": [
-                    {
-                        "tool_use": {
-                            "name": "Bash",
-                            "input": {
-                                "command": f"git worktree add -b fix/e2e {destination.as_posix()}",
-                                "description": "isolate the fix",
-                            },
-                        }
-                    },
-                    {
-                        "expect": {"is_error": expect_error}
-                        | ({"content_contains": DENIED} if expect_error else {}),
-                        "text": done,
-                    },
-                ],
-            }
-        ],
-    }
+    command = f"git worktree add -b fix/e2e {destination.as_posix()}"
+    return MockScript(
+        {
+            "default_text": done,
+            "roles": [
+                {
+                    "name": "main",
+                    "steps": [
+                        {
+                            "tool_use": {
+                                "name": "Bash",
+                                "input": {
+                                    "command": command,
+                                    "description": "isolate the fix",
+                                },
+                            }
+                        },
+                        {
+                            "expect": {"is_error": expect_error}
+                            | ({"content_contains": DENIED} if expect_error else {}),
+                            "text": done,
+                        },
+                    ],
+                }
+            ],
+        }
+    )
 
 
 def _assert_script_held(result: RunResult) -> None:

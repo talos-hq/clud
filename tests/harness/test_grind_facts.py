@@ -22,11 +22,12 @@ parallel mode and refuse in plan-only mode.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
-from tests.harness.harness import Harness, RunResult
+from tests.harness.harness import Harness, HookRecord, JsonMapping, RunResult
 from tests.harness.test_grind_plan_only import (
+    TrackSpec,
     _after,
     _bash,
     _classify,
@@ -39,7 +40,13 @@ from tests.harness.test_grind_plan_only import (
 DENIED = {"is_error": True}
 
 
-def _planner_bash(result: RunResult) -> list[dict[str, Any]]:
+@dataclass(frozen=True)
+class _WorktreeAdd:
+    path: str
+    command: str
+
+
+def _planner_bash(result: RunResult) -> list[HookRecord]:
     return [
         h
         for h in result.hooks
@@ -53,13 +60,16 @@ def _planner_results(result: RunResult) -> str:
     return json.dumps([r["messages"] for r in result.requests if r["role"] == "planner"])
 
 
-def _worktree_add(h: Harness, name: str) -> tuple[str, str]:
+def _worktree_add(h: Harness, name: str) -> _WorktreeAdd:
     path = str(h.home / ".clud" / "worktrees" / f"{h.repo.name}-wt-{name}")
-    return path, f"git -C {h.repo} worktree add {path} -b grind/{name} origin/main"
+    return _WorktreeAdd(
+        path=path,
+        command=f"git -C {h.repo} worktree add {path} -b grind/{name} origin/main",
+    )
 
 
-def _run_planner(h: Harness, add: str, expect_after_add: dict[str, Any]) -> RunResult:
-    plan = _classify({101: ("bug", None)}, {})
+def _run_planner(h: Harness, add: str, expect_after_add: JsonMapping) -> RunResult:
+    plan = _classify({101: TrackSpec("bug")}, {})
     steps = [_bash(add), _after(expect_after_add, _structured(plan))]
     result = h.run("start grind", _script(h, [101], steps), timeout=300)
     assert result.returncode == 0, result.stdout[-3000:]
@@ -71,7 +81,7 @@ def test_workflow_agents_carry_the_parent_session_id(harness: Harness) -> None:
     h = harness
     _seed(h, [101])
     h.write_run_facts({"phase": "plan"})
-    _, add = _worktree_add(h, "a")
+    add = _worktree_add(h, "a").command
     result = _run_planner(h, add, {**DENIED, "content_contains": "plan-only"})
     ids = {r.get("session_id") for r in result.hooks}
     assert ids == {h.session_id}, ids
@@ -105,15 +115,15 @@ def test_each_session_is_capped_by_its_own_runs_facts(harness: Harness) -> None:
     # though another session's run is in plan-only mode.
     h.write_run_facts({"mode": "parallel"})
     other.write_text(json.dumps({"phase": "plan"}), encoding="utf-8")
-    path, add = _worktree_add(h, "one")
-    first = _run_planner(h, add, {"is_error": False})
-    assert [c["tool_input"]["command"] for c in _planner_bash(first)] == [add]
-    assert Path(path).is_dir(), path
+    one = _worktree_add(h, "one")
+    first = _run_planner(h, one.command, {"is_error": False})
+    assert [c["tool_input"]["command"] for c in _planner_bash(first)] == [one.command]
+    assert Path(one.path).is_dir(), one.path
 
     # Session 2 has no facts of its own; session 1's parallel facts and the
     # other session's must not leak in, so the strictest caps apply.
     h.new_session()
-    _, add2 = _worktree_add(h, "two")
+    add2 = _worktree_add(h, "two").command
     second = _run_planner(h, add2, {**DENIED, "content_contains": "only in parallel mode"})
     assert [c["tool_input"]["command"] for c in _planner_bash(second)] == [add2]
 
@@ -121,7 +131,7 @@ def test_each_session_is_capped_by_its_own_runs_facts(harness: Harness) -> None:
     h.new_session()
     h.write_run_facts({"phase": "plan"})
     other.unlink()
-    _, add3 = _worktree_add(h, "three")
+    add3 = _worktree_add(h, "three").command
     third = _run_planner(h, add3, {**DENIED, "content_contains": "plan-only"})
     assert '"is_error": true' in _planner_results(third)
 
@@ -140,7 +150,7 @@ def test_workflow_agent_sees_a_directive_refusal(harness: Harness) -> None:
     directives = h.run_facts_path().with_name(f"{h.session_id}.directives.jsonl")
     directives.write_text(json.dumps({"seq": 1, "at_ms": 0, "text": rule}) + "\n", encoding="utf-8")
     command = f"git -C {h.repo} log --oneline -1"
-    plan = _classify({101: ("bug", None)}, {})
+    plan = _classify({101: TrackSpec("bug")}, {})
     steps = [
         _bash(command),
         _after({**DENIED, "content_contains": "[clud grind directive]"}, _bash(command)),

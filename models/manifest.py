@@ -4,10 +4,34 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TypeAlias
+
+#: Concrete recursive JSON value union recognized by `ci-lint` PY-002.
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+
+
+class FamilyMap(dict[str, str]):
+    """Flat mapping of Codex model family name to stable wire model ID."""
+
+
+@dataclass(frozen=True, order=True)
+class ModelCandidate:
+    major: int
+    minor: int
+    model_id: str
+
+
+@dataclass(frozen=True)
+class CodexDefault:
+    model: str
+    effort: str
+
+    def to_wire(self) -> dict[str, JsonValue]:
+        return {"model": self.model, "effort": self.effort}
 
 FAMILIES = ("astra", "sol", "luna", "terra")
 REQUIRED_FAMILIES = frozenset({"sol", "luna"})
@@ -35,7 +59,7 @@ def is_valid_codex_model_id(model_id: str) -> bool:
     return isinstance(model_id, str) and _MODEL_ID.fullmatch(model_id) is not None
 
 
-def snapshot_families() -> dict[str, str]:
+def snapshot_families() -> FamilyMap:
     """Return the reviewed public OpenRouter snapshot bundled with this release."""
     document = json.loads(OPENROUTER_SNAPSHOT.read_text(encoding="utf-8"))
     if document.get("source") != "https://openrouter.ai/api/v1/models":
@@ -50,7 +74,7 @@ def snapshot_families() -> dict[str, str]:
             f"-{family}"
         ):
             raise ValueError(f"invalid bundled {family} model")
-    return families
+    return FamilyMap(families)
 
 
 def _timestamp(value: str) -> datetime:
@@ -61,12 +85,12 @@ def _timestamp(value: str) -> datetime:
 
 
 def _select_default(
-    families: dict[str, str],
+    families: Mapping[str, str],
     *,
     default_family: str | None = None,
     default_model: str | None = None,
     default_effort: str | None = None,
-) -> dict[str, str]:
+) -> CodexDefault:
     pinned = (default_model or "").strip()
     if pinned:
         if not is_valid_codex_model_id(pinned):
@@ -90,7 +114,7 @@ def _select_default(
         effort = DEFAULT_CODEX_EFFORT if chosen_model.endswith("-astra") else "low"
     if effort not in VALID_EFFORTS:
         raise ValueError(f"invalid Codex default effort: {effort!r}")
-    return {"model": chosen_model, "effort": effort}
+    return CodexDefault(model=chosen_model, effort=effort)
 
 
 def build_manifest(
@@ -102,41 +126,42 @@ def build_manifest(
     default_family: str | None = None,
     default_model: str | None = None,
     default_effort: str | None = None,
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     """Select the highest stable Astra, Sol, Luna, and Terra IDs from a verified catalog."""
     if trigger not in {"manual", "nightly"}:
         raise ValueError("trigger must be manual or nightly")
     _timestamp(checked_at)
-    candidates: dict[str, tuple[tuple[int, int], str]] = {}
+    candidates: dict[str, ModelCandidate] = {}
     for model_id in model_ids:
         match = _MODEL_ID.fullmatch(model_id)
         if match is None:
             continue
         major, minor, family = match.groups()
-        version = (int(major), int(minor or 0))
-        if family not in candidates or (version, model_id) > candidates[family]:
-            candidates[family] = (version, model_id)
+        candidate = ModelCandidate(int(major), int(minor or 0), model_id)
+        if family not in candidates or candidate > candidates[family]:
+            candidates[family] = candidate
     missing = REQUIRED_FAMILIES - candidates.keys()
     if missing:
         raise ValueError(f"missing stable model family: {', '.join(sorted(missing))}")
-    families = {family: candidates[family][1] for family in FAMILIES if family in candidates}
+    families = {family: candidates[family].model_id for family in FAMILIES if family in candidates}
     codex_default = _select_default(
         families,
         default_family=default_family,
         default_model=default_model,
         default_effort=default_effort,
     )
+    families_wire: dict[str, JsonValue] = dict(families)
     return {
         "schema_version": SCHEMA_VERSION,
         "source": source,
         "checked_at": checked_at,
         "trigger": trigger,
-        "families": families,
-        "defaults": {"codex": codex_default},
+        "families": families_wire,
+        "defaults": {"codex": codex_default.to_wire()},
     }
 
 
-def _validate_families(families: dict[str, Any]) -> None:
+def _validate_families(families: dict[str, JsonValue]) -> None:
     for family in FAMILIES:
         if family not in families:
             continue
@@ -147,7 +172,7 @@ def _validate_families(families: dict[str, Any]) -> None:
             raise ValueError(f"mismatched {family} model ID")
 
 
-def validate_manifest(document: dict[str, Any]) -> None:
+def validate_manifest(document: dict[str, JsonValue]) -> None:
     """Reject malformed or internally inconsistent published documents."""
     if (
         not {"schema_version", "source", "checked_at", "trigger", "families", "defaults"}.issubset(
@@ -160,24 +185,31 @@ def validate_manifest(document: dict[str, Any]) -> None:
         raise ValueError("untrusted model manifest source")
     if document["trigger"] not in {"manual", "nightly"}:
         raise ValueError("invalid model manifest trigger")
-    _timestamp(document["checked_at"])
+    checked_at = document["checked_at"]
+    if not isinstance(checked_at, str):
+        raise ValueError("invalid model manifest timestamp")
+    _timestamp(checked_at)
     families = document["families"]
     if not isinstance(families, dict) or not REQUIRED_FAMILIES.issubset(families):
         raise ValueError("invalid model families")
     _validate_families(families)
     defaults = document["defaults"]
-    if not isinstance(defaults, dict) or not isinstance(defaults.get("codex"), dict):
+    if not isinstance(defaults, dict):
         raise ValueError("invalid Codex default")
-    codex = defaults["codex"]
+    codex = defaults.get("codex")
+    if not isinstance(codex, dict):
+        raise ValueError("invalid Codex default")
+    model_val = codex.get("model", "")
     if (
-        not is_valid_codex_model_id(codex.get("model", ""))
+        not isinstance(model_val, str)
+        or not is_valid_codex_model_id(model_val)
         or codex.get("effort") not in VALID_EFFORTS
     ):
         raise ValueError("invalid Codex default")
 
 
 def merge_manifest(
-    previous: dict[str, Any] | None,
+    previous: dict[str, JsonValue] | None,
     observed_ids: Iterable[str],
     *,
     checked_at: str,
@@ -186,16 +218,17 @@ def merge_manifest(
     default_family: str | None = None,
     default_model: str | None = None,
     default_effort: str | None = None,
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     """Advance stable IDs except models rejected by the ChatGPT backend."""
-    baseline = previous["families"] if previous else {}
+    baseline_raw = previous.get("families") if previous else None
+    baseline = baseline_raw if isinstance(baseline_raw, dict) else {}
     blocked = set(blocked_ids)
     candidates = [
         model_id
         for model_id in [
             *BUILT_IN_FAMILIES.values(),
             *snapshot_families().values(),
-            *baseline.values(),
+            *(value for value in baseline.values() if isinstance(value, str)),
             *observed_ids,
         ]
         if model_id not in blocked
@@ -212,12 +245,17 @@ def merge_manifest(
     )
 
 
-def should_publish(previous: dict[str, Any] | None, *, now: datetime, trigger: str) -> bool:
+def should_publish(
+    previous: dict[str, JsonValue] | None, *, now: datetime, trigger: str
+) -> bool:
     """Skip a nightly check when a manual publication succeeded within 24 hours."""
     if trigger != "nightly" or not previous or previous.get("trigger") != "manual":
         return True
+    checked_at_raw = previous.get("checked_at")
+    if not isinstance(checked_at_raw, str):
+        return True
     try:
-        checked_at = _timestamp(previous["checked_at"])
+        checked_at = _timestamp(checked_at_raw)
     except (KeyError, TypeError, ValueError):
         return True
     if now.tzinfo is None:

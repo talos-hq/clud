@@ -89,10 +89,19 @@ def api_upstreams():
     import http.server
     import json
     import threading
+    from dataclasses import dataclass
+
+    from ci.ci_types import JsonValue, StrMap
+
+    @dataclass(frozen=True)
+    class RecordedRequest:
+        path: str
+        headers: StrMap
+        body: dict[str, JsonValue]
 
     class Provider:
         def __init__(self, marker: str) -> None:
-            self.requests: list[tuple[str, dict[str, str], dict]] = []
+            self.requests: list[RecordedRequest] = []
             self.first_frame = threading.Event()
             self.finish_stream = threading.Event()
             owner = self
@@ -102,7 +111,9 @@ def api_upstreams():
                     pass
 
                 def do_GET(self) -> None:
-                    owner.requests.append((self.path, dict(self.headers), {}))
+                    owner.requests.append(
+                        RecordedRequest(path=self.path, headers=StrMap(self.headers), body={})
+                    )
                     self.reply(
                         {"data": [{"id": "claude-test", "type": "model"}], "has_more": False}
                     )
@@ -110,7 +121,9 @@ def api_upstreams():
                 def do_POST(self) -> None:
                     size = int(self.headers.get("Content-Length", "0"))
                     body = json.loads(self.rfile.read(size))
-                    owner.requests.append((self.path, dict(self.headers), body))
+                    owner.requests.append(
+                        RecordedRequest(path=self.path, headers=StrMap(self.headers), body=body)
+                    )
                     if body.get("stream"):
                         payload = (
                             b'event: message_start\ndata: {"type":"message_start",'
@@ -230,10 +243,11 @@ def test_serve_http_routes_streams_and_isolates_credentials(
         for secret in (client_token, "claude-upstream-canary", "openrouter-upstream-canary"):
             assert secret not in line
         address = urlsplit(line.strip().split("listening at ", 1)[1])
-        assert address.hostname == "127.0.0.1"
+        host = address.hostname
+        assert host == "127.0.0.1"
 
         def call(method: str, path: str, body: dict | None, token: str = client_token):
-            connection = scaled_http_conn(address.hostname, address.port, timeout=15)
+            connection = scaled_http_conn(host, address.port, timeout=15)
             headers = {"x-api-key": token, "anthropic-version": "2023-06-01"}
             if body is not None:
                 headers["content-type"] = "application/json"
@@ -248,7 +262,7 @@ def test_serve_http_routes_streams_and_isolates_credentials(
         assert call("GET", "/v1/models", None, "invalid")[0] == 401
         assert not claude.requests
         assert not openrouter.requests
-        malformed = scaled_http_conn(address.hostname, address.port, timeout=15)
+        malformed = scaled_http_conn(host, address.port, timeout=15)
         malformed.request("POST", "/v1/messages", body="{", headers={"x-api-key": client_token})
         bad_response = malformed.getresponse()
         assert bad_response.status == 400
@@ -268,7 +282,7 @@ def test_serve_http_routes_streams_and_isolates_credentials(
         status, body = call("POST", "/v1/messages", request_body)
         assert status == 200
         assert json.loads(body)["content"][0]["text"] == "claude"
-        stream = scaled_http_conn(address.hostname, address.port, timeout=15)
+        stream = scaled_http_conn(host, address.port, timeout=15)
         stream.request(
             "POST",
             "/v1/messages",
@@ -287,7 +301,7 @@ def test_serve_http_routes_streams_and_isolates_credentials(
         assert claude.first_frame.wait(timeout=scaled_float(5))
         assert not claude.finish_stream.is_set()
         # A headerless client can complete a second request while this stream waits.
-        parallel = scaled_http_conn(address.hostname, address.port, timeout=5)
+        parallel = scaled_http_conn(host, address.port, timeout=5)
         parallel.request(
             "POST",
             "/v1/messages",
@@ -310,19 +324,19 @@ def test_serve_http_routes_streams_and_isolates_credentials(
         assert status == 200
         assert json.loads(body)["content"][0]["text"] == "openrouter"
         assert len(openrouter.requests) == 1
-        assert openrouter.requests[0][2]["model"] != "clud-claude-openrouter-sonnet"
-        for _, headers, _ in claude.requests:
-            assert "claude-upstream-canary" in headers.values()
-            assert client_token not in headers.values()
-            assert "openrouter-upstream-canary" not in headers.values()
-        for _, headers, _ in openrouter.requests:
-            assert any("openrouter-upstream-canary" in value for value in headers.values())
-            assert client_token not in headers.values()
-            assert "claude-upstream-canary" not in headers.values()
+        assert openrouter.requests[0].body["model"] != "clud-claude-openrouter-sonnet"
+        for req in claude.requests:
+            assert "claude-upstream-canary" in req.headers.values()
+            assert client_token not in req.headers.values()
+            assert "openrouter-upstream-canary" not in req.headers.values()
+        for req in openrouter.requests:
+            assert any("openrouter-upstream-canary" in value for value in req.headers.values())
+            assert client_token not in req.headers.values()
+            assert "claude-upstream-canary" not in req.headers.values()
         # Shutdown must not wait for a stalled upstream stream.
         claude.first_frame.clear()
         claude.finish_stream.clear()
-        active = scaled_http_conn(address.hostname, address.port, timeout=15)
+        active = scaled_http_conn(host, address.port, timeout=15)
         active.request(
             "POST",
             "/v1/messages",
@@ -335,7 +349,11 @@ def test_serve_http_routes_streams_and_isolates_credentials(
         child.send_signal(signal.SIGINT)
         assert child.wait(timeout=5) == 0
         active.close()
-        stderr = child.stderr.read()
+        assert child.stderr is not None
+        raw_stderr = child.stderr.read()
+        stderr = (
+            raw_stderr if isinstance(raw_stderr, str) else raw_stderr.decode("utf-8", "replace")
+        )
         for secret in (client_token, "claude-upstream-canary", "openrouter-upstream-canary"):
             assert secret not in stderr
     finally:
@@ -422,13 +440,16 @@ def test_serve_answers_openai_chat_completions(
         assert payload["choices"][0]["message"]["content"] == "claude", payload
         assert payload["choices"][0]["finish_reason"] == "stop", payload
         # What reached the backend was a Messages request, not the chat shape.
-        _, _, upstream_body = claude.requests[-1]
+        upstream_body = claude.requests[-1].body
         assert upstream_body["messages"][0]["role"] == "user", upstream_body
         assert "max_completion_tokens" not in upstream_body, upstream_body
 
         child.send_signal(signal.SIGINT)
         assert child.wait(timeout=15) == 0
-        stderr = child.stderr.read()
+        raw_stderr = child.stderr.read()
+        stderr = (
+            raw_stderr if isinstance(raw_stderr, str) else raw_stderr.decode("utf-8", "replace")
+        )
         assert client_token not in stderr
         assert "claude-upstream-canary" not in stderr
     finally:
@@ -477,9 +498,11 @@ def test_serve_codex_without_claude_key(
         assert "listening at " in line, (line, child.poll())
         assert token not in line
         address = urlsplit(line.strip().split("listening at ", 1)[1])
+        host = address.hostname
+        assert host is not None
 
         def call(method, path, payload=None, client_token=token):
-            connection = scaled_http_conn(address.hostname, address.port, timeout=15)
+            connection = scaled_http_conn(host, address.port, timeout=15)
             connection.request(
                 method,
                 path,
@@ -617,10 +640,11 @@ def test_serve_anthropic_compat_providers_route_by_model(
         for secret in (client_token, "deepseek-upstream-canary", "kimi-upstream-canary"):
             assert secret not in line
         address = urlsplit(line.strip().split("listening at ", 1)[1])
-        assert address.hostname == "127.0.0.1"
+        host = address.hostname
+        assert host == "127.0.0.1"
 
         def call(method: str, path: str, body: dict | None):
-            connection = scaled_http_conn(address.hostname, address.port, timeout=15)
+            connection = scaled_http_conn(host, address.port, timeout=15)
             headers = {"x-api-key": client_token, "anthropic-version": "2023-06-01"}
             if body is not None:
                 headers["content-type"] = "application/json"
@@ -653,20 +677,20 @@ def test_serve_anthropic_compat_providers_route_by_model(
 
         assert turn("clud-claude-kimi-k3") == "kimi"
         assert turn("clud-claude-deepseek-flash") == "deepseek"
-        kimi_paths = [path for path, _, _ in kimi.requests]
-        deepseek_paths = [path for path, _, _ in deepseek.requests]
+        kimi_paths = [req.path for req in kimi.requests]
+        deepseek_paths = [req.path for req in deepseek.requests]
         assert kimi_paths
         assert deepseek_paths
         assert all(path.endswith("/v1/messages") for path in kimi_paths)
         assert all(path.endswith("/v1/messages") for path in deepseek_paths)
         # Each upstream saw only its own key: the routes never share a secret.
         assert all(
-            header.get("Authorization") == "Bearer kimi-upstream-canary"
-            for _, header, _ in kimi.requests
+            req.headers.get("Authorization") == "Bearer kimi-upstream-canary"
+            for req in kimi.requests
         )
         assert all(
-            header.get("Authorization") == "Bearer deepseek-upstream-canary"
-            for _, header, _ in deepseek.requests
+            req.headers.get("Authorization") == "Bearer deepseek-upstream-canary"
+            for req in deepseek.requests
         )
         assert not openrouter.requests
     finally:
@@ -755,6 +779,7 @@ def test_serve_applies_payload_rules_to_the_upstream_body(
         line = child.next_stdout(timeout=60)
         assert isinstance(line, str), (line, child.poll())
         address = urlsplit(line.strip().split("listening at ", 1)[1])
+        assert address.hostname is not None
         connection = scaled_http_conn(address.hostname, address.port, timeout=15)
         connection.request(
             "POST",
@@ -779,7 +804,7 @@ def test_serve_applies_payload_rules_to_the_upstream_body(
         connection.close()
         assert status == 200, f"status {status}"
         assert claude.requests, "the gateway never reached the upstream"
-        forwarded = claude.requests[-1][2]
+        forwarded = claude.requests[-1].body
         assert forwarded["max_tokens"] == 32, "override replaces what the caller sent"
         assert forwarded["temperature"] == 0.3, "default fills an omitted parameter"
         assert "user_id" not in forwarded.get("metadata", {}) or "metadata" not in forwarded, (
@@ -872,6 +897,7 @@ def test_serve_applies_payload_rules_to_the_translated_chat_body(
         line = child.next_stdout(timeout=60)
         assert isinstance(line, str), (line, child.poll())
         address = urlsplit(line.strip().split("listening at ", 1)[1])
+        assert address.hostname is not None
         connection = scaled_http_conn(address.hostname, address.port, timeout=15)
         connection.request(
             "POST",
@@ -892,7 +918,7 @@ def test_serve_applies_payload_rules_to_the_translated_chat_body(
         connection.close()
         assert status == 200, f"status {status}"
         assert claude.requests, "the gateway never reached the upstream"
-        forwarded = claude.requests[-1][2]
+        forwarded = claude.requests[-1].body
         assert forwarded["max_tokens"] == 32, (
             "a from-protocol: openai rule must rewrite the translated chat body"
         )
@@ -950,7 +976,6 @@ def test_serve_answers_gemini_generate_content(
         b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
     )
     requests: list[dict] = []
-    owner = type("Fake", (), {})()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -970,10 +995,10 @@ def test_serve_answers_gemini_generate_content(
             self.end_headers()
             self.wfile.write(payload)
 
-    owner.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    owner.thread = threading.Thread(target=owner.server.serve_forever, daemon=True)
-    owner.thread.start()
-    upstream = f"https://127.0.0.1:{owner.server.server_port}"
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    upstream = f"https://127.0.0.1:{server.server_port}"
 
     client_token = "local-client-token-0123456789abcdef"
     vault = tmp_path / "vault"
@@ -1010,10 +1035,11 @@ def test_serve_answers_gemini_generate_content(
         assert "listening at " in line, (line, child.poll())
         assert client_token not in line
         address = urlsplit(line.strip().split("listening at ", 1)[1])
-        assert address.hostname is not None
+        host = address.hostname
+        assert host is not None
 
         def call(verb: str, body: dict):
-            connection = scaled_http_conn(address.hostname, address.port, timeout=20)
+            connection = scaled_http_conn(host, address.port, timeout=20)
             connection.request(
                 "POST",
                 f"/v1beta/models/claude-test:{verb}",
@@ -1062,7 +1088,7 @@ def test_serve_answers_gemini_generate_content(
 
         # A verb this route does not serve is answered in Gemini's own shape,
         # not the generic Anthropic 404 envelope.
-        connection = scaled_http_conn(address.hostname, address.port, timeout=15)
+        connection = scaled_http_conn(host, address.port, timeout=15)
         connection.request(
             "POST",
             "/v1beta/models/claude-test:countTokens",
@@ -1077,13 +1103,17 @@ def test_serve_answers_gemini_generate_content(
 
         child.send_signal(signal.SIGINT)
         assert child.wait(timeout=15) == 0
-        stderr = child.stderr.read()
+        assert child.stderr is not None
+        raw_stderr = child.stderr.read()
+        stderr = (
+            raw_stderr if isinstance(raw_stderr, str) else raw_stderr.decode("utf-8", "replace")
+        )
         assert client_token not in stderr
         assert "claude-upstream-canary" not in stderr
     finally:
         if child.poll() is None:
             child.terminate()
             child.wait(timeout=15)
-        owner.server.shutdown()
-        owner.server.server_close()
-        owner.thread.join(timeout=scaled_float(5))
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=scaled_float(5))

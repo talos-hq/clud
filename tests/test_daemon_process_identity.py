@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 import psutil
 import pytest
 
@@ -12,6 +15,7 @@ from tests.integration import _daemon_helpers
 class RecordedProcess:
     def __init__(self, status: str):
         self.recorded_status = status
+        self.wait: Callable[..., Any] = lambda *, timeout=None: None
 
     def is_running(self) -> bool:
         return True

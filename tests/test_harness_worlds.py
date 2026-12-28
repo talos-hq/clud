@@ -180,10 +180,12 @@ def test_answer_mcp_server_answers_ask_and_denies_the_rest(tmp_path: Path) -> No
         table,
         log,
     )
+    assert init is not None
     assert init["result"]["protocolVersion"] == "x"
     note = {"jsonrpc": "2.0", "method": "notifications/initialized"}
     assert answer_mcp.handle(note, table, log) is None
     tools = answer_mcp.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, table, log)
+    assert tools is not None
     assert [t["name"] for t in tools["result"]["tools"]] == [answer_mcp.TOOL]
     q = {"question": "Colour?", "options": [{"label": "red"}, {"label": "blue"}]}
     call = {
@@ -196,11 +198,14 @@ def test_answer_mcp_server_answers_ask_and_denies_the_rest(tmp_path: Path) -> No
         },
     }
     reply = answer_mcp.handle(call, table, log)
+    assert reply is not None
     decision = json.loads(reply["result"]["content"][0]["text"])
     assert decision["behavior"] == "allow"
     assert decision["updatedInput"]["answers"] == {"Colour?": "blue"}
     call["params"]["arguments"] = {"tool_name": "Bash", "input": {"command": "ls"}}
     reply = answer_mcp.handle(call, table, log)
+    assert reply is not None
     assert json.loads(reply["result"]["content"][0]["text"])["behavior"] == "deny"
     unknown = answer_mcp.handle({"jsonrpc": "2.0", "id": 4, "method": "nope"}, table, log)
+    assert unknown is not None
     assert unknown["error"]["code"] == -32601

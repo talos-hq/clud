@@ -74,7 +74,7 @@ def test_rust_lints_go_through_soldr_lint_for_every_target() -> None:
     assert lint.rust_lint_argv("/bin/soldr", host_only=True) == [*argv, "--host-only"]
 
 
-STATIC = ["lint", "rust", "--check", "--host-only"]
+STATIC = ["lint", "--check"]
 TOOLS = [
     *("--only", "python: ruff format"),
     *("--only", "python: ruff check"),
@@ -99,13 +99,26 @@ def test_every_mode_runs_the_tools_through_soldr_lint(
 ) -> None:
     ran: list[list[str]] = []
     direct: list[list[str]] = []
+    py_lint_calls: list[int] = []
     monkeypatch.setattr("ci.env.activate", lambda: None)
     monkeypatch.setattr("ci.env.soldr_path", lambda: "soldr")
     monkeypatch.setattr(lint, "run", lambda argv: direct.append(argv[1:]) or 0)
+    monkeypatch.setattr(lint, "run_py_lint", lambda: py_lint_calls.append(1) or 0)
     monkeypatch.setattr(lint, "run_soldr_lint", lambda argv: ran.append(argv[1:]) or 0)
     assert lint.main(args) == 0
     assert ran == expected
-    assert direct == [["-m", "basedpyright"]]
+    assert direct == [
+        [
+            "-m",
+            "basedpyright",
+            "--threads",
+            str(lint.basedpyright_threads()),
+            "--baselinemode",
+            "discard",
+        ],
+        [".github/scripts/lint_stringly.py"],
+    ]
+    assert py_lint_calls == [1]
     monkeypatch.setattr(lint, "run_soldr_lint", lambda _argv: 1)
     assert lint.main(args) == (1 if expected else 0)
 

@@ -142,13 +142,13 @@ def test_reenqueue_after_drop_is_bounded(monkeypatch, capsys) -> None:
 
 def test_poll_enqueues_only_when_flag_set(monkeypatch) -> None:
     queue = watcher.QueueState(
-        state="OPEN",
+        state=watcher.PRState.OPEN,
         base_ref="main",
         auto_merge=False,
         entry_state=None,
         position=None,
         queue_sha=None,
-        removal_reason=None,
+        removal_detail=None,
         removed_at=None,
     )
     monkeypatch.setattr(watcher, "fetch_queue_state", lambda repo, pr: queue)

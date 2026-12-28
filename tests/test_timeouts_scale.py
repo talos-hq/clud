@@ -6,7 +6,7 @@ import ast
 import http.client
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -82,19 +82,30 @@ def test_scale_timeout_markers_stretches_explicit_markers_under_load(
     assert unmarked_item.get_closest_marker("timeout") is None
 
 
+class _StreamTimeout(NamedTuple):
+    stream: str
+    timeout: float
+
+
+class _ConnCall(NamedTuple):
+    host: str
+    port: int | None
+    timeout: float
+
+
 def test_running_child_next_stdout_and_stderr_apply_timeout_scale(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """RunningChild.next_stdout/next_stderr must forward scaled(timeout) under load."""
-    seen: list[tuple[str, float]] = []
+    seen: list[_StreamTimeout] = []
 
     class _FakeInner:
         def get_next_stdout_line(self, *, timeout: float) -> str:
-            seen.append(("stdout", timeout))
+            seen.append(_StreamTimeout("stdout", timeout))
             return "ready"
 
         def get_next_stderr_line(self, *, timeout: float) -> str:
-            seen.append(("stderr", timeout))
+            seen.append(_StreamTimeout("stderr", timeout))
             return "err"
 
     child = object.__new__(process.RunningChild)
@@ -103,7 +114,7 @@ def test_running_child_next_stdout_and_stderr_apply_timeout_scale(
     monkeypatch.setenv(SCALE_ENV, "4")
     assert child.next_stdout(timeout=15) == "ready"
     assert child.next_stderr(timeout=5) == "err"
-    assert seen == [("stdout", 60.0), ("stderr", 20.0)]
+    assert seen == [_StreamTimeout("stdout", 60.0), _StreamTimeout("stderr", 20.0)]
 
 
 def test_scaled_helpers_stretch_deadlines_http_and_polls(
@@ -116,23 +127,26 @@ def test_scaled_helpers_stretch_deadlines_http_and_polls(
     assert scaled_deadline(12.5) == 1050.0
 
     seen_urlopen: list[float] = []
-    monkeypatch.setattr(
-        urllib.request,
-        "urlopen",
-        lambda url, data=None, timeout=None, **kw: seen_urlopen.append(timeout),
-    )
+
+    def _fake_urlopen(
+        _url: object, _data: object = None, timeout: float | None = None, **_kw: object
+    ) -> None:
+        assert timeout is not None
+        seen_urlopen.append(timeout)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
     scaled_urlopen("http://127.0.0.1:1/health", timeout=10)
     assert seen_urlopen == [40.0]
 
-    seen_conn: list[tuple[str, int | None, float]] = []
+    seen_conn: list[_ConnCall] = []
 
     class _FakeConn:
         def __init__(self, host: str, port: int | None = None, timeout: float = 0, **kw: Any):
-            seen_conn.append((host, port, timeout))
+            seen_conn.append(_ConnCall(host, port, timeout))
 
     monkeypatch.setattr(http.client, "HTTPConnection", _FakeConn)
     scaled_http_conn("127.0.0.1", 8080, timeout=15)
-    assert seen_conn == [("127.0.0.1", 8080, 60.0)]
+    assert seen_conn == [_ConnCall("127.0.0.1", 8080, 60.0)]
 
     ticks = iter([1000.0, 1000.1, 1000.2, 1000.3, 1000.4])
     monkeypatch.setattr("tests._timeouts.time.monotonic", lambda: next(ticks))

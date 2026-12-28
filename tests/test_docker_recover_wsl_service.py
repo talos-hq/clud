@@ -26,6 +26,8 @@ SCRIPT = ROOT / "crates" / "clud-bin" / "assets" / "tools" / "docker" / "docker_
 @pytest.fixture(scope="module")
 def mod():
     spec = importlib.util.spec_from_file_location("docker_recover_wsl", SCRIPT)
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["docker_recover_wsl"] = module
     spec.loader.exec_module(module)
@@ -51,7 +53,7 @@ SERVICE_NAME: WslService
         FLAGS              :
 """
     status = mod.parse_sc_queryex(text)
-    assert status.state == "STOP_PENDING"
+    assert status.state is mod.ServiceState.STOP_PENDING
     assert status.pid == 4242
 
 
@@ -60,7 +62,7 @@ def test_state_is_read_from_the_numeric_code_not_the_english_word(mod):
     code keeps the gate working there instead of silently refusing forever."""
     text = "        STATE              : 4  DDDDDD\n        PID                : 7\n"
     status = mod.parse_sc_queryex(text)
-    assert status.state == "RUNNING"
+    assert status.state is mod.ServiceState.RUNNING
 
 
 def test_unparseable_queryex_yields_nothing_rather_than_guessing(mod):
@@ -83,7 +85,7 @@ SERVICE_NAME: WslService
 
 
 def test_stop_pending_with_a_valid_pid_and_image_is_authorized(mod):
-    status = mod.ServiceStatus(state="STOP_PENDING", pid=4242)
+    status = mod.ServiceStatus(state=mod.ServiceState.STOP_PENDING, pid=4242)
     allowed, reason = mod.wsl_service_recovery_gate(status, GOOD_BINARY)
     assert allowed
     assert "4242" in reason
@@ -93,7 +95,7 @@ def test_stop_pending_with_a_valid_pid_and_image_is_authorized(mod):
 def test_every_healthy_state_refuses(mod, state):
     """A running service is fine and a stopped one needs a plain `sc start`.
     Neither warrants killing a system service process."""
-    status = mod.ServiceStatus(state=state, pid=4242)
+    status = mod.ServiceStatus(state=mod.ServiceState.from_wire(state), pid=4242)
     allowed, reason = mod.wsl_service_recovery_gate(status, GOOD_BINARY)
     assert not allowed
     assert "STOP_PENDING" in reason
@@ -110,7 +112,7 @@ def test_an_unknown_state_refuses(mod):
 def test_a_missing_service_pid_refuses(mod, pid):
     """SCM reports 0 for a service with no process. There is nothing safe to
     terminate, and PID 0 is not a target."""
-    status = mod.ServiceStatus(state="STOP_PENDING", pid=pid)
+    status = mod.ServiceStatus(state=mod.ServiceState.STOP_PENDING, pid=pid)
     allowed, reason = mod.wsl_service_recovery_gate(status, GOOD_BINARY)
     assert not allowed
     assert "PID" in reason or "pid" in reason
@@ -119,14 +121,14 @@ def test_a_missing_service_pid_refuses(mod, pid):
 def test_a_mismatched_image_refuses(mod):
     """The SCM-reported binary must be the executable we expect, so a
     mis-registered or hijacked service name cannot redirect a privileged kill."""
-    status = mod.ServiceStatus(state="STOP_PENDING", pid=4242)
+    status = mod.ServiceStatus(state=mod.ServiceState.STOP_PENDING, pid=4242)
     allowed, reason = mod.wsl_service_recovery_gate(status, r"C:\Windows\System32\svchost.exe")
     assert not allowed
     assert "svchost.exe" in reason
 
 
 def test_an_unknown_binary_path_refuses(mod):
-    status = mod.ServiceStatus(state="STOP_PENDING", pid=4242)
+    status = mod.ServiceStatus(state=mod.ServiceState.STOP_PENDING, pid=4242)
     allowed, reason = mod.wsl_service_recovery_gate(status, None)
     assert not allowed
     assert "unverified" in reason
@@ -146,7 +148,7 @@ def test_a_quoted_binary_path_with_arguments_still_resolves(mod):
     """`sc qc` may report the image with trailing service arguments. The gate
     must compare the executable, not the whole command line, or a legitimate
     install would be refused forever."""
-    status = mod.ServiceStatus(state="STOP_PENDING", pid=4242)
+    status = mod.ServiceStatus(state=mod.ServiceState.STOP_PENDING, pid=4242)
     allowed, _reason = mod.wsl_service_recovery_gate(
         status, '"C:\\Program Files\\WSL\\wslservice.exe" -k netsvcs'
     )
@@ -229,7 +231,9 @@ def test_recovery_refuses_before_prompting_when_running_process_is_missing(mod, 
 
 def test_recovery_refuses_and_explains_when_the_service_is_healthy(mod, monkeypatch):
     monkeypatch.setattr(
-        mod, "query_wsl_service", lambda: (mod.ServiceStatus(state="RUNNING", pid=10), GOOD_BINARY)
+        mod,
+        "query_wsl_service",
+        lambda: (mod.ServiceStatus(state=mod.ServiceState.RUNNING, pid=10), GOOD_BINARY),
     )
     recovered, details = mod.recover_wsl_service()
     assert not recovered
@@ -248,7 +252,7 @@ def test_a_pid_that_changes_between_diagnosis_and_kill_aborts(mod, monkeypatch):
     def flapping():
         seen["n"] += 1
         pid = 4242 if seen["n"] == 1 else 9999
-        return mod.ServiceStatus(state="STOP_PENDING", pid=pid), GOOD_BINARY
+        return mod.ServiceStatus(state=mod.ServiceState.STOP_PENDING, pid=pid), GOOD_BINARY
 
     monkeypatch.setattr(mod, "query_wsl_service", flapping)
     killed = []
@@ -268,7 +272,7 @@ def test_elevation_denial_is_reported_and_leaves_wsl_untouched(mod, monkeypatch)
     monkeypatch.setattr(
         mod,
         "query_wsl_service",
-        lambda: (mod.ServiceStatus(state="STOP_PENDING", pid=4242), GOOD_BINARY),
+        lambda: (mod.ServiceStatus(state=mod.ServiceState.STOP_PENDING, pid=4242), GOOD_BINARY),
     )
     monkeypatch.setattr(
         mod,
@@ -285,7 +289,7 @@ def test_a_successful_restart_reports_running(mod, monkeypatch):
     monkeypatch.setattr(
         mod,
         "query_wsl_service",
-        lambda: (mod.ServiceStatus(state="STOP_PENDING", pid=4242), GOOD_BINARY),
+        lambda: (mod.ServiceStatus(state=mod.ServiceState.STOP_PENDING, pid=4242), GOOD_BINARY),
     )
     monkeypatch.setattr(
         mod, "_elevated_wsl_service_restart", lambda pid: (True, "elevated recovery ran")
@@ -301,7 +305,7 @@ def test_a_service_that_never_reaches_running_is_not_reported_as_recovered(mod, 
     monkeypatch.setattr(
         mod,
         "query_wsl_service",
-        lambda: (mod.ServiceStatus(state="STOP_PENDING", pid=4242), GOOD_BINARY),
+        lambda: (mod.ServiceStatus(state=mod.ServiceState.STOP_PENDING, pid=4242), GOOD_BINARY),
     )
     monkeypatch.setattr(
         mod, "_elevated_wsl_service_restart", lambda pid: (True, "elevated recovery ran")

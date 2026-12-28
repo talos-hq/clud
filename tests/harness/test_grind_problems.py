@@ -29,11 +29,19 @@ from __future__ import annotations
 import json
 import re
 import shlex
-from typing import Any
+from collections.abc import Sequence
 
 from tests import process
-from tests.harness.harness import Harness, RunResult
-from tests.harness.worlds import STAGED, _issue, _world
+from tests.harness.harness import (
+    Harness,
+    JsonMapping,
+    MockRole,
+    MockScript,
+    MockStep,
+    RunResult,
+    WireObject,
+)
+from tests.harness.worlds import STAGED, IssueMap, IssueRecord, _issue, _world
 
 MARK = {
     "planner": "You are the /grind planner",
@@ -61,29 +69,31 @@ DOCS = {
 }
 
 
-def _structured(value: dict[str, Any]) -> dict[str, Any]:
-    return {"tool_use": {"name": "StructuredOutput", "input": value}}
+def _structured(value: JsonMapping) -> MockStep:
+    return MockStep({"tool_use": {"name": "StructuredOutput", "input": value}})
 
 
-def _bash(command: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+def _bash(command: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+    )
 
 
-def _after(expect: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def _after(expect: JsonMapping, step: JsonMapping) -> MockStep:
     """`step`, first checking the previous step's tool results."""
-    return {**step, "expect": expect}
+    return MockStep({**step, "expect": expect})
 
 
-def _role(
-    name: str, role: str, prompt: str | list[str], steps: list[dict[str, Any]]
-) -> dict[str, Any]:
-    return {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": steps}
+def _role(name: str, role: str, prompt: str | list[str], steps: Sequence[JsonMapping]) -> MockRole:
+    return MockRole(
+        {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": list(steps)}
+    )
 
 
 # ---- world ---------------------------------------------------------------------
 
 
-def _seed(h: Harness, extra: dict[int, dict[str, Any]] | None = None) -> None:
+def _seed(h: Harness, extra: dict[int, IssueRecord] | None = None) -> None:
     """Meta #100 with #101 as its only sub-issue, plus any `extra` issues."""
     issues = {int(META): _issue("meta: backlog", "Tracked as sub-issues.")}
     issues[int(GOAL)] = _issue(f"child {GOAL}", f"do {GOAL}", parent=int(META))
@@ -104,11 +114,11 @@ def _run_facts(h: Harness, reporting: str) -> None:
 def _goal_roles(
     h: Harness,
     *,
-    worker_problems: list[dict[str, Any]] | None = None,
-    integrator_problems: list[dict[str, Any]] | None = None,
-    fix_round_problems: list[dict[str, Any]] | None = None,
+    worker_problems: Sequence[JsonMapping] | None = None,
+    integrator_problems: Sequence[JsonMapping] | None = None,
+    fix_round_problems: Sequence[JsonMapping] | None = None,
     worker_tries_create: bool = False,
-) -> list[dict[str, Any]]:
+) -> list[MockRole]:
     """Goal #101's roles. With `fix_round_problems`, one fix round runs.
 
     With `worker_tries_create`, the worker first tries to file its problem
@@ -126,7 +136,7 @@ def _goal_roles(
         "tasks": [{"id": "t1", "files": [f"{goal}.txt"], "instructions": f"write {goal}.txt"}],
     }
     written = {"file_path": f"{repo}/{goal}.txt", "content": f"{goal}\n"}
-    write = {"tool_use": {"name": "Write", "input": written}}
+    write = MockStep({"tool_use": {"name": "Write", "input": written}})
     push = (
         f"git -C {repo} switch -q main && git -C {repo} switch -q -c {branch} && "
         f"git -C {repo} add {goal}.txt && git -C {repo} commit -q -m {goal} && "
@@ -134,24 +144,29 @@ def _goal_roles(
         f"gh pr create --title {goal} --head {branch} --body 'Closes #{goal}'"
     )
     url = f"https://github.com/o/r/pull/{branch}"
-    work: dict[str, Any] = {"files_touched": [f"{goal}.txt"], "summary": "wrote"}
+    work = WireObject({"files_touched": [f"{goal}.txt"], "summary": "wrote"})
     if worker_problems:
-        work["problems"] = worker_problems
+        work["problems"] = list(worker_problems)
     worker_steps = [write, _after(OK, _structured(work))]
     if worker_tries_create:
         create = _bash("gh issue create --title 'flaky-test: self-filed' --body x")
         worker_steps = [create, _after(DENIED, write), _after(OK, _structured(work))]
-    integ: dict[str, Any] = {"pushed": True, "pr_url": url, "summary": "p"}
+    integ = WireObject({"pushed": True, "pr_url": url, "summary": "p"})
     if integrator_problems:
-        integ["problems"] = integrator_problems
+        integ["problems"] = list(integrator_problems)
     merge = [
         _bash(f"gh pr merge {branch} --squash --match-head-commit HEAD"),
         _after(OK, _structured({"verdict": "merged", "summary": "green"})),
     ]
-    roles: list[dict[str, Any]] = []
+    roles: list[MockRole] = []
     if fix_round_problems is not None:
         # Most specific first: the fix-round integrator and both lander rounds.
-        fixed = {"pushed": True, "pr_url": url, "summary": "fixed", "problems": fix_round_problems}
+        fixed = {
+            "pushed": True,
+            "pr_url": url,
+            "summary": "fixed",
+            "problems": list(fix_round_problems),
+        }
         needs_fix = {"verdict": "needs_fix", "summary": "red", "failure_log": "ci red"}
         roles += [
             _role("cleanup", "chaperone", "CLEANUP", [_structured({"summary": "removed"})]),
@@ -175,9 +190,7 @@ def _goal_roles(
     ]
 
 
-def _script(
-    h: Harness, roles: list[dict[str, Any]], router: list[dict[str, Any]]
-) -> dict[str, Any]:
+def _script(h: Harness, roles: Sequence[JsonMapping], router: Sequence[JsonMapping]) -> MockScript:
     """Main starts the workflow; once notified of its result, runs `router`.
 
     The second main role is chosen only after the `<task-notification>` is
@@ -206,20 +219,22 @@ def _script(
     ]
     pad = [{"text": "unused"}] * len(start)
     finish = {"name": "main", "match_prompt": NOTIFIED, "steps": [*pad, *router]}
-    return {"default_text": "OK", "roles": [*roles, finish, {"name": "main", "steps": start}]}
+    return MockScript(
+        {"default_text": "OK", "roles": [*roles, finish, {"name": "main", "steps": start}]}
+    )
 
 
 # ---- router filing steps -------------------------------------------------------
 
 
-def _followup_body(p: dict[str, Any]) -> str:
+def _followup_body(p: JsonMapping) -> str:
     return (
         f"{p['evidence']} Refs #{META} "
         f"<!-- grind:followup meta={META} stage=bugs feature-pr=none -->"
     )
 
 
-def _file_issue(p: dict[str, Any]) -> str:
+def _file_issue(p: JsonMapping) -> str:
     search = shlex.quote(f'"{MARKER}" {p["summary"]} in:title,body')
     title = shlex.quote(f"{p['kind']}: {p['summary']}")
     return (
@@ -228,7 +243,7 @@ def _file_issue(p: dict[str, Any]) -> str:
     )
 
 
-def _file_comment(target: str, p: dict[str, Any]) -> str:
+def _file_comment(target: str, p: JsonMapping) -> str:
     body = shlex.quote(f"grind problem ({p['kind']}): {p['summary']}. {p['evidence']}")
     return f"gh issue comment {target} --body {body}"
 
@@ -236,7 +251,7 @@ def _file_comment(target: str, p: dict[str, Any]) -> str:
 # ---- helpers -------------------------------------------------------------------
 
 
-def _text(value: Any) -> str:
+def _text(value: object) -> str:
     """Every string inside `value`, joined: a request's raw prompt text."""
     if isinstance(value, str):
         return value
@@ -259,7 +274,7 @@ def _router_saw(result: RunResult) -> str:
     return _text(mains[-1].get("messages"))
 
 
-def _notified(result: RunResult, *problems: dict[str, Any]) -> str:
+def _notified(result: RunResult, *problems: JsonMapping) -> str:
     """The router saw the workflow's result, and it names every problem."""
     seen = _router_saw(result)
     assert NOTIFIED in seen, seen[-3000:]
@@ -268,9 +283,9 @@ def _notified(result: RunResult, *problems: dict[str, Any]) -> str:
     return seen
 
 
-def _followups(h: Harness) -> dict[str, dict[str, Any]]:
+def _followups(h: Harness) -> IssueMap:
     issues = h.read_gh_state()["issues"]
-    return {n: i for n, i in issues.items() if f"<!-- {MARKER}" in i.get("body", "")}
+    return IssueMap({n: i for n, i in issues.items() if f"<!-- {MARKER}" in i.get("body", "")})
 
 
 def _bash_by(result: RunResult, agent_type: str) -> list[str]:
@@ -283,7 +298,7 @@ def _bash_by(result: RunResult, agent_type: str) -> list[str]:
     ]
 
 
-def _run(h: Harness, script: dict[str, Any]) -> RunResult:
+def _run(h: Harness, script: MockScript | JsonMapping) -> RunResult:
     result = h.run("start grind", script, timeout=600)
     assert result.returncode == 0, result.stdout[-3000:]
     return result
@@ -485,7 +500,7 @@ def _followup_world(h: Harness, pr_state: str) -> None:
     h.write_gh_state(state)
 
 
-def _intake(pr_state: str, pick: str) -> list[dict[str, Any]]:
+def _intake(pr_state: str, pick: str) -> list[MockStep]:
     """Intake with no argument: check each follow-up's gate, pick the eligible one."""
     return [
         _bash(f"gh issue list --state open --search '\"{MARKER}\" in:body'"),

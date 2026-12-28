@@ -22,13 +22,20 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE_PATH = ROOT / "ci" / "py_lint_baseline.json"
 DEFAULT_FLAGS_PATH = ROOT / "ci" / "feature_flags.json"
+
+
+class _JsonMapping(Protocol):
+    def __getitem__(self, key: str, /) -> object: ...
+
+    def __contains__(self, key: object, /) -> bool: ...
+
 
 _SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 
@@ -109,9 +116,9 @@ def read_workspace_version(repo_root: Path = ROOT) -> SemVer:
     return cargo_ver
 
 
-def parse_baseline_total(doc: dict[str, object]) -> int:
+def parse_baseline_total(doc: _JsonMapping) -> int:
     """Return total baselined violation count across all rules in `py_lint_baseline.json`."""
-    rules = doc.get("rules")
+    rules = doc["rules"] if "rules" in doc else None
     if not isinstance(rules, dict):
         return 0
     total = 0
@@ -123,9 +130,9 @@ def parse_baseline_total(doc: dict[str, object]) -> int:
     return total
 
 
-def parse_version_caps(doc: dict[str, object]) -> tuple[VersionCap, ...]:
+def parse_version_caps(doc: _JsonMapping) -> tuple[VersionCap, ...]:
     """Parse typed `version_caps` milestones from a ratchet baseline document."""
-    raw_caps = doc.get("version_caps")
+    raw_caps = doc["version_caps"] if "version_caps" in doc else None
     if raw_caps is None:
         return ()
     if not isinstance(raw_caps, list):
@@ -152,9 +159,9 @@ def parse_version_caps(doc: dict[str, object]) -> tuple[VersionCap, ...]:
     return tuple(caps)
 
 
-def parse_feature_gates(doc: dict[str, object]) -> tuple[FeatureGate, ...]:
+def parse_feature_gates(doc: _JsonMapping) -> tuple[FeatureGate, ...]:
     """Parse typed `feature_gates` from `ci/feature_flags.json`."""
-    raw_gates = doc.get("feature_gates")
+    raw_gates = doc["feature_gates"] if "feature_gates" in doc else None
     if raw_gates is None:
         return ()
     if not isinstance(raw_gates, list):
@@ -266,11 +273,13 @@ def check_repo(
     f_path = (repo_root / "ci" / "feature_flags.json") if flags_path is None else flags_path
 
     violations: list[str] = []
-    baseline_doc = cast(dict[str, object], json.loads(b_path.read_text(encoding="utf-8")))
-    total = parse_baseline_total(baseline_doc)
-    caps = parse_version_caps(baseline_doc)
-    violations.extend(validate_version_caps_schema(caps))
-    violations.extend(evaluate_version_caps(version, total, caps))
+    total = 0
+    if baseline_path is not None or b_path.is_file():
+        baseline_doc = cast(dict[str, object], json.loads(b_path.read_text(encoding="utf-8")))
+        total = parse_baseline_total(baseline_doc)
+        caps = parse_version_caps(baseline_doc)
+        violations.extend(validate_version_caps_schema(caps))
+        violations.extend(evaluate_version_caps(version, total, caps))
 
     if f_path.is_file():
         flags_doc = cast(dict[str, object], json.loads(f_path.read_text(encoding="utf-8")))

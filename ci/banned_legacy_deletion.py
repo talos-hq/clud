@@ -1,3 +1,4 @@
+# pyright: strict
 """Reject retired deletion aliases and copied Claude deny rules (#1461).
 
 The rule table generates active deletion policy. Historical decision records

@@ -36,6 +36,7 @@ import re
 import shutil
 import sys
 import wave
+from dataclasses import dataclass
 from pathlib import Path
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
@@ -79,17 +80,28 @@ def input_problem(path: Path) -> str | None:
     return None
 
 
-def locate() -> tuple[str | None, str]:
-    """Return (binary, error message)."""
+@dataclass(frozen=True)
+class LocateResult:
+    binary: str | None
+    detail: str
+
+
+def locate() -> LocateResult:
+    """Return the transcriber binary (if found) and diagnostic message."""
     override = os.environ.get("CLUD_VOICE_TRANSCRIBER")
     if override:
         found = shutil.which(override)
-        return found, f"CLUD_VOICE_TRANSCRIBER is set to {override} but no executable is there"
+        return LocateResult(
+            found, f"CLUD_VOICE_TRANSCRIBER is set to {override} but no executable is there"
+        )
     found = shutil.which("talos-vox") or shutil.which("voxtype")
-    return found, (
-        "neither talos-vox nor voxtype is on PATH. talos-vox has no releases yet: build it from "
-        "https://github.com/talos-hq/talos-vox, install voxtype from your package manager, or "
-        "set CLUD_VOICE_TRANSCRIBER"
+    return LocateResult(
+        found,
+        (
+            "neither talos-vox nor voxtype is on PATH. talos-vox has no releases yet: build it from "
+            "https://github.com/talos-hq/talos-vox, install voxtype from your package manager, or "
+            "set CLUD_VOICE_TRANSCRIBER"
+        ),
     )
 
 
@@ -127,7 +139,8 @@ def main(argv: list[str] | None = None) -> int:
     if problem:
         print(problem, file=sys.stderr)
         return EXIT_INPUT
-    binary, not_found = locate()
+    located = locate()
+    binary, not_found = located.binary, located.detail
     if not binary:
         print(not_found, file=sys.stderr)
         return EXIT_NOT_INSTALLED

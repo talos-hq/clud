@@ -13,9 +13,11 @@ import base64
 import json
 import os
 import threading
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -43,12 +45,24 @@ def _id_token(email: str, subject: str) -> str:
     return f"{header}.{claims}.signature"
 
 
+@dataclass(frozen=True)
+class _HttpResponse:
+    status: int
+    payload: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class _RecordedRequest:
+    path: str
+    body: str
+
+
 class _OAuthServer:
     """A scripted xAI-shaped OAuth server on loopback."""
 
-    def __init__(self, token_responses: list[tuple[int, dict[str, object]]]) -> None:
+    def __init__(self, token_responses: list[_HttpResponse]) -> None:
         self.token_responses = list(token_responses)
-        self.requests: list[tuple[str, str]] = []
+        self.requests: list[_RecordedRequest] = []
         self._server = HTTPServer(("127.0.0.1", 0), self._handler())
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -73,13 +87,13 @@ class _OAuthServer:
                         "token_endpoint": f"{outer.base_url}/token",
                     }
                 ).encode()
-                outer.requests.append(("GET", self.path))
+                outer.requests.append(_RecordedRequest("GET", self.path))
                 self._respond(200, body)
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length).decode()
-                outer.requests.append((self.path, body))
+                outer.requests.append(_RecordedRequest(self.path, body))
                 if self.path == "/device":
                     self._respond(
                         200,
@@ -97,8 +111,8 @@ class _OAuthServer:
                 if not outer.token_responses:
                     self._respond(400, json.dumps({"error": "test_exhausted"}).encode())
                     return
-                status, payload = outer.token_responses.pop(0)
-                self._respond(status, json.dumps(payload).encode())
+                response = outer.token_responses.pop(0)
+                self._respond(response.status, json.dumps(response.payload).encode())
 
             def _respond(self, status: int, body: bytes) -> None:
                 self.send_response(status)
@@ -120,7 +134,7 @@ class _OAuthServer:
         self._thread.join(timeout=5)
 
 
-def _run(args: list[str]) -> process.CompletedProcess[object]:
+def _run(args: list[str]) -> process.CompletedProcess[str]:
     return process.run(
         [str(_clud_binary()), "__xai-device-login", *args],
         capture_output=True,
@@ -133,8 +147,8 @@ def test_device_login_reports_the_code_then_authorizes() -> None:
     identity = _id_token("zach@example.com", "sub-42")
     with _OAuthServer(
         [
-            (400, {"error": "authorization_pending"}),
-            (
+            _HttpResponse(400, {"error": "authorization_pending"}),
+            _HttpResponse(
                 200,
                 {
                     "access_token": "access-1",
@@ -166,14 +180,14 @@ def test_device_login_reports_the_code_then_authorizes() -> None:
         assert events[1]["has_refresh_token"] is True
         # The access token must never be printed by the seam.
         assert "access-1" not in completed.stdout
-        token_polls = [body for path, body in server.requests if path == "/token"]
+        token_polls = [req.body for req in server.requests if req.path == "/token"]
         assert len(token_polls) == 2
         device_grant = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
         assert all(device_grant in body for body in token_polls)
 
 
 def test_denied_authorization_exits_nonzero_with_the_reason() -> None:
-    with _OAuthServer([(400, {"error": "access_denied"})]) as server:
+    with _OAuthServer([_HttpResponse(400, {"error": "access_denied"})]) as server:
         completed = _run(
             [
                 "--discovery-url",

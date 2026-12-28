@@ -9,18 +9,22 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from ci.ci_types import EnvDict
+
 HOST = "secret-prompt-fixture.invalid"
 TOKEN = "glpat-FAKE_NATIVE_GLAB_CREDENTIAL_CANARY"
 
 
-def environment(root: Path, source: Path) -> dict[str, str]:
+def environment(root: Path, source: Path) -> EnvDict:
     # Never let a real account or proxy override this fixture's saved token.
     excluded = {"OAUTH_TOKEN", "CI_JOB_TOKEN", "API_PROTOCOL", "PROXY", "CHECK_UPDATE"}
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(("GITLAB_", "GLAB_")) and key not in excluded
-    }
+    env = EnvDict(
+        {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(("GITLAB_", "GLAB_")) and key not in excluded
+        }
+    )
     home = root / "home"
     home.mkdir()
     env.update(

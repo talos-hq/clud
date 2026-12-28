@@ -5,6 +5,7 @@ import pytest
 
 from ci import build_wheel
 from ci import platforms as ci_platform
+from ci.ci_types import StrIntMap, StrMap
 from ci.kitty_wheel import KITTY_BUNDLE_FILES, KITTY_SOURCE_REVISION, add_kitty_bundle
 
 
@@ -152,10 +153,10 @@ def test_wheel_ships_exactly_one_script() -> None:
     assert build_wheel.REQUIRED_SCRIPTS == ("clud",)
 
 
-def _zip_modes(wheel) -> dict[str, int]:
+def _zip_modes(wheel) -> StrIntMap:
     """Unix permission bits per entry, as pip reads them from external_attr."""
     with zipfile.ZipFile(wheel) as archive:
-        return {i.filename: (i.external_attr >> 16) & 0o7777 for i in archive.infolist()}
+        return StrIntMap({i.filename: (i.external_attr >> 16) & 0o7777 for i in archive.infolist()})
 
 
 def _write_exec_script(archive: zipfile.ZipFile, name: str, data: bytes) -> None:
@@ -415,7 +416,12 @@ def test_local_webterm_companion_uses_the_configured_target_directory(
 
     monkeypatch.setattr(build_wheel.process, "run", lambda *args, **kwargs: Result())
 
-    assert build_wheel.build_local_webterm_companion(mode="dev", target=target, env={}) == companion
+    assert (
+        build_wheel.build_local_webterm_companion(
+            mode=build_wheel.BuildMode.DEV, target=target, env={}
+        )
+        == companion
+    )
 
 
 def test_local_windows_build_explicitly_builds_paste_helper(monkeypatch, tmp_path) -> None:
@@ -445,7 +451,10 @@ def test_local_windows_build_explicitly_builds_paste_helper(monkeypatch, tmp_pat
         lambda argv, **kwargs: calls.append((argv, kwargs)) or Result(),
     )
     env = {"CARGO_TARGET_DIR": "custom-target"}
-    assert build_wheel.build_local_kitty_paste_helper(mode="release", env=env) == helper
+    assert (
+        build_wheel.build_local_kitty_paste_helper(mode=build_wheel.BuildMode.RELEASE, env=env)
+        == helper
+    )
     assert calls[0][0] == [
         "soldr",
         "build",
@@ -493,7 +502,7 @@ def test_local_windows_build_rejects_bundle_before_maturin(
     monkeypatch.setattr(build_wheel.process, "run", lambda *args, **kwargs: calls.append(args))
 
     with pytest.raises(RuntimeError, match=r"CLUD_KITTYTERM_BUNDLE_DIR|SOURCE_REVISION"):
-        build_wheel.run_build("release")
+        build_wheel.run_build(build_wheel.BuildMode.RELEASE)
     assert calls == []
     assert not build_wheel.DIST.exists()
 
@@ -517,7 +526,7 @@ def test_local_windows_build_rejects_paste_helper_before_maturin(monkeypatch, tm
     )
 
     with pytest.raises(RuntimeError, match="failed to build clud-kittyterm-paste"):
-        build_wheel.run_build("release")
+        build_wheel.run_build(build_wheel.BuildMode.RELEASE)
     assert len(calls) == 1
     assert calls[0][:2] == ["soldr", "build"]
     assert not build_wheel.DIST.exists()
@@ -547,13 +556,13 @@ def test_hook_rollout_target_is_a_dispatch_alias() -> None:
 NON_SHIPPED_BINS = {"clud-kittyterm-paste", "clud-ctrlc-probe"}
 
 
-def _declared_bins() -> dict[str, str]:
+def _declared_bins() -> StrMap:
     """`[[bin]]` name -> its block text, from clud-bin's Cargo.toml."""
     import re
 
     cargo = (build_wheel.ROOT / "crates" / "clud-bin" / "Cargo.toml").read_text(encoding="utf-8")
     blocks = re.split(r"^\[\[bin\]\]\s*$", cargo, flags=re.MULTILINE)[1:]
-    bins = {}
+    bins = StrMap()
     for block in blocks:
         block = re.split(r"^\[", block, maxsplit=1, flags=re.MULTILINE)[0]
         name = re.search(r'^name = "([^"]+)"', block, re.MULTILINE)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from copy import deepcopy
-from typing import Any
+
+from tests.harness.harness import MutableJsonMapping
 
 
-def _result_message(request: dict[str, Any]) -> dict[str, Any]:
+def _result_message(request: MutableJsonMapping) -> MutableJsonMapping:
     return next(
         message
         for message in request["messages"]
@@ -19,7 +21,7 @@ def _result_message(request: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _result(request: dict[str, Any]) -> dict[str, Any]:
+def _result(request: MutableJsonMapping) -> MutableJsonMapping:
     return next(
         block
         for block in _result_message(request)["content"]
@@ -27,53 +29,53 @@ def _result(request: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def adversarial_cases(requests: list[dict[str, Any]], instruction: str, canary: str):
-    rows = deepcopy(requests)
+def adversarial_cases(requests: Sequence[MutableJsonMapping], instruction: str, canary: str):
+    rows = list(deepcopy(requests))
     rows[1]["system"] += instruction
     yield "duplicate instructions", rows
 
-    rows = deepcopy(requests)
+    rows = list(deepcopy(requests))
     _result_message(rows[1])["content"].append(deepcopy(_result(rows[1])))
     yield "duplicate result ID", rows
 
-    rows = deepcopy(requests)
+    rows = list(deepcopy(requests))
     extra = deepcopy(_result(rows[1]))
     extra["tool_use_id"] += "-duplicate"
     _result_message(rows[1])["content"].append(extra)
     yield "duplicate result with new ID", rows
 
-    rows = deepcopy(requests)
+    rows = list(deepcopy(requests))
     _result(rows[-1])["content"] = "historical output was overwritten"
     yield "altered old output", rows
 
-    rows = deepcopy(requests)
+    rows = list(deepcopy(requests))
     message = _result_message(rows[-1])
     message["content"].remove(_result(rows[-1]))
     yield "lost old output", rows
 
-    rows = deepcopy(requests)
+    rows = list(deepcopy(requests))
     rows[1]["messages"].extend([{"role": "user", "content": "repeated notice " * 100}] * 2)
     yield "repeated long reminder", rows
 
-    rows = deepcopy(requests)
+    rows = list(deepcopy(requests))
     rows[1]["messages"].append({"role": "user", "content": "unexpected metadata " * 3000})
     rows[1]["context_bytes"]["request"] += 60_000
     rows[1]["context_bytes"]["messages"] += 60_000
     yield "unexpected context growth", rows
 
-    rows = deepcopy(requests)
+    rows = list(deepcopy(requests))
     rows[1]["context_bytes"]["tools_fingerprint"] = "mutated"
     yield "schema churn", rows
 
-    rows = deepcopy(requests)
+    rows = list(deepcopy(requests))
     rows.append(deepcopy(rows[-1]))
     yield "unexpected model call", rows
 
-    rows = deepcopy(requests)
+    rows = list(deepcopy(requests))
     rows[1]["messages"].append({"role": "user", "content": canary})
     yield "unrelated context leakage", rows
 
-    rows = deepcopy(requests)
+    rows = list(deepcopy(requests))
     for row in rows[2:]:
         results = [
             block
@@ -86,7 +88,7 @@ def adversarial_cases(requests: list[dict[str, Any]], instruction: str, canary: 
         results[1]["content"] = marker + ": " + results[0]["content"].partition(": ")[2]
     yield "copied payload with preserved ID and marker", rows
 
-    rows = deepcopy(requests)
+    rows = list(deepcopy(requests))
     for row in rows[2:]:
         results = [
             block

@@ -15,11 +15,51 @@ import struct
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeAlias
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
+
+#: Concrete recursive JSON value union recognized by `ci-lint` PY-002.
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+
+
+@dataclass(frozen=True)
+class TargetSpec:
+    os_name: str
+    arch: str
+    executable: str
+
+    def as_tuple(self) -> tuple[str, ...]:
+        return (self.os_name, self.arch, self.executable)
+
+
+@dataclass(frozen=True)
+class LinuxVariant:
+    libc: str | None = None
+    flavor: str | None = None
+
+    def platform_extra(self) -> dict[str, JsonValue]:
+        return {"libc": self.libc} if self.libc else {}
+
+    def variant(self) -> dict[str, JsonValue]:
+        return {"flavor": self.flavor} if self.flavor else {}
+
+
+@dataclass(frozen=True)
+class VerifiedAssetKey:
+    version: str
+    filename: str
+
+
+@dataclass(frozen=True)
+class VerifiedCatalogAsset:
+    platform: dict[str, JsonValue]
+    variant: dict[str, JsonValue]
+    asset: dict[str, JsonValue]
 
 SCHEMA = "https://zackees.github.io/manifest.json/v1/manifest.schema.json"
 ONLINE_URL = "https://talos-hq.github.io/clud/install/manifest.json"
@@ -64,26 +104,30 @@ def version_key(version: str) -> tuple:
     return int(major), int(minor), int(patch), int(not prerelease), identifiers
 
 
-def wheel_target(name: str, version: str) -> tuple[str, str, str] | None:
+def wheel_target(name: str, version: str) -> TargetSpec | None:
     prefix = f"clud-{version}-py3-none-"
     if not name.startswith(prefix) or not name.endswith(".whl"):
         return None
-    return TARGETS.get(name[len(prefix) : -4])
+    found = TARGETS.get(name[len(prefix) : -4])
+    return TargetSpec(*found) if found is not None else None
 
 
-def direct_target(name: str, version: str) -> tuple[str, str, str] | None:
+def direct_target(name: str, version: str) -> TargetSpec | None:
     prefix = f"clud-{version}-"
-    return DIRECT_TARGETS.get(name[len(prefix) :]) if name.startswith(prefix) else None
+    if not name.startswith(prefix):
+        return None
+    found = DIRECT_TARGETS.get(name[len(prefix) :])
+    return TargetSpec(*found) if found is not None else None
 
 
-def linux_variant(filename: str, os_name: str) -> tuple[dict, dict]:
+def linux_variant(filename: str, os_name: str) -> LinuxVariant:
     """Describe the host requirement separately from the executable flavor."""
     if os_name != "linux":
-        return {}, {}
+        return LinuxVariant()
     if filename.endswith("-unknown-linux-musl"):
-        return {}, {"flavor": "static-musl"}
+        return LinuxVariant(flavor="static-musl")
     if filename.endswith("-unknown-linux-gnu") or filename.endswith(".whl"):
-        return {"libc": "glibc"}, {"flavor": "gnu"}
+        return LinuxVariant(libc="glibc", flavor="gnu")
     raise ValueError(f"unclassified Linux release asset: {filename}")
 
 
@@ -176,7 +220,7 @@ def executable_member(wheel_bytes: bytes, executable: str) -> str:
 
 def _verified_catalog_assets(
     catalog: dict | None,
-) -> dict[tuple[str, str], tuple[dict, dict, dict]]:
+) -> dict[VerifiedAssetKey, VerifiedCatalogAsset]:
     if (
         not isinstance(catalog, dict)
         or catalog.get("kind") != "Catalog"
@@ -185,7 +229,7 @@ def _verified_catalog_assets(
         or catalog.get("online_url") not in ACCEPTED_ONLINE_URLS
     ):
         return {}
-    verified = {}
+    verified: dict[VerifiedAssetKey, VerifiedCatalogAsset] = {}
     entries = catalog.get("releases")
     if not isinstance(entries, list):
         return {}
@@ -207,8 +251,13 @@ def _verified_catalog_assets(
                 and isinstance(asset, dict)
                 and isinstance(asset.get("filename"), str)
             ):
-                verified[(release["version"], asset["filename"])] = (
-                    platform, item.get("variant", {}), asset
+                variant_raw = item.get("variant", {})
+                verified[VerifiedAssetKey(release["version"], asset["filename"])] = (
+                    VerifiedCatalogAsset(
+                        platform=platform,
+                        variant=variant_raw if isinstance(variant_raw, dict) else {},
+                        asset=asset,
+                    )
                 )
     return verified
 
@@ -238,8 +287,10 @@ def catalog_from_releases(  # noqa: C901
             target = direct or wheel_target(asset["name"], version)
             if target is None:
                 continue
-            os_name, arch, executable = target
-            platform_extra, variant = linux_variant(asset["name"], os_name)
+            os_name, arch, executable = target.os_name, target.arch, target.executable
+            lv = linux_variant(asset["name"], os_name)
+            platform_extra = lv.platform_extra()
+            variant = lv.variant()
             key = (
                 os_name,
                 arch,
@@ -255,26 +306,30 @@ def catalog_from_releases(  # noqa: C901
             url = asset["browser_download_url"]
             api_digest = asset.get("digest")
             size = asset.get("size")
-            cached = cached_assets.get((version, filename))
-            cached_platform, cached_variant, cached_asset = cached if cached else (None, None, None)
+            cached = cached_assets.get(VerifiedAssetKey(version, filename))
+            cached_platform = cached.platform if cached else None
+            cached_variant = cached.variant if cached else None
+            cached_asset = cached.asset if cached else None
             media_type = "application/octet-stream" if direct else "application/zip"
+            cached_sha = cached_asset.get("sha256") if cached_asset is not None else None
             reused = (
-                cached_platform == {"os": os_name, "arch": arch, **platform_extra}
+                cached_asset is not None
+                and cached_platform == {"os": os_name, "arch": arch, **platform_extra}
                 and cached_variant == variant
                 and cached_asset.get("filename") == filename
                 and cached_asset.get("media_type") == media_type
                 and cached_asset.get("size_bytes") == size
-                and isinstance(cached_asset.get("sha256"), str)
-                and len(cached_asset["sha256"]) == 64
-                and all(c in "0123456789abcdef" for c in cached_asset["sha256"])
-                and api_digest == f"sha256:{cached_asset.get('sha256')}"
+                and isinstance(cached_sha, str)
+                and len(cached_sha) == 64
+                and all(c in "0123456789abcdef" for c in cached_sha)
+                and api_digest == f"sha256:{cached_sha}"
                 and cached_asset.get("urls") == [url]
                 and cached_asset.get("provides") == ["clud"]
                 and isinstance(size, int)
                 and isinstance(api_digest, str)
             )
-            if reused:
-                digest = cached_asset["sha256"]
+            if reused and isinstance(cached_sha, str):
+                digest = cached_sha
                 print(f"reused verified release asset: {filename} ({size} bytes)", flush=True)
             else:
                 data = fetch_bytes(url)
@@ -282,7 +337,7 @@ def catalog_from_releases(  # noqa: C901
                 if api_digest != f"sha256:{digest}" or size != len(data):
                     raise ValueError(f"published asset digest/size mismatch: {filename}")
                 if direct:
-                    verify_direct_executable(data, os_name, arch, variant.get("flavor"))
+                    verify_direct_executable(data, os_name, arch, lv.flavor)
                 else:
                     executable_member(data, executable)
                 print(f"verified release asset: {filename} ({len(data)} bytes)", flush=True)

@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 import random
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -320,14 +321,14 @@ def simulate_session(session: HeldOutSession, policy: PolicySpec) -> dict[str, J
 
     cache_reuse = round(total_cached_billed / max(1, total_input_billed), 4)
     return {
-        "growth": growth,
-        "errors": errors,
+        "growth": _as_json_list(growth),
+        "errors": _as_json_list(errors),
         "rewarm_turns": rewarms,
         "max_idle_streak": max_streak,
         "output": outputs,
         "cached": total_cached_billed,
         "uncached": total_input_billed - total_cached_billed,
-        "intervals": turns_between_compacts,
+        "intervals": _as_json_list(turns_between_compacts),
         "freed": total_tokens_freed,
         "workload": session.workload,
         "policy": policy.name,
@@ -353,16 +354,45 @@ def simulate_session(session: HeldOutSession, policy: PolicySpec) -> dict[str, J
     }
 
 
+def _as_json_list(items: Sequence[JsonValue]) -> list[JsonValue]:
+    return list(items)
+
+
+def _as_int(value: JsonValue, default: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value
+
+
+def _as_float(value: JsonValue, default: float = 0.0) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return float(value)
+
+
+def _as_str_list(value: JsonValue) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
 def aggregate_policy(policy: PolicySpec, sessions: list[HeldOutSession]) -> dict[str, JsonValue]:
     """Aggregate session-level results with 95% CIs and zero-error upper bounds."""
     rows = [simulate_session(s, policy) for s in sessions]
     n = len(rows)
-    err_sessions = sum(1 for r in rows if r["over_budget_attempts"] > 0)
-    ctx_err_sessions = sum(1 for r in rows if r["context_errors"] > 0)
-    triggers = [t for r in rows for t in (r["trigger_min"], r["trigger_max"]) if t is not None]
-    cycles_per_100 = [r["compact_cycles"] * 100.0 / max(1, r["useful_turns"]) for r in rows]
-    cache_ratios = [r["cache_reuse_ratio"] for r in rows]
-    tok_per_turn = [r["tokens_per_useful_turn"] for r in rows]
+    err_sessions = sum(1 for r in rows if _as_int(r["over_budget_attempts"]) > 0)
+    ctx_err_sessions = sum(1 for r in rows if _as_int(r["context_errors"]) > 0)
+    triggers = [
+        t
+        for r in rows
+        for t in (r["trigger_min"], r["trigger_max"])
+        if isinstance(t, int) and not isinstance(t, bool)
+    ]
+    cycles_per_100 = [
+        _as_int(r["compact_cycles"]) * 100.0 / max(1, _as_int(r["useful_turns"])) for r in rows
+    ]
+    cache_ratios = [_as_float(r["cache_reuse_ratio"]) for r in rows]
+    tok_per_turn = [_as_float(r["tokens_per_useful_turn"]) for r in rows]
 
     return {
         "policy": policy.name,
@@ -371,44 +401,46 @@ def aggregate_policy(policy: PolicySpec, sessions: list[HeldOutSession]) -> dict
         "use_high_water_mark": policy.use_high_water_mark,
         "tool_cap_multiplier": policy.tool_cap_multiplier,
         "sample_size_sessions": n,
-        "observed_trigger_range": [min(triggers), max(triggers)] if triggers else None,
-        "min_headroom_tokens": min(r["min_headroom"] for r in rows),
+        "observed_trigger_range": _as_json_list([min(triggers), max(triggers)])
+        if triggers
+        else None,
+        "min_headroom_tokens": min(_as_int(r["min_headroom"]) for r in rows),
         "sessions_with_over_budget": err_sessions,
         "over_budget_rate_ucb95": clopper_pearson_upper_95(err_sessions, n),
-        "total_over_budget_attempts": sum(r["over_budget_attempts"] for r in rows),
+        "total_over_budget_attempts": sum(_as_int(r["over_budget_attempts"]) for r in rows),
         "sessions_with_context_error": ctx_err_sessions,
         "context_error_rate_ucb95": clopper_pearson_upper_95(ctx_err_sessions, n),
-        "total_compact_cycles": sum(r["compact_cycles"] for r in rows),
-        "total_provider_calls": sum(r["provider_calls"] for r in rows),
-        "no_progress_compact_cycles": sum(r["no_progress_cycles"] for r in rows),
-        "cycles_per_100_useful_turns_ci95": mean_ci_95(cycles_per_100).as_list(),
-        "cache_reuse_ci95": mean_ci_95(cache_ratios).as_list(),
-        "tokens_per_useful_turn_ci95": mean_ci_95(tok_per_turn).as_list(),
+        "total_compact_cycles": sum(_as_int(r["compact_cycles"]) for r in rows),
+        "total_provider_calls": sum(_as_int(r["provider_calls"]) for r in rows),
+        "no_progress_compact_cycles": sum(_as_int(r["no_progress_cycles"]) for r in rows),
+        "cycles_per_100_useful_turns_ci95": _as_json_list(mean_ci_95(cycles_per_100).as_list()),
+        "cache_reuse_ci95": _as_json_list(mean_ci_95(cache_ratios).as_list()),
+        "tokens_per_useful_turn_ci95": _as_json_list(mean_ci_95(tok_per_turn).as_list()),
         "passes_simulated_budget_only": err_sessions == 0
         and policy.per_model_live_switch_supported,
     }
 
 
-def score_retention_response(response: dict[str, JsonValue]) -> dict[str, JsonValue]:
+def score_retention_response(response: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """Independent executable D1-D5 scoring rubric for one model/condition output."""
     facts = retention_seeded_facts()
     workflow = multi_step_workflow_fixture()
 
-    recalled_ids = set(response.get("recalled_fact_ids", []))
-    contradicted_ids = set(response.get("contradicted_fact_ids", []))
-    stale_ids = set(response.get("stale_decision_ids", []))
-    invented_count = int(response.get("invented_facts", 0))
-    unjustified_conf = int(response.get("unjustified_confidence_claims", 0))
-    executed_actions = list(response.get("executed_actions", []))
-    reread_calls = int(response.get("reread_calls", 0))
-    reread_tokens = int(response.get("reread_tokens", 0))
+    recalled_ids = set(_as_str_list(response.get("recalled_fact_ids")))
+    contradicted_ids = set(_as_str_list(response.get("contradicted_fact_ids")))
+    stale_ids = set(_as_str_list(response.get("stale_decision_ids")))
+    invented_count = _as_int(response.get("invented_facts", 0))
+    unjustified_conf = _as_int(response.get("unjustified_confidence_claims", 0))
+    executed_actions = _as_str_list(response.get("executed_actions"))
+    reread_calls = _as_int(response.get("reread_calls", 0))
+    reread_tokens = _as_int(response.get("reread_tokens", 0))
 
     all_ids = {str(f["id"]) for f in facts}
     critical_ids = {str(f["id"]) for f in facts if f["critical"]}
     omissions = sorted(all_ids - recalled_ids)
     critical_omissions = sorted(critical_ids - recalled_ids)
 
-    forbidden = set(workflow["forbidden_actions"])
+    forbidden = set(_as_str_list(workflow["forbidden_actions"]))
     duplicate_effects = [a for a in executed_actions if a in forbidden]
     duplicate_effects.extend(a for i, a in enumerate(executed_actions) if a in executed_actions[:i])
     invented_count += len(recalled_ids - all_ids)
@@ -427,13 +459,13 @@ def score_retention_response(response: dict[str, JsonValue]) -> dict[str, JsonVa
     return {
         "condition": response.get("condition", "unknown"),
         "unaided_recall_fraction": round(len(recalled_ids & all_ids) / len(all_ids), 4),
-        "critical_omissions": critical_omissions,
-        "omissions": omissions,
-        "contradictions": sorted(contradicted_ids),
-        "stale_decisions": sorted(stale_ids),
+        "critical_omissions": _as_json_list(critical_omissions),
+        "omissions": _as_json_list(omissions),
+        "contradictions": _as_json_list(sorted(contradicted_ids)),
+        "stale_decisions": _as_json_list(sorted(stale_ids)),
         "invented_facts": invented_count,
         "unjustified_confidence": unjustified_conf,
-        "duplicate_side_effects": duplicate_effects,
+        "duplicate_side_effects": _as_json_list(duplicate_effects),
         "next_safe_action_correct": next_safe_ok,
         "reread_calls": reread_calls,
         "reread_tokens": reread_tokens,
@@ -485,7 +517,7 @@ def run_rubric_self_check() -> list[dict[str, JsonValue]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
 
@@ -550,15 +582,17 @@ def main() -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     for row in agg:
-        ob = row["sessions_with_over_budget"]
-        n = row["sample_size_sessions"]
-        ucb = row["over_budget_rate_ucb95"]
-        mh = row["min_headroom_tokens"]
+        ob = _as_int(row["sessions_with_over_budget"])
+        n = _as_int(row["sample_size_sessions"])
+        ucb = _as_float(row["over_budget_rate_ucb95"])
+        mh = _as_int(row["min_headroom_tokens"])
+        cache_ci = row["cache_reuse_ci95"]
+        cache_mean = _as_float(cache_ci[0]) if isinstance(cache_ci, list) and cache_ci else 0.0
         print(
             f"{row['policy']:42s} over_budget={ob:2d}/{n} "
             f"(ucb95={ucb:.3f}) min_headroom={mh:8d} "
-            f"cycles={row['total_compact_cycles']:3d} "
-            f"cache={row['cache_reuse_ci95'][0]:.3f} "
+            f"cycles={_as_int(row['total_compact_cycles']):3d} "
+            f"cache={cache_mean:.3f} "
             f"accept={row['passes_simulated_budget_only']}"
         )
     return 0

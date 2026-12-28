@@ -94,37 +94,44 @@ def _pr(state: str) -> dict:
 
 
 def _opts(watcher):
-    return watcher.CancelOptions(set(), "none", 30, False, False, True, False)
+    return watcher.CancelOptions(set(), watcher.CancelMode.NONE, 30, False, False, True, False)
 
 
-def _watch(watcher, monkeypatch, origin: str | None) -> tuple[int, FakeProcesses]:
+@dataclass(frozen=True)
+class _WatchRun:
+    code: int
+    fake: FakeProcesses
+
+
+def _watch(watcher, monkeypatch, origin: str | None) -> _WatchRun:
     fake = FakeProcesses(origin)
     monkeypatch.setattr(watcher, "RunningProcess", fake)
     with pytest.raises(SystemExit) as exc:
         watcher.watch(watcher.WatchConfig(1, None, 1, 60, None, _opts(watcher), None))
-    return exc.value.code, fake
+    assert isinstance(exc.value.code, int)
+    return _WatchRun(exc.value.code, fake)
 
 
 def test_fork_without_repo_watches_origins_pr_not_the_parents(watcher, monkeypatch) -> None:
-    code, fake = _watch(watcher, monkeypatch, "https://github.com/zackees/act2.git")
+    run = _watch(watcher, monkeypatch, "https://github.com/zackees/act2.git")
 
-    assert fake.gh_calls, "the watcher made no gh call"
-    for args in fake.gh_calls:
+    assert run.fake.gh_calls, "the watcher made no gh call"
+    for args in run.fake.gh_calls:
         assert "--repo" in args, args
         assert args[args.index("--repo") + 1] == "zackees/act2", args
     # zackees/act2#1 merged; nektos/act#1 (closed) is somebody else's PR.
-    assert code == watcher.EXIT_GREEN
+    assert run.code == watcher.EXIT_GREEN
 
 
 def test_non_github_origin_falls_back_to_ghs_repo(watcher, monkeypatch) -> None:
-    code, fake = _watch(watcher, monkeypatch, "https://gitlab.com/zackees/act2.git")
+    run = _watch(watcher, monkeypatch, "https://gitlab.com/zackees/act2.git")
 
-    assert ["repo", "view", "--json", "nameWithOwner"] in fake.gh_calls
-    pr_views = [args for args in fake.gh_calls if args[:2] == ["pr", "view"]]
+    assert ["repo", "view", "--json", "nameWithOwner"] in run.fake.gh_calls
+    pr_views = [args for args in run.fake.gh_calls if args[:2] == ["pr", "view"]]
     assert pr_views
     for args in pr_views:
         assert args[args.index("--repo") + 1] == GH_DEFAULT_REPO, args
-    assert code == watcher.EXIT_PR_CLOSED
+    assert run.code == watcher.EXIT_PR_CLOSED
 
 
 @pytest.mark.parametrize(
@@ -172,16 +179,15 @@ def test_help_says_origin_is_the_default(watcher, capsys) -> None:
 # ---- Refs #1741: a branch, URL or omitted selector resolves on origin too ----
 
 
-def _main(
-    watcher, monkeypatch, tmp_path, argv: list[str], origin: str
-) -> tuple[int, FakeProcesses]:
+def _main(watcher, monkeypatch, tmp_path, argv: list[str], origin: str) -> _WatchRun:
     fake = FakeProcesses(origin)
     monkeypatch.setattr(watcher, "RunningProcess", fake)
     monkeypatch.setattr(watcher, "install_kill_handlers", lambda: None)
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit) as exc:
         watcher.main([*argv, "--no-cancel"])
-    return exc.value.code, fake
+    assert isinstance(exc.value.code, int)
+    return _WatchRun(exc.value.code, fake)
 
 
 def _assert_every_gh_call_targets(fake: FakeProcesses, repo: str) -> None:
@@ -195,9 +201,9 @@ def _assert_every_gh_call_targets(fake: FakeProcesses, repo: str) -> None:
 def test_fork_selector_is_looked_up_on_origin_not_the_parent(
     watcher, monkeypatch, tmp_path, selector: list[str]
 ) -> None:
-    code, fake = _main(watcher, monkeypatch, tmp_path, selector, "git@github.com:zackees/act2.git")
+    run = _main(watcher, monkeypatch, tmp_path, selector, "git@github.com:zackees/act2.git")
 
-    _assert_every_gh_call_targets(fake, "zackees/act2")
+    _assert_every_gh_call_targets(run.fake, "zackees/act2")
     # An omitted selector means the current branch, as `gh pr checks` reads it.
     assert [
         "pr",
@@ -209,13 +215,13 @@ def test_fork_selector_is_looked_up_on_origin_not_the_parent(
         "number",
         "--jq",
         ".number",
-    ] in fake.gh_calls
-    assert fake.gh_calls[-1][:3] == ["pr", "view", "7"]
-    assert code == watcher.EXIT_GREEN
+    ] in run.fake.gh_calls
+    assert run.fake.gh_calls[-1][:3] == ["pr", "view", "7"]
+    assert run.code == watcher.EXIT_GREEN
 
 
 def test_pr_url_selector_names_its_own_repo_and_number(watcher, monkeypatch, tmp_path) -> None:
-    code, fake = _main(
+    run = _main(
         watcher,
         monkeypatch,
         tmp_path,
@@ -223,10 +229,10 @@ def test_pr_url_selector_names_its_own_repo_and_number(watcher, monkeypatch, tmp
         "https://github.com/someone/else.git",
     )
 
-    _assert_every_gh_call_targets(fake, "zackees/act2")
-    assert not any("--jq" in args for args in fake.gh_calls), "a PR URL needs no lookup"
-    assert fake.gh_calls[0][:3] == ["pr", "view", "7"]
-    assert code == watcher.EXIT_GREEN
+    _assert_every_gh_call_targets(run.fake, "zackees/act2")
+    assert not any("--jq" in args for args in run.fake.gh_calls), "a PR URL needs no lookup"
+    assert run.fake.gh_calls[0][:3] == ["pr", "view", "7"]
+    assert run.code == watcher.EXIT_GREEN
 
 
 @pytest.mark.parametrize(

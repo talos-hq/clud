@@ -16,6 +16,7 @@ import os
 import shutil
 import sys
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -309,7 +310,13 @@ exit 0
 """
 
 
-def _ghd_world(tmp_path: Path) -> tuple[World, Path]:
+@dataclass(frozen=True)
+class _GhdWorld:
+    world: World
+    ghd_log: Path
+
+
+def _ghd_world(tmp_path: Path) -> _GhdWorld:
     """A repo whose `.clud/settings.json` sets `gh.backend = "ghd"`, with a
     recording ghd on PATH."""
     world = World(tmp_path)
@@ -325,7 +332,7 @@ def _ghd_world(tmp_path: Path) -> tuple[World, Path]:
     ghd.write_text(FAKE_GHD.format(log=str(ghd_log)), encoding="utf-8")
     ghd.chmod(0o755)
     world.env["PATH"] = os.pathsep.join((str(bin_dir), world.env.get("PATH", "")))
-    return world, ghd_log
+    return _GhdWorld(world=world, ghd_log=ghd_log)
 
 
 def _lines(path: Path) -> list[str]:
@@ -336,7 +343,8 @@ def test_ghd_backend_still_brokers_rest_gets(tmp_path: Path) -> None:
     """ghd 0.2.1 relays REST uncached, so with `gh.backend = "ghd"` a
     `gh api` GET must still go through the broker (an authorised 304 is free
     against the 5,000/h REST limit). Before the fix ghd got every call."""
-    world, ghd_log = _ghd_world(tmp_path)
+    ghd = _ghd_world(tmp_path)
+    world, ghd_log = ghd.world, ghd.ghd_log
     daemon = FakeDaemon(world.state)
     try:
         result = world.run("api", "repos/o/r/actions/runs/1", "--jq", ".name")
@@ -349,7 +357,8 @@ def test_ghd_backend_still_brokers_rest_gets(tmp_path: Path) -> None:
 
 
 def test_ghd_backend_gets_graphql_porcelain_and_broker_misses(tmp_path: Path) -> None:
-    world, ghd_log = _ghd_world(tmp_path)
+    ghd = _ghd_world(tmp_path)
+    world, ghd_log = ghd.world, ghd.ghd_log
     daemon = FakeDaemon(world.state, status=409)
     try:
         for argv in (
@@ -372,7 +381,8 @@ def test_ghd_backend_gets_graphql_porcelain_and_broker_misses(tmp_path: Path) ->
 
 
 def test_ghd_backend_writes_still_invalidate_the_broker(tmp_path: Path) -> None:
-    world, ghd_log = _ghd_world(tmp_path)
+    ghd = _ghd_world(tmp_path)
+    world, ghd_log = ghd.world, ghd.ghd_log
     world.env.pop("GH_REPO", None)
     daemon = FakeDaemon(world.state)
     try:

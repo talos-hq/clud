@@ -22,6 +22,8 @@ from typing import Any
 
 import pytest
 
+from ci.ci_types import JsonValue
+
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "crates/clud-bin/assets/workflows/grind-coord.js"
 LINTER = ROOT / "crates/clud-bin/assets/tools/grind/lint_workflow.py"
@@ -44,8 +46,8 @@ def _linter():
 LW = _linter()
 
 
-def _args(**extra: Any) -> dict[str, Any]:
-    args: dict[str, Any] = {
+def _args(**extra: JsonValue) -> dict[str, JsonValue]:
+    args: dict[str, JsonValue] = {
         "repo": "/work/fastled",
         "github_repo": "FastLED/FastLED",
         "main": "master",
@@ -66,19 +68,19 @@ def _args(**extra: Any) -> dict[str, Any]:
     return args
 
 
-def _lint(script: Path, args: dict[str, Any], only: list[str] | None = None) -> list[Any]:
+def _lint(script: Path, args: dict[str, JsonValue], only: list[str] | None = None) -> list[Any]:
     findings, ran = LW.lint(script, args, only)
     assert ran
     return findings
 
 
-def _sim(tmp_path: Path, args: dict[str, Any], scenario: str = "happy") -> dict[str, Any]:
+def _sim(tmp_path: Path, args: dict[str, JsonValue], scenario: str = "happy") -> dict:
     pol = LW.Policy.of(args)
     sc = next(s for s in LW.scenarios(args, pol) if s.name == scenario)
     return LW.simulate(shutil.which("node"), TEMPLATE, args, sc, tmp_path)
 
 
-def _labels(run: dict[str, Any]) -> list[str]:
+def _labels(run: dict) -> list[str]:
     return [e["label"] for e in run["trace"] if e["ev"] == "start"]
 
 
@@ -280,13 +282,13 @@ def test_cli_reports_ok_and_json(tmp_path: Path) -> None:
     assert LW.main([str(TEMPLATE), "--args", str(args_file), "--scenario", "happy"]) == 0
 
 
-def _run(tmp_path: Path, args: dict[str, Any], sc: Any) -> dict[str, Any]:
+def _run(tmp_path: Path, args: dict[str, JsonValue], sc: Any) -> dict:
     run = LW.simulate(shutil.which("node"), TEMPLATE, args, sc, tmp_path)
     assert "error" not in run, run["error"]
     return run
 
 
-def _chain_args() -> dict[str, Any]:
+def _chain_args() -> dict[str, JsonValue]:
     return _args(tasks=[{"id": "a"}, {"id": "b", "after": ["a"]}, {"id": "c"}])
 
 

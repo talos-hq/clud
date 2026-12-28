@@ -1,3 +1,4 @@
+# pyright: strict
 """MCP-owned lifecycle for one local, authenticated model gateway."""
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit
 
 import anyio
 
-from clud.backend_protocol import Backend
+from clud.backend_protocol import Backend, WirePayload
 
 _STARTUP_TIMEOUT = 30
 _STOP_TIMEOUT = 10
@@ -31,21 +32,24 @@ class GatewayConnection:
     base_url: str
     token: str = field(repr=False)
 
-    def to_wire(self) -> dict[str, object]:
-        return {
-            "running": True,
-            "base_url": self.base_url,
-            "protocol": "anthropic_messages",
-            "models_url": f"{self.base_url}/v1/models",
-            "messages_url": f"{self.base_url}/v1/messages",
-            "auth_header": "x-api-key",
-            "client_token": self.token,
-            "backend": self.selection.backend,
-            "openrouter": self.selection.openrouter,
-            "lifetime": "MCP server connection; stopped on disconnect",
-        }
+    def to_wire(self) -> WirePayload:
+        return WirePayload(
+            {
+                "running": True,
+                "base_url": self.base_url,
+                "protocol": "anthropic_messages",
+                "models_url": f"{self.base_url}/v1/models",
+                "messages_url": f"{self.base_url}/v1/messages",
+                "auth_header": "x-api-key",
+                "client_token": self.token,
+                "backend": self.selection.backend.to_wire(),
+                "openrouter": self.selection.openrouter,
+                "lifetime": "MCP server connection; stopped on disconnect",
+            }
+        )
 
 
+# stringly: edge
 def _parse_gateway_url(banner: str) -> str:
     prefix = "clud serve listening at "
     if not banner.startswith(prefix):
@@ -73,34 +77,40 @@ class GatewayManager:
         self._lock = asyncio.Lock()
         self._process: asyncio.subprocess.Process | None = None
         self._connection: GatewayConnection | None = None
-        self._drains: list[asyncio.Task] = []
+        self._drains: list[asyncio.Task[None]] = []
         self._stderr_tail: bytearray = bytearray()
 
     def _running(self) -> bool:
         return self._process is not None and self._process.returncode is None
 
-    def status(self) -> dict[str, object]:
+    def status(self) -> WirePayload:
         if not self._running():
-            return {"running": False}
+            return WirePayload({"running": False})
         if self._connection is None:
-            return {"running": False, "starting": True}
+            return WirePayload({"running": False, "starting": True})
         return self._connection.to_wire()
 
-    async def start(self, binary: str, backend: str, openrouter: bool, port: int) -> dict:
-        if backend not in (Backend.CLAUDE, Backend.CODEX):
-            return {"error": "backend must be claude or codex"}
+    async def start(self, binary: str, backend: str, openrouter: bool, port: int) -> WirePayload:
+        try:
+            parsed_backend = Backend.from_wire(backend)
+        except ValueError:
+            parsed_backend = None
+        if parsed_backend not in (Backend.CLAUDE, Backend.CODEX):
+            return WirePayload({"error": "backend must be claude or codex"})
         if not 0 <= port <= 65535:
-            return {"error": "port must be between 0 and 65535"}
+            return WirePayload({"error": "port must be between 0 and 65535"})
         async with self._lock:
-            selection = GatewaySelection(Backend(backend), openrouter, port)
+            selection = GatewaySelection(parsed_backend, openrouter, port)
             if self._running() and self._connection is not None:
                 if selection != self._connection.selection:
-                    return {"error": "stop the existing gateway before changing its configuration"}
+                    return WirePayload(
+                        {"error": "stop the existing gateway before changing its configuration"}
+                    )
                 return self.status()
             await self._stop()
             token = secrets.token_urlsafe(32)
             env = {**os.environ, "CLUD_SERVE_CLIENT_TOKEN": token}
-            argv = [binary, "serve", f"--{selection.backend.value}", "--port", str(port)]
+            argv = [binary, "serve", f"--{selection.backend.to_wire()}", "--port", str(port)]
             if openrouter:
                 argv.append("--openrouter")
             try:
@@ -131,14 +141,17 @@ class GatewayManager:
             except (OSError, ValueError, asyncio.TimeoutError):
                 await self._stop()
                 stderr_excerpt = self._format_stderr_tail(token)
-                payload: dict[str, object] = {
-                    "error": "gateway startup failed or timed out",
-                    "remedy": (
-                        "Check the port and upstream credentials: clud auth login codex "
-                        "--acknowledge-experimental or OPENAI_API_KEY for Codex; "
-                        "ANTHROPIC_API_KEY for Claude; clud auth login openrouter for OpenRouter"
-                    ),
-                }
+                payload = WirePayload(
+                    {
+                        "error": "gateway startup failed or timed out",
+                        "remedy": (
+                            "Check the port and upstream credentials: clud auth login codex "
+                            "--acknowledge-experimental or OPENAI_API_KEY for Codex; "
+                            "ANTHROPIC_API_KEY for Claude; "
+                            "clud auth login openrouter for OpenRouter"
+                        ),
+                    }
+                )
                 if stderr_excerpt:
                     payload["stderr_tail"] = stderr_excerpt
                 return payload
@@ -166,11 +179,11 @@ class GatewayManager:
         while await stream.read(8192):
             pass
 
-    async def stop(self) -> dict:
+    async def stop(self) -> WirePayload:
         async with self._lock:
             with anyio.CancelScope(shield=True):
                 await self._stop()
-            return {"running": False}
+            return WirePayload({"running": False})
 
     async def _stop(self) -> None:
         process = self._process

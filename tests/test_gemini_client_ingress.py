@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 
+from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -31,7 +32,7 @@ def _clud_binary() -> Path:
     return candidate
 
 
-def _translate(request: dict[str, object], *extra: str) -> process.CompletedProcess[object]:
+def _translate(request: dict[str, JsonValue], *extra: str) -> process.CompletedProcess[str]:
     return process.run(
         [str(_clud_binary()), "__gemini-client-translate", *extra],
         input=json.dumps(request),
@@ -174,7 +175,7 @@ def test_a_request_with_no_model_and_no_override_is_refused() -> None:
 # --- response half: Claude Messages -> Gemini generateContent -----------------
 
 
-def _translate_response(payload: str, *extra: str) -> process.CompletedProcess[object]:
+def _translate_response(payload: str, *extra: str) -> process.CompletedProcess[str]:
     return process.run(
         [str(_clud_binary()), "__gemini-client-translate", "--response", *extra],
         input=payload,
@@ -184,7 +185,7 @@ def _translate_response(payload: str, *extra: str) -> process.CompletedProcess[o
     )
 
 
-def _sse(*events: dict[str, object]) -> str:
+def _sse(*events: dict[str, JsonValue]) -> str:
     return "".join(
         f"event: {event.get('type', 'message')}\ndata: {json.dumps(event)}\n\n" for event in events
     )

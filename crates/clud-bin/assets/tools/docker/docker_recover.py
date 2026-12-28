@@ -95,7 +95,9 @@ import time
 import typing
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
+from typing import NamedTuple
 
 from running_process import (
     CompletedProcess,
@@ -128,18 +130,87 @@ READY_ATTEMPTS_COLD = 60
 PROGRESS_HEARTBEAT_SECONDS = 15.0
 HELLO_WORLD_TIMEOUT_SECONDS = 120.0
 
+class EngineState(Enum):
+    OK = "ok"
+    CLI_MISSING = "cli-missing"
+    UNREACHABLE = "unreachable"
+    SERVER_ERROR = "server-error"
+    TIMEOUT = "timeout"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+class WslDistroState(Enum):
+    RUNNING = "Running"
+    STOPPED = "Stopped"
+    INSTALLING = "Installing"
+    UNKNOWN = "unknown"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: str | None) -> WslDistroState | None:
+        if not value:
+            return None
+        lowered = value.strip().lower()
+        for member in cls:
+            if member.value.lower() == lowered:
+                return member
+        return cls.UNKNOWN
+
+
+class DiskKind(Enum):
+    WSL = "wsl"
+    HYPERV_LEGACY = "hyperv-legacy"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+class ServiceState(Enum):
+    STOPPED = "STOPPED"
+    START_PENDING = "START_PENDING"
+    STOP_PENDING = "STOP_PENDING"
+    RUNNING = "RUNNING"
+    CONTINUE_PENDING = "CONTINUE_PENDING"
+    PAUSE_PENDING = "PAUSE_PENDING"
+    PAUSED = "PAUSED"
+    UNKNOWN = "UNKNOWN"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: str | None) -> ServiceState | None:
+        if not value:
+            return None
+        upper = value.strip().upper()
+        for member in cls:
+            if member.value == upper:
+                return member
+        return cls.UNKNOWN
+
+
 # Engine reachability, split three ways (issue #891). Collapsing these is what
 # made a 5xx engine report as "docker CLI could not be executed": the CLI was
 # fine, the engine was not.
-ENGINE_OK = "ok"
-ENGINE_CLI_MISSING = "cli-missing"
-ENGINE_UNREACHABLE = "unreachable"
-ENGINE_SERVER_ERROR = "server-error"
+ENGINE_OK = EngineState.OK
+ENGINE_CLI_MISSING = EngineState.CLI_MISSING
+ENGINE_UNREACHABLE = EngineState.UNREACHABLE
+ENGINE_SERVER_ERROR = EngineState.SERVER_ERROR
 # A probe that ran out of time. Deliberately NOT `server-error`: a cold
 # Docker Desktop times out the same way for a minute or two, and treating
 # that as the wedged signature would recommend deleting the data disk during
 # a perfectly normal start (issue #891 review).
-ENGINE_TIMEOUT = "timeout"
+ENGINE_TIMEOUT = EngineState.TIMEOUT
 
 WINDOWS_DAEMON_GUARD_ARG = "__windows-daemon-guard"
 WINDOWS_DAEMON_GUARD_MUTEX = r"Local\clud-docker-recover-daemon-guard"
@@ -181,8 +252,8 @@ CAT_RESOURCE_PRESSURE = "resource-pressure"
 CAT_STORAGE_PRESSURE = "storage-pressure"
 
 # Storage kinds. WSL and Hyper-V/legacy locations are never conflated.
-KIND_WSL = "wsl"
-KIND_HYPERV_LEGACY = "hyperv-legacy"
+KIND_WSL = DiskKind.WSL
+KIND_HYPERV_LEGACY = DiskKind.HYPERV_LEGACY
 
 
 # ==========================================================================
@@ -200,10 +271,10 @@ class HealthSnapshot:
     free_disk_bytes: int | None = None
     runtime_processes: list[str] = field(default_factory=list)
     build_child_present: bool | None = None
-    wsl_docker_distro_state: str | None = None
+    wsl_docker_distro_state: WslDistroState | None = None
     #: One of the ENGINE_* constants (issue #891). `None` on snapshots from
     #: before the split; treated as "unknown", never as a 5xx.
-    engine_state: str | None = None
+    engine_state: EngineState | None = None
 
 
 @dataclass
@@ -249,10 +320,9 @@ def engine_is_wedged(snap: HealthSnapshot) -> bool:
     # Only a *classified* 5xx qualifies. A bare probe timeout does not: a
     # cold Docker Desktop produces one for a minute or two, and #891's own
     # evidence was 12+ minutes of sustained HTTP 500, not a single timeout.
-    if snap.engine_state != ENGINE_SERVER_ERROR:
+    if snap.engine_state is not ENGINE_SERVER_ERROR:
         return False
-    state = (snap.wsl_docker_distro_state or "").strip().lower()
-    return state == "running"
+    return snap.wsl_docker_distro_state is WslDistroState.RUNNING
 
 
 def assess_health(snap: HealthSnapshot) -> HealthReport:
@@ -308,7 +378,7 @@ class DiskCandidate:
     path: str
     resolved_path: str
     size_bytes: int | None
-    kind: str
+    kind: DiskKind
     source: str
     score: int
     signals: list[str] = field(default_factory=list)
@@ -390,16 +460,72 @@ def _clean_str(value: object) -> str | None:
     return None
 
 
+class DockerSettingsRead(NamedTuple):
+    settings: dict | None
+    source: str | None
+
+
+class CandidateScore(NamedTuple):
+    score: int
+    signals: list[str]
+
+
+@dataclass(frozen=True)
+class FallbackRoot:
+    root: str
+    disk_kind: DiskKind
+
+
+class WslDiskPick(NamedTuple):
+    chosen: DiskCandidate | None
+    ambiguous: bool
+
+
+class DiskGateDecision(NamedTuple):
+    exit_code: int
+    message: str
+
+
+class TimedCommandResult(NamedTuple):
+    completed: CompletedProcess | None
+    timed_out: bool
+
+
+class EngineProbeResult(NamedTuple):
+    engine_state: EngineState
+    message: str | None
+
+
+class CheckOutcome(NamedTuple):
+    ok: bool
+    detail: str
+
+
+class WindowsProcessIdentity(NamedTuple):
+    name: str
+    pid: int
+
+
+class RecoveryCheckResult(NamedTuple):
+    ok: bool
+    details: list[str]
+
+
+class WslServiceQuery(NamedTuple):
+    service_status: ServiceStatus
+    binary_path: str | None
+
+
 def read_docker_settings(
     appdata: str | None, probe: SystemDiskProbe
-) -> tuple[dict | None, str | None]:
+) -> DockerSettingsRead:
     """Read Docker Desktop settings, current name first then legacy.
 
     Returns (settings_dict, source_path) or (None, None) when nothing
     parseable is found.
     """
     if not appdata:
-        return None, None
+        return DockerSettingsRead(None, None)
     for name in ("settings-store.json", "settings.json"):
         path = ntpath.join(appdata, "Docker", name)
         raw = probe.read_text(path)
@@ -410,8 +536,8 @@ def read_docker_settings(
         except (ValueError, TypeError):
             continue
         if isinstance(data, dict):
-            return data, path
-    return None, None
+            return DockerSettingsRead(data, path)
+    return DockerSettingsRead(None, None)
 
 
 def _score_candidate(
@@ -420,7 +546,7 @@ def _score_candidate(
     configured_parent: str | None,
     resolved_path: str,
     recent: bool,
-) -> tuple[int, list[str]]:
+) -> CandidateScore:
     score = 0
     signals: list[str] = []
     if configured_parent is not None and resolved_path.lower().startswith(
@@ -437,7 +563,7 @@ def _score_candidate(
     if recent:
         score += 10
         signals.append("recent-docker-write")
-    return score, signals
+    return CandidateScore(score, signals)
 
 
 def _consider(
@@ -445,7 +571,7 @@ def _consider(
     probe: SystemDiskProbe,
     path: str,
     *,
-    kind: str,
+    kind: DiskKind,
     source: str,
     configured_parent: str | None,
 ) -> None:
@@ -545,15 +671,16 @@ def resolve_windows_docker_disks(  # noqa: C901
     used_fallback = (not settings_present) or (not have_configured_wsl)
     if used_fallback:
         notes.append("using explicit fallback default set (no configured WSL disk found)")
-        fallback_roots: list[tuple[str, str]] = []
+        fallback_roots: list[FallbackRoot] = []
         if localappdata:
-            fallback_roots.append((ntpath.join(localappdata, "Docker", "wsl"), KIND_WSL))
-            fallback_roots.append((ntpath.join(localappdata, "DockerDesktop"), KIND_WSL))
+            fallback_roots.append(FallbackRoot(ntpath.join(localappdata, "Docker", "wsl"), KIND_WSL))
+            fallback_roots.append(FallbackRoot(ntpath.join(localappdata, "DockerDesktop"), KIND_WSL))
         if wsl_distro_base:
-            fallback_roots.append((wsl_distro_base, KIND_WSL))
+            fallback_roots.append(FallbackRoot(wsl_distro_base, KIND_WSL))
         if data_folder:
-            fallback_roots.append((data_folder, KIND_HYPERV_LEGACY))
-        for root, kind in fallback_roots:
+            fallback_roots.append(FallbackRoot(data_folder, KIND_HYPERV_LEGACY))
+        for entry in fallback_roots:
+            root, kind = entry.root, entry.disk_kind
             rroot = probe.resolve_final(root)
             for rel in (
                 ntpath.join("disk", DOCKER_DATA_FILENAME),
@@ -592,7 +719,7 @@ def resolve_windows_docker_disks(  # noqa: C901
     )
 
 
-def _pick_wsl_disk(candidates: list[DiskCandidate]) -> tuple[DiskCandidate | None, bool]:
+def _pick_wsl_disk(candidates: list[DiskCandidate]) -> WslDiskPick:
     """Choose the single unambiguous WSL engine disk, or refuse.
 
     Hyper-V/legacy candidates are never eligible as the WSL disk. Ambiguity
@@ -600,12 +727,12 @@ def _pick_wsl_disk(candidates: list[DiskCandidate]) -> tuple[DiskCandidate | Non
     """
     wsl = [c for c in candidates if c.kind == KIND_WSL]
     if not wsl:
-        return None, False
+        return WslDiskPick(None, False)
     top = wsl[0].score
     tied = [c for c in wsl if c.score == top]
     if len(tied) == 1:
-        return tied[0], False
-    return None, True
+        return WslDiskPick(tied[0], False)
+    return WslDiskPick(None, True)
 
 
 def apply_selection(resolution: DiskResolution, select: str | None) -> DiskResolution:
@@ -631,34 +758,34 @@ def disk_action_gate(
     *,
     confirmed: bool,
     docker_stopped: bool,
-) -> tuple[int, str]:
+) -> DiskGateDecision:
     """Gate a destructive storage action. Returns (exit_code, message).
 
     EXIT_OK means every gate passed and the caller may proceed. This
     function itself NEVER mutates anything — it only decides.
     """
     if resolution.chosen is None:
-        return (
+        return DiskGateDecision(
             EXIT_REFUSED_AMBIGUOUS,
             "refusing storage action: the active Docker disk is ambiguous or "
             "unresolved. Re-run `disk` to see candidates, then pass "
             "`--select <path>` to choose one.",
         )
     if not confirmed:
-        return (
+        return DiskGateDecision(
             EXIT_REFUSED_CONFIRM,
             "refusing storage action without --yes. Containers are unaffected, "
             "but backup/compaction/deletion are irreversible — pass --yes to "
             "confirm you have a backup and understand the impact.",
         )
     if not docker_stopped:
-        return (
+        return DiskGateDecision(
             EXIT_REFUSED_CONFIRM,
             "refusing storage action: Docker Desktop / WSL must be fully "
             "stopped first (run `reset` or `wsl --shutdown`). Back up "
             f"{resolution.chosen.path} before any compaction.",
         )
-    return EXIT_OK, "gates passed"
+    return DiskGateDecision(EXIT_OK, "gates passed")
 
 
 # ---- Garbage collection (dangling Docker objects) ------------------------
@@ -927,7 +1054,7 @@ def _run(
             text=True,
             timeout=timeout,
             check=False,
-            env=env,
+            env=dict(env) if env is not None else None,
         )
     except (OSError, RuntimeError, TimeoutExpired):
         return None
@@ -944,7 +1071,7 @@ def docker_server_version() -> str | None:
 
 def _run_timed(
     cmd: list[str], timeout: float = 20.0
-) -> tuple[CompletedProcess | None, bool]:
+) -> TimedCommandResult:
     """`_run`, but reporting *why* it failed.
 
     Issue #891: `_run` collapses a timeout and a missing binary to the same
@@ -953,7 +1080,7 @@ def _run_timed(
     second element is True when the call timed out.
     """
     try:
-        return (
+        return TimedCommandResult(
             RunningProcess.run(
                 cmd,
                 capture_output=True,
@@ -964,12 +1091,12 @@ def _run_timed(
             False,
         )
     except TimeoutExpired:
-        return None, True
+        return TimedCommandResult(None, True)
     except (OSError, RuntimeError):
-        return None, False
+        return TimedCommandResult(None, False)
 
 
-def probe_engine() -> tuple[str, str | None]:
+def probe_engine() -> EngineProbeResult:
     """Return `(ENGINE_* state, message)` for the Docker engine.
 
     Three outcomes, never conflated (issue #891):
@@ -987,22 +1114,24 @@ def probe_engine() -> tuple[str, str | None]:
         ["docker", "version", "--format", "{{.Server.Version}}"]
     )
     if timed_out:
-        return ENGINE_TIMEOUT, (
+        return EngineProbeResult(
+            ENGINE_TIMEOUT,
             "docker server did not respond within the probe timeout "
-            "(still starting, or wedged — re-run `doctor` to distinguish)"
+            "(still starting, or wedged — re-run `doctor` to distinguish)",
         )
     if result is None:
-        return ENGINE_CLI_MISSING, "docker CLI could not be executed"
+        return EngineProbeResult(ENGINE_CLI_MISSING, "docker CLI could not be executed")
     if result.returncode != 0:
         message = (result.stderr or result.stdout).strip() or "unknown engine error"
-        return classify_engine_message(message), message
-    return (ENGINE_OK, None) if (result.stdout or "").strip() else (
-        ENGINE_UNREACHABLE,
-        "docker server reported no version",
+        return EngineProbeResult(classify_engine_message(message), message)
+    return (
+        EngineProbeResult(ENGINE_OK, None)
+        if (result.stdout or "").strip()
+        else EngineProbeResult(ENGINE_UNREACHABLE, "docker server reported no version")
     )
 
 
-def classify_engine_message(message: str) -> str:
+def classify_engine_message(message: str) -> EngineState:
     """Pure: does this CLI error mean the server answered, or that it is gone?
 
     The daemon-unreachable wording is stable across platforms ("cannot
@@ -1031,7 +1160,7 @@ def classify_engine_message(message: str) -> str:
     return ENGINE_UNREACHABLE
 
 
-def run_hello_world(out=None) -> tuple[bool, str]:
+def run_hello_world(out=None) -> CheckOutcome:
     """Verify with a minimal container run.
 
     Issue #891: this call is silent for up to 120s, which starves the clud
@@ -1049,10 +1178,10 @@ def run_hello_world(out=None) -> tuple[bool, str]:
     flush()
     r = _run(["docker", "run", "--rm", "hello-world"], timeout=HELLO_WORLD_TIMEOUT_SECONDS)
     if r is None:
-        return False, "docker run could not be executed"
+        return CheckOutcome(False, "docker run could not be executed")
     if r.returncode != 0:
-        return False, (r.stderr or r.stdout).strip()
-    return True, "hello-world container ran successfully"
+        return CheckOutcome(False, (r.stderr or r.stdout).strip())
+    return CheckOutcome(True, "hello-world container ran successfully")
 
 
 def host_free_disk(path: str | None = None) -> int | None:
@@ -1144,8 +1273,8 @@ def list_docker_processes() -> list[str]:
     return found
 
 
-def _parse_windows_docker_process_identities(text: str) -> set[tuple[str, int]]:
-    identities: set[tuple[str, int]] = set()
+def _parse_windows_docker_process_identities(text: str) -> set[WindowsProcessIdentity]:
+    identities: set[WindowsProcessIdentity] = set()
     for row in csv.reader(text.splitlines()):
         if len(row) < 2:
             continue
@@ -1157,13 +1286,13 @@ def _parse_windows_docker_process_identities(text: str) -> set[tuple[str, int]]:
             pid = int(row[1].replace(",", ""))
         except ValueError:
             continue
-        identities.add((name, pid))
+        identities.add(WindowsProcessIdentity(name, pid))
     return identities
 
 
 def _windows_docker_process_identities(
     *, timeout: float = 20.0
-) -> set[tuple[str, int]]:
+) -> set[WindowsProcessIdentity]:
     result = _run(["tasklist", "/FO", "CSV", "/NH"], timeout=timeout)
     if result is None or result.returncode != 0:
         return set()
@@ -1180,7 +1309,7 @@ def wsl_list_verbose() -> str | None:
     return r.stdout if r and r.returncode == 0 else None
 
 
-def wsl_docker_distro_state(listing: str | None) -> str | None:
+def wsl_docker_distro_state(listing: str | None) -> WslDistroState | None:
     """Parse `wsl -l -v` output for the docker-desktop distro's state."""
     if not listing:
         return None
@@ -1190,7 +1319,7 @@ def wsl_docker_distro_state(listing: str | None) -> str | None:
         if "docker-desktop" in low:
             for token in ("running", "stopped", "installing"):
                 if token in low:
-                    return token.capitalize()
+                    return WslDistroState.from_wire(token)
     return None
 
 
@@ -1257,16 +1386,16 @@ def wait_for_docker(
     return False
 
 
-def verify_recovery(out=None) -> tuple[bool, list[str]]:
+def verify_recovery(out=None) -> RecoveryCheckResult:
     """Confirm recovery via the server API AND a minimal container run."""
     details: list[str] = []
     version = docker_server_version()
     if version is None:
-        return False, ["docker server API still unreachable"]
+        return RecoveryCheckResult(False, ["docker server API still unreachable"])
     details.append(f"docker server API reachable: v{version}")
     ok, msg = run_hello_world(out=out)
     details.append(msg)
-    return ok, details
+    return RecoveryCheckResult(ok, details)
 
 
 # ---- Garbage-collection IO -----------------------------------------------
@@ -1493,7 +1622,7 @@ def _print_resolution(out, resolution: DiskResolution) -> None:
     for cand in resolution.candidates:
         marker = "*" if cand is resolution.chosen else "-"
         out.write(
-            f"  {marker} [{cand.kind}] {cand.path} "
+            f"  {marker} [{cand.kind.to_wire()}] {cand.path} "
             f"size={_human_bytes(cand.size_bytes)} "
             f"confidence={cand.confidence} score={cand.score} "
             f"({', '.join(cand.signals)}) via {cand.source}\n"
@@ -1540,7 +1669,12 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     if system == "Windows":
         status = wsl_status()
         out.write(f"wsl --status: {'ok' if status else 'unavailable'}\n")
-        out.write(f"docker-desktop distro state: {snap.wsl_docker_distro_state or 'unknown'}\n")
+        distro_state_label = (
+            snap.wsl_docker_distro_state.to_wire()
+            if snap.wsl_docker_distro_state is not None
+            else "unknown"
+        )
+        out.write(f"docker-desktop distro state: {distro_state_label}\n")
         _print_resolution(out, _windows_resolution())
     elif system == "Darwin":
         out.write(
@@ -1677,7 +1811,7 @@ def _windows_docker_desktop_executable(
     return next((candidate for candidate in candidates if exists(candidate)), None)
 
 
-def _launch_windows_docker_desktop(executable: str) -> tuple[bool, str]:
+def _launch_windows_docker_desktop(executable: str) -> CheckOutcome:
     """Launch Desktop independently and positively declare it as a daemon."""
     try:
         launch_detached(
@@ -1686,8 +1820,10 @@ def _launch_windows_docker_desktop(executable: str) -> tuple[bool, str]:
             originator="clud-docker-recover",
         )
     except OSError as exc:
-        return False, f"direct Docker Desktop launch failed for {executable}: {exc}"
-    return True, f"direct Docker Desktop launch started {executable} via launch_detached"
+        return CheckOutcome(False, f"direct Docker Desktop launch failed for {executable}: {exc}")
+    return CheckOutcome(
+        True, f"direct Docker Desktop launch started {executable} via launch_detached"
+    )
 
 
 def _windows_docker_desktop_log_path(log_dir: Path | None = None) -> Path:
@@ -1696,7 +1832,7 @@ def _windows_docker_desktop_log_path(log_dir: Path | None = None) -> Path:
     return directory / "docker-desktop-start.log"
 
 
-def _launch_windows_docker_desktop_guard() -> tuple[bool, str]:
+def _launch_windows_docker_desktop_guard() -> CheckOutcome:
     """Start a declared-daemon parent that owns Docker's CLI launch subtree."""
     script = os.path.abspath(__file__)
     try:
@@ -1726,8 +1862,8 @@ def _launch_windows_docker_desktop_guard() -> tuple[bool, str]:
         # keeps this distinguishable from a failed restart: this message says
         # the *guard* did not start, and the fallback appends its own outcome
         # after it.
-        return False, f"Docker Desktop daemon guard launch failed: {exc}"
-    return (
+        return CheckOutcome(False, f"Docker Desktop daemon guard launch failed: {exc}")
+    return CheckOutcome(
         True,
         "Docker Desktop daemon guard started via launch_detached (CLI diagnostics: "
         f"{_windows_docker_desktop_log_path()})",
@@ -1812,6 +1948,8 @@ def _run_windows_desktop_cli(
         return None
     except OSError:
         return None
+    if not isinstance(returncode, int):
+        return None
     return CompletedProcess(command, returncode, stdout="", stderr="")
 
 
@@ -1873,7 +2011,7 @@ def _wait_for_windows_server_deadline(
 
 
 def _windows_desktop_launch_observation(
-    baseline: set[tuple[str, int]],
+    baseline: set[WindowsProcessIdentity],
     *,
     source: str = "CLI",
 ) -> str | None:
@@ -1964,7 +2102,7 @@ WSL_SERVICE_IMAGE = "wslservice.exe"
 class ServiceStatus(typing.NamedTuple):
     """One SCM observation of a service."""
 
-    state: str | None
+    state: ServiceState | None
     pid: int | None
 
 
@@ -1976,7 +2114,7 @@ def parse_sc_queryex(text: str) -> ServiceStatus:
     *numeric* state code is preferred over the English name when present —
     `STATE : 3 STOP_PENDING` parses from the 3, not from the word.
     """
-    state: str | None = None
+    state: ServiceState | None = None
     pid: int | None = None
     for raw in text.splitlines():
         line = raw.strip()
@@ -1992,9 +2130,9 @@ def parse_sc_queryex(text: str) -> ServiceStatus:
             if parts and parts[0].isdigit():
                 state = _SC_STATE_CODES.get(int(parts[0]))
                 if state is None and len(parts) > 1:
-                    state = parts[1].upper()
+                    state = ServiceState.from_wire(parts[1])
             elif parts:
-                state = parts[0].upper()
+                state = ServiceState.from_wire(parts[0])
         elif key == "PID":
             try:
                 pid = int(value.split()[0])
@@ -2004,14 +2142,14 @@ def parse_sc_queryex(text: str) -> ServiceStatus:
 
 
 #: SCM numeric state codes. Numeric so a localized Windows still parses.
-_SC_STATE_CODES = {
-    1: "STOPPED",
-    2: "START_PENDING",
-    3: "STOP_PENDING",
-    4: "RUNNING",
-    5: "CONTINUE_PENDING",
-    6: "PAUSE_PENDING",
-    7: "PAUSED",
+_SC_STATE_CODES: dict[int, ServiceState] = {
+    1: ServiceState.STOPPED,
+    2: ServiceState.START_PENDING,
+    3: ServiceState.STOP_PENDING,
+    4: ServiceState.RUNNING,
+    5: ServiceState.CONTINUE_PENDING,
+    6: ServiceState.PAUSE_PENDING,
+    7: ServiceState.PAUSED,
 }
 
 
@@ -2059,7 +2197,7 @@ def service_image_name(binary_path: str) -> str:
 def wsl_service_recovery_gate(
     status: ServiceStatus,
     binary_path: str | None,
-) -> tuple[bool, str]:
+) -> CheckOutcome:
     """May we force-terminate this service PID? Returns `(allowed, reason)`.
 
     Fail-closed by construction — this authorizes a privileged kill, so every
@@ -2077,48 +2215,48 @@ def wsl_service_recovery_gate(
        executable we expect, so a mis-registered or hijacked service name
        cannot direct the kill at something else.
     """
-    state = (status.state or "").upper()
-    if state != "STOP_PENDING":
-        return (
+    if status.state is not ServiceState.STOP_PENDING:
+        state_label = status.state.to_wire() if status.state is not None else "unknown"
+        return CheckOutcome(
             False,
-            f"{WSL_SERVICE} state is {status.state or 'unknown'}, not STOP_PENDING "
+            f"{WSL_SERVICE} state is {state_label}, not STOP_PENDING "
             "— no forced recovery (fail-closed)",
         )
     if not status.pid:
-        return (
+        return CheckOutcome(
             False,
             f"{WSL_SERVICE} reports no service PID — nothing safe to terminate",
         )
     if not binary_path:
-        return (
+        return CheckOutcome(
             False,
             f"{WSL_SERVICE} binary path is unknown — refusing to terminate an "
             "unverified image",
         )
     image = service_image_name(binary_path)
     if image != WSL_SERVICE_IMAGE:
-        return (
+        return CheckOutcome(
             False,
             f"{WSL_SERVICE} resolves to {image!r}, not {WSL_SERVICE_IMAGE!r} — "
             "refusing to terminate an unexpected image",
         )
-    return (
+    return CheckOutcome(
         True,
         f"{WSL_SERVICE} is STOP_PENDING with pid={status.pid} and image "
         f"{WSL_SERVICE_IMAGE}; forced recovery is authorized",
     )
 
 
-def query_wsl_service() -> tuple[ServiceStatus, str | None]:
+def query_wsl_service() -> WslServiceQuery:
     """Ask SCM for the service's state/PID and its registered binary."""
     queryex = _run(["sc", "queryex", WSL_SERVICE], timeout=15.0)
     status = parse_sc_queryex(queryex.stdout) if queryex else ServiceStatus(None, None)
     qc = _run(["sc", "qc", WSL_SERVICE], timeout=15.0)
     binary = parse_sc_qc_binary_path(qc.stdout) if qc else None
-    return status, binary
+    return WslServiceQuery(status, binary)
 
 
-def recover_wsl_service() -> tuple[bool, list[str]]:
+def recover_wsl_service() -> RecoveryCheckResult:
     """Diagnose and, if every gate passes, force-recover a wedged `WslService`.
 
     Returns `(recovered, details)`; `details` carries the original diagnosis and
@@ -2130,40 +2268,41 @@ def recover_wsl_service() -> tuple[bool, list[str]]:
     """
     details: list[str] = []
     status, binary = query_wsl_service()
+    state_label = status.state.to_wire() if status.state is not None else "unknown"
     details.append(
-        f"SCM: {WSL_SERVICE} state={status.state or 'unknown'} "
+        f"SCM: {WSL_SERVICE} state={state_label} "
         f"pid={status.pid or 0} binary={binary or 'unknown'}"
     )
 
     allowed, reason = wsl_service_recovery_gate(status, binary)
     details.append(reason)
     if not allowed:
-        return False, details
+        return RecoveryCheckResult(False, details)
 
     # Re-check immediately before terminating: the diagnosis above and the kill
     # below are separated by an elevation prompt the user may sit on for a
     # while, and a PID can be recycled in that window.
     recheck, recheck_binary = query_wsl_service()
     allowed_now, recheck_reason = wsl_service_recovery_gate(recheck, recheck_binary)
-    if not allowed_now or recheck.pid != status.pid:
+    if not allowed_now or recheck.pid is None or recheck.pid != status.pid:
         details.append(
             "service identity changed between diagnosis and termination "
             f"(was pid={status.pid}, now pid={recheck.pid or 0}: {recheck_reason}) "
             "— aborting rather than killing a recycled PID"
         )
-        return False, details
+        return RecoveryCheckResult(False, details)
 
     ok, elevate_detail = _elevated_wsl_service_restart(recheck.pid)
     details.append(elevate_detail)
     if not ok:
-        return False, details
+        return RecoveryCheckResult(False, details)
 
     running = _wait_for_wsl_service_running()
     details.append(
         f"{WSL_SERVICE} reached RUNNING" if running
         else f"{WSL_SERVICE} did not reach RUNNING within the wait budget"
     )
-    return running, details
+    return RecoveryCheckResult(running, details)
 
 
 class RunningProcessUnavailable(RuntimeError):
@@ -2223,7 +2362,7 @@ def elevated_restart_command(
     ]
 
 
-def _elevated_wsl_service_restart(pid: int) -> tuple[bool, str]:
+def _elevated_wsl_service_restart(pid: int) -> CheckOutcome:
     """Run the scoped terminate-and-start under a visible UAC prompt."""
     try:
         command = elevated_restart_command(pid)
@@ -2231,18 +2370,19 @@ def _elevated_wsl_service_restart(pid: int) -> tuple[bool, str]:
         # Fail before prompting. A UAC dialog the operator approves only for
         # cmd.exe to fail on an unresolvable binary — leaving the service
         # stopped — is strictly worse than saying so up front.
-        return False, f"{exc} — WSL was left untouched"
+        return CheckOutcome(False, f"{exc} — WSL was left untouched")
     result = _run(command, timeout=120.0)
     if result is None:
-        return False, "elevated recovery could not be launched (or timed out)"
+        return CheckOutcome(False, "elevated recovery could not be launched (or timed out)")
     if result.returncode != 0:
         # A declined UAC prompt surfaces here; say so plainly rather than
         # reporting a generic failure the operator cannot act on.
-        return False, (
+        return CheckOutcome(
+            False,
             "elevation was denied or the elevated command failed "
-            f"(exit {result.returncode}) — WSL was left untouched"
+            f"(exit {result.returncode}) — WSL was left untouched",
         )
-    return True, f"elevated recovery ran: terminated pid={pid}, started {WSL_SERVICE}"
+    return CheckOutcome(True, f"elevated recovery ran: terminated pid={pid}, started {WSL_SERVICE}")
 
 
 def _wait_for_wsl_service_running(
@@ -2250,7 +2390,7 @@ def _wait_for_wsl_service_running(
 ) -> bool:
     for index in range(attempts):
         status, _binary = query_wsl_service()
-        if (status.state or "").upper() == "RUNNING":
+        if status.state is ServiceState.RUNNING:
             return True
         if index < attempts - 1:
             time.sleep(interval)

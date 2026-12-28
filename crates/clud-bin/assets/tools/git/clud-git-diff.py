@@ -29,20 +29,45 @@ import json
 import re
 import sys
 from dataclasses import dataclass, field
+from typing import TypeAlias
 
-import webview
+import webview  # pyright: ignore[reportMissingImports]
 from running_process import RunningProcess
+
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 
 # ---------- diff parsing ----------
+
+
+@dataclass(frozen=True)
+class DiffLine:
+    tag: str
+    text: str
+
+
+@dataclass(frozen=True)
+class SideBySideRow:
+    ln: int | None
+    tag: str
+    text: str
+
+    def to_dict(self) -> dict[str, JsonValue]:
+        return {"ln": self.ln, "kind": self.tag, "text": self.text}
+
+
+@dataclass(frozen=True)
+class SideBySideColumns:
+    left: list[SideBySideRow]
+    right: list[SideBySideRow]
 
 
 @dataclass
 class Hunk:
     old_start: int
     new_start: int
-    raw_lines: list[tuple[str, str]] = field(default_factory=list)
-    # raw_lines: list of (kind, text) where kind ∈ {" ", "-", "+"}.
+    raw_lines: list[DiffLine] = field(default_factory=list)
+    # raw_lines: list of DiffLine(tag, text) where tag ∈ {" ", "-", "+"}.
 
 
 @dataclass
@@ -95,9 +120,9 @@ def parse_diff(diff_text: str) -> list[FileDiff]:  # noqa: C901
             current_hunk = Hunk(old_start=old_start, new_start=new_start)
         elif current_hunk is not None:
             if not raw:
-                current_hunk.raw_lines.append((" ", ""))
+                current_hunk.raw_lines.append(DiffLine(" ", ""))
             elif raw[0] in " +-":
-                current_hunk.raw_lines.append((raw[0], raw[1:]))
+                current_hunk.raw_lines.append(DiffLine(raw[0], raw[1:]))
             # "\ No newline at end of file" etc. just gets dropped.
         else:
             # File header lines (index, ---, +++).
@@ -112,12 +137,12 @@ def parse_diff(diff_text: str) -> list[FileDiff]:  # noqa: C901
 
 def hunk_to_side_by_side(
     hunk: Hunk,
-) -> tuple[list[dict], list[dict]]:
+) -> SideBySideColumns:
     """Convert a hunk's unified-diff lines into two parallel column
     arrays (left = old/before, right = new/after) with line numbers
     and per-row kind tags."""
-    left: list[dict] = []
-    right: list[dict] = []
+    left: list[SideBySideRow] = []
+    right: list[SideBySideRow] = []
     pending_l: list[str] = []
     pending_r: list[str] = []
     old_ln = hunk.old_start
@@ -128,39 +153,45 @@ def hunk_to_side_by_side(
         n = max(len(pending_l), len(pending_r))
         for i in range(n):
             if i < len(pending_l):
-                left.append({"ln": old_ln, "kind": "del", "text": pending_l[i]})
+                left.append(SideBySideRow(old_ln, "del", pending_l[i]))
                 old_ln += 1
             else:
-                left.append({"ln": None, "kind": "blank", "text": ""})
+                left.append(SideBySideRow(None, "blank", ""))
             if i < len(pending_r):
-                right.append({"ln": new_ln, "kind": "add", "text": pending_r[i]})
+                right.append(SideBySideRow(new_ln, "add", pending_r[i]))
                 new_ln += 1
             else:
-                right.append({"ln": None, "kind": "blank", "text": ""})
+                right.append(SideBySideRow(None, "blank", ""))
         pending_l.clear()
         pending_r.clear()
 
-    for kind, text in hunk.raw_lines:
-        if kind == " ":
+    for line in hunk.raw_lines:
+        if line.tag == " ":
             flush()
-            left.append({"ln": old_ln, "kind": "ctx", "text": text})
-            right.append({"ln": new_ln, "kind": "ctx", "text": text})
+            left.append(SideBySideRow(old_ln, "ctx", line.text))
+            right.append(SideBySideRow(new_ln, "ctx", line.text))
             old_ln += 1
             new_ln += 1
-        elif kind == "-":
-            pending_l.append(text)
-        elif kind == "+":
-            pending_r.append(text)
+        elif line.tag == "-":
+            pending_l.append(line.text)
+        elif line.tag == "+":
+            pending_r.append(line.text)
     flush()
-    return left, right
+    return SideBySideColumns(left, right)
 
 
-def file_to_payload(file: FileDiff) -> dict:
-    sections: list[dict] = []
+def file_to_payload(file: FileDiff) -> dict[str, JsonValue]:
+    sections: list[JsonValue] = []
     for hunk in file.hunks:
-        left, right = hunk_to_side_by_side(hunk)
+        cols = hunk_to_side_by_side(hunk)
         header = f"@@ -{hunk.old_start} +{hunk.new_start} @@"
-        sections.append({"header": header, "left": left, "right": right})
+        sections.append(
+            {
+                "header": header,
+                "left": [row.to_dict() for row in cols.left],
+                "right": [row.to_dict() for row in cols.right],
+            }
+        )
     return {"path": file.path, "sections": sections}
 
 

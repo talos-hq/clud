@@ -13,15 +13,17 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
+
 from .test_mock_agents import _run
 
 pytestmark = pytest.mark.integration
 
 
-def _env(mock_env: dict[str, str], tmp_path: Path) -> dict[str, str]:
+def _env(mock_env: dict[str, str], tmp_path: Path) -> EnvDict:
     vault = tmp_path / "empty-vault"
     vault.mkdir()
-    env = mock_env.copy()
+    env = EnvDict(mock_env)
     env["CLUD_INTEGRATION_TESTS"] = "1"
     env["CLUD_TEST_SECRET_STORE_DIR"] = str(vault)
     return env

@@ -30,11 +30,12 @@ import shutil
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any, TypeAlias
+from enum import Enum
+from typing import TypeAlias
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
-JsonValue: TypeAlias = Any
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 GH_TIMEOUT = 30.0
 DEFAULT_LIMIT = 15
@@ -81,11 +82,29 @@ RUN_LIST_FIELDS = (
 RUN_VIEW_FIELDS = "databaseId,workflowName,status,conclusion,createdAt,jobs"
 
 
+class RunStatus(Enum):
+    QUEUED = "queued"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    WAITING = "waiting"
+    REQUESTED = "requested"
+    PENDING = "pending"
+    UNKNOWN = "unknown"
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: str) -> RunStatus:
+        try:
+            return cls(value.lower())
+        except ValueError:
+            return cls.UNKNOWN
+
+
 @dataclass(frozen=True)
 class RunSummary:
     database_id: int
     workflow_name: str
-    status: str
+    status: RunStatus
     conclusion: str
     created_at: str
     head_branch: str
@@ -144,11 +163,29 @@ def clip(text: str, limit: int) -> str:
     return compact if len(compact) <= limit else compact[: max(1, limit - 1)] + "…"
 
 
-def resolve_backend() -> tuple[str, list[str]]:
+@dataclass(frozen=True)
+class BackendSpec:
+    name: str
+    prefix: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class NormalizedJob:
+    base: str
+    shard: str | None
+
+
+@dataclass(frozen=True)
+class ClusterKey:
+    normalized_name: str
+    conclusion: str
+
+
+def resolve_backend() -> BackendSpec:
     """Prefer ``ghd gh`` when ``ghd`` is on PATH, falling back to ``gh``."""
     if shutil.which("ghd"):
-        return "ghd", ["ghd", "gh"]
-    return "gh", ["gh"]
+        return BackendSpec(name="ghd", prefix=("ghd", "gh"))
+    return BackendSpec(name="gh", prefix=("gh",))
 
 
 def resolve_repo(explicit: str | None) -> str:
@@ -176,7 +213,7 @@ def resolve_repo(explicit: str | None) -> str:
     return match.group(1)
 
 
-def run_gh_json(prefix: list[str], args: list[str]) -> JsonValue:
+def run_gh_json(prefix: tuple[str, ...] | list[str], args: list[str]) -> JsonValue:
     """Execute a ``ghd gh`` or ``gh`` read command and parse its JSON stdout."""
     cmd = [*prefix, *args]
     try:
@@ -204,7 +241,7 @@ def run_gh_json(prefix: list[str], args: list[str]) -> JsonValue:
         raise RuntimeError(f"GitHub query returned invalid JSON: {exc}") from exc
 
 
-def normalize_job_name(name: str) -> tuple[str, str | None]:
+def normalize_job_name(name: str) -> NormalizedJob:
     """Strip trailing shard suffixes while preserving lane/suite qualifiers."""
     trimmed = " ".join(clean(name).split())
     for pattern in SHARD_PATTERNS:
@@ -213,8 +250,8 @@ def normalize_job_name(name: str) -> tuple[str, str | None]:
             base = trimmed[: match.start()].strip()
             shard = match.group("shard").strip()
             if base:
-                return base, shard
-    return trimmed or "<unnamed job>", None
+                return NormalizedJob(base=base, shard=shard)
+    return NormalizedJob(base=trimmed or "<unnamed job>", shard=None)
 
 
 def _as_int(value: JsonValue) -> int | None:
@@ -245,7 +282,7 @@ def parse_runs(payload: JsonValue) -> list[RunSummary]:
             RunSummary(
                 database_id=run_id,
                 workflow_name=_as_str(item.get("workflowName"), "workflow"),
-                status=_as_str(item.get("status")).lower(),
+                status=RunStatus.from_wire(_as_str(item.get("status"))),
                 conclusion=_as_str(item.get("conclusion")).lower(),
                 created_at=_as_str(item.get("createdAt")),
                 head_branch=_as_str(item.get("headBranch")),
@@ -308,18 +345,18 @@ def extract_failures(run: RunSummary, view_payload: JsonValue) -> list[JobFailur
         if conclusion not in NON_GREEN_CONCLUSIONS:
             continue
         raw_name = _as_str(job.get("name"), "<unnamed job>")
-        normalized, shard = normalize_job_name(raw_name)
+        normalized = normalize_job_name(raw_name)
         failures.append(
             JobFailure(
                 run_id=run.database_id,
                 job_id=_as_int(job.get("databaseId")),
                 workflow_name=run.workflow_name,
                 raw_name=raw_name,
-                normalized_name=normalized,
+                normalized_name=normalized.base,
                 conclusion=conclusion,
                 created_at=run.created_at,
                 zero_step=_job_has_zero_steps(job, conclusion),
-                shard_label=shard,
+                shard_label=normalized.shard,
             )
         )
     if not failures and run_conclusion in NON_GREEN_CONCLUSIONS:
@@ -399,12 +436,12 @@ def cluster_failures(
     *,
     min_count: int = DEFAULT_MIN_COUNT,
 ) -> list[FailureCluster]:
-    grouped: defaultdict[tuple[str, str], list[JobFailure]] = defaultdict(list)
+    grouped: defaultdict[ClusterKey, list[JobFailure]] = defaultdict(list)
     for item in failures:
-        grouped[(item.normalized_name, item.conclusion)].append(item)
+        grouped[ClusterKey(item.normalized_name, item.conclusion)].append(item)
     clusters = [
-        _build_cluster(repo, backend, name, conclusion, items, min_count)
-        for (name, conclusion), items in grouped.items()
+        _build_cluster(repo, backend, key.normalized_name, key.conclusion, items, min_count)
+        for key, items in grouped.items()
     ]
     clusters.sort(
         key=lambda c: (
@@ -426,7 +463,8 @@ def scan_runs(
     limit: int = DEFAULT_LIMIT,
     min_count: int = DEFAULT_MIN_COUNT,
 ) -> ScanReport:
-    backend, prefix = resolve_backend()
+    resolved = resolve_backend()
+    backend, prefix = resolved.name, resolved.prefix
     list_args = ["run", "list", "--repo", repo, "--limit", str(limit), "--json", RUN_LIST_FIELDS]
     if workflow:
         list_args.extend(["--workflow", workflow])

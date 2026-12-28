@@ -13,7 +13,7 @@ TOOL_DIR = Path(__file__).resolve().parents[1] / "crates" / "clud-bin" / "assets
 def _load():
     if str(TOOL_DIR) not in sys.path:
         sys.path.insert(0, str(TOOL_DIR))
-    import outline
+    import outline  # pyright: ignore[reportMissingImports]
 
     return outline
 
@@ -76,7 +76,7 @@ intro
 
 def _flat(items, depth=0):
     for item in items:
-        yield depth, item.kind, item.name, item.start, item.end
+        yield depth, item.kind.to_wire(), item.name, item.start, item.end
         yield from _flat(item.children, depth + 1)
 
 

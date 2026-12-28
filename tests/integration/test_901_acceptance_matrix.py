@@ -23,11 +23,12 @@ record a login writes.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import pytest
 
+from ci.ci_types import EnvDict, JsonValue, StrMap
 from tests import process
 from tests.metered_consent import consent_unified
 
@@ -72,8 +73,35 @@ def _seed(vault: Path, provider: str, secret: str) -> None:
     (vault / VAULT_FILES[provider]).write_text(secret, encoding="utf-8")
 
 
-def _env(mock_env: dict[str, str], vault: Path, upstreams=None) -> dict[str, str]:
-    env = mock_env.copy()
+@dataclass(frozen=True)
+class _ProbeModel:
+    id: str
+    display_name: str
+
+
+@dataclass(frozen=True)
+class _UnifiedProbe:
+    error: str | None
+    models_status: int
+    models: list[_ProbeModel]
+    turn_statuses: list[int]
+    unknown_model_status: int
+
+
+@dataclass(frozen=True)
+class _UnifiedLaunch:
+    result: process.CompletedProcess[str]
+    probe: _UnifiedProbe
+
+
+@dataclass(frozen=True)
+class _HttpExchange:
+    head: bytes
+    body: dict[str, JsonValue]
+
+
+def _env(mock_env: dict[str, str], vault: Path, upstreams=None) -> EnvDict:
+    env = EnvDict(mock_env)
     env["CLUD_INTEGRATION_TESTS"] = "1"
     env["CLUD_TEST_SECRET_STORE_DIR"] = str(vault)
     env["ANTHROPIC_API_KEY"] = AMBIENT_CANARY
@@ -87,7 +115,7 @@ def _env(mock_env: dict[str, str], vault: Path, upstreams=None) -> dict[str, str
     return env
 
 
-def _auth(clud: Path, env: dict[str, str], *args: str) -> dict[str, Any]:
+def _auth(clud: Path, env: dict[str, str], *args: str) -> dict[str, JsonValue]:
     result = _run(clud, "auth", *args, "--json", env=env)
     assert result.returncode == 0, result.stderr
     for canary in ALL_CANARIES:
@@ -95,13 +123,23 @@ def _auth(clud: Path, env: dict[str, str], *args: str) -> dict[str, Any]:
     return json.loads(result.stdout)
 
 
-def _status(clud: Path, env: dict[str, str]) -> dict[str, str]:
-    return {row["provider"]: row["status"] for row in _auth(clud, env, "status")["providers"]}
+def _status(clud: Path, env: dict[str, str]) -> StrMap:
+    providers = _auth(clud, env, "status")["providers"]
+    assert isinstance(providers, list)
+    out = StrMap()
+    for row in providers:
+        assert isinstance(row, dict)
+        provider = row["provider"]
+        status = row["status"]
+        assert isinstance(provider, str)
+        assert isinstance(status, str)
+        out[provider] = status
+    return out
 
 
 def _launch_unified(
     clud: Path, env: dict[str, str], probe: Path, *probe_args: str
-) -> tuple[process.CompletedProcess[str], dict[str, Any]]:
+) -> _UnifiedLaunch:
     result = _run(
         clud,
         "--unified",
@@ -121,12 +159,22 @@ def _launch_unified(
     assert "large source files" not in result.stderr, (
         "901 acceptance launches must run in an isolated cwd, not scan the clud repo"
     )
-    return result, json.loads(probe.read_text(encoding="utf-8"))
+    raw = json.loads(probe.read_text(encoding="utf-8"))
+    parsed = _UnifiedProbe(
+        error=raw.get("error"),
+        models_status=raw["models_status"],
+        models=[
+            _ProbeModel(id=row["id"], display_name=row["display_name"]) for row in raw["models"]
+        ],
+        turn_statuses=raw["turn_statuses"],
+        unknown_model_status=raw["unknown_model_status"],
+    )
+    return _UnifiedLaunch(result=result, probe=parsed)
 
 
-def _split(raw: bytes) -> tuple[bytes, dict[str, Any]]:
+def _split(raw: bytes) -> _HttpExchange:
     head, _, body = raw.partition(b"\r\n\r\n")
-    return head, json.loads(body)
+    return _HttpExchange(head=head, body=json.loads(body))
 
 
 def _header(head: bytes, name: bytes) -> bytes | None:
@@ -137,8 +185,8 @@ def _header(head: bytes, name: bytes) -> bytes | None:
     return None
 
 
-def _row_ids(probe: dict[str, Any]) -> set[str]:
-    return {row["id"] for row in probe["models"]}
+def _row_ids(probe: _UnifiedProbe) -> set[str]:
+    return {row.id for row in probe.models}
 
 
 def test_auth_status_and_logout_run_through_the_binary(
@@ -198,25 +246,26 @@ def test_unified_session_discovers_switches_routes_effort_and_isolates_credentia
     _seed(vault, "openrouter", OPENROUTER_CANARY)
     env = _env(mock_env, vault, upstreams)
 
-    result, probe = _launch_unified(clud_binary, env, tmp_path / "probe.json")
-    assert probe["error"] is None, probe
+    launch = _launch_unified(clud_binary, env, tmp_path / "probe.json")
+    result, probe = launch.result, launch.probe
+    assert probe.error is None, probe
 
     # Step 5: discovery is served, and every row names its provider honestly.
-    assert probe["models_status"] == 200
+    assert probe.models_status == 200
     labels = {
         "codex": ("OpenAI", "Codex"),
         "deepseek": ("DeepSeek",),
         "openrouter": ("OpenRouter",),
     }
-    routed = {row["id"].split("-")[2] for row in probe["models"]}
-    assert {"codex", "deepseek", "openrouter"} <= routed, probe["models"]
-    for row in probe["models"]:
-        provider = row["id"].split("-")[2]
-        assert any(word in row["display_name"] for word in labels.get(provider, (provider,))), row
+    routed = {row.id.split("-")[2] for row in probe.models}
+    assert {"codex", "deepseek", "openrouter"} <= routed, probe.models
+    for row in probe.models:
+        provider = row.id.split("-")[2]
+        assert any(word in row.display_name for word in labels.get(provider, (provider,))), row
 
     # Steps 6-8: the four turns route by model; the unknown id fails locally.
-    assert probe["turn_statuses"] == [200, 200, 200, 200]
-    assert 400 <= probe["unknown_model_status"] < 500
+    assert probe.turn_statuses == [200, 200, 200, 200]
+    assert 400 <= probe.unknown_model_status < 500
     claude = [_split(raw) for raw in anthropic["claude"].requests]
     deepseek = [_split(raw) for raw in anthropic["deepseek"].requests]
     codex = [_split(raw) for raw in responses.requests]
@@ -226,13 +275,20 @@ def test_unified_session_discovers_switches_routes_effort_and_isolates_credentia
     assert not anthropic["openrouter"].requests, "nothing was routed to OpenRouter"
 
     # Step 7: effort is provider-correct and changes between turns.
-    assert [body["output_config"]["effort"] for _, body in claude] == ["low", "medium"]
-    assert codex[0][1]["reasoning"]["effort"] == "high"
-    assert "output_config" not in codex[0][1], "Codex receives Responses-shaped effort"
-    assert json.dumps(deepseek[0][1]).count('"max"') >= 1
+    claude_efforts = []
+    for exchange in claude:
+        cfg = exchange.body["output_config"]
+        assert isinstance(cfg, dict)
+        claude_efforts.append(cfg["effort"])
+    assert claude_efforts == ["low", "medium"]
+    codex_reasoning = codex[0].body["reasoning"]
+    assert isinstance(codex_reasoning, dict)
+    assert codex_reasoning["effort"] == "high"
+    assert "output_config" not in codex[0].body, "Codex receives Responses-shaped effort"
+    assert json.dumps(deepseek[0].body).count('"max"') >= 1
 
     # Security: each canary reaches only its own upstream's Authorization.
-    assert _header(deepseek[0][0], b"authorization") == f"Bearer {DEEPSEEK_CANARY}".encode()
+    assert _header(deepseek[0].head, b"authorization") == f"Bearer {DEEPSEEK_CANARY}".encode()
     everything = [raw for raw in anthropic["claude"].requests] + list(responses.requests)
     for raw in everything:
         assert DEEPSEEK_CANARY.encode() not in raw
@@ -241,9 +297,9 @@ def test_unified_session_discovers_switches_routes_effort_and_isolates_credentia
         assert OPENROUTER_CANARY.encode() not in raw
         assert AMBIENT_CANARY.encode() not in raw
     for raw in everything + list(anthropic["deepseek"].requests):
-        head, body = _split(raw)
-        assert _header(head, b"x-clud-gateway-token") is None
-        assert DEEPSEEK_CANARY not in json.dumps(body)
+        exchange = _split(raw)
+        assert _header(exchange.head, b"x-clud-gateway-token") is None
+        assert DEEPSEEK_CANARY not in json.dumps(exchange.body)
     for canary in ALL_CANARIES:
         assert canary not in result.stdout + result.stderr, f"launch output leaked {canary}"
 
@@ -257,9 +313,9 @@ def test_logging_out_one_provider_removes_only_its_discovery_rows(
     _seed(vault, "openrouter", OPENROUTER_CANARY)
     env = _env(mock_env, vault, upstreams)
 
-    _, before = _launch_unified(clud_binary, env, tmp_path / "before.json")
+    before = _launch_unified(clud_binary, env, tmp_path / "before.json").probe
     assert _auth(clud_binary, env, "logout", "deepseek") == {"removed": True}
-    _, after = _launch_unified(clud_binary, env, tmp_path / "after.json")
+    after = _launch_unified(clud_binary, env, tmp_path / "after.json").probe
 
     deepseek_rows = {row for row in _row_ids(before) if row.startswith("clud-claude-deepseek-")}
     assert deepseek_rows, "DeepSeek rows were advertised while logged in"
@@ -281,24 +337,25 @@ def test_kimi_joins_the_unified_gateway_from_its_own_vault_record(
         env["CLUD_TEST_UNIFIED_KIMI_UPSTREAM_URL"] = kimi.base_url
         assert _status(clud_binary, env)["kimi"] == "configured"
 
-        result, probe = _launch_unified(
+        launch = _launch_unified(
             clud_binary,
             env,
             tmp_path / "kimi.json",
             "--mock-acceptance-extra-turn",
             "clud-claude-kimi-k3",
         )
-        assert probe["error"] is None, probe
-        rows = {row["id"]: row["display_name"] for row in probe["models"]}
+        result, probe = launch.result, launch.probe
+        assert probe.error is None, probe
+        rows = {row.id: row.display_name for row in probe.models}
         assert rows.get("clud-claude-kimi-k3") == "Kimi K3", rows
-        assert probe["turn_statuses"] == [200, 200, 200, 200, 200]
+        assert probe.turn_statuses == [200, 200, 200, 200, 200]
         assert "Kimi models unavailable" not in result.stderr
 
         assert len(kimi.requests) == 1
-        head, body = _split(kimi.requests[0])
-        assert body["model"] == "kimi-k3[1m]"
-        assert _header(head, b"authorization") == f"Bearer {KIMI_CANARY}".encode()
-        assert _header(head, b"x-clud-gateway-token") is None
+        exchange = _split(kimi.requests[0])
+        assert exchange.body["model"] == "kimi-k3[1m]"
+        assert _header(exchange.head, b"authorization") == f"Bearer {KIMI_CANARY}".encode()
+        assert _header(exchange.head, b"x-clud-gateway-token") is None
         for canary in (DEEPSEEK_CANARY, OPENROUTER_CANARY, AMBIENT_CANARY):
             assert canary.encode() not in kimi.requests[0], canary
         responses, anthropic = upstreams
@@ -309,7 +366,8 @@ def test_kimi_joins_the_unified_gateway_from_its_own_vault_record(
         assert KIMI_CANARY not in result.stdout + result.stderr
 
         assert _auth(clud_binary, env, "logout", "kimi") == {"removed": True}
-        result, after = _launch_unified(clud_binary, env, tmp_path / "after.json")
+        after_launch = _launch_unified(clud_binary, env, tmp_path / "after.json")
+        result, after = after_launch.result, after_launch.probe
         assert "clud-claude-kimi-k3" not in _row_ids(after)
         assert "clud auth login kimi" in result.stderr
         assert {row for row in _row_ids(after) if "deepseek" in row}, "DeepSeek kept"

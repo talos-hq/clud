@@ -29,8 +29,9 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from running_process import RunningProcess
 
@@ -234,14 +235,21 @@ def _rust_lane() -> tuple[Step, ...]:
     )
 
 
-OutcomeKind = Literal["ok", "command_failed", "worker_fault"]
+class OutcomeKind(Enum):
+    OK = "ok"
+    COMMAND_FAILED = "command_failed"
+    WORKER_FAULT = "worker_fault"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
 
 
 def classify_outcome(code: int, *, worker_fault: bool = False) -> OutcomeKind:
     """Classify a lint/attestation exit under GEN-036's typed taxonomy."""
     if code == 0:
-        return "ok"
-    return "worker_fault" if worker_fault else "command_failed"
+        return OutcomeKind.OK
+    return OutcomeKind.WORKER_FAULT if worker_fault else OutcomeKind.COMMAND_FAILED
 
 
 def _wait_rc(proc: RunningProcess) -> int:
@@ -251,7 +259,7 @@ def _wait_rc(proc: RunningProcess) -> int:
 
 def _py_static_lane(python: str) -> tuple[Step, ...]:
     """Fast Python & shell static lane (`GATE-020`, `GATE-021`, `GEN-036`)."""
-    return (Step((python, "ci/lint.py", "--static-only", "--attested-rustfmt")),)
+    return (Step((python, "-m", "ci.lint", "--static-only", "--attested-rustfmt")),)
 
 
 class LaneMap(dict[str, tuple[Step, ...]]):
@@ -361,10 +369,10 @@ class LaneResult:
     code: int
     secs: int
     reused: bool = False
-    outcome_kind: OutcomeKind = "ok"
+    outcome_kind: OutcomeKind = OutcomeKind.OK
 
     def __post_init__(self) -> None:
-        if self.code != 0 and self.outcome_kind == "ok":
+        if self.code != 0 and self.outcome_kind is OutcomeKind.OK:
             object.__setattr__(self, "outcome_kind", classify_outcome(self.code))
 
 
@@ -423,7 +431,8 @@ def run_remote_soldr_host_lint(todo: Sequence[str], log_dir: Path = LOG_DIR) -> 
     outcome = classify_outcome(code, worker_fault=worker_fault)
     verdict = "passed" if code == 0 else f"FAILED (exit {code})"
     print(
-        f"attest: remote soldr lint {verdict} in {secs} s (outcome_kind={outcome}); log {log}",
+        f"attest: remote soldr lint {verdict} in {secs} s "
+        f"(outcome_kind={outcome.to_wire()}); log {log}",
         flush=True,
     )
     if code != 0:
@@ -485,7 +494,7 @@ def run_lane_child(name: str, log_dir: Path = LOG_DIR) -> LaneResult:
     outcome = classify_outcome(code)
     verdict = "passed" if code == 0 else f"FAILED (exit {code})"
     print(
-        f"attest: lane {name} {verdict} in {secs} s (outcome_kind={outcome}); log {log}",
+        f"attest: lane {name} {verdict} in {secs} s (outcome_kind={outcome.to_wire()}); log {log}",
         flush=True,
     )
     if code != 0:

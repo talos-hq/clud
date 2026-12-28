@@ -55,7 +55,11 @@ class RetryDecision:
 
     should_retry: bool
     should_rollback: bool
-    reason: str
+    detail: str
+
+    @property
+    def reason(self) -> str:
+        return self.detail
 
 
 def _matches_provisioning_annotations(annotations: list[dict] | None) -> bool:
@@ -118,19 +122,19 @@ def decide_retry(
         return RetryDecision(
             should_retry=False,
             should_rollback=True,
-            reason=f"real acceptance failure(s): {joined}",
+            detail=f"real acceptance failure(s): {joined}",
         )
     if not diagnosis.provisioning_cancellations:
         return RetryDecision(
             should_retry=False,
             should_rollback=True,
-            reason="no zero-step provisioning cancellations detected; failing closed",
+            detail="no zero-step provisioning cancellations detected; failing closed",
         )
     if attempt >= max_attempts:
         return RetryDecision(
             should_retry=False,
             should_rollback=True,
-            reason=(
+            detail=(
                 f"bounded provisioning retry budget exhausted (attempt {attempt}/{max_attempts})"
             ),
         )
@@ -138,7 +142,7 @@ def decide_retry(
     return RetryDecision(
         should_retry=True,
         should_rollback=False,
-        reason=f"zero-step hosted provisioning cancellation(s): {joined}",
+        detail=f"zero-step hosted provisioning cancellation(s): {joined}",
     )
 
 

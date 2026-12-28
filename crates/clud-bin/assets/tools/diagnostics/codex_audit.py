@@ -302,14 +302,13 @@ def analyze(rows, *, salt=None):
     previous_shape = None
     for row in rows:
         for event in events(row):
-            kind = event[0]
-            if kind in {"turn", "compaction", "malformed"}:
+            if event[0] in {"turn", "compaction", "malformed"}:
                 result[
                     {"turn": "turns", "compaction": "compactions", "malformed": "malformed_rows"}[
-                        kind
+                        event[0]
                     ]
                 ] += 1
-            elif kind == "call":
+            elif event[0] == "call":
                 before = result["tool_calls"]
                 record_call(
                     event,
@@ -327,7 +326,7 @@ def analyze(rows, *, salt=None):
                     previous_shape = shape
                 elif result["tracking_truncated"]:
                     previous_shape = None
-            elif kind == "result":
+            elif event[0] == "result":
                 record_result(
                     event, salt, result, calls, seen_results, read_states, uncertain_calls
                 )
@@ -571,6 +570,8 @@ def audit_transcripts(paths):
             total = report
         else:
             merge_report(total, report)
+    if total is None:
+        raise ValueError("no transcripts provided")
     total["transcripts"] = len(paths)
     total["transcripts_with_friction"] = prevalence
     return total

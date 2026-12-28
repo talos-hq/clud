@@ -11,6 +11,7 @@ from typing import NamedTuple
 import pytest
 
 from ci import forge_env
+from ci.ci_types import StrMap
 
 
 class _FakeUsage(NamedTuple):
@@ -19,8 +20,8 @@ class _FakeUsage(NamedTuple):
     free: int
 
 
-def _parse_kv(path: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
+def _parse_kv(path: Path) -> StrMap:
+    out = StrMap()
     if not path.is_file():
         return out
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -45,8 +46,8 @@ def test_probe_hosted_runner_uses_actions_mode_and_no_50gb_override(tmp_path: Pa
     }
     contract = forge_env.probe(env, "lint", runner_temp, workspace)
     assert contract.forge_ci is False
-    assert contract.trust == "hosted"
-    assert contract.cache_mode == "actions"
+    assert contract.trust is forge_env.Trust.HOSTED
+    assert contract.cache_mode is forge_env.CacheMode.ACTIONS
     assert contract.cache_root == ""
 
     exported = _parse_kv(github_env)
@@ -82,8 +83,8 @@ def test_probe_fork_pr_fails_closed_even_on_forge_dell_runner(tmp_path: Path) ->
         "GITHUB_ENV": str(github_env),
     }
     contract = forge_env.probe(env, "lint", tmp_path / "temp", tmp_path / "ws")
-    assert contract.trust == "fork"
-    assert contract.cache_mode == "actions"
+    assert contract.trust is forge_env.Trust.FORK
+    assert contract.cache_mode is forge_env.CacheMode.ACTIONS
     assert contract.cache_root == ""
 
 
@@ -113,8 +114,8 @@ def test_probe_and_select_trusted_dell_runner_exports_shared_50gb_node_domain(
     }
     contract = forge_env.probe(env, "x86_64-unknown-linux-gnu", runner_temp, workspace)
     assert contract.forge_ci is True
-    assert contract.trust == "trusted"
-    assert contract.cache_mode == "node"
+    assert contract.trust is forge_env.Trust.TRUSTED
+    assert contract.cache_mode is forge_env.CacheMode.NODE
     expected_root = (
         zccache_mount.resolve() / "clud-host-ci" / "x86_64-unknown-linux-gnu" / "slot-0" / "host-ci"
     )
@@ -176,7 +177,7 @@ def test_dylint_trees_attach_seal_and_reuse_across_runs(tmp_path: Path) -> None:
 
     # First run: cold, attach creates symlinks into persistent dylint-trees.
     c1 = forge_env.probe(base_env, "lint", runner_temp_1, workspace_1)
-    assert c1.cache_mode == "node"
+    assert c1.cache_mode is forge_env.CacheMode.NODE
     assert c1.cache_warm is False
     assert forge_env.attach_dylint(runner_temp_1, workspace_1, env=base_env) is True
 
@@ -195,7 +196,7 @@ def test_dylint_trees_attach_seal_and_reuse_across_runs(tmp_path: Path) -> None:
     workspace_2 = tmp_path / "ws2"
     workspace_2.mkdir()
     c2 = forge_env.probe(base_env, "lint", runner_temp_2, workspace_2)
-    assert c2.cache_mode == "node"
+    assert c2.cache_mode is forge_env.CacheMode.NODE
     assert c2.cache_warm is True
     assert (workspace_2 / "target" / "dylint" / "libraries" / "liblint.so").read_bytes() == (
         b"elf-dylint"
@@ -235,7 +236,7 @@ def test_shared_soldr_only_mount_leases_and_reaps_stale_slots(tmp_path: Path) ->
     workspace = tmp_path / "ws"
     workspace.mkdir()
     contract = forge_env.probe(env, "lint", runner_temp, workspace)
-    assert contract.cache_mode == "node"
+    assert contract.cache_mode is forge_env.CacheMode.NODE
     assert "slot-1" in contract.cache_root
 
     forge_env.release(runner_temp, success=True)
@@ -260,7 +261,7 @@ def test_probe_recovers_safely_on_symlink_cache_root(tmp_path: Path) -> None:
         "GITHUB_EVENT_NAME": "push",
     }
     contract = forge_env.probe(env, "lint", tmp_path / "temp", tmp_path / "ws")
-    assert contract.cache_mode == "actions"
+    assert contract.cache_mode is forge_env.CacheMode.ACTIONS
     assert contract.reason.startswith("probe-error:")
 
 
@@ -298,7 +299,7 @@ def test_probe_relocates_full_node_cache_mounts_to_runner_tool_cache(
         "GITHUB_ENV": str(github_env),
     }
     contract = forge_env.probe(env, "x86_64-unknown-linux-gnu", tmp_path / "temp", tmp_path / "ws")
-    assert contract.cache_mode == "node"
+    assert contract.cache_mode is forge_env.CacheMode.NODE
     assert Path(contract.cache_root).is_relative_to(tool_cache.resolve())
     assert "toolcache" in contract.reason
 
@@ -329,15 +330,15 @@ def test_attach_dylint_respects_cargo_target_dir(tmp_path: Path) -> None:
         "GITHUB_EVENT_NAME": "push",
     }
     contract = forge_env.probe(env, "lint", runner_temp, workspace)
-    assert contract.cache_mode == "node"
+    assert contract.cache_mode is forge_env.CacheMode.NODE
     assert forge_env.attach_dylint(runner_temp, workspace, env=env) is True
     assert (custom_target / "dylint" / "libraries").is_symlink()
     assert (custom_target / "dylint" / "target").is_symlink()
     assert not (workspace / "target" / "dylint").exists()
 
 
-def _node_mode(cache_root: str) -> dict[str, str]:
-    return {"FORGE_CACHE_MODE": "node", "FORGE_CACHE_ROOT": cache_root}
+def _node_mode(cache_root: str) -> StrMap:
+    return StrMap({"FORGE_CACHE_MODE": "node", "FORGE_CACHE_ROOT": cache_root})
 
 
 def test_select_preserves_shared_host_forge_cache_when_already_active(tmp_path: Path) -> None:
@@ -362,7 +363,7 @@ def test_select_preserves_shared_host_forge_cache_when_already_active(tmp_path: 
         "GITHUB_EVENT_NAME": "push",
     }
     contract = forge_env.probe(probe_env, "lint", runner_temp, workspace)
-    assert contract.cache_mode == "node"
+    assert contract.cache_mode is forge_env.CacheMode.NODE
     assert "node-runner-slot" in contract.reason
 
     # Nothing moves, so the warm soldr daemon must not be stopped (72 s on a Dell).
@@ -419,13 +420,13 @@ def test_concurrent_jobs_on_shared_zccache_mount_get_distinct_slots_and_preserve
     ws_b.mkdir()
 
     c_a = forge_env.probe(env_a, "lint", temp_a, ws_a)
-    assert c_a.cache_mode == "node"
+    assert c_a.cache_mode is forge_env.CacheMode.NODE
     assert forge_env.attach_dylint(temp_a, ws_a, env=env_a) is True
     live_lib = ws_a / "target" / "dylint" / "libraries" / "libjob_a.so"
     live_lib.write_bytes(b"live-job-a")
 
     c_b = forge_env.probe(env_b, "lint", temp_b, ws_b)
-    assert c_b.cache_mode == "node"
+    assert c_b.cache_mode is forge_env.CacheMode.NODE
     assert c_b.cache_root != c_a.cache_root, "concurrent jobs must lease distinct slots"
     assert forge_env.attach_dylint(temp_b, ws_b, env=env_b) is True
 
@@ -456,7 +457,7 @@ def test_release_refuses_to_remove_lease_owned_by_another_job(tmp_path: Path) ->
         "GITHUB_JOB": "lint",
     }
     contract = forge_env.probe(env, "lint", runner_temp, ws)
-    assert contract.cache_mode == "node"
+    assert contract.cache_mode is forge_env.CacheMode.NODE
     slot = Path((runner_temp / forge_env.STATE_FILE).read_text(encoding="utf-8").strip())
     lease_owner = slot / forge_env.LEASE / "owner"
     assert lease_owner.is_file()
@@ -563,7 +564,7 @@ def test_probe_rejects_traversal_and_reserved_slot_names(tmp_path: Path, bad_slo
         "GITHUB_JOB": "lint",
     }
     contract = forge_env.probe(env, "lint", runner_temp, ws)
-    assert contract.cache_mode == "node"
+    assert contract.cache_mode is forge_env.CacheMode.NODE
     root = (zccache_mount / "clud-host-ci" / "lint").resolve()
     slot = Path((runner_temp / forge_env.STATE_FILE).read_text(encoding="utf-8").strip()).resolve()
     assert slot.parent == root, f"slot {slot} escaped cache root {root}"
@@ -662,7 +663,7 @@ def test_release_rechecks_lease_owner_after_sealing_warm(
         "GITHUB_JOB": "lint",
     }
     contract = forge_env.probe(env, "lint", runner_temp, ws)
-    assert contract.cache_mode == "node"
+    assert contract.cache_mode is forge_env.CacheMode.NODE
     assert forge_env.attach_dylint(runner_temp, ws, env=env) is True
     slot = Path((runner_temp / forge_env.STATE_FILE).read_text(encoding="utf-8").strip())
     lease_owner = slot / forge_env.LEASE / "owner"

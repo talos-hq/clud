@@ -11,11 +11,13 @@ with scripted replies. They cover scheduling and data flow, not real agents.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from ci.ci_types import JsonValue
 from tests import process
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,24 +25,24 @@ WORKFLOW = ROOT / "crates/clud-bin/assets/workflows/grind-run.js"
 PROBE = ROOT / "tests/fixtures/grind_workflow_probe.mjs"
 
 
-def _slow(value: Any, ms: int = 80) -> dict[str, Any]:
+def _slow(value: JsonValue, ms: int = 80) -> dict[str, JsonValue]:
     return {"delay_ms": ms, "value": value}
 
 
-def _verdict(verdict: str, **extra: Any) -> dict[str, Any]:
+def _verdict(verdict: str, **extra: JsonValue) -> dict[str, JsonValue]:
     return {"verdict": verdict, "summary": verdict, **extra}
 
 
 MERGED = _verdict("merged", exit_code=0)
 GREEN = _verdict("green", exit_code=0)
-FIXED = {"pushed": True, "summary": "fixed", "head_sha": "f" * 40}
+FIXED: dict[str, JsonValue] = {"pushed": True, "summary": "fixed", "head_sha": "f" * 40}
 
 
 def _head(goal: str) -> str:
     return (goal.lower() * 40)[:40]
 
 
-def _pushed(goal: str, base: str = "0" * 40) -> dict[str, Any]:
+def _pushed(goal: str, base: str = "0" * 40) -> dict[str, JsonValue]:
     """A worker that pushed goal `goal`'s PR from `base`."""
     return {
         "status": "pushed",
@@ -57,7 +59,7 @@ def _pr(goal: str) -> str:
     return f"https://github.com/o/r/pull/{100 + ord(goal[0])}"
 
 
-def _graph(repo: str, goals: list[dict[str, Any]]) -> dict[str, Any]:
+def _graph(repo: str, goals: list[dict[str, JsonValue]]) -> dict[str, JsonValue]:
     return {
         "session_repo": "o/r",
         "session_root": repo,
@@ -69,19 +71,21 @@ def _graph(repo: str, goals: list[dict[str, Any]]) -> dict[str, Any]:
 
 def probe(
     tmp_path: Path,
-    script: dict[str, list[Any]],
-    goals: tuple[str | dict[str, Any], ...] = ("g1",),
-    graph: list[dict[str, Any]] | None = None,
+    script: Mapping[str, Sequence[JsonValue]],
+    goals: tuple[str | Mapping[str, JsonValue], ...] = ("g1",),
+    graph: list[dict[str, JsonValue]] | None = None,
     mode: str = "sequential",
     **extra: Any,
 ) -> dict:
     repo = str(tmp_path / "proj")
-    args: dict[str, Any] = {
+    args: dict[str, JsonValue] = {
         "repo": repo,
         "github_repo": "o/r",
         "main": "main",
         "mode": mode,
-        "goals": [g if isinstance(g, dict) else {"id": g, "title": g, "brief": g} for g in goals],
+        "goals": [
+            dict(g) if isinstance(g, Mapping) else {"id": g, "title": g, "brief": g} for g in goals
+        ],
         **extra,
     }
     if graph is not None:
@@ -233,7 +237,7 @@ def test_the_test_script_runs_before_every_push_not_only_lint(tmp_path: Path) ->
 # ---- pushed-gate stacking --------------------------------------------------------
 
 
-def _chain_graph() -> list[dict[str, Any]]:
+def _chain_graph() -> list[dict[str, JsonValue]]:
     return [
         {"id": "A"},
         {"id": "B", "blockers": [{"goal": "A", "when": "merged", "edge": "file_overlap"}]},
@@ -503,7 +507,7 @@ def test_a_run_of_only_human_gated_goals_starts_no_agent(tmp_path: Path) -> None
     ],
 )
 def test_the_validator_rejects_a_bad_graph_with_an_actionable_error(
-    tmp_path: Path, goal: dict[str, Any], expect: list[str]
+    tmp_path: Path, goal: dict[str, JsonValue], expect: list[str]
 ) -> None:
     out = probe(tmp_path, {}, goals=("A", "B"), graph=[{"id": "A"}, goal])
     assert "error" in out, out

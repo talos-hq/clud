@@ -54,6 +54,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from running_process import CalledProcessError, CompletedProcess, RunningProcess, TimeoutExpired
 
@@ -454,13 +455,22 @@ DENSITY_THRESHOLD = 3
 CROWDED_GRACE_HOURS = 12.0
 
 
+class GcPlan(NamedTuple):
+    to_remove: list
+    kept: list
+
+
+class VolumeEpochs(dict[str, float]):
+    """Project key -> oldest volume CreatedAt unix epoch."""
+
+
 def gc_plan(
     groups: list[dict],
     *,
     threshold_hours: float = 48.0,
     density_threshold: int = DENSITY_THRESHOLD,
     crowded_grace_hours: float = CROWDED_GRACE_HOURS,
-) -> tuple[list, list]:
+) -> GcPlan:
     """Pure garbage-collection decision over managed resource groups (#518).
 
     Each group is a dict with keys: ``project_key`` (str), ``age_hours``
@@ -506,7 +516,7 @@ def gc_plan(
             to_remove.append((key, "crowded-prefix-accelerated"))
         else:
             kept.append((key, "within-grace"))
-    return to_remove, kept
+    return GcPlan(to_remove, kept)
 
 
 def cmd_gc(path: Path, *, force: bool, threshold_hours: float = 48.0) -> int:
@@ -608,7 +618,7 @@ def _discover_managed_groups(selected_key: str) -> list[dict]:
     return groups
 
 
-def _volume_created_epochs(keys: list[str]) -> dict[str, float]:
+def _volume_created_epochs(keys: list[str]) -> VolumeEpochs:
     """Oldest volume CreatedAt per project key, as a unix epoch.
 
     One batched `docker volume inspect` (it accepts many names) rather than a
@@ -624,7 +634,7 @@ def _volume_created_epochs(keys: list[str]) -> dict[str, float]:
         if name.strip() and _parse_managed_line("volume", name.strip())[0] in wanted
     ]
     if not names:
-        return {}
+        return VolumeEpochs()
     out = _docker(
         "volume",
         "inspect",
@@ -634,7 +644,7 @@ def _volume_created_epochs(keys: list[str]) -> dict[str, float]:
         capture=True,
         check=False,
     ).stdout
-    oldest: dict[str, float] = {}
+    oldest = VolumeEpochs()
     for line in out.splitlines():
         name, _, created_at = line.strip().partition("\t")
         key = _parse_managed_line("volume", name.strip())[0]

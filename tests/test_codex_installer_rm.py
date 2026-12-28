@@ -15,10 +15,12 @@ import os
 import platform
 import tarfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_MACOS, IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled
@@ -49,7 +51,16 @@ def _package(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _fixture(tmp_path: Path) -> tuple[Path, dict[str, str], Path, Path, Path]:
+@dataclass(frozen=True)
+class _CodexInstallerFixture:
+    home: Path
+    env: EnvDict
+    temporary: Path
+    launcher: Path
+    script: Path
+
+
+def _fixture(tmp_path: Path) -> _CodexInstallerFixture:
     raw = base64.b64decode(SCRIPT.read_bytes())
     assert hashlib.sha256(raw).hexdigest() == SCRIPT_SHA256
     home = tmp_path / "home"
@@ -95,7 +106,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, str], Path, Path, Path]:
     curl.chmod(0o755)
     temporary = tmp_path / "tmp"
     temporary.mkdir()
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     env.update(
         HOME=str(home),
         CODEX_HOME=str(home / ".codex"),
@@ -105,7 +116,9 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, str], Path, Path, Path]:
         TMPDIR=str(temporary),
         PATH=os.pathsep.join((str(launcher), "/usr/bin", "/bin")),
     )
-    return home, env, temporary, launcher, script
+    return _CodexInstallerFixture(
+        home=home, env=env, temporary=temporary, launcher=launcher, script=script
+    )
 
 
 def _run_installer(tmp_path: Path, env: dict[str, str], route: str) -> process.CompletedProcess:
@@ -127,7 +140,8 @@ def _run_installer(tmp_path: Path, env: dict[str, str], route: str) -> process.C
 def test_pinned_codex_installer_in_clud_child_environment(
     tmp_path: Path, prior: str, route: str
 ) -> None:
-    home, env, temporary, _launcher, _script = _fixture(tmp_path)
+    fixture = _fixture(tmp_path)
+    home, env, temporary = fixture.home, fixture.env, fixture.temporary
     state_dir = tmp_path / "daemon-state"
     env["CLUD_DAEMON_STATE_DIR"] = str(state_dir)
     env["CLUD_DAEMON_TEST_MODE"] = "1"
@@ -156,7 +170,9 @@ def test_pinned_codex_installer_in_clud_child_environment(
         # The daemon route reports the child's exit before the installer's EXIT trap
         # is guaranteed to have finished removing its mktemp directory on a loaded
         # runner, so wait on that observable condition up to a generous ceiling.
-        deadline = time.monotonic() + scaled(30)
+        budget = scaled(30)
+        assert budget is not None
+        deadline = time.monotonic() + budget
         left = list(temporary.iterdir())
         while left and time.monotonic() < deadline:
             time.sleep(0.1)

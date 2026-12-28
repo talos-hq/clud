@@ -206,13 +206,18 @@ def normalize(rows: list[Any], generated_at: str | None = None) -> dict[str, Jso
     models = [normalize_row(row, index) for index, row in enumerate(rows)]
     if not models:
         raise RefreshError("datasheet produced no models")
-    models.sort(key=lambda model: model["id"])
-    if len({model["id"] for model in models}) != len(models):
+    models.sort(key=lambda model: str(model["id"]))
+    if len({str(model["id"]) for model in models}) != len(models):
         raise RefreshError("datasheet contains duplicate model IDs")
     eligible = sorted(
         (model for model in models if model["eligible_for_coding"]),
-        key=lambda model: (weighted_cost(model), model["id"]),
+        key=lambda model: (weighted_cost(model), str(model["id"])),
     )
+    models_json: list[JsonValue] = list(models)
+    cheapest_json: list[JsonValue] = [
+        {"id": model["id"], "weighted_usd_per_million_tokens": round(weighted_cost(model), 12)}
+        for model in eligible[:TOP_LIMIT]
+    ]
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": generated_at
@@ -242,11 +247,8 @@ def normalize(rows: list[Any], generated_at: str | None = None) -> dict[str, Jso
                 "a capability and pricing filter."
             ),
         },
-        "models": models,
-        "cheapest_programming": [
-            {"id": model["id"], "weighted_usd_per_million_tokens": round(weighted_cost(model), 12)}
-            for model in eligible[:TOP_LIMIT]
-        ],
+        "models": models_json,
+        "cheapest_programming": cheapest_json,
     }
 
 
@@ -282,7 +284,9 @@ def main(argv: list[str] | None = None) -> int:
         print("OpenRouter catalog already fresh")
         return 0
     ASSET_PATH.write_text(updated, encoding="utf-8")
-    print(f"OpenRouter catalog refreshed ({len(document['models'])} models)")
+    models_out = document["models"]
+    count = len(models_out) if isinstance(models_out, list) else 0
+    print(f"OpenRouter catalog refreshed ({count} models)")
     return 0
 
 

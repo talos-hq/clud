@@ -31,22 +31,35 @@ def watcher(monkeypatch):
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "_utc_now", lambda: STARTED)
     monkeypatch.setattr(module.time, "sleep", lambda _s: None)
-    module.FOLLOW = (0, module.time.monotonic() + 60)
+    monkeypatch.setattr(module, "FOLLOW", (0, module.time.monotonic() + 60))
     try:
         yield module
     finally:
         sys.modules.pop(name, None)
 
 
-def _queue(watcher, state="OPEN", entry="QUEUED", *, auto=False, reason=None, removed=None):
+_DEFAULT = object()
+
+
+def _queue(
+    watcher,
+    state: object = _DEFAULT,
+    entry: object = _DEFAULT,
+    *,
+    auto: bool = False,
+    reason: str | None = None,
+    removed: datetime | None = None,
+):
+    resolved_state = watcher.PRState.OPEN if state is _DEFAULT else state
+    resolved_entry = watcher.QueueEntryState.QUEUED if entry is _DEFAULT else entry
     return watcher.QueueState(
-        state=state,
+        state=resolved_state,
         base_ref="master",
         auto_merge=auto,
-        entry_state=entry,
-        position=1 if entry else None,
-        queue_sha="mq1" if entry else None,
-        removal_reason=reason,
+        entry_state=resolved_entry,
+        position=1 if resolved_entry else None,
+        queue_sha="mq1" if resolved_entry else None,
+        removal_detail=reason,
         removed_at=removed,
     )
 
@@ -59,11 +72,16 @@ def _follow(watcher, monkeypatch, states, jobs=None, required=None, log="") -> i
     monkeypatch.setattr(watcher, "fetch_failure_log_explained", lambda _r, _run, _job: (log, ""))
     with pytest.raises(SystemExit) as exit_info:
         watcher.follow_merge(1847, "obs-rust/obs-studio", None)
+    assert isinstance(exit_info.value.code, int)
     return exit_info.value.code
 
 
 def test_a_queued_pr_exits_zero_only_once_merged(watcher, monkeypatch, capsys) -> None:
-    states = [_queue(watcher), _queue(watcher), _queue(watcher, state="MERGED", entry=None)]
+    states = [
+        _queue(watcher),
+        _queue(watcher),
+        _queue(watcher, state=watcher.PRState.MERGED, entry=None),
+    ]
     assert _follow(watcher, monkeypatch, states) == watcher.EXIT_GREEN
     out = capsys.readouterr().out
     assert "ENQUEUED  #1847" in out
@@ -102,7 +120,7 @@ def test_an_ejection_names_the_first_error_line(watcher, monkeypatch, capsys) ->
 
 def test_a_cancelled_merge_group_job_is_a_queue_rebuild_not_a_verdict(watcher, monkeypatch) -> None:
     jobs = [({"name": "CI"}, [{"name": "build", "conclusion": "cancelled"}])]
-    states = [_queue(watcher), _queue(watcher, state="MERGED", entry=None)]
+    states = [_queue(watcher), _queue(watcher, state=watcher.PRState.MERGED, entry=None)]
     assert _follow(watcher, monkeypatch, states, jobs) == watcher.EXIT_GREEN
 
 
@@ -123,7 +141,7 @@ def test_an_old_removal_does_not_eject_a_pr_that_is_still_auto_merging(
     states = [
         _queue(watcher, entry=None, auto=True, reason="MANUAL", removed=old),
         _queue(watcher),
-        _queue(watcher, state="MERGED", entry=None),
+        _queue(watcher, state=watcher.PRState.MERGED, entry=None),
     ]
     assert _follow(watcher, monkeypatch, states) == watcher.EXIT_GREEN
 
@@ -137,8 +155,9 @@ def test_withdrawn_auto_merge_says_the_pr_is_not_enqueued(watcher, monkeypatch, 
 
 
 def test_a_closed_pr_is_not_merged(watcher, monkeypatch) -> None:
-    assert _follow(watcher, monkeypatch, [_queue(watcher, state="CLOSED", entry=None)]) == (
-        watcher.EXIT_PR_CLOSED
+    assert (
+        _follow(watcher, monkeypatch, [_queue(watcher, state=watcher.PRState.CLOSED, entry=None)])
+        == watcher.EXIT_PR_CLOSED
     )
 
 
@@ -163,7 +182,11 @@ def test_the_graphql_answer_parses_into_queue_state(watcher) -> None:
         }
     }
     q = watcher.parse_queue_state(data)
-    assert (q.entry_state, q.position, q.queue_sha) == ("AWAITING_CHECKS", 2, "abc")
+    assert (q.entry_state, q.position, q.queue_sha) == (
+        watcher.QueueEntryState.AWAITING_CHECKS,
+        2,
+        "abc",
+    )
     assert q.auto_merge is False
     assert q.removal_reason == "MANUAL"
     assert q.removed_at == STARTED + timedelta(seconds=5)
@@ -179,7 +202,7 @@ def test_no_merge_wait_stops_at_green_and_reports_the_pending_merge(
     monkeypatch.setattr(watcher, "MERGE_WAIT", False)
     opts = watcher.CancelOptions(
         on=set(),
-        mode="none",
+        mode=watcher.CancelMode.NONE,
         timeout=1,
         require=False,
         dry_run=False,
@@ -203,7 +226,7 @@ def test_green_on_a_queued_pr_follows_the_merge(watcher, monkeypatch, capsys) ->
     monkeypatch.setattr(watcher, "follow_merge", follow)
     opts = watcher.CancelOptions(
         on=set(),
-        mode="none",
+        mode=watcher.CancelMode.NONE,
         timeout=1,
         require=False,
         dry_run=False,
@@ -219,15 +242,20 @@ def test_green_on_a_queued_pr_follows_the_merge(watcher, monkeypatch, capsys) ->
 def test_queue_disappearance_before_merged_is_not_ejection(watcher, monkeypatch):
     states = [
         _queue(watcher),
-        _queue(watcher, state="OPEN", entry=None),
-        _queue(watcher, state="MERGED", entry=None),
+        _queue(watcher, state=watcher.PRState.OPEN, entry=None),
+        _queue(watcher, state=watcher.PRState.MERGED, entry=None),
     ]
     assert _follow(watcher, monkeypatch, states) == watcher.EXIT_GREEN
 
 
 def test_merged_removal_event_waits_for_authoritative_merged_state(watcher, monkeypatch):
     removed = _queue(watcher, entry=None, reason="merged", removed=STARTED + timedelta(seconds=5))
-    states = [_queue(watcher), removed, removed, _queue(watcher, state="MERGED", entry=None)]
+    states = [
+        _queue(watcher),
+        removed,
+        removed,
+        _queue(watcher, state=watcher.PRState.MERGED, entry=None),
+    ]
     assert _follow(watcher, monkeypatch, states) == watcher.EXIT_GREEN
 
 
@@ -235,7 +263,7 @@ def test_transient_explicit_removal_does_not_override_merged_state(watcher, monk
     removed = _queue(
         watcher, entry=None, reason="FAILED_CHECKS", removed=STARTED + timedelta(seconds=5)
     )
-    states = [_queue(watcher), removed, _queue(watcher, state="MERGED", entry=None)]
+    states = [_queue(watcher), removed, _queue(watcher, state=watcher.PRState.MERGED, entry=None)]
     assert _follow(watcher, monkeypatch, states) == watcher.EXIT_GREEN
 
 

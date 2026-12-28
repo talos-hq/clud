@@ -58,10 +58,10 @@ def _job_payload(
     status: str = "completed",
     steps: list[dict[str, JsonValue]] | None = None,
 ) -> dict[str, JsonValue]:
-    resolved_steps: list[dict[str, JsonValue]] = (
+    resolved_steps: list[JsonValue] = (
         [{"name": "Run tests", "status": "completed", "conclusion": conclusion, "number": 1}]
         if steps is None
-        else steps
+        else list(steps)
     )
     return {
         "databaseId": job_id,
@@ -72,12 +72,16 @@ def _job_payload(
     }
 
 
+class RunViews(dict[int, dict[str, JsonValue]]):
+    """Mapping from workflow run ID to fake `gh run view` JSON payload."""
+
+
 def _install_fake_runner(
     scanner: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     *,
     runs: list[dict[str, JsonValue]],
-    views: Mapping[int, dict[str, JsonValue]],
+    views: RunViews | Mapping[int, JsonValue],
     ghd_path: str | None = "/usr/local/bin/ghd",
 ) -> list[list[str]]:
     calls: list[list[str]] = []

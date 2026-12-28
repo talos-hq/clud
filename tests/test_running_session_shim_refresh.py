@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.shim_env import registry
@@ -49,9 +50,9 @@ def _old_aliases(home: Path) -> Path:
     return alias_dir
 
 
-def _session_env(home: Path, clud: Path, alias_dir: Path) -> dict[str, str]:
+def _session_env(home: Path, clud: Path, alias_dir: Path) -> EnvDict:
     info = registry(_binary("clud-shim"))
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     env.update(
         {
             "HOME": str(home),

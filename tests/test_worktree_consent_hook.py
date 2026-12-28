@@ -15,11 +15,13 @@ import os
 import shutil
 import socketserver
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 
+from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -43,12 +45,16 @@ def _cmd_scan_binary() -> Path:
     raise AssertionError("clud-cmd-scan test binary not found")
 
 
+class _SessionFlags(dict[str, JsonValue]):
+    """Per-session flag values stored by `MockDaemon`."""
+
+
 class MockDaemon:
     """The daemon's session-flag lane: one JSON line in, one line out."""
 
     def __init__(self) -> None:
-        self.flags: dict[str, dict[str, object]] = {}
-        self.requests: list[dict[str, object]] = []
+        self.flags: dict[str, _SessionFlags] = {}
+        self.requests: list[dict[str, JsonValue]] = []
         daemon = self
 
         class Handler(socketserver.StreamRequestHandler):
@@ -67,18 +73,21 @@ class MockDaemon:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
-    def answer(self, request: dict[str, object]) -> dict[str, object]:
+    def answer(self, request: dict[str, JsonValue]) -> dict[str, JsonValue]:
         op = request.get("session_flag_op")
         session = str(request.get("session_id"))
         key = str(request.get("key"))
         if op == "set":
-            self.flags.setdefault(session, {})[key] = request.get("value")
+            self.flags.setdefault(session, _SessionFlags())[key] = request.get("value")
             return {"session_flag_op": "set"}
         if op == "get":
-            return {"session_flag_op": "get", "value": self.flags.get(session, {}).get(key)}
+            return {
+                "session_flag_op": "get",
+                "value": self.flags.get(session, _SessionFlags()).get(key),
+            }
         return {"checkout_op": "who", "occupants": []}
 
-    def sets(self) -> list[dict[str, object]]:
+    def sets(self) -> list[dict[str, JsonValue]]:
         return [r for r in self.requests if r.get("session_flag_op") == "set"]
 
     def close(self) -> None:
@@ -86,8 +95,16 @@ class MockDaemon:
         self.server.server_close()
 
 
+class _World(TypedDict):
+    home: Path
+    state: Path
+    repo: Path
+    daemon: MockDaemon
+    env: dict[str, str]
+
+
 @pytest.fixture
-def world(tmp_path: Path) -> Iterator[dict[str, object]]:
+def world(tmp_path: Path) -> Iterator[_World]:
     home = tmp_path / "home"
     state = tmp_path / "state"
     home.mkdir()
@@ -118,7 +135,7 @@ def world(tmp_path: Path) -> Iterator[dict[str, object]]:
 
 
 def _hook(
-    world: dict[str, object], payload: dict[str, object], *, event: str | None = None
+    world: _World, payload: Mapping[str, JsonValue], *, event: str | None = None
 ) -> process.CompletedProcess[str]:
     args = [str(_cmd_scan_binary())]
     if event:
@@ -133,9 +150,7 @@ def _hook(
     )
 
 
-def _prompt(
-    world: dict[str, object], text: str, session: str = SESSION
-) -> process.CompletedProcess[str]:
+def _prompt(world: _World, text: str, session: str = SESSION) -> process.CompletedProcess[str]:
     return _hook(
         world,
         {
@@ -148,9 +163,7 @@ def _prompt(
     )
 
 
-def _worktree_add(
-    world: dict[str, object], session: str = SESSION
-) -> process.CompletedProcess[str]:
+def _worktree_add(world: _World, session: str = SESSION) -> process.CompletedProcess[str]:
     home = Path(str(world["home"]))
     dest = home / ".clud" / "worktrees" / "repo-wt-1984"
     return _hook(
@@ -165,7 +178,7 @@ def _worktree_add(
 
 
 def _tool(
-    world: dict[str, object], tool: str, tool_input: dict[str, object], session: str = SESSION
+    world: _World, tool: str, tool_input: Mapping[str, JsonValue], session: str = SESSION
 ) -> process.CompletedProcess[str]:
     return _hook(
         world,
@@ -173,7 +186,7 @@ def _tool(
             "session_id": session,
             "tool_name": tool,
             "cwd": str(world["repo"]),
-            "tool_input": tool_input,
+            "tool_input": dict(tool_input),
         },
     )
 
@@ -186,7 +199,7 @@ def _assert_denied(result: process.CompletedProcess[str], why: str) -> None:
 
 
 def test_no_mention_of_worktrees_means_every_creation_path_is_denied(
-    world: dict[str, object],
+    world: _World,
 ) -> None:
     result = _prompt(world, "fix the login bug and open a PR")
     assert result.returncode == 0, result.stderr
@@ -201,7 +214,7 @@ def test_no_mention_of_worktrees_means_every_creation_path_is_denied(
     )
 
 
-def test_a_mention_that_says_no_is_still_denied(world: dict[str, object]) -> None:
+def test_a_mention_that_says_no_is_still_denied(world: _World) -> None:
     for text in (
         "Just do one agent - no worktrees",
         "Don't use the git work tree. Just do them one at a time in this repo",
@@ -218,7 +231,7 @@ def test_a_mention_that_says_no_is_still_denied(world: dict[str, object]) -> Non
     _assert_denied(_worktree_add(world), "has not allowed")
 
 
-def test_a_yes_allows_that_session_only(world: dict[str, object]) -> None:
+def test_a_yes_allows_that_session_only(world: _World) -> None:
     assert _prompt(world, "you can use worktrees for this").returncode == 0
     assert world["daemon"].sets() == [
         {"session_flag_op": "set", "session_id": SESSION, "key": "worktrees", "value": True}
@@ -229,7 +242,7 @@ def test_a_yes_allows_that_session_only(world: dict[str, object]) -> None:
     _assert_denied(_tool(world, "EnterWorktree", {}, session="other-session"), "has not allowed")
 
 
-def test_a_worktree_direction_permits_agent_isolation(world: dict[str, object]) -> None:
+def test_a_worktree_direction_permits_agent_isolation(world: _World) -> None:
     tool_input = {"description": "x", "prompt": "x", "isolation": "worktree"}
     assert _prompt(world, "We could do this in a worktree").returncode == 0
     _assert_denied(_tool(world, "Agent", tool_input), "has not allowed")
@@ -238,25 +251,25 @@ def test_a_worktree_direction_permits_agent_isolation(world: dict[str, object]) 
     assert allowed.returncode == 0, allowed.stdout + allowed.stderr
 
 
-def test_a_later_no_revokes_previously_granted_consent(world: dict[str, object]) -> None:
+def test_a_later_no_revokes_previously_granted_consent(world: _World) -> None:
     assert _prompt(world, "use worktrees").returncode == 0
     assert _tool(world, "EnterWorktree", {}).returncode == 0
     assert _prompt(world, "worktrees are not allowed now").returncode == 0
     _assert_denied(_tool(world, "EnterWorktree", {}), "has not allowed")
 
 
-def test_an_agent_isolation_without_worktree_is_untouched(world: dict[str, object]) -> None:
+def test_an_agent_isolation_without_worktree_is_untouched(world: _World) -> None:
     result = _tool(world, "Agent", {"description": "x", "prompt": "x"})
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_without_a_daemon_the_session_is_denied(world: dict[str, object]) -> None:
+def test_without_a_daemon_the_session_is_denied(world: _World) -> None:
     (Path(str(world["state"])) / "daemon.json").unlink()
     _assert_denied(_tool(world, "EnterWorktree", {}), "could not be asked")
 
 
 def test_the_launch_environment_allows_and_a_command_prefix_does_not(
-    world: dict[str, object],
+    world: _World,
 ) -> None:
     dest = Path(str(world["home"])) / ".clud" / "worktrees" / "repo-wt-y"
     prefixed = _hook(
@@ -272,12 +285,12 @@ def test_the_launch_environment_allows_and_a_command_prefix_does_not(
     )
     _assert_denied(prefixed, "has not allowed")
 
-    world["env"]["CLUD_ALLOW_WORKTREES"] = "1"  # type: ignore[index]
+    world["env"]["CLUD_ALLOW_WORKTREES"] = "1"
     allowed = _tool(world, "EnterWorktree", {})
     assert allowed.returncode == 0, allowed.stdout + allowed.stderr
 
 
-def test_the_worktree_create_backstop_refuses_without_consent(world: dict[str, object]) -> None:
+def test_the_worktree_create_backstop_refuses_without_consent(world: _World) -> None:
     # Claude Code builds every worktree of its own (EnterWorktree, isolated
     # agents, --worktree) through this event; exit 1 fails the creation.
     payload = {"session_id": SESSION, "cwd": str(world["repo"]), "name": "agent-x"}
@@ -287,10 +300,10 @@ def test_the_worktree_create_backstop_refuses_without_consent(world: dict[str, o
     assert result.stdout == "", "nothing may reach stdout, which Claude Code reads as the path"
 
 
-def test_a_session_clud_did_not_gate_keeps_its_worktrees(world: dict[str, object]) -> None:
+def test_a_session_clud_did_not_gate_keeps_its_worktrees(world: _World) -> None:
     # A plain `claude` or Codex session running clud-cmd-scan from a committed
     # or global hook config has no prompt hook, so it can never consent.
-    world["env"].pop("CLUD_WORKTREE_GATE")  # type: ignore[union-attr]
+    world["env"].pop("CLUD_WORKTREE_GATE")
     (Path(str(world["state"])) / "daemon.json").unlink()
     for result in (
         _tool(world, "EnterWorktree", {}),

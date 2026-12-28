@@ -114,6 +114,7 @@ def test_record_then_combine_produces_one_sorted_manifest(tmp_path: Path) -> Non
 
     out = build_ids.combine(debuginfo)
 
+    assert out is not None
     assert out == debuginfo / "BUILD-IDS.txt"
     assert out.read_text() == (
         f"{arm_id.hex()}  aarch64-unknown-linux-gnu\n{BUILD_ID.hex()}  x86_64-unknown-linux-gnu\n"

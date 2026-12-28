@@ -41,8 +41,12 @@ import argparse
 import json
 import re
 import sys
+from dataclasses import dataclass
+from typing import NamedTuple, TypeAlias
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
+
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 GH_TIMEOUT = 30.0
 MAX_OUTPUT = 4096
@@ -55,7 +59,24 @@ FAILED = {"failure", "cancelled", "timed_out", "startup_failure", "action_requir
 PENDING = {"pending", "queued", "in_progress", "waiting", "requested"}
 
 
-def gh(*args: str) -> tuple[int, str, str]:
+class GhOutput(NamedTuple):
+    code: int
+    stdout: str
+    stderr: str
+
+
+class ParsedPrs(NamedTuple):
+    numbers: list[int]
+    error: str | None
+
+
+@dataclass(frozen=True)
+class PrRead:
+    pull: dict[str, JsonValue] | None
+    error: str
+
+
+def gh(*args: str) -> GhOutput:
     """Run gh; return (exit code, stdout, stderr)."""
     try:
         # stderr=PIPE: running-process merges stderr into stdout otherwise (#1175).
@@ -63,10 +84,10 @@ def gh(*args: str) -> tuple[int, str, str]:
             ["gh", *args], capture_output=True, stderr=PIPE, text=True, timeout=GH_TIMEOUT
         )
     except (TimeoutError, TimeoutExpired):
-        return 124, "", f"gh {' '.join(args)} timed out after {GH_TIMEOUT:g}s"
+        return GhOutput(124, "", f"gh {' '.join(args)} timed out after {GH_TIMEOUT:g}s")
     except OSError as exc:
-        return 127, "", f"could not start gh: {exc}"
-    return res.returncode, res.stdout or "", res.stderr or ""
+        return GhOutput(127, "", f"could not start gh: {exc}")
+    return GhOutput(res.returncode, res.stdout or "", res.stderr or "")
 
 
 def resolve_repo(explicit: str | None) -> str | None:
@@ -89,7 +110,7 @@ def resolve_repo(explicit: str | None) -> str | None:
     return match.group(1) if match else None
 
 
-def parse_prs(values: list[list[str]]) -> tuple[list[int], str | None]:
+def parse_prs(values: list[list[str]]) -> ParsedPrs:
     """`--pr 1 2` and `--pr 1,2` both mean [1, 2]; duplicates collapse, order kept."""
     numbers: list[int] = []
     for group in values:
@@ -98,15 +119,15 @@ def parse_prs(values: list[list[str]]) -> tuple[list[int], str | None]:
                 if not part:
                     continue
                 if not part.isdigit() or int(part) <= 0:
-                    return [], f"not a PR number: {part!r}"
+                    return ParsedPrs([], f"not a PR number: {part!r}")
                 number = int(part)
                 if number not in numbers:
                     numbers.append(number)
     if not numbers:
-        return [], "no --pr given"
+        return ParsedPrs([], "no --pr given")
     if len(numbers) > MAX_PRS:
-        return numbers[:MAX_PRS], None
-    return numbers, None
+        return ParsedPrs(numbers[:MAX_PRS], None)
+    return ParsedPrs(numbers, None)
 
 
 def classify(pull: dict) -> dict:
@@ -167,16 +188,16 @@ def render_line(row: dict, checks_cap: int, want_title: bool) -> str:
     return line
 
 
-def read_pr(repo: str, number: int) -> tuple[dict | None, str]:
-    """One `gh pr view`; returns (record, error)."""
+def read_pr(repo: str, number: int) -> PrRead:
+    """One `gh pr view`; returns the PR record and error message."""
     code, out, err = gh("pr", "view", str(number), "--repo", repo, "--json", FIELDS)
     if code != 0:
         detail = clip((err or out).strip().splitlines()[-1] if (err or out).strip() else "", 80)
-        return None, f"gh exit {code}{': ' + detail if detail else ''}"
+        return PrRead(None, f"gh exit {code}{': ' + detail if detail else ''}")
     try:
-        return json.loads(out), ""
+        return PrRead(json.loads(out), "")
     except json.JSONDecodeError:
-        return None, "gh printed invalid JSON"
+        return PrRead(None, "gh printed invalid JSON")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -217,12 +238,12 @@ def main(argv: list[str] | None = None) -> int:
     unreadable = 0
     used = 0
     for number in numbers[:limit]:
-        pull, failure = read_pr(repo, number)
-        if pull is None:
+        pr_read = read_pr(repo, number)
+        if pr_read.pull is None:
             unreadable += 1
-            line = f"#{number} unreachable ({failure})"
+            line = f"#{number} unreachable ({pr_read.error})"
         else:
-            line = render_line(classify(pull), checks_cap, args.title)
+            line = render_line(classify(pr_read.pull), checks_cap, args.title)
         if lines and used + len(line) + 1 > MAX_OUTPUT:
             remaining = len(numbers[:limit]) - len(lines)
             lines.append(f"+{remaining} more PRs (page cap {MAX_OUTPUT} B)")

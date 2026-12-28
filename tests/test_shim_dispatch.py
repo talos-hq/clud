@@ -13,10 +13,12 @@ import os
 import re
 import shutil
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.shim_env import registry, session_env, session_key_names
@@ -62,10 +64,23 @@ def _recorder(path: Path, exit_code: int = 37) -> Path:
     return path
 
 
-def _base_env(tmp_path: Path, *dirs: Path) -> dict[str, str]:
+@dataclass(frozen=True)
+class _ShimWorld:
+    shim: Path
+    real: Path
+    log: Path
+
+
+@dataclass(frozen=True)
+class _StaleSession:
+    label: str
+    env: EnvDict
+
+
+def _base_env(tmp_path: Path, *dirs: Path) -> EnvDict:
     """Inherited env minus every session key: an empty clud session."""
     dropped = session_key_names(SHIM) | {"CLUD_RM_ROOTS"}
-    env = {k: v for k, v in os.environ.items() if k not in dropped}
+    env = EnvDict({k: v for k, v in os.environ.items() if k not in dropped})
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     env.update(
@@ -76,13 +91,13 @@ def _base_env(tmp_path: Path, *dirs: Path) -> dict[str, str]:
     return env
 
 
-def _world(tmp_path: Path, name: str) -> tuple[Path, Path, Path]:
+def _world(tmp_path: Path, name: str) -> _ShimWorld:
     shim_dir = tmp_path / "shim"
     shim_dir.mkdir(exist_ok=True)
     shim = shim_dir / name
     shutil.copy2(SHIM, shim)
     real = _recorder(tmp_path / "real" / name)
-    return shim, real, tmp_path / "real.json"
+    return _ShimWorld(shim=shim, real=real, log=tmp_path / "real.json")
 
 
 def _run(argv: list[str], env: dict[str, str], cwd: Path, stdin: str = ""):
@@ -103,10 +118,10 @@ def test_registry_lists_every_alias_the_session_installs() -> None:
 
 
 def test_info_snapshot_requires_a_session_and_no_arguments(tmp_path: Path) -> None:
-    shim, real, _ = _world(tmp_path, "info")
-    env = _base_env(tmp_path, shim.parent, real.parent)
+    world = _world(tmp_path, "info")
+    env = _base_env(tmp_path, world.shim.parent, world.real.parent)
     assert _run(["info"], env, tmp_path).returncode == 37
-    env.update(session_env(SHIM, shim.parent))
+    env.update(session_env(SHIM, world.shim.parent))
     assert _run(["info", "coreutils"], env, tmp_path).returncode == 37
     result = _run(["info"], env, tmp_path)
     assert result.returncode == 0, result
@@ -118,36 +133,38 @@ def test_info_snapshot_requires_a_session_and_no_arguments(tmp_path: Path) -> No
     assert "Overcommitted:" in result.stdout
     assert "GPU: unavailable (VRAM unavailable)" in result.stdout
     assert "Disk /:" in result.stdout
-    for session in _stale_sessions(tmp_path, shim).values():
-        stale = _base_env(tmp_path, shim.parent, real.parent) | session
+    for session in _stale_sessions(tmp_path, world.shim):
+        stale = _base_env(tmp_path, world.shim.parent, world.real.parent) | session.env
         assert _run(["info"], stale, tmp_path).returncode == 37
 
 
 @pytest.mark.parametrize("name", PASSTHROUGH)
 def test_empty_session_passes_through_with_argv_stdio_and_exit(tmp_path: Path, name: str) -> None:
-    shim, real, log = _world(tmp_path, name)
-    env = _base_env(tmp_path, shim.parent, real.parent)
+    world = _world(tmp_path, name)
+    env = _base_env(tmp_path, world.shim.parent, world.real.parent)
     args = ["-f", "a b", str(tmp_path / "operand")]
-    result = _run([str(shim), *args], env, tmp_path, stdin="piped input")
+    result = _run([str(world.shim), *args], env, tmp_path, stdin="piped input")
     assert result.returncode == 37, result
     assert result.stdout == "real:piped input"
     assert len(result.stderr.splitlines()) <= 1, result.stderr
-    record = json.loads(log.read_text(encoding="utf-8"))
+    record = json.loads(world.log.read_text(encoding="utf-8"))
     assert record["argv"] == args, "argv reaches the real binary unmodified"
     assert record["stdin"] == "piped input"
     assert Path(record["argv0"]).name == name
 
 
-def _stale_sessions(tmp_path: Path, shim: Path) -> dict[str, dict[str, str]]:
+def _stale_sessions(tmp_path: Path, shim: Path) -> list[_StaleSession]:
     valid = session_env(SHIM, shim.parent)
     abi_key = REGISTRY["abi_key"]
     copy = tmp_path / "copy" / shim.name
     copy.parent.mkdir(exist_ok=True)
     shutil.copy2(SHIM, copy)
-    stale: dict[str, dict[str, str]] = {
-        "older clud (no stamp)": {k: v for k, v in valid.items() if k != abi_key},
-        "other ABI": {**valid, abi_key: "0"},
-    }
+    stale: list[_StaleSession] = [
+        _StaleSession(
+            "older clud (no stamp)", EnvDict({k: v for k, v in valid.items() if k != abi_key})
+        ),
+        _StaleSession("other ABI", EnvDict({**valid, abi_key: "0"})),
+    ]
     targets = {
         "target deleted": str(tmp_path / "deleted"),
         "target in shim dir": str(shim),
@@ -159,33 +176,38 @@ def _stale_sessions(tmp_path: Path, shim: Path) -> dict[str, dict[str, str]]:
         for key in spec["session_keys"]:
             if key.endswith("_TARGET"):
                 for label, target in targets.items():
-                    stale[label] = {**valid, key: target}
+                    stale.append(_StaleSession(label, EnvDict({**valid, key: target})))
     if shim.name in {"rm", "info"}:
-        stale["alias dir gone"] = {**valid, REGISTRY["session_dir_key"]: str(tmp_path / "gone")}
+        stale.append(
+            _StaleSession(
+                "alias dir gone",
+                EnvDict({**valid, REGISTRY["session_dir_key"]: str(tmp_path / "gone")}),
+            )
+        )
     return stale
 
 
 @pytest.mark.parametrize("name", PASSTHROUGH)
 def test_stale_session_passes_through(tmp_path: Path, name: str) -> None:
-    shim, real, log = _world(tmp_path, name)
-    assert real.is_file()
-    for label, session in _stale_sessions(tmp_path, shim).items():
-        if log.exists():
-            log.unlink()
-        env = _base_env(tmp_path, shim.parent, real.parent) | session
-        result = _run([str(shim), "x"], env, tmp_path)
-        assert result.returncode == 37, (label, result)
-        assert json.loads(log.read_text(encoding="utf-8"))["argv"] == ["x"], label
+    world = _world(tmp_path, name)
+    assert world.real.is_file()
+    for session in _stale_sessions(tmp_path, world.shim):
+        if world.log.exists():
+            world.log.unlink()
+        env = _base_env(tmp_path, world.shim.parent, world.real.parent) | session.env
+        result = _run([str(world.shim), "x"], env, tmp_path)
+        assert result.returncode == 37, (session.label, result)
+        assert json.loads(world.log.read_text(encoding="utf-8"))["argv"] == ["x"], session.label
 
 
 @pytest.mark.parametrize("name", PASSTHROUGH)
 def test_shim_alone_on_path_is_command_not_found_not_recursion(tmp_path: Path, name: str) -> None:
-    shim, _, _ = _world(tmp_path, name)
+    world = _world(tmp_path, name)
     second = tmp_path / "second"
     second.mkdir()
     shutil.copy2(SHIM, second / name)
-    env = _base_env(tmp_path, shim.parent, second)
-    result = _run([str(shim), "x"], env, tmp_path)
+    env = _base_env(tmp_path, world.shim.parent, second)
+    result = _run([str(world.shim), "x"], env, tmp_path)
     assert result.returncode == 127, result
     assert len(result.stderr.splitlines()) == 1, result.stderr
     assert "command not found" in result.stderr
@@ -193,25 +215,25 @@ def test_shim_alone_on_path_is_command_not_found_not_recursion(tmp_path: Path, n
 
 @pytest.mark.parametrize("name", NATIVE)
 def test_native_shim_runs_its_native_mode_outside_a_session(tmp_path: Path, name: str) -> None:
-    shim, _, log = _world(tmp_path, name)
+    world = _world(tmp_path, name)
     work = tmp_path / "work"
     work.mkdir()
     victim = work / "victim.txt"
     victim.write_text("keep", encoding="utf-8")
-    env = _base_env(tmp_path, shim.parent)
+    env = _base_env(tmp_path, world.shim.parent)
     env.pop("CLUD_SESSION_ID", None)
     env.pop("CLAUDE_CODE_SESSION_ID", None)
     if name == "safe-mktemp":
         # No session id: the ledger is per session, so nothing is created.
-        result = _run([str(shim), str(work / "scratch")], env, work)
+        result = _run([str(world.shim), str(work / "scratch")], env, work)
         assert result.returncode == 2, result
         assert "session id" in result.stderr
         assert not (work / "scratch").exists()
     else:
-        result = _run([str(shim), "--dry-run", str(victim)], env, work)
+        result = _run([str(world.shim), "--dry-run", str(victim)], env, work)
         assert result.returncode == 0, result
     assert victim.exists()
-    assert not log.exists(), "a native shim never relays"
+    assert not world.log.exists(), "a native shim never relays"
 
 
 def test_version_skew_session_resolves_real_binaries_after_new_aliases_land(

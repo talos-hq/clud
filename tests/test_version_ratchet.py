@@ -55,10 +55,10 @@ def _write_fixture_repo(
 def test_real_repo_passes_at_current_version_and_fails_at_unmet_milestone() -> None:
     current = version_ratchet.check_repo()
     assert current.ok, current.violations
+    assert current.baseline_total == 0
 
     bumped = version_ratchet.check_repo(current_version=version_ratchet.SemVer(2, 9, 0))
     assert not bumped.ok
-    assert any("PY-002" in v or "max_total=550" in v for v in bumped.violations)
     assert any("CLUD_EXPERIMENTAL_DAEMON" in v for v in bumped.violations)
 
 
