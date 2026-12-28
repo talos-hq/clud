@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import sys
 from pathlib import Path
 
 import pytest
+from running_process import RunningProcess
 
 from ci import env_access_ratchet, env_flag_boundary, gen_env_keys_py, xbuild
 from clud import _env as clud_env
@@ -125,3 +127,28 @@ def test_env_flag_boundary_passes_with_zero_violations() -> None:
 
 def test_env_access_ratchet_reports_no_growth() -> None:
     assert env_access_ratchet.main([]) == 0
+
+
+def test_ci_ok_attempt_runs_standalone_in_sparse_checkout(tmp_path: Path) -> None:
+    """Regression (#3552): `CI OK` checks out only `ci/` with no `src/clud/`."""
+    sparse_ci = tmp_path / "ci"
+    sparse_ci.mkdir()
+    shutil.copy2(REPO_ROOT / "ci" / "ci_ok_attempt.py", sparse_ci / "ci_ok_attempt.py")
+
+    probe = (
+        "from ci.ci_ok_attempt import config_from_env; "
+        "base = {'GITHUB_REPOSITORY': 'o/r', 'GITHUB_RUN_ID': '1', 'GITHUB_RUN_ATTEMPT': '1'}; "
+        "assert config_from_env(base).allow_superseded is True; "
+        "assert config_from_env({**base, 'ALLOW_SUPERSEDED': 'false'}).allow_superseded is False; "
+        "assert config_from_env({**base, 'ALLOW_SUPERSEDED': '0'}).allow_superseded is False; "
+        "assert config_from_env({**base, 'ALLOW_SUPERSEDED': 'off'}).allow_superseded is False; "
+        "assert config_from_env({**base, 'ALLOW_SUPERSEDED': 'no'}).allow_superseded is False; "
+        "assert config_from_env({**base, 'ALLOW_SUPERSEDED': 'true'}).allow_superseded is True"
+    )
+    proc = RunningProcess.run(
+        [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(tmp_path)!r}); {probe}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"

@@ -258,18 +258,25 @@ def evaluate_attempt(config: AttemptConfig, fetch: RepoJsonFetcher) -> AttemptVe
     return AttemptVerdict(tuple(errors), tuple(notices))
 
 
+def _is_explicit_off(value: str | None) -> bool:
+    """True iff `value` is a canonical explicit-off spelling (`clud._env.is_off_value`).
+
+    Inlined because `CI OK` checks out only `ci/` in a sparse checkout with
+    system Python and no `src/clud/` on `PYTHONPATH`.
+    """
+    off = {"0", "false", "no", "off"}  # env-flag-ok: sparse CI OK checkout has no src/clud
+    return value is not None and value.strip().lower() in off
+
+
 # stringly: edge
 def config_from_env(env: Mapping[str, str]) -> AttemptConfig:
     """Build `AttemptConfig` from GitHub Actions environment variables."""
-    from clud import _env as clud_env
-    from clud._env import EnvKey
-
     repo = env["GITHUB_REPOSITORY"]
     run_id = int(env["GITHUB_RUN_ID"])
     attempt = int(env["GITHUB_RUN_ATTEMPT"])
     head_sha = env.get("HEAD_SHA", "")
     token = env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or ""
-    allow_superseded = not clud_env.is_disabled(EnvKey.ALLOW_SUPERSEDED, env)
+    allow_superseded = not _is_explicit_off(env.get("ALLOW_SUPERSEDED"))
     api_base = env.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
     return AttemptConfig(
         repo=repo,
