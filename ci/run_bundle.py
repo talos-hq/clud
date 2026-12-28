@@ -25,6 +25,7 @@ Design: docs/architecture/ci.md
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -33,7 +34,7 @@ import shutil
 import sys
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,6 +42,7 @@ from running_process import PseudoTerminalProcess, RunningProcess
 from running_process.pty import KEYBOARD_INTERRUPT_EXIT_CODES
 
 from ci import harness_plan, process
+from ci import platforms as host_platform
 from ci.aliases import materialize as materialize_aliases
 from ci.ci_types import EnvDict
 from ci.pytest_shard import SHARD_OPTION, applied_marker
@@ -205,6 +207,11 @@ def install_wheel(bundle: Path, env: dict[str, str]) -> int:
 REQUIRE_PTY_ENV = "CLUD_REQUIRE_PTY"
 # Load scale factor shared with `tests/_timeouts.py` and Rust `test_env::scaled`.
 TIMEOUT_SCALE_ENV = "CLUD_TEST_TIMEOUT_SCALE"
+# Override worker count for pytest-xdist (`0`/`1`/`off`/`false`/`none` disables, `auto`, or N).
+PYTEST_WORKERS_ENV = "CLUD_PYTEST_WORKERS"
+MAX_LINUX_PYTEST_WORKERS = 8
+MAX_NON_LINUX_PYTEST_WORKERS = 4
+_XDIST_DISABLE_VALUES = frozenset({"0", "1", "off", "false", "none"})
 # Mirrors `pyproject.toml` `[tool.pytest.ini_options]` `timeout` / `faulthandler_timeout`.
 BASE_PYTEST_TIMEOUT_SECS = 90
 BASE_FAULTHANDLER_TIMEOUT_SECS = 80
@@ -258,6 +265,79 @@ def pytest_timeout_args(env: Mapping[str, str]) -> list[str]:
         "-o",
         f"faulthandler_timeout={faulthandler_secs}",
     ]
+
+
+def _has_explicit_xdist_flag(extra: Sequence[str]) -> bool:
+    for arg in extra:
+        if arg in ("-n", "--numprocesses"):
+            return True
+        if arg.startswith("--numprocesses="):
+            return True
+        if arg.startswith("-n") and len(arg) > 2:
+            return True
+    return False
+
+
+def _available_cpus() -> int:
+    sched_getaffinity = getattr(os, "sched_getaffinity", None)
+    if host_platform.is_linux() and sched_getaffinity is not None:
+        try:
+            count = len(sched_getaffinity(0))
+            if count > 0:
+                return count
+        except OSError:
+            pass
+    return os.cpu_count() or 1
+
+
+def _default_pytest_workers() -> int:
+    cpus = _available_cpus()
+    cap = MAX_LINUX_PYTEST_WORKERS if host_platform.is_linux() else MAX_NON_LINUX_PYTEST_WORKERS
+    return min(cpus, cap)
+
+
+def _parse_workers_override(raw: str) -> tuple[bool, str | None]:
+    """Parse `CLUD_PYTEST_WORKERS`. Returns `(recognized, worker_spec)`."""
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return False, None
+    if cleaned in _XDIST_DISABLE_VALUES:
+        return True, None
+    if cleaned == "auto":
+        return True, "auto"
+    try:
+        parsed = int(cleaned)
+    except ValueError:
+        return False, None
+    if parsed > 1:
+        return True, str(parsed)
+    if parsed in (0, 1):
+        return True, None
+    return False, None
+
+
+def _resolve_pytest_workers(env: Mapping[str, str]) -> str | None:
+    raw = env.get(PYTEST_WORKERS_ENV)
+    if raw is not None:
+        recognized, override = _parse_workers_override(raw)
+        if recognized:
+            return override
+    workers = _default_pytest_workers()
+    return str(workers) if workers > 1 else None
+
+
+def pytest_xdist_args(env: Mapping[str, str], extra: Sequence[str] = ()) -> list[str]:
+    """Return pytest-xdist worker flags for `run_pytest` and `ci/test.py` (#3565)."""
+    if env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1":
+        return []
+    if _has_explicit_xdist_flag(extra):
+        return []
+    if importlib.util.find_spec("xdist") is None:
+        return []
+    workers = _resolve_pytest_workers(env)
+    if workers is None:
+        return []
+    return ["-n", workers, "--dist", "worksteal"]
 
 
 def run_in_terminal(argv: list[str], env: dict[str, str], timeout: float | None = None) -> int:
@@ -580,6 +660,7 @@ def run_pytest(marker: str, env: dict[str, str], extra: list[str], *, suite: str
         "junit_logging=all",
         "--durations=25",
         *pytest_timeout_args(env),
+        *pytest_xdist_args(env, extra),
         *extra,
     ]
     child_env = dict(env)

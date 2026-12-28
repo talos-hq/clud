@@ -7,6 +7,8 @@ import os
 import time
 from pathlib import Path
 
+import pytest
+
 # Read once, at plugin import. `-p ci.pytest_progress` is imported while pytest
 # parses its arguments, before `tests/conftest.py` runs, and that conftest
 # scrubs every unlisted `CLUD_*` variable from `os.environ` so clud children
@@ -14,10 +16,22 @@ from pathlib import Path
 # find it already gone and never write the journal (#1625). The scrub stays:
 # the path is pytest-process state, not something a test's children need.
 _DESTINATION = os.environ.get("CLUD_PYTEST_PROGRESS_LOG")
+# Under pytest-xdist (#3565), `pytest_runtest_logstart` / `logfinish` fire in
+# both workers and the controller (via execnet forwarding). Only the controller
+# writes the journal so there are no duplicate records or concurrent append
+# races. Keying on `config.workerinput` in `pytest_configure` rather than the
+# inherited `PYTEST_XDIST_WORKER` env var also keeps nested pytest runs inside
+# an outer xdist worker recording cleanly.
+_IS_XDIST_WORKER = False
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    global _IS_XDIST_WORKER
+    _IS_XDIST_WORKER = hasattr(config, "workerinput")
 
 
 def _record(event: str, nodeid: str) -> None:
-    if not _DESTINATION:
+    if _IS_XDIST_WORKER or not _DESTINATION:
         return
     path = Path(_DESTINATION)
     path.parent.mkdir(parents=True, exist_ok=True)

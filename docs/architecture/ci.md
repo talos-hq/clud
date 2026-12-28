@@ -42,12 +42,14 @@ The Linux x64 unit suite runs as four parallel jobs (`test-linux-x64-unit`, a
 matrix over `LINUX_X64_UNIT_SHARDS` in `ci/ci_matrix.py`): the Rust harnesses
 (`rust`) and each third of the pytest suite (`py1of3`..`py3of3`, split by file
 with recorded weights in `ci/unit_shard_weights.json`, `ci/pytest_shard.py`).
-It was one ~190 s job: ~55 s of harnesses, then ~135 s of serial pytest. The
-suite is CPU-bound (every test launches real `clud` processes) and a hosted
-"4 vCPU" runner is two physical cores, so in-process parallelism does not help
-(pytest-xdist measured slower, 172 s against ~135 s serial, with a 2.5x
-per-test slowdown from contention); separate machines do not contend, so the
-split costs only the extra jobs' setup. Refresh the weights from a run's `logs/pytest-unit.xml` when
+On multi-core runners (including the 64-core self-hosted Dell pool), `ci/run_bundle.py`
+and `ci/test.py` parallelize pytest execution in-process with `pytest-xdist`
+(`-n <workers> --dist worksteal` via `pytest_xdist_args`, #3565): Linux caps
+default workers at `min(cpus, 8)` and macOS/Windows cap at `min(cpus, 4)`.
+Set `CLUD_PYTEST_WORKERS` (`0`/`1`/`off`/`false`/`none` to run serially, `auto`,
+or a positive integer `N`) to override, or pass an explicit `-n` / `--numprocesses`
+flag. On older 2-physical-core hosted runners (#1619), file-level sharding
+(`py1of3`..`py3of3`) still spreads work across machines without contention. Refresh the weights from a run's `logs/pytest-unit.xml` when
 the balance drifts, or from the shard jobs' timestamped logs (`gh run view
 --log --job`: each pytest progress line's timestamp minus the previous one's
 is that file's time). Average at least two runs. A stale or missing entry

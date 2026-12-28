@@ -413,3 +413,172 @@ def test_run_bundle_base_timeouts_match_pyproject() -> None:
     ini = tomllib.loads(pyproject.read_text(encoding="utf-8"))["tool"]["pytest"]["ini_options"]
     assert run_bundle.BASE_PYTEST_TIMEOUT_SECS == ini["timeout"]
     assert run_bundle.BASE_FAULTHANDLER_TIMEOUT_SECS == ini["faulthandler_timeout"]
+
+
+def test_pytest_xdist_args_defaults_by_platform(monkeypatch) -> None:
+    """Linux caps default workers at 8; non-Linux caps at 4; 1 CPU stays serial."""
+    monkeypatch.setattr(run_bundle.importlib.util, "find_spec", lambda name: object())
+
+    monkeypatch.setattr(run_bundle.host_platform, "is_linux", lambda: True)
+    monkeypatch.setattr(run_bundle, "_available_cpus", lambda: 64)
+    assert run_bundle.pytest_xdist_args({}, []) == ["-n", "8", "--dist", "worksteal"]
+
+    monkeypatch.setattr(run_bundle, "_available_cpus", lambda: 4)
+    assert run_bundle.pytest_xdist_args({}, []) == ["-n", "4", "--dist", "worksteal"]
+
+    monkeypatch.setattr(run_bundle, "_available_cpus", lambda: 1)
+    assert run_bundle.pytest_xdist_args({}, []) == []
+
+    monkeypatch.setattr(run_bundle.host_platform, "is_linux", lambda: False)
+    monkeypatch.setattr(run_bundle, "_available_cpus", lambda: 16)
+    assert run_bundle.pytest_xdist_args({}, []) == ["-n", "4", "--dist", "worksteal"]
+
+    monkeypatch.setattr(run_bundle, "_available_cpus", lambda: 2)
+    assert run_bundle.pytest_xdist_args({}, []) == ["-n", "2", "--dist", "worksteal"]
+
+    monkeypatch.setattr(run_bundle, "_available_cpus", lambda: 1)
+    assert run_bundle.pytest_xdist_args({}, []) == []
+
+
+def test_pytest_xdist_args_honors_workers_env_override(monkeypatch) -> None:
+    """CLUD_PYTEST_WORKERS overrides defaults (disable, auto, N, or invalid fallback)."""
+    monkeypatch.setattr(run_bundle.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(run_bundle.host_platform, "is_linux", lambda: True)
+    monkeypatch.setattr(run_bundle, "_available_cpus", lambda: 16)
+
+    for disabled in ("0", "1", "off", "OFF", "false", "none", " 0 "):
+        assert run_bundle.pytest_xdist_args({"CLUD_PYTEST_WORKERS": disabled}, []) == []
+
+    assert run_bundle.pytest_xdist_args({"CLUD_PYTEST_WORKERS": "auto"}, []) == [
+        "-n",
+        "auto",
+        "--dist",
+        "worksteal",
+    ]
+    assert run_bundle.pytest_xdist_args({"CLUD_PYTEST_WORKERS": "6"}, []) == [
+        "-n",
+        "6",
+        "--dist",
+        "worksteal",
+    ]
+    # Invalid values fall back to the platform default.
+    for invalid in ("bogus", "-2", ""):
+        assert run_bundle.pytest_xdist_args({"CLUD_PYTEST_WORKERS": invalid}, []) == [
+            "-n",
+            "8",
+            "--dist",
+            "worksteal",
+        ]
+
+
+def test_pytest_xdist_args_respects_opt_outs_and_caller_flags(monkeypatch) -> None:
+    """Skip xdist when plugin autoload is off, xdist is absent, or caller passes -n."""
+    monkeypatch.setattr(run_bundle.host_platform, "is_linux", lambda: True)
+    monkeypatch.setattr(run_bundle, "_available_cpus", lambda: 8)
+    monkeypatch.setattr(run_bundle.importlib.util, "find_spec", lambda name: object())
+
+    assert run_bundle.pytest_xdist_args({"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}, []) == []
+
+    for extra in (
+        ["-n", "2"],
+        ["-n2"],
+        ["-nauto"],
+        ["--numprocesses", "3"],
+        ["--numprocesses=0"],
+    ):
+        assert run_bundle.pytest_xdist_args({}, extra) == []
+
+    monkeypatch.setattr(run_bundle.importlib.util, "find_spec", lambda name: None)
+    assert run_bundle.pytest_xdist_args({}, []) == []
+
+
+def test_run_pytest_places_xdist_args_after_durations_and_before_extra(monkeypatch) -> None:
+    """run_pytest injects xdist args after --durations=25 and before caller extras."""
+    captured: list[list[str]] = []
+
+    def fake(argv: list[str], env: dict[str, str], log_path: Path) -> int:
+        captured.append(list(argv))
+        return 0
+
+    monkeypatch.setattr(run_bundle, "run_streamed", fake)
+    monkeypatch.setattr(run_bundle.importlib.util, "find_spec", lambda name: object())
+
+    run_pytest("not integration", {"CLUD_PYTEST_WORKERS": "4"}, ["-v"], suite="unit")
+    argv = captured[-1]
+    assert argv[:5] == [sys.executable, "-m", "pytest", "-m", "not integration"]
+    assert argv[argv.index("-n") + 1] == "4"
+    assert argv[argv.index("--dist") + 1] == "worksteal"
+    assert argv.index("--durations=25") < argv.index("-n") < argv.index("-v")
+
+    run_pytest("not integration", {"CLUD_PYTEST_WORKERS": "4"}, ["-n", "2", "-v"], suite="unit")
+    argv_override = captured[-1]
+    assert argv_override.count("-n") == 1
+    assert argv_override[argv_override.index("-n") + 1] == "2"
+
+
+def test_progress_journal_under_xdist_records_once_and_catches_worker_crash(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#3565: controller-only progress journal avoids duplicates and tracks worker crashes."""
+    monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
+
+    passing = tmp_path / "test_xdist_pass.py"
+    passing.write_text(
+        "def test_one():\n    assert True\n\n"
+        "def test_two():\n    assert True\n\n"
+        "def test_three():\n    assert True\n",
+        encoding="utf-8",
+    )
+    assert (
+        run_pytest(
+            "not integration",
+            dict(os.environ),
+            ["-n", "2", "--dist", "worksteal", "-o", "addopts=", str(passing)],
+            suite="unit",
+        )
+        == 0
+    )
+    entries = [
+        json.loads(line)
+        for line in pytest_progress_path("unit").read_text(encoding="utf-8").splitlines()
+    ]
+    by_test: dict[str, list[str]] = {}
+    for entry in entries:
+        short = entry["nodeid"].split("::", 1)[-1]
+        by_test.setdefault(short, []).append(entry["event"])
+    assert by_test == {
+        "test_one": ["start", "finish"],
+        "test_two": ["start", "finish"],
+        "test_three": ["start", "finish"],
+    }
+
+    crashing = tmp_path / "test_xdist_crash.py"
+    crashing.write_text(
+        "import os\n\ndef test_worker_abrupt_exit():\n    os._exit(1)\n",
+        encoding="utf-8",
+    )
+    assert (
+        run_pytest(
+            "not integration",
+            dict(os.environ),
+            ["-n", "2", "--dist", "worksteal", "-o", "addopts=", str(crashing)],
+            suite="crash",
+        )
+        != 0
+    )
+    crash_entries = [
+        json.loads(line)
+        for line in pytest_progress_path("crash").read_text(encoding="utf-8").splitlines()
+    ]
+    starts = [
+        e
+        for e in crash_entries
+        if e["event"] == "start" and e["nodeid"].endswith("::test_worker_abrupt_exit")
+    ]
+    finishes = [
+        e
+        for e in crash_entries
+        if e["event"] == "finish" and e["nodeid"].endswith("::test_worker_abrupt_exit")
+    ]
+    assert len(starts) == 1
+    assert finishes == []
