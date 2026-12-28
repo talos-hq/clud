@@ -261,12 +261,15 @@ def evaluate_attempt(config: AttemptConfig, fetch: RepoJsonFetcher) -> AttemptVe
 # stringly: edge
 def config_from_env(env: Mapping[str, str]) -> AttemptConfig:
     """Build `AttemptConfig` from GitHub Actions environment variables."""
+    from clud import _env as clud_env
+    from clud._env import EnvKey
+
     repo = env["GITHUB_REPOSITORY"]
     run_id = int(env["GITHUB_RUN_ID"])
     attempt = int(env["GITHUB_RUN_ATTEMPT"])
     head_sha = env.get("HEAD_SHA", "")
     token = env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or ""
-    allow_superseded = env.get("ALLOW_SUPERSEDED", "true").strip().lower() != "false"
+    allow_superseded = not clud_env.is_disabled(EnvKey.ALLOW_SUPERSEDED, env)
     api_base = env.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
     return AttemptConfig(
         repo=repo,

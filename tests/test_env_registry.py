@@ -102,7 +102,8 @@ def test_forge_artifact_transfer_oidc_recognizes_on() -> None:
     """Regression (#3552): `FORGE_ARTIFACT_USE_OIDC=on` must enable OIDC."""
     script = REPO_ROOT / ".github" / "scripts" / "forge_artifact_transfer.py"
     spec = importlib.util.spec_from_file_location("forge_artifact_transfer_3552", script)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 

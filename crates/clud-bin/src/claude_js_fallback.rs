@@ -55,12 +55,7 @@ pub const LEGACY_INTEL_MACOS_NODE_SHA256: &str =
 /// True when the operator explicitly requested the pinned pure-JS Claude Code
 /// runtime via `CLUD_CLAUDE_JS_FALLBACK=1` (#3529).
 pub fn force_requested() -> bool {
-    std::env::var(FORCE_ENV).ok().is_some_and(|raw| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes"
-        )
-    })
+    crate::env::EnvKey::CludClaudeJsFallback.flag()
 }
 
 /// If `path` is a Mach-O native binary whose deployment target (`minos`)

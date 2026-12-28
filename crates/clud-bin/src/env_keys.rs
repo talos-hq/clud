@@ -4,6 +4,7 @@ env_keys! {
     Act = "ACT": String, foreign, internal, Standard, "Foreign variable `ACT` read from or forwarded to external tools.";
     ActionsIdTokenRequestToken = "ACTIONS_ID_TOKEN_REQUEST_TOKEN": String, foreign, internal, Secret, "Credential or token `ACTIONS_ID_TOKEN_REQUEST_TOKEN` (redacted in `clud env list`).";
     ActionsIdTokenRequestUrl = "ACTIONS_ID_TOKEN_REQUEST_URL": String, foreign, internal, Standard, "Foreign variable `ACTIONS_ID_TOKEN_REQUEST_URL` read from or forwarded to external tools.";
+    AllowSuperseded = "ALLOW_SUPERSEDED": Bool, foreign, internal, Standard, "Foreign variable `ALLOW_SUPERSEDED` read from or forwarded to external tools.";
     AnthropicApiKey = "ANTHROPIC_API_KEY": String, foreign, internal, Secret, "Credential or token `ANTHROPIC_API_KEY` (redacted in `clud env list`).";
     AnthropicAuthToken = "ANTHROPIC_AUTH_TOKEN": String, foreign, internal, Secret, "Credential or token `ANTHROPIC_AUTH_TOKEN` (redacted in `clud env list`).";
     AnthropicBaseUrl = "ANTHROPIC_BASE_URL": String, foreign, internal, HarnessConfig, "Backend harness or provider variable `ANTHROPIC_BASE_URL`.";
@@ -118,6 +119,7 @@ env_keys! {
     CludCiHost = "CLUD_CI_HOST": String, owned, internal, CludSession, "Clud internal variable `CLUD_CI_HOST`.";
     CludCiLog = "CLUD_CI_LOG": String, owned, internal, CludSession, "Clud internal variable `CLUD_CI_LOG`.";
     CludCiLogLimit = "CLUD_CI_LOG_LIMIT": Int, owned, public, CludSession, "Clud configuration variable `CLUD_CI_LOG_LIMIT`.";
+    CludClaudeJsFallback = "CLUD_CLAUDE_JS_FALLBACK": Bool, owned, internal, CludSession, "Clud internal variable `CLUD_CLAUDE_JS_FALLBACK`.";
     CludCmdGate = "CLUD_CMD_GATE": String, owned, internal, CludSession, "Clud internal variable `CLUD_CMD_GATE`.";
     CludCmdGateAuto = "CLUD_CMD_GATE_AUTO": Bool, owned, public, CludSession, "Clud configuration variable `CLUD_CMD_GATE_AUTO`.";
     CludCmdGatePrefix = "CLUD_CMD_GATE_PREFIX": String, owned, public, CludSession, "Clud configuration variable `CLUD_CMD_GATE_PREFIX`.";
@@ -269,6 +271,7 @@ env_keys! {
     CludReaperSpareImages = "CLUD_REAPER_SPARE_IMAGES": String, owned, public, CludSession, "Clud configuration variable `CLUD_REAPER_SPARE_IMAGES`.";
     CludRegenCliGrammar = "CLUD_REGEN_CLI_GRAMMAR": Bool, owned, public, CludSession, "Clud configuration variable `CLUD_REGEN_CLI_GRAMMAR`.";
     CludRemoteClientPid = "CLUD_REMOTE_CLIENT_PID": Int, owned, internal, CludSession, "Clud internal variable `CLUD_REMOTE_CLIENT_PID`.";
+    CludRemoteHarness = "CLUD_REMOTE_HARNESS": Enum, owned, internal, CludSession, "Clud internal variable `CLUD_REMOTE_HARNESS`.";
     CludRemoteLeaderNonce = "CLUD_REMOTE_LEADER_NONCE": String, owned, internal, CludSession, "Clud internal variable `CLUD_REMOTE_LEADER_NONCE`.";
     CludRemoteLeaderSocket = "CLUD_REMOTE_LEADER_SOCKET": Path, owned, internal, CludSession, "Clud internal variable `CLUD_REMOTE_LEADER_SOCKET`.";
     CludRemoteProxyBridge = "CLUD_REMOTE_PROXY_BRIDGE": String, owned, public, CludSession, "Clud configuration variable `CLUD_REMOTE_PROXY_BRIDGE`.";
@@ -334,6 +337,7 @@ env_keys! {
     CludTelemetryStdinDeadlineSec = "CLUD_TELEMETRY_STDIN_DEADLINE_SEC": String, owned, internal, CludSession, "Clud internal variable `CLUD_TELEMETRY_STDIN_DEADLINE_SEC`.";
     CludTelemetryStdinIdleTimeoutSec = "CLUD_TELEMETRY_STDIN_IDLE_TIMEOUT_SEC": String, owned, internal, CludSession, "Clud internal variable `CLUD_TELEMETRY_STDIN_IDLE_TIMEOUT_SEC`.";
     CludTelemetryTestSentinel = "CLUD_TELEMETRY_TEST_SENTINEL": String, owned, internal, CludSession, "Clud internal variable `CLUD_TELEMETRY_TEST_SENTINEL`.";
+    CludTestAuditMacosTarballs = "CLUD_TEST_AUDIT_MACOS_TARBALLS": Bool, owned, internal, TestHarness, "Test harness control variable `CLUD_TEST_AUDIT_MACOS_TARBALLS`.";
     CludTestBinary = "CLUD_TEST_BINARY": Path, owned, internal, TestHarness, "Test harness control variable `CLUD_TEST_BINARY`.";
     CludTestBinDir = "CLUD_TEST_BIN_DIR": Path, owned, internal, TestHarness, "Test harness control variable `CLUD_TEST_BIN_DIR`.";
     CludTestBlockBadCmdBinary = "CLUD_TEST_BLOCK_BAD_CMD_BINARY": Path, owned, internal, TestHarness, "Test harness control variable `CLUD_TEST_BLOCK_BAD_CMD_BINARY`.";
@@ -489,6 +493,7 @@ env_keys! {
     GhWatchControlledSession = "GH_WATCH_CONTROLLED_SESSION": String, foreign, internal, Standard, "Foreign variable `GH_WATCH_CONTROLLED_SESSION` read from or forwarded to external tools.";
     GhWatchScenario = "GH_WATCH_SCENARIO": String, foreign, internal, Standard, "Foreign variable `GH_WATCH_SCENARIO` read from or forwarded to external tools.";
     GithubActions = "GITHUB_ACTIONS": Bool, foreign, internal, Standard, "Foreign variable `GITHUB_ACTIONS` read from or forwarded to external tools.";
+    GithubApiUrl = "GITHUB_API_URL": String, foreign, internal, Standard, "Foreign variable `GITHUB_API_URL` read from or forwarded to external tools.";
     GithubEnv = "GITHUB_ENV": String, foreign, internal, Standard, "Foreign variable `GITHUB_ENV` read from or forwarded to external tools.";
     GithubEventName = "GITHUB_EVENT_NAME": String, foreign, internal, Standard, "Foreign variable `GITHUB_EVENT_NAME` read from or forwarded to external tools.";
     GithubEventPath = "GITHUB_EVENT_PATH": Path, foreign, internal, Standard, "Foreign variable `GITHUB_EVENT_PATH` read from or forwarded to external tools.";
@@ -567,9 +572,11 @@ env_keys! {
     OnDellRunner = "ON_DELL_RUNNER": String, foreign, internal, Standard, "Foreign variable `ON_DELL_RUNNER` read from or forwarded to external tools.";
     OpenaiApiKey = "OPENAI_API_KEY": String, foreign, internal, Secret, "Credential or token `OPENAI_API_KEY` (redacted in `clud env list`).";
     OpenaiBaseUrl = "OPENAI_BASE_URL": String, foreign, internal, HarnessConfig, "Backend harness or provider variable `OPENAI_BASE_URL`.";
-    OpencodeConfigContent = "OPENCODE_CONFIG_CONTENT": String, foreign, internal, Standard, "Foreign variable `OPENCODE_CONFIG_CONTENT` read from or forwarded to external tools.";
+    OpencodeConfig = "OPENCODE_CONFIG": Path, foreign, internal, HarnessConfig, "Backend harness or provider variable `OPENCODE_CONFIG`.";
+    OpencodeConfigContent = "OPENCODE_CONFIG_CONTENT": String, foreign, internal, HarnessConfig, "Backend harness or provider variable `OPENCODE_CONFIG_CONTENT`.";
     OpencodeDisableAutoupdate = "OPENCODE_DISABLE_AUTOUPDATE": String, foreign, internal, Standard, "Foreign variable `OPENCODE_DISABLE_AUTOUPDATE` read from or forwarded to external tools.";
     OpencodeDisableModelsFetch = "OPENCODE_DISABLE_MODELS_FETCH": String, foreign, internal, Standard, "Foreign variable `OPENCODE_DISABLE_MODELS_FETCH` read from or forwarded to external tools.";
+    OpencodePermission = "OPENCODE_PERMISSION": String, foreign, internal, HarnessConfig, "Backend harness or provider variable `OPENCODE_PERMISSION`.";
     OpencodeRecord = "OPENCODE_RECORD": String, foreign, internal, Standard, "Foreign variable `OPENCODE_RECORD` read from or forwarded to external tools.";
     OpenrouterApiKey = "OPENROUTER_API_KEY": String, foreign, internal, Secret, "Credential or token `OPENROUTER_API_KEY` (redacted in `clud env list`).";
     OsReleasePath = "OS_RELEASE_PATH": Path, foreign, internal, Standard, "Foreign variable `OS_RELEASE_PATH` read from or forwarded to external tools.";
@@ -601,6 +608,7 @@ env_keys! {
     RealGhLog = "REAL_GH_LOG": String, foreign, internal, Standard, "Foreign variable `REAL_GH_LOG` read from or forwarded to external tools.";
     RealLog = "REAL_LOG": String, foreign, internal, Standard, "Foreign variable `REAL_LOG` read from or forwarded to external tools.";
     Reason = "REASON": String, foreign, internal, Standard, "Foreign variable `REASON` read from or forwarded to external tools.";
+    RecordPath = "RECORD_PATH": Path, foreign, internal, TestHarness, "Test harness control variable `RECORD_PATH`.";
     RecoveryRunId = "RECOVERY_RUN_ID": String, foreign, internal, Standard, "Foreign variable `RECOVERY_RUN_ID` read from or forwarded to external tools.";
     RefreshBotToken = "REFRESH_BOT_TOKEN": String, foreign, internal, Secret, "Credential or token `REFRESH_BOT_TOKEN` (redacted in `clud env list`).";
     ReleaseDriftGraceHours = "RELEASE_DRIFT_GRACE_HOURS": Int, foreign, internal, Standard, "Foreign variable `RELEASE_DRIFT_GRACE_HOURS` read from or forwarded to external tools.";
