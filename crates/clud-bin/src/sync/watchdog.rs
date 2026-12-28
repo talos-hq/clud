@@ -63,12 +63,15 @@ fn report_overdue() {
             .collect::<Vec<_>>()
     });
     for (site, elapsed) in overdue {
-        eprintln!("[clud] lock held past its budget at {site} ({elapsed:?})");
+        crate::loop_console::diagnostic!(
+            "[clud] lock held past its budget at {site} ({elapsed:?})"
+        );
     }
 }
 
 fn start() {
     static STARTED: OnceLock<()> = OnceLock::new();
+    let mut spawn_error = None;
     STARTED.get_or_init(|| {
         if let Err(error) = thread::Builder::new()
             .name("clud-lock-watchdog".into())
@@ -77,7 +80,10 @@ fn start() {
                 report_overdue();
             })
         {
-            eprintln!("[clud] cannot start lock watchdog: {error}");
+            spawn_error = Some(error);
         }
     });
+    if let Some(error) = spawn_error {
+        crate::loop_console::diagnostic!("[clud] cannot start lock watchdog: {error}");
+    }
 }

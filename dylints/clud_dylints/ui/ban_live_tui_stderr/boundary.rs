@@ -13,4 +13,7 @@ mod session;
 #[path = "crates/clud-bin/src/outside.rs"]
 mod outside;
 
+#[path = "crates/clud-bin/src/sync/watchdog.rs"]
+mod watchdog;
+
 fn main() {}

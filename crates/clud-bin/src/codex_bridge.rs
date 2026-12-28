@@ -618,7 +618,7 @@ impl BridgeConfig {
     }
 
     #[cfg(test)]
-    fn with_log_path(mut self, path: std::path::PathBuf) -> Self {
+    pub(crate) fn with_log_path(mut self, path: std::path::PathBuf) -> Self {
         self.log_path = Some(path);
         self
     }
@@ -886,6 +886,23 @@ impl BridgeHandle {
     #[cfg(test)]
     fn active_requests(&self) -> usize {
         self.active.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cleanup_pending(&self) -> bool {
+        self.cleanup_pending
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_notable_log_for_test(&self, detail: &str) {
+        if let Some(log) = &self.log {
+            if let Ok(mut guard) = lock_log(log) {
+                guard.record(serde_json::json!({
+                    "event": "test_notable",
+                    "detail": detail,
+                }));
+            }
+        }
     }
 
     pub fn shutdown(&mut self) -> Result<(), BridgeError> {

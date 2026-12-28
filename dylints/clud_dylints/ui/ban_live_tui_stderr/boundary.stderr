@@ -1,10 +1,32 @@
+error: raw `eprintln!` in `loop_console.rs` panics on EIO/EPIPE during Drop; use the fallible `writeln!(io::stderr().lock(), ...)` helper instead (#3583)
+  --> $DIR/crates/clud-bin/src/loop_console.rs:12:5
+   |
+LL |     eprintln!("panics on EIO/EPIPE");
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_live_tui_stderr)]` on by default
+
+error: raw `eprint!` in `loop_console.rs` panics on EIO/EPIPE during Drop; use the fallible `writeln!(io::stderr().lock(), ...)` helper instead (#3583)
+  --> $DIR/crates/clud-bin/src/loop_console.rs:13:5
+   |
+LL |     eprint!("panics on EIO/EPIPE");
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: raw `eprintln!` in `loop_console.rs` panics on EIO/EPIPE during Drop; use the fallible `writeln!(io::stderr().lock(), ...)` helper instead (#3583)
+  --> $DIR/crates/clud-bin/src/loop_console.rs:14:13
+   |
+LL |       let _ = format!("{}", {
+   |  _____________^
+LL | |         eprintln!("nested panicking eprintln");
+LL | |         ""
+LL | |     });
+   | |______^
+
 error: direct `io::stderr` import in live-TUI/background module `crates/clud-bin/src/session.rs`; use `crate::loop_console::diagnostic!` or `ToastSink` (#3394)
   --> $DIR/crates/clud-bin/src/session.rs:1:15
    |
 LL | use std::io::{stderr, Write};
    |               ^^^^^^
-   |
-   = note: `#[deny(ban_live_tui_stderr)]` on by default
 
 error: raw `eprintln!` in live-TUI/background module `crates/clud-bin/src/session.rs`; use `crate::loop_console::diagnostic!` or `ToastSink` (#3394)
   --> $DIR/crates/clud-bin/src/session.rs:4:5
@@ -46,5 +68,17 @@ error: direct `enable_raw_mode` call outside `loop_console.rs`; use `crate::loop
 LL |     crate::terminal::enable_raw_mode();
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: aborting due to 7 previous errors
+error: raw `eprintln!` in live-TUI/background module `crates/clud-bin/src/sync/watchdog.rs`; use `crate::loop_console::diagnostic!` or `ToastSink` (#3394)
+  --> $DIR/crates/clud-bin/src/sync/watchdog.rs:4:5
+   |
+LL |     eprintln!("raw watchdog stderr leak");
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: direct `io::stderr` access in live-TUI/background module `crates/clud-bin/src/sync/watchdog.rs`; use `crate::loop_console::diagnostic!` or `ToastSink` (#3394)
+  --> $DIR/crates/clud-bin/src/sync/watchdog.rs:5:13
+   |
+LL |     let _ = writeln!(std::io::stderr(), "raw watchdog stderr handle");
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 12 previous errors
 
