@@ -1160,13 +1160,48 @@ def test_linux_x64_publishes_the_bundle_when_any_tests_need_it() -> None:
         "Set up Linux native window runtime",
         "Install pinned GitLab CLI for secret acceptance",
         "Stage local test bundle",
-        "Run unit suite",
+        "Prepare inline unit test environment",
+        "Run Rust unit harnesses",
+        "Run Python unit suite",
+        "Verify unit suite executed tests (TEST-001 / TEST-002)",
     ):
         assert f"- name: {step}\n        {inline_condition}" in reusable
-    assert '"$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard all' in reusable
+    assert "- name: Run unit suite\n" not in reusable
+    assert '"$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard rust' in reusable
+    assert '"$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard python' in reusable
+    assert '"$VENV_PY" -m ci.suite_check --suite unit --shard all --logs-dir logs' in reusable
     assert 'CLUD_TEST_NO_SECRET_UI: "1"' in reusable
     assert 'CLUD_TEST_REQUIRE_SECRET_CONSUMER: "1"' in reusable
-    assert reusable.index("- name: Run unit suite") < reusable.index("- name: Pack bundle")
+    prep_step = reusable.split("- name: Prepare inline unit test environment\n", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    prep_non_comment = "\n".join(
+        line for line in prep_step.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "CLUD_NO_CARGO_SHIM_DIR=" in prep_non_comment
+    assert "GITHUB_PATH" not in prep_non_comment
+    assert (
+        reusable.index("- name: Prepare inline unit test environment")
+        < reusable.index("- name: Run Rust unit harnesses")
+        < reusable.index("- name: Run Python unit suite")
+        < reusable.index("- name: Verify unit suite executed tests (TEST-001 / TEST-002)")
+        < reusable.index("- name: Render unit test summary")
+        < reusable.index("- name: Pack bundle")
+    )
+    summary_step = reusable.split("- name: Render unit test summary\n", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    assert "always() && !cancelled()" in summary_step
+    assert "ci.render_test_summary" in summary_step
+    assert "--github-summary" in summary_step
+
+    run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
+    rt_summary = run_tests.split("- name: Render test summary\n", 1)[1].split("\n      - name:", 1)[
+        0
+    ]
+    assert "always() && !cancelled()" in rt_summary
+    assert "ci.render_test_summary" in rt_summary
+    assert "--github-summary" in rt_summary
     publish_condition = "if: ${{ inputs.bundle && inputs.publish-bundle }}"
     for step in ("Pack bundle", "Upload bundle"):
         assert f"- name: {step}\n        {publish_condition}" in reusable

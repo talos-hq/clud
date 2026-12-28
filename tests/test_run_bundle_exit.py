@@ -144,7 +144,7 @@ def test_run_pytest_records_junit_and_progress(monkeypatch) -> None:
     """
     captured: list[tuple[list[str], dict[str, str], Path]] = []
 
-    def fake(argv: list[str], env: dict[str, str], log_path: Path) -> int:
+    def fake(argv: list[str], env: dict[str, str], log_path: Path, **_kwargs: object) -> int:
         captured.append((list(argv), env, log_path))
         return 0
 
@@ -362,7 +362,7 @@ def test_run_pytest_scales_timeout_and_faulthandler_with_timeout_scale(monkeypat
     """CLUD_TEST_TIMEOUT_SCALE>1 must scale pytest-timeout and faulthandler_timeout too."""
     captured: list[list[str]] = []
 
-    def fake(argv: list[str], env: dict[str, str], log_path: Path) -> int:
+    def fake(argv: list[str], env: dict[str, str], log_path: Path, **_kwargs: object) -> int:
         captured.append(list(argv))
         return 0
 
@@ -389,7 +389,7 @@ def test_run_pytest_skips_timeout_flag_when_plugin_autoload_disabled(monkeypatch
     """PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 disables pytest-timeout, so --timeout must be omitted."""
     captured: list[list[str]] = []
 
-    def fake(argv: list[str], env: dict[str, str], log_path: Path) -> int:
+    def fake(argv: list[str], env: dict[str, str], log_path: Path, **_kwargs: object) -> int:
         captured.append(list(argv))
         return 0
 
@@ -413,3 +413,178 @@ def test_run_bundle_base_timeouts_match_pyproject() -> None:
     ini = tomllib.loads(pyproject.read_text(encoding="utf-8"))["tool"]["pytest"]["ini_options"]
     assert run_bundle.BASE_PYTEST_TIMEOUT_SECS == ini["timeout"]
     assert run_bundle.BASE_FAULTHANDLER_TIMEOUT_SECS == ini["faulthandler_timeout"]
+
+
+def test_run_streamed_echo_filter_keeps_100_percent_in_log_file(tmp_path: Path, capsys) -> None:
+    """Concise console filtering must never drop lines from the artifact log."""
+    log = tmp_path / "filtered.log"
+    script = (
+        "print('running 3 tests'); "
+        "print('test alpha ... ok'); "
+        "print('test beta ... ignored'); "
+        "print('test gamma ... FAILED'); "
+        "print('test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out')"
+    )
+    rc = run_streamed(
+        [sys.executable, "-c", script],
+        {},
+        log,
+        echo_filter=run_bundle.rust_concise_echo,
+    )
+    assert rc == 0
+    log_text = log.read_text(encoding="utf-8")
+    assert "test alpha ... ok" in log_text
+    assert "test beta ... ignored" in log_text
+    assert "test gamma ... FAILED" in log_text
+
+    out = capsys.readouterr().out
+    assert "test alpha ... ok" not in out
+    assert "test beta ... ignored" not in out
+    assert "running 3 tests" in out
+    assert "test gamma ... FAILED" in out
+    assert "test result: FAILED." in out
+
+
+def test_run_harnesses_concise_omits_passing_lines_on_stdout_but_preserves_raw_log(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
+    bundle = tmp_path / "bundle"
+    tests_dir = bundle / "tests"
+    tests_dir.mkdir(parents=True)
+    harness = _make_fake_harness(
+        tests_dir / "clud-concise1",
+        (
+            "import sys\n"
+            "print('running 3 tests')\n"
+            "print('test alpha::one ... ok')\n"
+            "print('test alpha::two ... ignored, slow')\n"
+            "print('test alpha::three ... ok')\n"
+            "print('test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out')\n"
+            "sys.exit(0)\n"
+        ),
+    )
+
+    env = {k: v for k, v in os.environ.items() if k != run_bundle.VERBOSE_LOGS_ENV}
+    assert run_bundle.run_harnesses(bundle, {}, env) == 0
+    out = capsys.readouterr().out
+    assert "running 3 tests" in out
+    assert "test result: ok." in out
+    assert "test alpha::one ... ok" not in out
+    assert "test alpha::two ... ignored" not in out
+
+    log_text = run_bundle.rust_harness_log_path(harness.name).read_text(encoding="utf-8")
+    assert "test alpha::one ... ok" in log_text
+    assert "test alpha::two ... ignored, slow" in log_text
+    assert "test result: ok." in log_text
+
+    # Verbose opt-in echoes passing lines to stdout too.
+    assert run_bundle.run_harnesses(bundle, {}, {**env, run_bundle.VERBOSE_LOGS_ENV: "1"}) == 0
+    verbose_out = capsys.readouterr().out
+    assert "test alpha::one ... ok" in verbose_out
+
+
+def test_run_pytest_unit_concise_adds_quiet_flags_and_verbose_omits_them(monkeypatch) -> None:
+    captured: list[tuple[list[str], object]] = []
+
+    def fake(
+        argv: list[str],
+        env: dict[str, str],
+        log_path: Path,
+        *,
+        echo_filter: object = None,
+    ) -> int:
+        captured.append((list(argv), echo_filter))
+        return 0
+
+    monkeypatch.setattr(run_bundle, "run_streamed", fake)
+
+    assert run_pytest("not integration", {}, ["-k", "foo"], suite="unit") == 0
+    concise_argv, _ = captured[-1]
+    assert "-q" in concise_argv
+    assert "--tb=short" in concise_argv
+    assert "-rfE" in concise_argv
+    assert concise_argv.index("-rfE") < concise_argv.index("-k")
+
+    assert (
+        run_pytest(
+            "not integration",
+            {run_bundle.VERBOSE_LOGS_ENV: "1"},
+            ["-k", "foo"],
+            suite="unit",
+        )
+        == 0
+    )
+    verbose_argv, _ = captured[-1]
+    assert "-q" not in verbose_argv
+    assert "-rfE" not in verbose_argv
+
+    # Integration keeps -v for the log file and attaches a console echo filter.
+    assert run_pytest("integration", {}, ["-v"], suite="integration") == 0
+    integ_argv, integ_filter = captured[-1]
+    assert "-v" in integ_argv
+    assert "-q" not in integ_argv
+    assert callable(integ_filter)
+    assert integ_filter("tests/integration/test_a.py::test_fail FAILED [ 10%]") is True
+    assert integ_filter("tests/integration/test_a.py::test_ok PASSED [ 20%]") is False
+
+
+def test_run_terminal_test_tees_to_rust_pty_log_and_keeps_concise_pass_quiet(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
+
+    class _FakePty:
+        def __init__(self, output: str, code: int) -> None:
+            self._chunks = [output]
+            self._code = code
+
+        def read_text(self, timeout: float | None = None) -> str:
+            if self._chunks:
+                return self._chunks.pop(0)
+            raise EOFError
+
+        def poll(self) -> int | None:
+            return self._code
+
+        def wait(self, timeout: float | None = None) -> int:
+            return self._code
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        run_bundle,
+        "PseudoTerminalProcess",
+        lambda *_a, **_k: _FakePty(
+            "running 1 test\ntest pty::canary ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            0,
+        ),
+    )
+    rc = run_bundle.run_terminal_test(
+        ["integration", "--exact", "pty::canary"], "pty::canary", {}, quiet_pass=True
+    )
+    assert rc == 0
+    assert capsys.readouterr().out == ""
+    pty_log = run_bundle.rust_pty_log_path("pty::canary")
+    assert pty_log.is_file()
+    assert "test pty::canary ... ok" in pty_log.read_text(encoding="utf-8")
+
+    # On failure, full captured output is echoed to stdout.
+    monkeypatch.setattr(
+        run_bundle,
+        "PseudoTerminalProcess",
+        lambda *_a, **_k: _FakePty(
+            "running 1 test\ntest pty::broken ... FAILED\npanic: boom\n",
+            101,
+        ),
+    )
+    rc_fail = run_bundle.run_terminal_test(
+        ["integration", "--exact", "pty::broken"], "pty::broken", {}, quiet_pass=True
+    )
+    assert rc_fail == 101
+    out_fail = capsys.readouterr().out
+    assert "test pty::broken ... FAILED" in out_fail
+    assert "panic: boom" in out_fail
+    assert run_bundle.rust_pty_log_path("pty::broken").is_file()

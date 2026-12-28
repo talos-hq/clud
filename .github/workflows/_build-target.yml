@@ -475,22 +475,17 @@ jobs:
             rm -rf target/debug
           fi
 
-      - name: Run unit suite
+      - name: Prepare inline unit test environment
         if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
         shell: bash
         env:
-          PYTHONUTF8: "1"
-          CLUD_TEST_NO_SECRET_UI: "1"
-          CLUD_TEST_REQUIRE_SECRET_CONSUMER: "1"
           SELF_HOSTED_LINUX: ${{ runner.os == 'Linux' && runner.environment == 'self-hosted' }}
-          # Dell runners sit at load 60-90 on 4 cores; stretch every test wait (tests/_timeouts.py).
-          CLUD_TEST_TIMEOUT_SCALE: ${{ runner.environment == 'self-hosted' && '6' || (runner.os == 'Windows' && '3' || '1') }}
         run: |
           set -euo pipefail
           if [[ "$SELF_HOSTED_LINUX" == true ]]; then
             # Installer tests exercise user-owned paths under a private home.
-            HOME=$(mktemp -d "$RUNNER_TEMP/clud-home.XXXXXX")
-            export HOME
+            test_home=$(mktemp -d "$RUNNER_TEMP/clud-home.XXXXXX")
+            printf 'CLUD_TEST_HOME=%s\n' "$test_home" >> "$GITHUB_ENV"
           fi
           # Poison cargo/rustc/soldr for the test subprocesses only; do not
           # modify GITHUB_PATH or delete the toolchain needed by Post Set up build.
@@ -503,14 +498,62 @@ jobs:
               'exit 127' > "$shim_dir/$tool"
             chmod +x "$shim_dir/$tool"
           done
-          export PATH="$shim_dir:$PATH"
+          printf 'CLUD_NO_CARGO_SHIM_DIR=%s\n' "$shim_dir" >> "$GITHUB_ENV"
+
+      - name: Run Rust unit harnesses
+        if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+          CLUD_TEST_NO_SECRET_UI: "1"
+          CLUD_TEST_REQUIRE_SECRET_CONSUMER: "1"
+          # Dell runners sit at load 60-90 on 4 cores; stretch every test wait (tests/_timeouts.py).
+          CLUD_TEST_TIMEOUT_SCALE: ${{ runner.environment == 'self-hosted' && '6' || (runner.os == 'Windows' && '3' || '1') }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${CLUD_TEST_HOME:-}" ]]; then
+            export HOME="$CLUD_TEST_HOME"
+          fi
+          export PATH="$CLUD_NO_CARGO_SHIM_DIR:$PATH"
           unset CLUD_USE_SOLDR_SHIMS CARGO_TERM_COLOR RUSTC_WRAPPER
-          "$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard all
+          "$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard rust
+
+      - name: Run Python unit suite
+        if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        shell: bash
+        env:
+          PYTHONUTF8: "1"
+          CLUD_TEST_NO_SECRET_UI: "1"
+          CLUD_TEST_REQUIRE_SECRET_CONSUMER: "1"
+          # Dell runners sit at load 60-90 on 4 cores; stretch every test wait (tests/_timeouts.py).
+          CLUD_TEST_TIMEOUT_SCALE: ${{ runner.environment == 'self-hosted' && '6' || (runner.os == 'Windows' && '3' || '1') }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${CLUD_TEST_HOME:-}" ]]; then
+            export HOME="$CLUD_TEST_HOME"
+          fi
+          export PATH="$CLUD_NO_CARGO_SHIM_DIR:$PATH"
+          unset CLUD_USE_SOLDR_SHIMS CARGO_TERM_COLOR RUSTC_WRAPPER
+          "$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard python
 
       - name: Verify unit suite executed tests (TEST-001 / TEST-002)
         if: ${{ inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
         shell: bash
         run: '"$VENV_PY" -m ci.suite_check --suite unit --shard all --logs-dir logs'
+
+      - name: Render unit test summary
+        if: ${{ always() && !cancelled() && inputs.run-unit-tests && inputs.bundle && inputs.target == 'x86_64-unknown-linux-gnu' && runner.os == 'Linux' }}
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+        run: >-
+          if [ -n "${VENV_PY:-}" ] && [ -f "$VENV_PY" ]; then
+          "$VENV_PY" -m ci.render_test_summary
+          --logs-dir logs
+          --title "Unit Test Summary ($TARGET)"
+          --top-n 25
+          --github-summary;
+          fi
 
       - name: Pack bundle
         if: ${{ inputs.bundle && inputs.publish-bundle }}
