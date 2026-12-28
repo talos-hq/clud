@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from pathlib import Path
 
 import pytest
@@ -152,17 +151,21 @@ class TestDaemonCentralizedPersistence:
             "3000",
         )
         try:
-            # Wait until the PTY worker has started and produced output before
-            # disconnecting, rather than sleeping a fixed interval.
-            log_path = state_dir / "sessions" / f"{session_id}.log"
-            assert poll_until(
-                lambda: (
-                    session_metadata(state_dir, session_id).get("root_pid") is not None
-                    and log_path.is_file()
-                    and log_path.stat().st_size > 0
-                ),
-                timeout=5.0,
-            ), "PTY worker never wrote paint bytes before disconnect"
+            # Wait until the PTY worker has ingested the paint markers into its
+            # TerminalCapture and flushed `<state_dir>/logs/<session_id>.log`.
+            log_path = state_dir / "logs" / f"{session_id}.log"
+
+            def _paint_recorded() -> bool:
+                if not log_path.is_file():
+                    return False
+                try:
+                    return b"__FOOTER__" in log_path.read_bytes()
+                except OSError:
+                    return False
+
+            assert poll_until(_paint_recorded, timeout=5.0), (
+                "PTY worker never wrote paint bytes before disconnect"
+            )
             proc.kill()
             proc.wait(timeout=10)
 
@@ -481,21 +484,20 @@ class TestDaemonCentralizedPersistence:
                 text=True,
                 env=env,
             )
+
             # Wait until `first_attach` has completed its attach handshake with
-            # the worker (confirmed when a probe attach sees the occupied slot).
+            # the worker (`attach_client` flips `snapshot.background` to False
+            # and persists `sessions/<id>.json`). Avoid spawning a competing
+            # `clud attach` probe, which could win the slot before `first_attach`.
             def _attach_registered() -> bool:
                 if first_attach is None or first_attach.poll() is not None:
                     return True
-                probe = process.run(
-                    [str(clud_binary), "attach", session_id],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    env=env,
-                )
-                return "session already has an attached client" in probe.stderr
+                try:
+                    return session_metadata(state_dir, session_id).get("background") is False
+                except (AssertionError, FileNotFoundError, json.JSONDecodeError, OSError):
+                    return False
 
-            assert poll_until(_attach_registered, timeout=5.0, interval=0.1)
+            assert poll_until(_attach_registered, timeout=5.0, interval=0.05)
             assert first_attach.poll() is None, (
                 f"attach client died before we could kill it: "
                 f"stderr={first_attach.stderr.read() if first_attach.stderr else ''!r}"

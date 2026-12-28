@@ -48,11 +48,7 @@ SHIPPED_TARGETS = (
 )
 RUST_GATES = (
     LINT_GATE,
-    *(
-        f"rust/{target}/{check}"
-        for target in SHIPPED_TARGETS
-        for check in ("clippy", "dylint")
-    ),
+    *(f"rust/{target}/{check}" for target in SHIPPED_TARGETS for check in ("clippy", "dylint")),
 )
 PY_GATES = (
     "python/all/basedpyright",

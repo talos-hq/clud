@@ -48,13 +48,19 @@ def test_soldr_lint_extra_runs_the_static_checks() -> None:
 
 
 def test_dev_and_test_dependency_profiles_match_rust_035() -> None:
-    """Keep third-party dep profiles aligned with RUST-035 for cross-repo zccache sharing."""
+    """Keep dev/test profiles aligned with RUST-035/RUST-041 for cross-repo zccache sharing."""
     profiles = _cargo()["profile"]
-    canonical = {"debug": False, "opt-level": 0, "codegen-units": 256}
-    assert profiles["dev"]["package"]["*"] == canonical
-    assert profiles["test"]["package"]["*"] == canonical
-    assert profiles["dev"]["package"]["blake3"] == {"opt-level": 3}
-    assert profiles["test"]["package"]["blake3"] == {"opt-level": 3}
+    dev = profiles["dev"]
+    assert dev["opt-level"] == 0
+    assert dev["debug"] == "line-tables-only"
+    assert dev["debug-assertions"] is True
+    assert dev["overflow-checks"] is True
+    assert dev["build-override"] == {"opt-level": 3, "debug": False}
+    assert dev["package"]["*"] == {"debug": False, "opt-level": 0, "codegen-units": 256}
+    for hot in ("blake3", "constant_time_eq", "arrayvec", "sha2", "cpufeatures"):
+        assert dev["package"][hot] == {"opt-level": 3}, hot
+    # RUST-041: `[profile.test]` inherits `[profile.dev]` with no redundant overrides.
+    assert "test" not in profiles
 
 
 def test_standalone_ci_attestations_replaces_retired_local_gate_toml() -> None:

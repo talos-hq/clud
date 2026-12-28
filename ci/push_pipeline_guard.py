@@ -154,7 +154,8 @@ def _format_red_banner(report: pipeline_health.PipelineHealthReport) -> str:
         [
             "  Triage first: uv run --no-project python -m ci.pipeline_health",
             "  If this branch fixes the red pipeline, re-run with: ./push --pipeline-fix",
-            "  (or set CLUD_ALLOW_RED_MAIN=1, or use a fix/ci-* / fix/release-* / fix/pipeline-* branch)",
+            "  (or set CLUD_ALLOW_RED_MAIN=1, or use a fix/ci-* / fix/release-* /",
+            "  fix/pipeline-* branch)",
             "========================================================================",
         ]
     )
@@ -167,10 +168,7 @@ def _format_degraded_warning(report: pipeline_health.PipelineHealthReport) -> st
             "push-pipeline-guard: warning: unable to verify pipeline health "
             f"(DEGRADED, fail-open): {report.summary}"
         )
-    return (
-        "push-pipeline-guard: warning: pipeline health degraded "
-        f"(proceeding): {report.summary}"
-    )
+    return f"push-pipeline-guard: warning: pipeline health degraded (proceeding): {report.summary}"
 
 
 def decide_from_report(report: pipeline_health.PipelineHealthReport) -> GuardDecision:

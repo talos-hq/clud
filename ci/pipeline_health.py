@@ -21,14 +21,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
-import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import cast
+
+import tomllib
 
 from ci import process
 
@@ -409,7 +409,9 @@ def evaluate_cb2_merge_queue(
         )
     cutoff = now - timedelta(hours=MERGE_QUEUE_WINDOW_HOURS)
     recent = [
-        ej for ej in ejections if (ts := parse_timestamp(ej.created_at)) is not None and ts >= cutoff
+        ej
+        for ej in ejections
+        if (ts := parse_timestamp(ej.created_at)) is not None and ts >= cutoff
     ]
     if recent:
         return SignalReport(
@@ -477,9 +479,7 @@ def evaluate_cb5_scheduled_suites(histories: Sequence[ScheduledSuiteHistory]) ->
     for hist in histories:
         streak = _failure_streak(hist.runs)
         limit = (
-            DAILY_DEGRADED_STREAK
-            if hist.spec.cadence is Cadence.DAILY
-            else WEEKLY_DEGRADED_STREAK
+            DAILY_DEGRADED_STREAK if hist.spec.cadence is Cadence.DAILY else WEEKLY_DEGRADED_STREAK
         )
         if streak >= limit:
             failing.append(f"{hist.spec.display_name} ({streak} consecutive failures)")
@@ -538,7 +538,9 @@ def evaluate_snapshot(
     current = default_clock() if now is None else now
     signals = (
         evaluate_cb1_main_ci(snapshot.main_ci_runs),
-        evaluate_cb2_merge_queue(snapshot.merge_group_runs, snapshot.merge_queue_ejections, current),
+        evaluate_cb2_merge_queue(
+            snapshot.merge_group_runs, snapshot.merge_queue_ejections, current
+        ),
         evaluate_cb3_auto_release(snapshot.auto_release_runs),
         evaluate_cb4_cancelled_checks(snapshot.cancelled_pr_checks),
         evaluate_cb5_scheduled_suites(snapshot.scheduled_runs),

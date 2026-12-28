@@ -5,6 +5,7 @@ from __future__ import annotations
 import psutil
 import pytest
 
+from tests._timeouts import scaled_float
 from tests.integration import _daemon_helpers
 
 
@@ -61,7 +62,7 @@ def test_shutdown_wait_uses_the_original_verified_process(monkeypatch):
     retained = _daemon_helpers._recorded_process(123, 1_700_000_000)
     monkeypatch.setattr(psutil, "Process", lambda _pid: pytest.fail("PID re-opened"))
     _daemon_helpers._wait_for_recorded_process_exit(retained)
-    assert waits == [5]
+    assert waits == [scaled_float(5)]
 
 
 def test_shutdown_never_waits_on_a_recycled_identity(monkeypatch):
@@ -112,4 +113,7 @@ def test_wait_outcome_says_how_the_wait_ended():
         def wait(self, timeout: float) -> None:
             raise psutil.TimeoutExpired(timeout)
 
-    assert _daemon_helpers._wait_for_recorded_process_exit(Slow()) == "TimeoutExpired after 5s"
+    assert (
+        _daemon_helpers._wait_for_recorded_process_exit(Slow())
+        == f"TimeoutExpired after {scaled_float(5):g}s"
+    )

@@ -135,7 +135,8 @@ def target_env(target: str, env: dict[str, str]) -> EnvDict:
         encoded = [part for part in env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f") if part]
         encoded += shlex.split(target_rustflags)
         encoded += shlex.split(generic_rustflags)
-        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(encoded)  # ci-lint: allow RUST-042 folds soldr-prepared MSVC link flags without mutating cooked CARGO_ENCODED_RUSTFLAGS
+        joined = "\x1f".join(encoded)
+        env["CARGO_ENCODED_RUSTFLAGS"] = joined  # ci-lint: allow RUST-042 folds soldr MSVC flags
         # Drop the now-shadowed variable so nothing reads a stale value.
         env.pop(rustflags_key, None)
     elif generic_rustflags:

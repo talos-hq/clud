@@ -658,7 +658,8 @@ def test_run_metadata_uses_etag_revalidation_and_caches_terminal_runs(monkeypatc
     assert calls[1][-1] == 'If-None-Match: "meta-1"'
 
     done = run_watch.run_metadata(99, "o/r")
-    assert done is not None and done["status"] == "completed"
+    assert done is not None
+    assert done["status"] == "completed"
     # Subsequent read hits bounded terminal cache with zero additional gh calls.
     cached = run_watch.run_metadata(99, "o/r")
     assert cached == done

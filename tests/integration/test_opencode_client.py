@@ -19,8 +19,8 @@ from urllib.parse import urlsplit
 import pytest
 
 from tests import process
-from tests.metered_consent import consent_for
 from tests._timeouts import scaled_float, scaled_http_conn
+from tests.metered_consent import consent_for
 
 pytestmark = pytest.mark.integration
 

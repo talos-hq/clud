@@ -1,4 +1,4 @@
-"""Focused RED -> GREEN unit tests for `ci/push_pipeline_guard.py` & `ci/pipeline_health.py` (PIPE-001)."""
+"""Focused RED -> GREEN unit tests for `ci/push_pipeline_guard.py` and `ci/pipeline_health.py`."""
 
 from __future__ import annotations
 

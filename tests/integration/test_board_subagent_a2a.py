@@ -18,8 +18,8 @@ from pathlib import Path
 import pytest
 
 from tests import process
-from tests.test_mcp_server import _FakeCtx
 from tests._timeouts import scaled_deadline, scaled_urlopen
+from tests.test_mcp_server import _FakeCtx
 
 from ._daemon_helpers import daemon_env
 

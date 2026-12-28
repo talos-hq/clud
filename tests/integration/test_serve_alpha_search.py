@@ -63,8 +63,6 @@ class _FakeSearchServer:
 
 
 def _call(address, path: str, payload: dict, token: str):
-    import http.client
-
     connection = scaled_http_conn(address.hostname, address.port, timeout=30)
     connection.request(
         "POST",

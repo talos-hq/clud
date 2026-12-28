@@ -141,50 +141,62 @@ def test_scaled_helpers_stretch_deadlines_http_and_polls(
     assert poll_until(lambda: next(checks), timeout=2.0) is True
 
 
+def _is_scaled_call(expr: ast.AST) -> bool:
+    return (
+        isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and "scaled" in expr.func.id
+    )
+
+
+def _unscaled_calls_in_file(path: Path, tree: ast.AST) -> list[str]:
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fname = (
+            node.func.attr
+            if isinstance(node.func, ast.Attribute)
+            else (node.func.id if isinstance(node.func, ast.Name) else "")
+        )
+        if fname not in ("urlopen", "HTTPConnection", "create_connection", "join"):
+            continue
+        for kw in node.keywords:
+            if kw.arg == "timeout" and not _is_scaled_call(kw.value):
+                hits.append(f"{path.name}:{node.lineno} unscaled {fname}")
+    return hits
+
+
+def _unscaled_deadlines_in_file(path: Path, tree: ast.AST, dwell_allow: set[str]) -> list[str]:
+    if path.name in dwell_allow:
+        return []
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Assign) and isinstance(node.value, ast.BinOp)):
+            continue
+        val = node.value
+        if not (
+            isinstance(val.op, ast.Add)
+            and isinstance(val.left, ast.Call)
+            and isinstance(val.left.func, ast.Attribute)
+            and val.left.func.attr in ("monotonic", "time")
+        ):
+            continue
+        is_scaled = _is_scaled_call(val.right) or (
+            isinstance(val.right, ast.Name) and val.right.id == "budget"
+        )
+        if not is_scaled:
+            names = sorted(t.id for t in node.targets if isinstance(t, ast.Name))
+            hits.append(f"{path.name}:{node.lineno} unscaled deadline ({names})")
+    return hits
+
+
 def test_integration_suite_has_no_unscaled_http_thread_or_readiness_waits() -> None:
     """AST guard preventing regression to unscaled urlopen/HTTPConnection/join/deadline waits."""
     root = Path(__file__).resolve().parent / "integration"
     # Intentional wall-clock idle-expiry dwell windows excluded by design (#3551).
-    dwell_allow = {
-        "test_daemon_runtime_profile.py": {"deadline", "polling_deadline"},
-        "test_daemon_restart.py": {"_assert_daemon_remains_stopped"},
-    }
+    dwell_allow = {"test_daemon_runtime_profile.py", "test_daemon_restart.py"}
     offenders: list[str] = []
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                fname = (
-                    node.func.attr
-                    if isinstance(node.func, ast.Attribute)
-                    else (node.func.id if isinstance(node.func, ast.Name) else "")
-                )
-                if fname in ("urlopen", "HTTPConnection", "create_connection", "join"):
-                    for kw in node.keywords:
-                        if kw.arg == "timeout":
-                            is_scaled = isinstance(kw.value, ast.Call) and isinstance(
-                                kw.value.func, ast.Name
-                            ) and "scaled" in kw.value.func.id
-                            if not is_scaled:
-                                offenders.append(f"{path.name}:{node.lineno} unscaled {fname}")
-            if isinstance(node, ast.Assign) and isinstance(node.value, ast.BinOp):
-                if (
-                    isinstance(node.value.op, ast.Add)
-                    and isinstance(node.value.left, ast.Call)
-                    and isinstance(node.value.left.func, ast.Attribute)
-                    and node.value.left.func.attr in ("monotonic", "time")
-                ):
-                    right = node.value.right
-                    is_scaled = (
-                        isinstance(right, ast.Call)
-                        and isinstance(right.func, ast.Name)
-                        and "scaled" in right.func.id
-                    ) or (isinstance(right, ast.Name) and right.id == "budget")
-                    target_names = {
-                        t.id for t in node.targets if isinstance(t, ast.Name)
-                    }
-                    if not is_scaled and path.name not in dwell_allow:
-                        offenders.append(
-                            f"{path.name}:{node.lineno} unscaled deadline ({sorted(target_names)})"
-                        )
+        offenders.extend(_unscaled_calls_in_file(path, tree))
+        offenders.extend(_unscaled_deadlines_in_file(path, tree, dwell_allow))
     assert not offenders, "Unscaled timeouts remain in tests/integration/:\n" + "\n".join(offenders)

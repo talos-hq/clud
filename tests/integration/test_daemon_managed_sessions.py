@@ -609,7 +609,9 @@ class TestDaemonManagedSessionFlags:
             try:
                 session_id = read_session_id(proc)
                 assert poll_until(
-                    lambda: session_metadata(state_dir, session_id).get("root_pid") is not None,
+                    lambda sd=state_dir, sid=session_id: (
+                        session_metadata(sd, sid).get("root_pid") is not None
+                    ),
                     timeout=5.0,
                 ), "worker root_pid never recorded before Ctrl-C"
                 started = time.perf_counter()
@@ -748,27 +750,25 @@ class TestDaemonManagedSessionFlags:
 
         try:
             wait_for_exit(proc, timeout=10)
-            second_attach: process.CompletedProcess[str] | None = None
 
-            def _second_attach_rejected() -> bool:
-                nonlocal second_attach
+            def _first_attach_registered() -> bool:
                 if first_attach.poll() is not None:
                     return True
-                second_attach = process.run(
-                    [str(clud_binary), "attach", session_id],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    env=env,
-                )
-                return (
-                    second_attach.returncode != 0
-                    and "session already has an attached client" in second_attach.stderr
-                )
+                try:
+                    return session_metadata(state_dir, session_id).get("background") is False
+                except (AssertionError, FileNotFoundError, json.JSONDecodeError, OSError):
+                    return False
 
-            assert poll_until(_second_attach_rejected, timeout=5.0, interval=0.1)
+            assert poll_until(_first_attach_registered, timeout=5.0, interval=0.05)
             assert first_attach.poll() is None
-            assert second_attach is not None
+
+            second_attach = process.run(
+                [str(clud_binary), "attach", session_id],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=env,
+            )
             assert second_attach.returncode != 0
             assert "session already has an attached client" in second_attach.stderr
         finally:

@@ -23,8 +23,8 @@ from pathlib import Path
 import pytest
 
 from ci.platforms import IS_LINUX
-from tests.process import DEVNULL, PIPE, Popen, TimeoutExpired, run
 from tests._timeouts import scaled_deadline
+from tests.process import DEVNULL, PIPE, Popen, TimeoutExpired, run
 
 pytestmark = pytest.mark.skipif(
     not IS_LINUX

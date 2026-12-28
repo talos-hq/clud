@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 
 from tests import process
-from tests.metered_consent import consent_for
 from tests._timeouts import scaled_float, scaled_http_conn
+from tests.metered_consent import consent_for
 
 pytestmark = pytest.mark.integration
 
@@ -184,7 +184,6 @@ def api_upstreams():
 def test_serve_http_routes_streams_and_isolates_credentials(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path, api_upstreams
 ) -> None:
-    import http.client
     import json
     import signal
     from urllib.parse import urlsplit
@@ -354,7 +353,6 @@ def test_serve_answers_openai_chat_completions(
     The served endpoint reuses the gateway's route table, so a chat caller must
     work there too: translated in at the door and back out at the response.
     """
-    import http.client
     import json
     import signal
     from urllib.parse import urlsplit
@@ -443,7 +441,6 @@ def test_serve_answers_openai_chat_completions(
 def test_serve_codex_without_claude_key(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path, streaming: bool
 ) -> None:
-    import http.client
     import json
     import signal
     from urllib.parse import urlsplit
@@ -574,7 +571,6 @@ def test_serve_anthropic_compat_providers_route_by_model(
     so DeepSeek and Kimi keys were usable in a launch but not from the durable
     endpoint.
     """
-    import http.client
     import json
     import signal
     from urllib.parse import urlsplit
@@ -688,7 +684,6 @@ def test_serve_applies_payload_rules_to_the_upstream_body(
     omitted, and ``filter`` removes one. A rule that cannot be applied must not
     refuse the client's request.
     """
-    import http.client
     import json
     from urllib.parse import urlsplit
 
@@ -815,7 +810,6 @@ def test_serve_applies_payload_rules_to_the_translated_chat_body(
     caller's shape: a ``from-protocol: openai`` rule fires for a chat caller, a
     ``from-protocol: claude`` rule does not.
     """
-    import http.client
     import json
     from urllib.parse import urlsplit
 

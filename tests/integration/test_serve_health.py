@@ -10,7 +10,6 @@ than told the server is up.
 
 from __future__ import annotations
 
-import http.client
 import json
 from pathlib import Path
 from urllib.parse import urlsplit

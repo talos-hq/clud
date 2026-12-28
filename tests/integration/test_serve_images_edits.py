@@ -83,8 +83,6 @@ def _multipart(fields: list[tuple[str, str]], files: list[tuple[str, bytes]]) ->
 
 
 def _post(address, path: str, body: bytes, content_type: str, token: str):
-    import http.client
-
     connection = scaled_http_conn(address.hostname, address.port, timeout=30)
     connection.request(
         "POST",

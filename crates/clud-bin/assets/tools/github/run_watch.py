@@ -310,19 +310,13 @@ def _parse_http_response(
     return body, etag, None, False
 
 
-def api_get(path: str, hostname: str | None = None) -> object | None:
-    """Fetch one conditional REST page, using the session broker when present."""
-    broker = os.environ.get("CLUD_GH_READ_BROKER") == "1" and bool(
-        os.environ.get("CLUD_GH_SHIM_TARGET")
-    )
-    cache_key = f"{hostname or 'github.com'}:{path}"
-    cached = _ETAGS.get(cache_key)
-    api_args = [path] if broker else ["-i", path]
-    if hostname:
-        api_args += ["--hostname", hostname]
-    if not broker and cached:
-        api_args += ["-H", f"If-None-Match: {cached[0]}"]
-    code, out, err = gh("api", *api_args)
+def _decode_api_response(
+    cache_key: str,
+    broker: bool,
+    cached: tuple[str, object] | None,
+    result: tuple[int, str, str],
+) -> object | None:
+    code, out, err = result
     if "clud: gh read broker: rate-limit reserve" in err:
         return None
     if not broker and out.startswith("HTTP/"):
@@ -346,6 +340,21 @@ def api_get(path: str, hostname: str | None = None) -> object | None:
     if etag:
         _ETAGS[cache_key] = (etag, data)
     return data
+
+
+def api_get(path: str, hostname: str | None = None) -> object | None:
+    """Fetch one conditional REST page, using the session broker when present."""
+    broker = os.environ.get("CLUD_GH_READ_BROKER") == "1" and bool(
+        os.environ.get("CLUD_GH_SHIM_TARGET")
+    )
+    cache_key = f"{hostname or 'github.com'}:{path}"
+    cached = _ETAGS.get(cache_key)
+    api_args = [path] if broker else ["-i", path]
+    if hostname:
+        api_args += ["--hostname", hostname]
+    if not broker and cached:
+        api_args += ["-H", f"If-None-Match: {cached[0]}"]
+    return _decode_api_response(cache_key, broker, cached, gh("api", *api_args))
 
 
 def run_metadata(run_id: int, repo: str | None) -> dict | None:

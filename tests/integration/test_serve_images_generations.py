@@ -61,8 +61,6 @@ class _FakeImagesServer:
 
 
 def _call(address, path: str, payload: dict, token: str):
-    import http.client
-
     connection = scaled_http_conn(address.hostname, address.port, timeout=30)
     connection.request(
         "POST",
@@ -252,7 +250,6 @@ def test_serve_codex_relays_a_streaming_image_request(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
 ) -> None:
     """`stream: true` is forwarded and the upstream SSE body is relayed."""
-    import http.client
     from urllib.parse import urlsplit
 
     token = "images-stream-token-0123456789abcd"

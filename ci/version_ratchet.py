@@ -15,14 +15,16 @@ Binds two version-gated lifecycle surfaces to typed numeric `SemVer` read from
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import re
 import sys
-import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
+
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE_PATH = ROOT / "ci" / "py_lint_baseline.json"
@@ -195,7 +197,7 @@ def validate_version_caps_schema(caps: Sequence[VersionCap]) -> list[str]:
     errors: list[str] = []
     if not caps:
         return ["version_caps must declare at least one milestone terminating at max_total=0"]
-    for prev, cur in zip(caps, caps[1:]):
+    for prev, cur in itertools.pairwise(caps):
         if cur.at_version <= prev.at_version:
             errors.append(
                 f"version_caps must strictly increase: {cur.at_version} <= {prev.at_version}"
@@ -224,7 +226,7 @@ def validate_feature_gates_schema(gates: Sequence[FeatureGate]) -> list[str]:
 def evaluate_version_caps(
     current: SemVer, actual_total: int, caps: Sequence[VersionCap]
 ) -> list[str]:
-    """Return violations for any active cap (`current >= cap.at_version`) exceeded by `actual_total`."""
+    """Return violations for active caps (`current >= at_version`) exceeded by `actual_total`."""
     violations: list[str] = []
     for cap in caps:
         if current >= cap.at_version and actual_total > cap.max_total:
@@ -258,7 +260,9 @@ def check_repo(
 ) -> RatchetReport:
     """Evaluate version-gated lint baseline caps and feature-flag GC deadlines."""
     version = read_workspace_version(repo_root) if current_version is None else current_version
-    b_path = (repo_root / "ci" / "py_lint_baseline.json") if baseline_path is None else baseline_path
+    b_path = (
+        (repo_root / "ci" / "py_lint_baseline.json") if baseline_path is None else baseline_path
+    )
     f_path = (repo_root / "ci" / "feature_flags.json") if flags_path is None else flags_path
 
     violations: list[str] = []

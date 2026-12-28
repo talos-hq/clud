@@ -22,14 +22,12 @@ from __future__ import annotations
 
 import tempfile
 import threading
-import time
 from pathlib import Path
 
 import pytest
 
 from tests import process
-from tests._timeouts import poll_until
-from tests._timeouts import scaled
+from tests._timeouts import poll_until, scaled
 
 from ._daemon_helpers import copy_launcher, wait_for_file
 
