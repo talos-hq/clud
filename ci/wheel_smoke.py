@@ -53,7 +53,7 @@ def smoke(wheel: Path) -> int:
             ],
         ):
             print(f"+ {' '.join(argv)}", flush=True)
-            if process.run(argv, check=False).returncode != 0:
+            if process.run(argv, check=False, timeout=300).returncode != 0:
                 return 1
         rc = verify_installed_scripts(env=dict(os.environ), scripts_dir=venv_scripts_dir(venv))
     print(f"release wheel smoke {'passed' if rc == 0 else 'FAILED'}: {wheel.name}", flush=True)

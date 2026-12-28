@@ -114,7 +114,7 @@ pub struct BundledTool {
 pub const BUNDLED_TOOLS: &[BundledTool] = &[
     BundledTool {
         rel_path: "voice/transcribe.py",
-        body: include_str!("../assets/tools/voice/transcribe.py"),
+        body: include_str!("../../assets/tools/voice/transcribe.py"),
         // Reads a file and prints text; a killed run loses nothing.
         kill_semantics: KillSemantics::Killable,
         command_timeout: Duration::from_secs(6 * 60),
@@ -123,7 +123,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "github/pr_merge.py",
-        body: include_str!("../assets/tools/github/pr_merge.py"),
+        body: include_str!("../../assets/tools/github/pr_merge.py"),
         // Submission mutates GitHub; an interrupted result needs inspection
         // before retrying rather than an automatic resume.
         kill_semantics: KillSemantics::Killable,
@@ -133,7 +133,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "github/pr_merge_watch.py",
-        body: include_str!("../assets/tools/github/pr_merge_watch.py"),
+        body: include_str!("../../assets/tools/github/pr_merge_watch.py"),
         // PR-merge watcher polls GitHub state; the world owns the merge
         // status, so killing this process loses no work — `Resumable`.
         kill_semantics: KillSemantics::Resumable,
@@ -145,7 +145,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "github/issue_context.py",
-        body: include_str!("../assets/tools/github/issue_context.py"),
+        body: include_str!("../../assets/tools/github/issue_context.py"),
         kill_semantics: KillSemantics::Resumable,
         command_timeout: DEFAULT_RESUMABLE_TIMEOUT,
         progress_timeout: None,
@@ -153,7 +153,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "github/pr_context.py",
-        body: include_str!("../assets/tools/github/pr_context.py"),
+        body: include_str!("../../assets/tools/github/pr_context.py"),
         kill_semantics: KillSemantics::Resumable,
         command_timeout: DEFAULT_RESUMABLE_TIMEOUT,
         progress_timeout: None,
@@ -161,7 +161,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "github/pr_status.py",
-        body: include_str!("../assets/tools/github/pr_status.py"),
+        body: include_str!("../../assets/tools/github/pr_status.py"),
         // One read per PR answered from GitHub's current state; nothing of
         // clud's is in flight, so killing the page loses no work (#2233).
         kill_semantics: KillSemantics::Killable,
@@ -171,7 +171,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "github/ci_failure_report.py",
-        body: include_str!("../assets/tools/github/ci_failure_report.py"),
+        body: include_str!("../../assets/tools/github/ci_failure_report.py"),
         kill_semantics: KillSemantics::Resumable,
         command_timeout: DEFAULT_RESUMABLE_TIMEOUT,
         progress_timeout: None,
@@ -179,7 +179,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "github/ci_flake_scan.py",
-        body: include_str!("../assets/tools/github/ci_flake_scan.py"),
+        body: include_str!("../../assets/tools/github/ci_flake_scan.py"),
         // Read-only ghd/gh query across recent runs (#3500); killing it loses
         // no state — `Resumable`.
         kill_semantics: KillSemantics::Resumable,
@@ -189,7 +189,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "github/run_watch.py",
-        body: include_str!("../assets/tools/github/run_watch.py"),
+        body: include_str!("../../assets/tools/github/run_watch.py"),
         // Waits on one Actions run with no PR (#1941); GitHub owns the run,
         // so killing the watcher loses no work — `Resumable`.
         kill_semantics: KillSemantics::Resumable,
@@ -199,7 +199,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "wait/until.py",
-        body: include_str!("../assets/tools/wait/until.py"),
+        body: include_str!("../../assets/tools/wait/until.py"),
         // Blocks until one command's output changes (#2631). The state
         // it waits on belongs to the world, so an interrupted wait loses
         // no work — `Resumable`; and it is deliberately silent while
@@ -211,7 +211,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "github/is_meta_issue.py",
-        body: include_str!("../assets/tools/github/is_meta_issue.py"),
+        body: include_str!("../../assets/tools/github/is_meta_issue.py"),
         // Read-only GitHub query (#1404): classifies an issue as meta or
         // not. Killing it loses no work — `Resumable`.
         kill_semantics: KillSemantics::Resumable,
@@ -221,7 +221,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "git/ci_targets.py",
-        body: include_str!("../assets/tools/git/ci_targets.py"),
+        body: include_str!("../../assets/tools/git/ci_targets.py"),
         // Read-only scan of a checkout's CI files (#1430); runs nothing.
         kill_semantics: KillSemantics::Resumable,
         command_timeout: DEFAULT_RESUMABLE_TIMEOUT,
@@ -230,7 +230,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "git/state.py",
-        body: include_str!("../assets/tools/git/state.py"),
+        body: include_str!("../../assets/tools/git/state.py"),
         // Read-only git query (#1339): branch, upstream, status, commits,
         // stashes and worktrees in one call. Killing it loses no work.
         kill_semantics: KillSemantics::Resumable,
@@ -240,7 +240,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "grind/lint_workflow.py",
-        body: include_str!("../assets/tools/grind/lint_workflow.py"),
+        body: include_str!("../../assets/tools/grind/lint_workflow.py"),
         // Machine check for a tailored /grind coordinator workflow (#2873):
         // static rules plus simulated runs in Node against mock agents.
         // It only reads the script and runs it offline; killing it loses
@@ -252,7 +252,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "grind/detect_gate.py",
-        body: include_str!("../assets/tools/grind/detect_gate.py"),
+        body: include_str!("../../assets/tools/grind/detect_gate.py"),
         // The /grind coordinator's local gate and landing strategy (#2873):
         // ./push first, then soldr host lint and tests for Rust, then the
         // repo's scripts. Reads files and one gh API call.
@@ -263,7 +263,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "code/outline.py",
-        body: include_str!("../assets/tools/code/outline.py"),
+        body: include_str!("../../assets/tools/code/outline.py"),
         // Read-only parse (#1339 item 4): definitions and headings with line
         // ranges. Killing it loses no work.
         kill_semantics: KillSemantics::Resumable,
@@ -273,7 +273,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "code/slice.py",
-        body: include_str!("../assets/tools/code/slice.py"),
+        body: include_str!("../../assets/tools/code/slice.py"),
         // Read-only bounded read (#1676): exact line ranges under a byte cap.
         // Killing it loses no work.
         kill_semantics: KillSemantics::Resumable,
@@ -283,7 +283,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "code/patch.py",
-        body: include_str!("../assets/tools/code/patch.py"),
+        body: include_str!("../../assets/tools/code/patch.py"),
         // Writes files all-or-nothing (#1339 item 5) and finishes in
         // milliseconds; a kill before the write loop leaves nothing behind.
         kill_semantics: KillSemantics::Killable,
@@ -293,7 +293,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "edit/edit.py",
-        body: include_str!("../assets/tools/edit/edit.py"),
+        body: include_str!("../../assets/tools/edit/edit.py"),
         // Structured single-file edits (TOML/Nix/Markdown/exact text). It
         // writes one file atomically (temp + rename) in milliseconds, so a
         // kill leaves the old or the new file, never a half edit.
@@ -304,7 +304,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "code/ast_grep.py",
-        body: include_str!("../assets/tools/code/ast_grep.py"),
+        body: include_str!("../../assets/tools/code/ast_grep.py"),
         // Structural search, or a rewrite only with `-U` (#1339 item 6); a
         // kill mid-rewrite can leave some files rewritten.
         kill_semantics: KillSemantics::Killable,
@@ -314,7 +314,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "git/review_range.py",
-        body: include_str!("../assets/tools/git/review_range.py"),
+        body: include_str!("../../assets/tools/git/review_range.py"),
         // Read-only git/gh query (#1301): pins the diff range a review reads.
         // Killing it loses no work — `Resumable`.
         kill_semantics: KillSemantics::Resumable,
@@ -324,7 +324,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "git/clud-git-diff.py",
-        body: include_str!("../assets/tools/git/clud-git-diff.py"),
+        body: include_str!("../../assets/tools/git/clud-git-diff.py"),
         // Native OS webview diff viewer (pywebview). The world (git
         // history) owns the state; killing the process just closes the
         // window — `Resumable`. The viewer is silent while the user
@@ -337,7 +337,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "hooks/block-bad-cmd.py",
-        body: include_str!("../assets/tools/hooks/block-bad-cmd.py"),
+        body: include_str!("../../assets/tools/hooks/block-bad-cmd.py"),
         // Compatibility shim for hand-written hook configs that still call
         // `clud tool run hooks/block-bad-cmd.py`. The normal hot path is
         // the `clud-cmd-scan` personality of the one `clud` binary
@@ -350,7 +350,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "hooks/uv_run_hook_guard.py",
-        body: include_str!("../assets/tools/hooks/uv_run_hook_guard.py"),
+        body: include_str!("../../assets/tools/hooks/uv_run_hook_guard.py"),
         // Startup-time scanner: walks .claude/.codex hook configs in
         // a Python+Rust polyglot repo and warns on bare `uv run` in
         // Pre/PostToolUse hooks. Killable because the process IS the
@@ -364,7 +364,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "hooks/telemetry.py",
-        body: include_str!("../assets/tools/hooks/telemetry.py"),
+        body: include_str!("../../assets/tools/hooks/telemetry.py"),
         // PostToolUse hook (#473): ships the hook payload to the clud
         // daemon's /telemetry/log endpoint. ALWAYS exits 0 by contract —
         // a stuck or broken telemetry path must never block a tool call.
@@ -396,7 +396,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     // visible progress.
     BundledTool {
         rel_path: "docker/docker-build.py",
-        body: include_str!("../assets/tools/docker/docker-build.py"),
+        body: include_str!("../../assets/tools/docker/docker-build.py"),
         kill_semantics: KillSemantics::Killable,
         command_timeout: DEFAULT_KILLABLE_TIMEOUT,
         progress_timeout: Some(Duration::from_secs(60 * 10)),
@@ -404,7 +404,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "docker/docker_build_soldr.py",
-        body: include_str!("../assets/tools/docker/docker_build_soldr.py"),
+        body: include_str!("../../assets/tools/docker/docker_build_soldr.py"),
         kill_semantics: KillSemantics::Killable,
         command_timeout: DEFAULT_KILLABLE_TIMEOUT,
         progress_timeout: Some(Duration::from_secs(60 * 10)),
@@ -412,7 +412,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "docker/docker_build_python.py",
-        body: include_str!("../assets/tools/docker/docker_build_python.py"),
+        body: include_str!("../../assets/tools/docker/docker_build_python.py"),
         kill_semantics: KillSemantics::Killable,
         command_timeout: DEFAULT_KILLABLE_TIMEOUT,
         progress_timeout: Some(Duration::from_secs(60 * 10)),
@@ -420,7 +420,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "docker/docker_build_cpp.py",
-        body: include_str!("../assets/tools/docker/docker_build_cpp.py"),
+        body: include_str!("../../assets/tools/docker/docker_build_cpp.py"),
         kill_semantics: KillSemantics::Killable,
         command_timeout: DEFAULT_KILLABLE_TIMEOUT,
         progress_timeout: Some(Duration::from_secs(60 * 10)),
@@ -428,7 +428,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     },
     BundledTool {
         rel_path: "python/lint_deadcode.py",
-        body: include_str!("../assets/tools/python/lint_deadcode.py"),
+        body: include_str!("../../assets/tools/python/lint_deadcode.py"),
         // Vulture scans the source tree and exits with the report.
         // The process IS the work — `Killable`. 2-minute progress
         // watchdog because vulture should be emitting status during
@@ -441,7 +441,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     // Capture owns explicit deadlines; reporting must not add a wrapper deadline.
     BundledTool {
         rel_path: "diagnostics/test_report.py",
-        body: include_str!("../assets/tools/diagnostics/test_report.py"),
+        body: include_str!("../../assets/tools/diagnostics/test_report.py"),
         kill_semantics: KillSemantics::Killable,
         command_timeout: std::time::Duration::MAX,
         progress_timeout: None,
@@ -450,7 +450,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     // Cross-turn audit reads transcript data without emitting its contents.
     BundledTool {
         rel_path: "diagnostics/codex_audit.py",
-        body: include_str!("../assets/tools/diagnostics/codex_audit.py"),
+        body: include_str!("../../assets/tools/diagnostics/codex_audit.py"),
         kill_semantics: KillSemantics::Resumable,
         command_timeout: DEFAULT_RESUMABLE_TIMEOUT,
         progress_timeout: None,
@@ -461,7 +461,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     // it loses no work — `Resumable`.
     BundledTool {
         rel_path: "diagnostics/transcript_report.py",
-        body: include_str!("../assets/tools/diagnostics/transcript_report.py"),
+        body: include_str!("../../assets/tools/diagnostics/transcript_report.py"),
         kill_semantics: KillSemantics::Resumable,
         command_timeout: DEFAULT_RESUMABLE_TIMEOUT,
         progress_timeout: None,
@@ -476,7 +476,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     // true hang trips the progress timeout well before the ceiling.
     BundledTool {
         rel_path: "docker/docker_recover.py",
-        body: include_str!("../assets/tools/docker/docker_recover.py"),
+        body: include_str!("../../assets/tools/docker/docker_recover.py"),
         kill_semantics: KillSemantics::Killable,
         command_timeout: Duration::from_secs(60 * 10),
         progress_timeout: Some(Duration::from_secs(120)),
@@ -487,7 +487,7 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
     // deadline (DD-246); its socket timeout fails a stalled download.
     BundledTool {
         rel_path: "computer_use/ensure.py",
-        body: include_str!("../assets/tools/computer_use/ensure.py"),
+        body: include_str!("../../assets/tools/computer_use/ensure.py"),
         kill_semantics: KillSemantics::Killable,
         command_timeout: Duration::MAX,
         progress_timeout: Some(Duration::from_secs(120)),

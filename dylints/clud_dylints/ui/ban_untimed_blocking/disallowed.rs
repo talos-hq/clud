@@ -51,8 +51,24 @@ mod sync {
     }
 }
 
+struct NativeProcess;
+impl NativeProcess {
+    fn wait(&self) -> Result<i32, ()> {
+        Ok(0)
+    }
+}
+
+struct ManagedSubprocess;
+impl ManagedSubprocess {
+    fn wait(&self) -> Result<i32, ()> {
+        Ok(0)
+    }
+}
+
 fn discarded_wait() {
     let _ = sync::join();
+    let _ = NativeProcess.wait();
+    let _ = ManagedSubprocess.wait();
 }
 
 fn main() {}

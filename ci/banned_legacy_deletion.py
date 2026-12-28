@@ -12,7 +12,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from ci.process import check_output
+from ci import process
 
 
 @dataclass(frozen=True)
@@ -46,9 +46,10 @@ def is_scanned(relative: str) -> bool:
 
 def main() -> int:
     paths = str(
-        check_output(
+        process.check_output(
             ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
             cwd=ROOT,
+            timeout=30,
         )
     ).split("\0")
     count = 0

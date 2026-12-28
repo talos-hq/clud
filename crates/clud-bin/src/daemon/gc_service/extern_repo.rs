@@ -89,6 +89,29 @@ pub(super) fn git_discovery_env_is_poisoned() -> bool {
         .any(|key| std::env::var_os(key).is_some())
 }
 
+/// Bound a captured stderr excerpt for GC diagnostics (#1632, #3554).
+pub(super) fn stderr_excerpt(stderr: &str) -> String {
+    const LIMIT: usize = 512;
+    let trimmed = stderr.trim();
+    if trimmed.len() <= LIMIT {
+        return trimmed.to_string();
+    }
+    let mut end = LIMIT;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &trimmed[..end])
+}
+
+/// Log a bounded stderr excerpt when a GC probe exits non-zero with diagnostics.
+pub(super) fn log_probe_stderr(program: &str, args: &[&str], code: i32, stderr: &str) {
+    let excerpt = stderr_excerpt(stderr);
+    if !excerpt.is_empty() {
+        let verb = args.first().copied().unwrap_or("");
+        eprintln!("[clud] gc: {program} {verb} exited {code}: {excerpt}");
+    }
+}
+
 /// Run one git plumbing query under a hard deadline, killing the child if
 /// it overruns. Returns `None` on timeout, spawn failure, or non-zero exit
 /// — the caller maps all three to `ProbeFailed`.
@@ -96,16 +119,18 @@ pub(super) fn git_discovery_env_is_poisoned() -> bool {
 /// Deliberately not `worktrees::run_git`: that helper is unbounded by
 /// design and other callers rely on its patience. See `GIT_PROBE_TIMEOUT`.
 fn probe_git(cwd: &Path, args: &[&str]) -> Option<String> {
-    match probe_cmd("git", cwd, args, GIT_PROBE_TIMEOUT)? {
-        (0, text) => Some(text),
-        _ => None,
+    let (code, stdout, stderr) = probe_cmd_streams("git", cwd, args, GIT_PROBE_TIMEOUT)?;
+    if code == 0 {
+        Some(stdout)
+    } else {
+        log_probe_stderr("git", args, code, &stderr);
+        None
     }
 }
 
-/// Bounded runner behind [`probe_git`], shared with the repo-worktree probe
-/// (#1591), which also needs the exit code (`merge-base --is-ancestor`
-/// answers through it) and a longer deadline for `gh`. Returns
-/// `(exit_code, stdout)`, or `None` on spawn failure or timeout.
+/// Test-only compatibility wrapper for GC fixture setup; production callers
+/// must use [`probe_cmd_streams`] so stderr is never silently dropped (#1632, #3554).
+#[cfg(test)]
 pub(super) fn probe_cmd(
     program: &str,
     cwd: &Path,

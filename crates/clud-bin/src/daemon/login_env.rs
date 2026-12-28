@@ -151,7 +151,7 @@ fn materialize_posix() -> io::Result<Vec<(String, String)>> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             let _ = process.kill();
-            let _ = process.wait(Some(Duration::from_secs(1)));
+            crate::subprocess::reap_after_kill(&process, Duration::from_secs(1), "login_env");
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "login shell environment materialization timed out",

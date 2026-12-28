@@ -25,7 +25,7 @@ import re
 import sys
 from pathlib import Path
 
-from ci.process import run
+from ci import process
 
 ROOT = Path(__file__).resolve().parent.parent
 WATCHED = ("Cargo.lock", "uv.lock", "rust-toolchain.toml")
@@ -52,12 +52,13 @@ def lockfiles_changed() -> bool:
     if base is None:
         print("push base unavailable; conservatively requiring pre-pruning", file=sys.stderr)
         return True
-    proc = run(
+    proc = process.run(
         ["git", "diff", "--name-only", base, "HEAD", "--", *WATCHED],
         cwd=ROOT,
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     if proc.returncode != 0:
         print(

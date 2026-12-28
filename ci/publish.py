@@ -51,18 +51,34 @@ def log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-def run(command: list[str], **kwargs: Any) -> process.CompletedProcess[Any]:
+def run(command: list[str], *, timeout: int | float = 60, **kwargs: Any) -> process.CompletedProcess[Any]:
     log(f"  $ {' '.join(command)}")
-    return process.run(command, check=True, **kwargs)
+    return process.run(command, check=True, timeout=timeout, **kwargs)
 
 
-def run_capture(command: list[str]) -> str:
-    result = run(command, capture_output=True, text=True, errors="replace")
+def run_capture(command: list[str], *, timeout: int | float = 60) -> str:
+    log(f"  $ {' '.join(command)}")
+    result = process.run(
+        command,
+        check=True,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+    )
     return result.stdout.strip()
 
 
-def run_capture_allow_failure(command: list[str]) -> process.CompletedProcess[str]:
-    return process.run(command, capture_output=True, text=True, errors="replace")
+def run_capture_allow_failure(
+    command: list[str], *, timeout: int | float = 60
+) -> process.CompletedProcess[str]:
+    return process.run(
+        command,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+    )
 
 
 def read_project_meta() -> ProjectMeta:

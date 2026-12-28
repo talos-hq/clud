@@ -47,23 +47,18 @@ ARTIFACT = re.compile(r"pr-context-[A-Za-z0-9_-]{8}\.json\Z")
 SECTIONS = "body, reviews, review:<id>, comments, comment:<id>, review-comments, checks"
 
 
+MAX_STDERR_BYTES = 4096
+
+
 def github_get(path: str, hostname: str | None = None) -> bytes:
     try:
-        # Limit both pipes before the process library captures them. The shell
-        # receives all variable values as positional arguments.
-        script = (
-            'gh api "$1" --hostname "$2" --allow-escape-sequences '
-            "2> >(head -c 4096 >&2) | head -c 33554433"
-        )
         args = [
-            "bash",
-            "-o",
-            "pipefail",
-            "-c",
-            script,
-            "clud-pr",
+            "gh",
+            "api",
             path,
+            "--hostname",
             hostname or "github.com",
+            "--allow-escape-sequences",
         ]
         env = os.environ.copy()
         env["CLUD_GH_FRESH"] = "1"
@@ -77,13 +72,15 @@ def github_get(path: str, hostname: str | None = None) -> bytes:
         )
     except (OSError, TimeoutError, TimeoutExpired) as exc:
         raise RuntimeError("GitHub request failed or timed out") from exc
-    if len(result.stdout or b"") > MAX_SNAPSHOT:
+    stdout = result.stdout or b""
+    stderr = (result.stderr or b"")[:MAX_STDERR_BYTES]
+    if len(stdout) > MAX_SNAPSHOT:
         raise ValueError("GitHub response exceeds snapshot limit")
-    if b"clud: gh read broker: rate-limit reserve" in (result.stderr or b""):
+    if b"clud: gh read broker: rate-limit reserve" in stderr:
         raise RuntimeError("GitHub broker returned stale data; retry later")
     if result.returncode != 0:
         raise RuntimeError(f"GitHub request failed (exit {result.returncode})")
-    return result.stdout or b""
+    return stdout
 
 
 def safe_display_path(path: Path) -> None:

@@ -23,8 +23,9 @@ from pathlib import Path
 import pytest
 
 from ci.platforms import IS_LINUX
+from tests import process as test_process
 from tests._timeouts import scaled_deadline
-from tests.process import DEVNULL, PIPE, Popen, TimeoutExpired, run
+from tests.process import DEVNULL, PIPE, Popen, TimeoutExpired
 
 pytestmark = pytest.mark.skipif(
     not IS_LINUX
@@ -47,7 +48,7 @@ def _wait_for(predicate, timeout: float, what: str) -> None:
 
 
 def _registered_server(clud: Path, env: dict[str, str]) -> dict:
-    result = run(
+    result = test_process.run(
         [str(clud), "--claude", "--dry-run"],
         env=env,
         capture_output=True,

@@ -7,10 +7,26 @@ mod sync {
     }
 }
 
+struct NativeProcess;
+impl NativeProcess {
+    fn wait(&self) -> Result<i32, ()> {
+        Ok(0)
+    }
+}
+
+struct ManagedSubprocess;
+impl ManagedSubprocess {
+    fn wait(&self) -> Result<i32, ()> {
+        Ok(0)
+    }
+}
+
 fn handled_wait() {
     match sync::join() {
         Ok(()) | Err(()) => {}
     }
+    let _code = NativeProcess.wait();
+    let _managed = ManagedSubprocess.wait();
 }
 
 use std::io::{Cursor, Read, Write};

@@ -340,6 +340,7 @@ def list_tests(harness: Path, env: dict[str, str]) -> list[str]:
         env=env,
         capture_output=True,
         text=True,
+        timeout=60,
     )
     return [
         line.removesuffix(": test")

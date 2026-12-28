@@ -987,6 +987,7 @@ def _list_darling_tests(darling_bin: str, harness: PurePath, env: dict[str, str]
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
@@ -1075,7 +1076,7 @@ def _run_darling_batch(
             # shutdown` runs setuid-root and tears down the container cleanly.
             will_retry = attempt == 0
             _log_darling_timeout(log_path, batch_label, batch, timeout, exc, will_retry=will_retry)
-            process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False)
+            process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False, timeout=60)
             if will_retry:
                 continue
             return 124
@@ -1087,7 +1088,7 @@ def _run_darling_batch(
                 f"(rc={res.returncode}); recycling container and retrying once",
                 flush=True,
             )
-            process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False)
+            process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False, timeout=60)
             continue
         break
 
@@ -1134,7 +1135,7 @@ def _run_darling_harness(
     rc = 0
     for idx, batch in enumerate(batches, start=1):
         if idx > 1 and (idx - 1) % DARLING_RECYCLE_EVERY_BATCHES == 0:
-            process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False)
+            process.run([darling_bin, "shutdown"], cwd=ROOT, env=env, check=False, timeout=60)
         batch_rc = _run_darling_batch(
             darling_bin,
             guest_harness,
@@ -1204,7 +1205,7 @@ def run_darling_tier1(
             if run.returncode != 0:
                 failures.append(f"{harness.name} (rc={run.returncode})")
     finally:
-        process.run([resolved, "shutdown"], cwd=ROOT, env=env, check=False)
+        process.run([resolved, "shutdown"], cwd=ROOT, env=env, check=False, timeout=60)
         # Setuid-root Darling leaves root-owned overlayfs workdirs
         # (`dprefix.workdir/work`). Use `shutil.rmtree(..., ignore_errors=True)`
         # instead of `TemporaryDirectory`, whose Python 3.11 `onerror` calls

@@ -102,8 +102,8 @@ def elf_tools(target: str | None) -> ElfTools:
     return ElfTools(objcopy=objcopy, strip=strip)
 
 
-def _run(argv: list[str]) -> None:
-    result = process.run(argv, capture_output=True, text=True, check=False)
+def _run(argv: list[str], *, timeout: int | float = 300) -> None:
+    result = process.run(argv, capture_output=True, text=True, check=False, timeout=timeout)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
         raise RuntimeError(f"{' '.join(argv)} failed: {detail}")

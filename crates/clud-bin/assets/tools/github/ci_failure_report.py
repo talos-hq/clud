@@ -195,28 +195,18 @@ def github_get(path: str, hostname: str | None = None) -> bytes:
 
 
 def github_download(path: str, destination: Path, hostname: str | None) -> None:
-    """Redirect gh stdout directly to a private file, preserving raw bytes."""
-    if os.name == "nt":
-        if any(c in str(destination) for c in '%!"&|<>^$`'):
-            raise ValueError("artifact path contains unsupported Windows shell characters")
-        env = os.environ.copy()
-        env.update(CLUD_CI_API=path, CLUD_CI_LOG=str(destination))
-        host_arg = ''
-        if hostname:
-            env["CLUD_CI_HOST"] = hostname
-            host_arg = ' --hostname "%CLUD_CI_HOST%"'
-        script = f'gh api "%CLUD_CI_API%"{host_arg} --allow-escape-sequences > "%CLUD_CI_LOG%"'
-        command = ["cmd", "/d", "/s", "/c", script]
-    else:
-        env = None
-        host_arg = ' --hostname "$3"' if hostname else ''
-        script = f'exec gh api "$1"{host_arg} --allow-escape-sequences > "$2"'
-        command = ["sh", "-c", script, "clud-ci-log", path, str(destination)]
-        if hostname:
-            command.append(hostname)
+    """Invoke ``gh api`` directly and write its raw stdout bytes to a private file."""
+    command = ["gh", "api", path, "--allow-escape-sequences"]
+    if hostname:
+        command.extend(["--hostname", hostname])
     try:
-        result = RunningProcess.run(command, capture_output=True, stderr=PIPE,
-                                    text=False, timeout=60, env=env)
+        result = RunningProcess.run(
+            command,
+            capture_output=True,
+            stderr=PIPE,
+            text=False,
+            timeout=60,
+        )
     except (OSError, TimeoutError, TimeoutExpired) as exc:
         raise RuntimeError(f"GitHub log request failed: {exc}") from exc
     stderr = result.stderr or b""
@@ -225,6 +215,7 @@ def github_download(path: str, destination: Path, hostname: str | None) -> None:
     if result.returncode != 0:
         message = stderr.decode("utf-8", "replace").strip()
         raise RuntimeError(f"GitHub log request failed (exit {result.returncode}): {message[:500]}")
+    destination.write_bytes(result.stdout or b"")
 
 
 def safe_display_path(path: Path) -> None:

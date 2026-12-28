@@ -23,7 +23,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from ci.process import check_output
+from ci import process
 
 
 @dataclass(frozen=True)
@@ -83,7 +83,7 @@ REASON = (
 
 
 def tracked_files() -> list[str]:
-    out = check_output(["git", "ls-files", "-z"], cwd=ROOT)
+    out = process.check_output(["git", "ls-files", "-z"], cwd=ROOT, timeout=30)
     return [p for p in str(out).split("\0") if p]
 
 

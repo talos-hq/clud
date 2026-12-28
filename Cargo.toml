@@ -26,6 +26,9 @@ exclude = [
 # Shared facade (forge-ci/kernal-api). Crates opt into the features they use.
 kernal-api = { version = "=0.1.50", default-features = false }
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values("clud_dylints"))'] }
+
 [workspace.lints.clippy]
 cognitive_complexity = "warn"
 too_many_lines = "warn"

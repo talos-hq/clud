@@ -12,7 +12,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::extern_repo::probe_cmd;
+use super::extern_repo::{log_probe_stderr, stderr_excerpt};
+use crate::tools::docker::{DockerClient, DockerRequest};
 
 /// One `act-*` container: its name and bind-mount sources.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,45 +84,88 @@ pub(crate) fn sweep(roots: &[PathBuf]) {
     else {
         return;
     };
-    let Some((0, ids)) = probe_cmd(
-        &docker,
-        &cwd,
-        &["ps", "--all", "--quiet", "--filter", "name=^act-"],
+    let docker_client = DockerClient::new(&docker, &cwd);
+    let Ok(ps_out) = docker_client.call_with_deadline(
+        DockerRequest::PsQuiet {
+            all: true,
+            filter_name: Some("name=^act-"),
+        },
         Duration::from_secs(5),
     ) else {
         return;
     };
-    let ids: Vec<&str> = ids.split_whitespace().take(256).collect();
+    if ps_out.code != 0 {
+        log_probe_stderr("docker", &["ps"], ps_out.code, &ps_out.stderr);
+        return;
+    }
+    let ids: Vec<&str> = ps_out.stdout.split_whitespace().take(256).collect();
     if ids.is_empty() {
         return;
     }
-    let mut args = vec!["inspect", "--format", "{{.Name}}\t{{json .Mounts}}"];
-    args.extend(ids);
-    let Some((0, output)) = probe_cmd(&docker, &cwd, &args, Duration::from_secs(10)) else {
+    let Ok(inspect_out) = docker_client.call_with_deadline(
+        DockerRequest::InspectFormat {
+            format: "{{.Name}}\t{{json .Mounts}}",
+            ids: &ids,
+        },
+        Duration::from_secs(10),
+    ) else {
         return;
     };
-    let Some(containers) = parse_inspect(&output) else {
+    if inspect_out.code != 0 {
+        log_probe_stderr(
+            "docker",
+            &["inspect"],
+            inspect_out.code,
+            &inspect_out.stderr,
+        );
+        return;
+    }
+    let Some(containers) = parse_inspect(&inspect_out.stdout) else {
         return;
     };
     for name in orphaned(&containers, roots, &|p| p.exists()) {
         crate::gc::delete_audit::record("gc.act-container", Path::new(&name), "act-container");
-        match probe_cmd(
-            &docker,
-            &cwd,
-            &["rm", "--force", &name],
+        match docker_client.call_with_deadline(
+            DockerRequest::RmForce { name: &name },
             Duration::from_secs(30),
         ) {
-            Some((0, _)) => {
+            Ok(rm_out) if rm_out.code == 0 => {
                 let env = format!("{name}-env");
-                let _ = probe_cmd(
-                    &docker,
-                    &cwd,
-                    &["volume", "rm", &name, &env],
+                let vol_names = [name.as_str(), env.as_str()];
+                match docker_client.call_with_deadline(
+                    DockerRequest::VolumeRm { names: &vol_names },
                     Duration::from_secs(30),
-                );
+                ) {
+                    Ok(vol_out) if vol_out.code == 0 => {}
+                    Ok(vol_out) => {
+                        log_probe_stderr(
+                            "docker",
+                            &["volume", "rm"],
+                            vol_out.code,
+                            &vol_out.stderr,
+                        );
+                    }
+                    Err(_) => {
+                        eprintln!("[clud] gc: timed out removing volumes for act container {name}");
+                    }
+                }
                 eprintln!("[clud] gc: removed act container {name} (its worktree is gone)");
             }
-            _ => eprintln!("[clud] gc: could not remove act container {name}"),
+            Ok(rm_out) => {
+                let excerpt = stderr_excerpt(&rm_out.stderr);
+                if excerpt.is_empty() {
+                    eprintln!(
+                        "[clud] gc: could not remove act container {name} (exit {})",
+                        rm_out.code
+                    );
+                } else {
+                    eprintln!(
+                        "[clud] gc: could not remove act container {name} (exit {}): {excerpt}",
+                        rm_out.code
+                    );
+                }
+            }
+            Err(_) => eprintln!("[clud] gc: could not remove act container {name} (timeout)"),
         }
     }
 }

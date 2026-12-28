@@ -1628,7 +1628,11 @@ fn terminate_session_processes(
     // process identity rather than skipping termination.
     if let Ok(Some(worker)) = workers.get(session_id) {
         let _ = worker.process.kill();
-        let _ = worker.process.wait(Some(Duration::from_secs(2)));
+        crate::subprocess::reap_after_kill(
+            &worker.process,
+            Duration::from_secs(2),
+            "daemon server stop worker",
+        );
     } else {
         let worker = session.worker_identity();
         if identity_is_alive(&worker) {

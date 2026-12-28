@@ -120,10 +120,10 @@ def test_usage_errors_are_refused() -> None:
 
 def test_the_tool_is_registered_as_resumable_and_quiet() -> None:
     source = (
-        Path(__file__).resolve().parents[1] / "crates" / "clud-bin" / "src" / "tools.rs"
+        Path(__file__).resolve().parents[1] / "crates" / "clud-bin" / "src" / "tools" / "bundled.rs"
     ).read_text()
     assert 'rel_path: "wait/until.py"' in source
-    assert 'include_str!("../assets/tools/wait/until.py")' in source
+    assert 'include_str!("../../assets/tools/wait/until.py")' in source
     entry = source.split('rel_path: "wait/until.py"', 1)[1].split("BundledTool {", 1)[0]
     assert "KillSemantics::Resumable" in entry
     assert "quiet_ok: true" in entry

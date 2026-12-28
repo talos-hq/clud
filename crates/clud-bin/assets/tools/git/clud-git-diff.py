@@ -58,6 +58,7 @@ def get_diff(rev_left: str, rev_right: str) -> str:
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     if result.returncode != 0 and not result.stdout:
         return f"git diff failed (exit {result.returncode}):\n{result.stderr}"

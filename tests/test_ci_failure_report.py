@@ -414,8 +414,10 @@ def test_default_gh_host_is_consistent_for_both_requests(report, tmp_path, monke
     monkeypatch.setattr(report.RunningProcess, "run", fake_run)
     report.github_get("repos/o/r/actions/jobs/1")
     report.github_download("repos/o/r/actions/jobs/1/logs", tmp_path / "report.log", None)
+    assert calls[0][:3] == ["gh", "api", "repos/o/r/actions/jobs/1"]
+    assert calls[1][:3] == ["gh", "api", "repos/o/r/actions/jobs/1/logs"]
     assert "--hostname" not in calls[0]
-    assert "--hostname" not in calls[1][2 if not IS_WINDOWS else 4]
+    assert "--hostname" not in calls[1]
 
 
 @POSIX_ARTIFACTS

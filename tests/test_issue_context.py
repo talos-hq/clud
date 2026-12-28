@@ -322,7 +322,7 @@ def test_missing_or_invalid_issue_timestamp_fails(issue_context):
 
 def test_github_capture_is_bounded_before_return(issue_context, monkeypatch):
     class Result:
-        returncode = 141
+        returncode = 0
         stderr = b""
         stdout = b"x" * (issue_context.MAX_SNAPSHOT + 1)
 
@@ -335,8 +335,9 @@ def test_github_capture_is_bounded_before_return(issue_context, monkeypatch):
     monkeypatch.setattr(issue_context.RunningProcess, "run", run)
     with pytest.raises(ValueError, match="exceeds"):
         issue_context.github_get("repos/org/repo/issues/42")
-    assert "head -c 33554433" in calls[0][4]
-    assert "head -c 4096" in calls[0][4]
+    assert calls[0][:3] == ["gh", "api", "repos/org/repo/issues/42"]
+    assert "--hostname" in calls[0]
+    assert "--allow-escape-sequences" in calls[0]
 
 
 def test_text_continuation_never_reuses_unchanged_offset(issue_context):

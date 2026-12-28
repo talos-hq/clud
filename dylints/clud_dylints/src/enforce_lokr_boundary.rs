@@ -51,6 +51,7 @@ fn is_boundary(path: &str) -> bool {
     if path == "crates/clud-bin/src/secret_prompt.rs"
         || path.starts_with("crates/clud-bin/src/secret_prompt/")
         || path == "crates/clud-bin/src/secrets_catalog.rs"
+        || path == "crates/clud-bin/src/tools/sudo/manifest.rs"
     {
         return true;
     }
@@ -225,6 +226,7 @@ mod tests {
         assert!(is_boundary("crates/clud-bin/src/secret_prompt/lokr.rs"));
         assert!(is_boundary("crates/clud-bin/src/secret_prompt/sudo.rs"));
         assert!(is_boundary("crates/clud-bin/src/secrets_catalog.rs"));
+        assert!(is_boundary("crates/clud-bin/src/tools/sudo/manifest.rs"));
         assert!(is_boundary(
             "crates/clud-bin/src/platform/unix/lokr_session.rs"
         ));
@@ -244,6 +246,7 @@ mod tests {
             "crates/clud-bin/src/platform/unix/provider_auth.rs"
         ));
         assert!(!is_boundary("crates/clud-bin/src/daemon/mod.rs"));
+        assert!(!is_boundary("crates/clud-bin/src/tools/sudo/mod.rs"));
         assert!(!is_boundary("crates/tap/src/lib.rs"));
     }
 

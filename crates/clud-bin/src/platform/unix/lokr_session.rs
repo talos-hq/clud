@@ -51,6 +51,8 @@ pub fn spawn(argv: &[String]) -> io::Result<(Child, Channel)> {
         .arg(format!("exec \"$0\" \"$@\" {CHILD_FD}<&0 0</dev/null"))
         .arg(program)
         .args(args);
+    // reason: lokr is a long-lived secret-prompt session communicating exclusively over fd 3; suppressing stdout/stderr prevents leaking secret-adjacent diagnostics and avoids unread-pipe deadlocks
+    #[cfg_attr(dylint_lib = "clud_dylints", allow(ban_swallowed_child_stdio))]
     let stdio = running_process::SpawnStdio {
         stdin: running_process::StdioSource::File(&theirs),
         stdout: running_process::StdioSource::Null,

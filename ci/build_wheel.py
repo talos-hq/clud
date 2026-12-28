@@ -146,7 +146,9 @@ def resolve_elf_objcopy(target: str | None = None) -> str:
 def strip_elf_debug(path: Path, target: str) -> None:
     """Strip a staged ELF with the same target-aware resolver used for wheels."""
     objcopy = resolve_elf_objcopy(target)
-    result = process.run([objcopy, "--strip-debug", str(path)], capture_output=True, text=True)
+    result = process.run(
+        [objcopy, "--strip-debug", str(path)], capture_output=True, text=True, timeout=300
+    )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise RuntimeError(f"cannot strip {target} binary {path.name}: {detail}")
@@ -184,6 +186,7 @@ def remove_elf_debug_metadata(wheel: Path, *, target: str | None = None) -> bool
                 result = process.run(
                     [objcopy, "--remove-section=.debug_gdb_scripts", str(script)],
                     check=False,
+                    timeout=300,
                 )
                 if result.returncode == 0:
                     return script.read_bytes()
@@ -213,7 +216,11 @@ def verify_no_elf_debug_sections(wheel: Path) -> None:
             script.write_bytes(data)
             name = info.filename
             result = process.run(
-                ["readelf", "-SW", str(script)], capture_output=True, text=True, check=False
+                ["readelf", "-SW", str(script)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
             )
             if result.returncode != 0:
                 raise RuntimeError(f"readelf failed for shipped script {name}")
@@ -238,7 +245,7 @@ def build_local_webterm_companion(*, mode: BuildMode, target: str, env: dict[str
     ]
     if mode == "release":
         command.append("--release")
-    result = process.run(command, cwd=ROOT, check=False, env=env)
+    result = process.run(command, cwd=ROOT, check=False, env=env, timeout=1800)
     if result.returncode != 0:
         raise RuntimeError("failed to build clud-webterm companion")
     profile = "release" if mode == "release" else "debug"
@@ -265,7 +272,7 @@ def build_local_kitty_paste_helper(*, mode: BuildMode, env: dict[str, str]) -> P
     ]
     if mode == "release":
         command.append("--release")
-    result = process.run(command, cwd=ROOT, check=False, env=env)
+    result = process.run(command, cwd=ROOT, check=False, env=env, timeout=1800)
     if result.returncode != 0:
         raise RuntimeError("failed to build clud-kittyterm-paste")
     target_root = Path(env.get("CARGO_TARGET_DIR", ROOT / "target"))
@@ -405,6 +412,7 @@ def install_wheel(wheel: Path, *, env: dict[str, str]) -> int:
         cwd=ROOT,
         check=False,
         env=env,
+        timeout=300,
     )
     if install.returncode != 0:
         return install.returncode
@@ -699,7 +707,7 @@ def run_build(mode: BuildMode) -> int:
     wheel_env = {k: v for k, v in env.items() if k != "SOLDR_PORCELAIN"}
     cmd = build_command(mode, env=wheel_env)
     print(f"build mode: {mode}", file=sys.stderr, flush=True)
-    result = process.run(cmd, cwd=ROOT, check=False, env=wheel_env)
+    result = process.run(cmd, cwd=ROOT, check=False, env=wheel_env, timeout=3600)
     if result.returncode != 0:
         return result.returncode
     changed_wheels = wheels_changed_since(before)

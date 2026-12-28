@@ -8,3 +8,4 @@ mod platform;
 mod symbols;
 mod telemetry_endpoint;
 mod tier_refresh_probe;
+mod tool_manifest_guard;

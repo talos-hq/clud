@@ -265,27 +265,23 @@ fn ensure_soldr_supports_shims() -> Result<(), String> {
 }
 
 fn installed_soldr_version() -> Result<VersionTriple, String> {
-    let argv = vec!["soldr".to_string(), "--version".to_string()];
-    let (exit_code, combined) = match run_capturing(argv, SOLDR_VERSION_TIMEOUT) {
-        Ok(t) => t,
-        Err(SubprocError::Spawn(err)) => {
-            return Err(format!("failed to spawn `soldr --version`: {err}"));
-        }
-        Err(SubprocError::Timeout) => {
-            return Err(format!(
-                "soldr --version timed out after {}s",
-                SOLDR_VERSION_TIMEOUT.as_secs()
-            ));
-        }
-        Err(SubprocError::Wait(err)) => {
-            return Err(format!("waiting on `soldr --version` failed: {err}"));
-        }
+    let out = crate::tools::soldr::SoldrClient::ambient()
+        .call_with_deadline(
+            crate::tools::soldr::SoldrRequest::Version,
+            SOLDR_VERSION_TIMEOUT,
+        )
+        .map_err(|err| err.to_string())?;
+    let combined = if out.stdout.trim().is_empty() {
+        out.stderr.clone()
+    } else {
+        out.stdout.clone()
     };
 
-    if exit_code != 0 {
-        let snippet: String = combined.chars().take(200).collect();
+    if out.code != 0 {
+        let snippet: String = out.error_excerpt().chars().take(200).collect();
         return Err(format!(
-            "soldr --version exited with code {exit_code}; output: {snippet}"
+            "soldr --version exited with code {}; output: {snippet}",
+            out.code
         ));
     }
 
@@ -648,7 +644,11 @@ fn run_capturing_impl(
                 }
                 if start.elapsed() >= deadline {
                     let _ = process.kill();
-                    let _ = process.wait(Some(Duration::from_secs(5)));
+                    crate::subprocess::reap_after_kill(
+                        &process,
+                        Duration::from_secs(5),
+                        "soldr_activate",
+                    );
                     return Err(SubprocError::Timeout);
                 }
             }

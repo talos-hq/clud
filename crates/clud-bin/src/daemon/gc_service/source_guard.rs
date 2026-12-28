@@ -6,9 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::extern_repo::probe_cmd;
+use super::extern_repo::log_probe_stderr;
 use super::repo_worktree_probe::collect_process_cwds;
 use super::repo_worktree_reclaim::ProcessCwdSnapshot;
+use crate::tools::docker::{DockerClient, DockerRequest};
 
 pub(super) fn source_in_use(path: &Path) -> Option<&'static str> {
     source_in_use_with_processes(path, &collect_process_cwds())
@@ -70,11 +71,21 @@ fn container_sources(cwd: &Path) -> Option<Vec<PathBuf>> {
         return Some(Vec::new());
     };
     let docker = docker.to_str()?;
-    let (code, ids) = probe_cmd(docker, cwd, &["ps", "--quiet"], Duration::from_secs(5))?;
-    if code != 0 {
+    let docker_client = DockerClient::new(docker, cwd);
+    let ps_out = docker_client
+        .call_with_deadline(
+            DockerRequest::PsQuiet {
+                all: false,
+                filter_name: None,
+            },
+            Duration::from_secs(5),
+        )
+        .ok()?;
+    if ps_out.code != 0 {
+        log_probe_stderr("docker", &["ps", "--quiet"], ps_out.code, &ps_out.stderr);
         return None;
     }
-    let ids: Vec<&str> = ids.split_whitespace().collect();
+    let ids: Vec<&str> = ps_out.stdout.split_whitespace().collect();
     if ids.is_empty() {
         return Some(Vec::new());
     }
@@ -82,16 +93,31 @@ fn container_sources(cwd: &Path) -> Option<Vec<PathBuf>> {
     if ids.len() > 256 {
         return None;
     }
-    let mut args = vec!["inspect", "--format", "{{json .Mounts}}"];
     let expected = ids.len();
-    args.extend(ids);
-    let (code, output) = probe_cmd(docker, cwd, &args, Duration::from_secs(10))?;
-    if code != 0
-        || output
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count()
-            != expected
+    let inspect_out = docker_client
+        .call_with_deadline(
+            DockerRequest::InspectFormat {
+                format: "{{json .Mounts}}",
+                ids: &ids,
+            },
+            Duration::from_secs(10),
+        )
+        .ok()?;
+    if inspect_out.code != 0 {
+        log_probe_stderr(
+            "docker",
+            &["inspect"],
+            inspect_out.code,
+            &inspect_out.stderr,
+        );
+        return None;
+    }
+    let output = inspect_out.stdout;
+    if output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+        != expected
     {
         return None;
     }

@@ -52,6 +52,7 @@ def main() -> int:
             stderr=PIPE,
             text=False,
             check=False,
+            timeout=30,
         )
     except FileNotFoundError:
         print(

@@ -1323,7 +1323,11 @@ fn teardown_interrupted_child(process: &subprocess::ManagedSubprocess, batch_wra
     // Daemon-less fallback only: bounded wait so the legacy path doesn't
     // race itself. Skipped when we successfully handed off above — that's
     // the whole point of the fast return.
-    let _ = process.wait(Some(std::time::Duration::from_secs(2)));
+    crate::subprocess::reap_managed_after_kill(
+        process,
+        std::time::Duration::from_secs(2),
+        "runner teardown",
+    );
 }
 
 /// Inherited-stdio path: poll the child until it exits, kill on Ctrl+C.

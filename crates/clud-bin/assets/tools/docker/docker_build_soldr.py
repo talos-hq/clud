@@ -200,6 +200,7 @@ def _docker(*args: str, check: bool = True,
         check=check,
         capture_output=capture,
         text=True,
+        timeout=3600,
     )
 
 
@@ -674,6 +675,7 @@ def cmd_doctor(_path: Path | None = None) -> int:
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
         if ping.returncode != 0:
             failures.append(f"docker daemon not reachable: {ping.stderr.strip()}")

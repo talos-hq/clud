@@ -495,7 +495,12 @@ def cmd_run(home: Path, args: list[str], channel: str) -> int:
         print("usage: ensure.py run -- <cua-driver args...>", file=sys.stderr)
         return 64
     driver, _, _ = ensure_driver(home, channel=channel)
-    res = RunningProcess.run([str(driver), *args], env=driver_env(), capture_output=False)
+    res = RunningProcess.run(
+        [str(driver), *args],
+        env=driver_env(),
+        capture_output=False,
+        timeout=None,  # timeout-ok: long-lived cua-driver MCP server; caller owns lifetime
+    )
     return int(res.returncode)
 
 

@@ -45,13 +45,12 @@ pub fn run(project_root: &Path, verbose: bool) {
         return;
     }
 
-    let argv: Vec<String> = vec![
-        "uv".to_string(),
-        "run".to_string(),
-        "--script".to_string(),
-        tool_path.to_string_lossy().into_owned(),
-        project_root.to_string_lossy().into_owned(),
-    ];
+    let argv: Vec<String> = crate::tools::uv::UvClient::in_dir(project_root)
+        .render(crate::tools::uv::UvRequest::RunScript {
+            script: &tool_path,
+            target: Some(project_root),
+        })
+        .to_argv();
 
     let process = NativeProcess::new(ProcessConfig {
         command: CommandSpec::Argv(argv),

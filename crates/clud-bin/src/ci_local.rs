@@ -304,16 +304,10 @@ fn bosn(args: &[&str]) -> Result<(i32, String), String> {
 }
 
 fn repo_root() -> Option<PathBuf> {
-    let (code, out) = crate::loop_spec::run_capture(
-        vec![
-            "git".to_string(),
-            "rev-parse".to_string(),
-            "--show-toplevel".to_string(),
-        ],
-        None,
-    )
-    .ok()?;
-    (code == 0).then(|| PathBuf::from(out.trim()))
+    let out = crate::tools::git::GitClient::ambient()
+        .stdout_ok(crate::tools::git::GitRequest::RevParseShowToplevel)
+        .ok()?;
+    Some(PathBuf::from(out.trim()))
 }
 
 /// Options for one `clud ci` invocation.

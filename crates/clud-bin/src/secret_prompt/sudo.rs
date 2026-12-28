@@ -977,7 +977,13 @@ fn run_validated(command: &[String], secret: Option<&Secret>, context: &Context)
 
 /// Keep the leader's ticket alive; `false` once sudo no longer has one.
 pub(crate) fn refresh_ticket() -> bool {
-    matches!(quiet_sudo(&["-n", "-v"]), Ok((0, _)))
+    matches!(
+        crate::tools::sudo::SudoClient::new().call_with_deadline(
+            crate::tools::sudo::SudoRequest::ValidateNonInteractive,
+            VALIDATE_TIMEOUT,
+        ),
+        Ok(out) if out.code == 0
+    )
 }
 
 /// Whether a process that is not this one's child shares its ticket
@@ -1002,17 +1008,28 @@ fn ticket_is_global() -> bool {
         nice: None,
         address_space_limit_bytes: None,
     });
-    process.start().is_ok() && matches!(process.wait(Some(VALIDATE_TIMEOUT)), Ok(0))
+    if process.start().is_err() {
+        return false;
+    }
+    let ok = matches!(
+        crate::subprocess::wait_or_terminate(&process, VALIDATE_TIMEOUT),
+        Ok(0)
+    );
+    let _ = process.drain_combined();
+    ok
 }
 
 /// Drop the leader's ticket.
 pub(crate) fn drop_ticket() {
-    let _ = quiet_sudo(&["-k"]);
+    let _ = crate::tools::sudo::SudoClient::new().call_with_deadline(
+        crate::tools::sudo::SudoRequest::DropTicket,
+        VALIDATE_TIMEOUT,
+    );
 }
 
 /// Drop the ticket this process created; it is useless to anyone else.
 fn finish(code: i32) -> i32 {
-    let _ = quiet_sudo(&["-k"]);
+    drop_ticket();
     code
 }
 

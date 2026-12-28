@@ -141,14 +141,16 @@ def info_plist(version: str) -> bytes:
     )
 
 
-def _quiet(command: list[str], **kwargs) -> QuietOutput:
+def _quiet(command: list[str], *, timeout: int | float = 300, **kwargs) -> QuietOutput:
     """Run without echoing ``command`` (argv may hold a password)."""
-    completed = process.run(command, capture_output=True, text=True, check=False, **kwargs)
+    completed = process.run(
+        command, capture_output=True, text=True, check=False, timeout=timeout, **kwargs
+    )
     return QuietOutput(completed.returncode, f"{completed.stdout or ''}{completed.stderr or ''}")
 
 
-def _quiet_notary(command: list[str]) -> QuietNotaryOutput:
-    completed = process.run(command, capture_output=True, text=True, check=False)
+def _quiet_notary(command: list[str], *, timeout: int | float = 1800) -> QuietNotaryOutput:
+    completed = process.run(command, capture_output=True, text=True, check=False, timeout=timeout)
     return QuietNotaryOutput(completed.returncode, completed.stdout or "", completed.stderr or "")
 
 

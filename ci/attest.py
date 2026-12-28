@@ -82,12 +82,15 @@ DYLINT_LINTS = frozenset(
         "ban_discarded_wait_result",
         "ban_live_tui_stderr",
         "ban_manual_slash_normalize",
+        "ban_raw_command_new",
         "ban_raw_local_socket_name",
         "ban_raw_pid_signal",
         "ban_raw_std_env_consts_cmp",
         "ban_raw_target_triple_string_ops",
         "ban_sqlite_open_in_loop",
         "ban_stringly_closed_set_struct_field",
+        "ban_swallowed_child_stdio",
+        "ban_tool_argv_outside_manifest",
         "ban_untimed_blocking",
         "enforce_lokr_boundary",
         "enforce_platform_boundary",
@@ -287,7 +290,9 @@ def _run_step(step: Step, env: dict[str, str]) -> StepRun:
     """Run one step, streaming its merged output; keep the lines a guard reads."""
     if not step.dylint_guard:
         return StepRun(
-            returncode=process.run(list(step.argv), cwd=ROOT / step.cwd, env=env).returncode,
+            returncode=process.run(
+                list(step.argv), cwd=ROOT / step.cwd, env=env, timeout=1800
+            ).returncode,
             lines=[],
         )
     proc = RunningProcess(list(step.argv), cwd=ROOT / step.cwd, env=env)
@@ -344,7 +349,9 @@ def exec_lane(
 
 def _prooft(*args: str) -> int:
     return process.run(
-        [sys.executable, "-m", "prooft.cli", "-C", str(ROOT), *args], cwd=ROOT
+        [sys.executable, "-m", "prooft.cli", "-C", str(ROOT), *args],
+        cwd=ROOT,
+        timeout=120,
     ).returncode
 
 
@@ -455,6 +462,7 @@ def ledger_dir(root: Path = ROOT) -> Path:
         capture_output=True,
         text=True,
         check=True,
+        timeout=30,
     ).stdout.strip()
     common = Path(out)
     return (common if common.is_absolute() else root / common).resolve() / LEDGER_DIR

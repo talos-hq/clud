@@ -47,6 +47,7 @@ def run_distro(distro: str, clud_bin: Path) -> None:
         ["docker", "build", "-f", str(dockerfile), "-t", tag, str(MATRIX_DIR)],
         capture_output=False,
         check=False,
+        timeout=900,
     )
     if build.returncode != 0:
         raise SystemExit(f"docker build failed for {distro} (exit {build.returncode})")
@@ -62,6 +63,7 @@ def run_distro(distro: str, clud_bin: Path) -> None:
         ],
         capture_output=False,
         check=False,
+        timeout=600,
     )
     if proc.returncode != 0:
         raise SystemExit(f"L4 suite failed for {distro} (exit {proc.returncode})")

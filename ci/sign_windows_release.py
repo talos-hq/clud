@@ -184,6 +184,7 @@ def access_token() -> str:
         capture_output=True,
         text=True,
         check=True,
+        timeout=60,
     )
     token = completed.stdout.strip()
     if not token:
@@ -320,7 +321,7 @@ def sign_dist(dist_dir: Path, config: SigningConfig, jsign_dir: Path) -> None:
 
     def sign_files(files: list[Path]) -> None:
         print(f"jsign: signing {len(files)} file(s) with {config.account}/{config.profile}")
-        process.run(jsign_command(jar, config, files), env=env, check=True)
+        process.run(jsign_command(jar, config, files), env=env, check=True, timeout=300)
 
     failures = []
     for wheel in windows_wheels(dist_dir):
@@ -356,6 +357,7 @@ def authenticode_status(path: Path) -> AuthenticodeStatus:
         capture_output=True,
         text=True,
         check=True,
+        timeout=60,
     )
     status, _, subject = completed.stdout.strip().partition("|")
     return AuthenticodeStatus(status=status, subject=subject)
@@ -382,7 +384,11 @@ def smoke_dist(dist_dir: Path, version: str | None) -> None:
                 bad.append(f"  {wheel.name}: no .data/scripts/clud.exe")
                 continue
             out = process.run(
-                [str(clud_exe), "--version"], capture_output=True, text=True, check=True
+                [str(clud_exe), "--version"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
             ).stdout.strip()
             print(out)
             if version and out != f"clud {version}":

@@ -350,7 +350,7 @@ fn stop_verifier(child: &NativeProcess) {
         crate::process_tree::kill_verified_tree(target);
     }
     let _ = child.kill();
-    let _ = child.wait(Some(Duration::from_secs(2)));
+    crate::subprocess::reap_after_kill(child, Duration::from_secs(2), "loop verifier");
 }
 
 #[cfg(test)]

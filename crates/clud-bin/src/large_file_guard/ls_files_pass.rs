@@ -148,7 +148,11 @@ pub(super) fn ls_files_pass(root: &Path) -> Option<Vec<(PathBuf, u32)>> {
                 // bounded capture drain, so every line git wrote is queued
                 // once it returns. A fixed few-millisecond drain dropped
                 // output on a loaded machine.
-                let _ = process.wait(Some(Duration::from_secs(1)));
+                crate::subprocess::wait_for_capture_drain(
+                    &process,
+                    Duration::from_secs(1),
+                    "large_file_guard ls-files",
+                );
                 for event in process.drain_combined() {
                     text.push_str(&String::from_utf8_lossy(&event.line));
                     text.push('\n');
