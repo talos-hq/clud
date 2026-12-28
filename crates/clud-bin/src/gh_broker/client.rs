@@ -49,6 +49,19 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// and the real `gh` is faster than waiting. A timeout also marks the broker
 /// down for [`DOWN_TTL`], so a burst of calls pays it once.
 const READ_TIMEOUT: Duration = Duration::from_secs(12);
+/// Test-only positive millisecond override for [`READ_TIMEOUT`].
+const READ_TIMEOUT_OVERRIDE_ENV: &str = "CLUD_GH_BROKER_READ_TIMEOUT_MS";
+
+fn read_timeout() -> Duration {
+    read_timeout_from_str(std::env::var(READ_TIMEOUT_OVERRIDE_ENV).ok().as_deref())
+}
+
+fn read_timeout_from_str(raw: Option<&str>) -> Duration {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(READ_TIMEOUT)
+}
 /// How long the liveness probe may take before the broker counts as down.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// After a failed probe the shim skips the broker for this long, so a burst
@@ -165,7 +178,7 @@ impl BrokerClient {
             interactive: std::io::stdin().is_terminal(),
         };
         let body = serde_json::to_vec(&request).ok()?;
-        let Some(response) = self.post(READ_PATH, &body, READ_TIMEOUT) else {
+        let Some(response) = self.post(READ_PATH, &body, read_timeout()) else {
             let _ = std::fs::write(self.state_dir.join(DOWN_MARKER), b"");
             return None;
         };
@@ -405,6 +418,27 @@ mod tests {
             again.elapsed() < Duration::from_millis(200),
             "{:?}",
             again.elapsed()
+        );
+    }
+
+    #[test]
+    fn read_timeout_defaults_to_twelve_seconds_and_honors_positive_ms_override() {
+        assert_eq!(READ_TIMEOUT, Duration::from_secs(12));
+        assert_eq!(read_timeout_from_str(None), Duration::from_secs(12));
+        assert_eq!(read_timeout_from_str(Some("")), Duration::from_secs(12));
+        assert_eq!(read_timeout_from_str(Some("0")), Duration::from_secs(12));
+        assert_eq!(read_timeout_from_str(Some("-5")), Duration::from_secs(12));
+        assert_eq!(
+            read_timeout_from_str(Some("bogus")),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            read_timeout_from_str(Some("500")),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            read_timeout_from_str(Some(" 250 ")),
+            Duration::from_millis(250)
         );
     }
 }

@@ -221,7 +221,7 @@ pub fn execute(mut plan: InstallPlan) -> Result<(), String> {
         .suffix(suffix)
         .in_directory(parent)
         .map_err(|error| format!("create private stage: {error}"))?;
-    match &mut plan.source {
+    let stage_digest = match &mut plan.source {
         Source::Current {
             path,
             file,
@@ -229,14 +229,19 @@ pub fn execute(mut plan: InstallPlan) -> Result<(), String> {
         } => {
             file.seek(SeekFrom::Start(0))
                 .map_err(|error| error.to_string())?;
-            io::copy(&mut file.take(MAX_BINARY_BYTES + 1), stage.as_file_mut())
-                .map_err(|error| format!("copy running executable: {error}"))?;
-            if stage
-                .as_file()
-                .metadata()
-                .map_err(|error| error.to_string())?
-                .len()
-                != fingerprint.len
+            let (digest, copied) = copy_and_hash(
+                &mut file.take(MAX_BINARY_BYTES + 1),
+                stage.as_file_mut(),
+                MAX_BINARY_BYTES,
+            )
+            .map_err(|error| format!("copy running executable: {error}"))?;
+            if copied != fingerprint.len
+                || stage
+                    .as_file()
+                    .metadata()
+                    .map_err(|error| error.to_string())?
+                    .len()
+                    != fingerprint.len
             {
                 return Err("running executable changed during copy".into());
             }
@@ -245,12 +250,10 @@ pub fn execute(mut plan: InstallPlan) -> Result<(), String> {
             {
                 return Err("running executable identity changed after consent".into());
             }
-            if hash_path(path, MAX_BINARY_BYTES)?.0 != plan.source_sha256 {
-                return Err("running executable digest changed after consent".into());
-            }
+            digest
         }
         Source::Published(asset) => stage_published(asset, stage.as_file_mut())?,
-    }
+    };
     stage
         .as_file_mut()
         .flush()
@@ -260,7 +263,6 @@ pub fn execute(mut plan: InstallPlan) -> Result<(), String> {
         .sync_all()
         .map_err(|error| error.to_string())?;
     let stage_path = stage.path().to_path_buf();
-    let (stage_digest, _) = hash_path(&stage_path, MAX_BINARY_BYTES)?;
     match &plan.source {
         Source::Current { .. } if stage_digest != plan.source_sha256 => {
             return Err("staged executable digest differs from source".into());
@@ -280,7 +282,15 @@ pub fn execute(mut plan: InstallPlan) -> Result<(), String> {
     make_executable(&stage_path)?;
     let stage = stage.into_temp_path();
     verify_version(&stage_path, &plan.version)?;
-    commit(&plan.destination, &stage, &plan.version, &stage_digest)?;
+    let stage_fingerprint =
+        Fingerprint::of(&fs::symlink_metadata(&stage_path).map_err(|error| error.to_string())?);
+    commit(
+        &plan.destination,
+        &stage,
+        &plan.version,
+        &stage_digest,
+        &stage_fingerprint,
+    )?;
     Ok(())
 }
 
@@ -350,6 +360,66 @@ fn inspect_existing(destination: &Path, probe_version: bool) -> Result<Option<St
         }
     }
     Ok(None)
+}
+
+struct HashingWriter<'a, W> {
+    inner: &'a mut W,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl<'a, W: Write> HashingWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn finish(self) -> (String, u64) {
+        (format!("{:x}", self.hasher.finalize()), self.bytes)
+    }
+}
+
+impl<W: Write> Write for HashingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        self.bytes = self.bytes.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn copy_and_hash(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    limit: u64,
+) -> Result<(String, u64), String> {
+    let mut sink = HashingWriter::new(writer);
+    let mut count = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        count = count
+            .checked_add(read as u64)
+            .ok_or("executable too large")?;
+        if count > limit {
+            return Err("executable exceeds size limit".into());
+        }
+        sink.write_all(&buffer[..read])
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(sink.finish())
 }
 
 fn hash_path(path: &Path, limit: u64) -> Result<(String, u64), String> {
@@ -543,7 +613,11 @@ fn validate_asset_url(asset: &ResolvedAsset) -> Result<(), String> {
 }
 
 #[cfg(debug_assertions)]
-fn stage_test_loopback(base: &str, asset: &ResolvedAsset, target: &mut File) -> Result<(), String> {
+fn stage_test_loopback(
+    base: &str,
+    asset: &ResolvedAsset,
+    target: &mut File,
+) -> Result<String, String> {
     let url = format!(
         "{base}/releases/download/{}/{}",
         asset.version, asset.filename
@@ -564,7 +638,7 @@ fn stage_test_loopback(base: &str, asset: &ResolvedAsset, target: &mut File) -> 
     consume_published_reader(&mut reader, target, asset)
 }
 
-fn stage_published(asset: &ResolvedAsset, target: &mut File) -> Result<(), String> {
+fn stage_published(asset: &ResolvedAsset, target: &mut File) -> Result<String, String> {
     validate_asset_url(asset)?;
     #[cfg(debug_assertions)]
     if let Some(base) = super::entry::test_installer_base_url()? {
@@ -579,8 +653,8 @@ fn stage_published(asset: &ResolvedAsset, target: &mut File) -> Result<(), Strin
         let force_download = false;
         if !force_download && current_matches_asset(&current, asset)? {
             let mut source = File::open(current).map_err(|error| error.to_string())?;
-            io::copy(&mut source, target).map_err(|error| error.to_string())?;
-            return Ok(());
+            let (digest, _) = copy_and_hash(&mut source, target, MAX_BINARY_BYTES)?;
+            return Ok(digest);
         }
     }
     #[cfg(feature = "installer-ci-fixture")]
@@ -628,27 +702,25 @@ fn consume_published_reader(
     reader: &mut impl Read,
     target: &mut File,
     asset: &ResolvedAsset,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if asset.media_type == MediaType::Direct {
-        verify_direct_reader(reader, target, asset)?;
+        verify_direct_reader(reader, target, asset)
     } else {
         let mut wheel =
             kernal_api::platform::fs::temporary_file().map_err(|error| error.to_string())?;
-        io::copy(&mut reader.take(asset.size_bytes + 1), &mut wheel)
-            .map_err(|error| error.to_string())?;
-        wheel
-            .seek(SeekFrom::Start(0))
-            .map_err(|error| error.to_string())?;
-        let (digest, size) = hash_reader(&mut wheel, MAX_WHEEL_BYTES)?;
+        let (digest, size) = copy_and_hash(
+            &mut reader.take(asset.size_bytes + 1),
+            &mut wheel,
+            MAX_WHEEL_BYTES,
+        )?;
         if size != asset.size_bytes || digest != asset.sha256 {
             return Err("wheel size or digest mismatch".into());
         }
         wheel
             .seek(SeekFrom::Start(0))
             .map_err(|error| error.to_string())?;
-        extract_wheel(wheel, target, asset)?;
+        extract_wheel(wheel, target, asset)
     }
-    Ok(())
 }
 
 fn current_matches_asset(path: &Path, asset: &ResolvedAsset) -> Result<bool, String> {
@@ -666,17 +738,17 @@ fn verify_direct_reader(
     reader: &mut impl Read,
     target: &mut File,
     asset: &ResolvedAsset,
-) -> Result<(), String> {
-    io::copy(&mut reader.take(asset.size_bytes + 1), target).map_err(|error| error.to_string())?;
+) -> Result<String, String> {
+    let (digest, size) = copy_and_hash(
+        &mut reader.take(asset.size_bytes + 1),
+        target,
+        MAX_BINARY_BYTES,
+    )?;
     target.flush().map_err(|error| error.to_string())?;
-    target
-        .seek(SeekFrom::Start(0))
-        .map_err(|error| error.to_string())?;
-    let (digest, size) = hash_reader(target, MAX_BINARY_BYTES)?;
     if size != asset.size_bytes || digest != asset.sha256 {
         return Err("release size or digest mismatch".into());
     }
-    Ok(())
+    Ok(digest)
 }
 
 fn validate_redirect(value: &str) -> Result<(), String> {
@@ -705,7 +777,7 @@ fn validate_redirect(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_wheel(wheel: File, target: &mut File, asset: &ResolvedAsset) -> Result<(), String> {
+fn extract_wheel(wheel: File, target: &mut File, asset: &ResolvedAsset) -> Result<String, String> {
     let mut archive = zip::ZipArchive::new(wheel).map_err(|error| error.to_string())?;
     if archive.len() > 10_000 {
         return Err("wheel has too many entries".into());
@@ -715,7 +787,7 @@ fn extract_wheel(wheel: File, target: &mut File, asset: &ResolvedAsset) -> Resul
     } else {
         "clud"
     };
-    let mut found = false;
+    let mut found = None;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
         let name = entry
@@ -737,21 +809,21 @@ fn extract_wheel(wheel: File, target: &mut File, asset: &ResolvedAsset) -> Resul
             return Err("wheel contains a symlink".into());
         }
         if path.file_name().is_some_and(|name| name == expected) {
-            if found {
+            if found.is_some() {
                 return Err("wheel has duplicate clud executables".into());
             }
-            found = true;
             if entry.size() > MAX_BINARY_BYTES {
                 return Err("wheel executable is too large".into());
             }
-            io::copy(&mut entry.by_ref().take(MAX_BINARY_BYTES + 1), target)
-                .map_err(|error| error.to_string())?;
+            let (digest, _) = copy_and_hash(
+                &mut entry.by_ref().take(MAX_BINARY_BYTES + 1),
+                target,
+                MAX_BINARY_BYTES,
+            )?;
+            found = Some(digest);
         }
     }
-    if !found {
-        return Err("wheel lacks a clud executable".into());
-    }
-    Ok(())
+    found.ok_or_else(|| "wheel lacks a clud executable".into())
 }
 
 fn make_executable(path: &Path) -> Result<(), String> {
@@ -817,7 +889,37 @@ pub(crate) fn rename_when_released(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-fn commit(destination: &Path, stage: &Path, version: &str, digest: &str) -> Result<(), String> {
+fn verify_committed(
+    destination: &Path,
+    stage_fingerprint: &Fingerprint,
+    digest: &str,
+) -> Result<(), String> {
+    if host::UNIX {
+        let meta = fs::symlink_metadata(destination).map_err(|error| error.to_string())?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err("committed executable is not a regular file".into());
+        }
+        if Fingerprint::of(&meta) != *stage_fingerprint {
+            return Err("committed executable identity changed".into());
+        }
+        Ok(())
+    } else {
+        let (actual, _) = hash_path(destination, MAX_BINARY_BYTES)?;
+        if actual == digest {
+            Ok(())
+        } else {
+            Err("committed executable digest changed".into())
+        }
+    }
+}
+
+fn commit(
+    destination: &Path,
+    stage: &Path,
+    version: &str,
+    digest: &str,
+    stage_fingerprint: &Fingerprint,
+) -> Result<(), String> {
     let backup = destination.with_extension("clud-backup");
     if destination.exists() {
         let mut source = File::open(destination).map_err(|error| error.to_string())?;
@@ -846,14 +948,7 @@ fn commit(destination: &Path, stage: &Path, version: &str, digest: &str) -> Resu
         }
         return Err(format!("activate staged clud: {error}"));
     }
-    let verified = hash_path(destination, MAX_BINARY_BYTES)
-        .and_then(|(actual, _)| {
-            if actual == digest {
-                Ok(())
-            } else {
-                Err("committed executable digest changed".into())
-            }
-        })
+    let verified = verify_committed(destination, stage_fingerprint, digest)
         .and_then(|()| verify_version(destination, version));
     if let Err(error) = verified {
         if backup.exists() {
@@ -1013,8 +1108,43 @@ mod tests {
         let stage = dir.path().join("stage");
         fs::write(&stage, b"new bytes").unwrap();
         let digest = format!("{:x}", Sha256::digest(b"new bytes"));
-        assert!(commit(&destination, &stage, "0.0.0", &digest).is_err());
+        let fingerprint = Fingerprint::of(&fs::symlink_metadata(&stage).unwrap());
+        assert!(commit(&destination, &stage, "0.0.0", &digest, &fingerprint).is_err());
         assert_eq!(fs::read(&destination).unwrap(), b"prior bytes");
         assert!(!destination.with_extension("clud-backup").exists());
+    }
+
+    #[test]
+    fn copy_and_hash_matches_hash_reader_and_enforces_limit() {
+        let payload = vec![0xAB_u8; 150_000];
+        let mut out = Vec::new();
+        let (digest, count) =
+            copy_and_hash(&mut payload.as_slice(), &mut out, payload.len() as u64).unwrap();
+        assert_eq!(out, payload);
+        assert_eq!(count, payload.len() as u64);
+        assert_eq!(digest, format!("{:x}", Sha256::digest(&payload)));
+        let mut too_small = Vec::new();
+        assert!(copy_and_hash(
+            &mut payload.as_slice(),
+            &mut too_small,
+            (payload.len() - 1) as u64
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn verify_committed_checks_staged_identity_and_rejects_mismatch() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let stage = dir.path().join("stage");
+        fs::write(&stage, b"verified binary").unwrap();
+        let digest = format!("{:x}", Sha256::digest(b"verified binary"));
+        let fingerprint = Fingerprint::of(&fs::symlink_metadata(&stage).unwrap());
+        let destination = dir.path().join("clud");
+        fs::rename(&stage, &destination).unwrap();
+        assert!(verify_committed(&destination, &fingerprint, &digest).is_ok());
+
+        let tampered = dir.path().join("other");
+        fs::write(&tampered, b"tampered binary!").unwrap();
+        assert!(verify_committed(&tampered, &fingerprint, &digest).is_err());
     }
 }

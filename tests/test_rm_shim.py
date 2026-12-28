@@ -8,6 +8,7 @@ import shlex
 import shutil
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import psutil
@@ -248,9 +249,48 @@ def test_hook_leaves_investigation_false_positives_unchanged(tmp_path: Path, com
     assert result.stdout.strip() == "", result
 
 
+@pytest.fixture(scope="module")
+def codex_login_daemon_state(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    root = tmp_path_factory.mktemp("rm-shim-daemon")
+    daemon_home = root / "home"
+    daemon_home.mkdir()
+    state_dir = root / "state"
+    env = os.environ.copy()
+    env.update(
+        HOME=str(daemon_home),
+        CLUD_DAEMON_STATE_DIR=str(state_dir),
+        CLUD_DAEMON_TEST_MODE="1",
+    )
+    if not IS_WINDOWS:
+        # Boot the shared daemon under a module-scoped HOME so per-test tmp_path
+        # cleanup does not delete the daemon's versioned image between cases.
+        started = process.run(
+            [str(binary("clud")), "daemon", "api-info", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert started.returncode == 0, started.stdout + started.stderr
+    try:
+        yield state_dir
+    finally:
+        if not IS_WINDOWS and (state_dir / "daemon.json").is_file():
+            # #1700: stop the isolated daemon before pytest deletes the temp
+            # state dir, and verify the recorded process is gone.
+            process.run(
+                [str(binary("clud")), "daemon", "stop"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            _assert_no_daemon_left(state_dir)
+
+
 @pytest.mark.parametrize("nounset_opt_out", [False, True], ids=["default", "opt-out"])
 def test_launcher_restores_shim_path_in_codex_login_shell(
-    tmp_path: Path, nounset_opt_out: bool
+    tmp_path: Path, codex_login_daemon_state: Path, nounset_opt_out: bool
 ) -> None:
     if IS_WINDOWS:
         pytest.skip("Bash login-shell fixture")
@@ -281,41 +321,30 @@ def test_launcher_restores_shim_path_in_codex_login_shell(
     )
     codex.chmod(0o755)
     env = os.environ.copy()
-    env.update(HOME=str(home), PATH=os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")))
+    env.update(
+        HOME=str(home),
+        CLUD_DAEMON_STATE_DIR=str(codex_login_daemon_state),
+        CLUD_DAEMON_TEST_MODE="1",
+        PATH=os.pathsep.join((str(bin_dir), "/usr/bin", "/bin")),
+    )
     if nounset_opt_out:
         env["CLUD_NO_BASH_NOUNSET"] = "1"
-    try:
-        result = process.run(
-            [str(binary("clud")), "--codex", "-p", "probe"],
-            cwd=str(tmp_path),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    finally:
-        # #1700: the launch starts a daemon whose state lives under this
-        # `HOME`. Left running, it outlived the test, kept writing into a
-        # `tmp_path` pytest had already deleted (#1695's retention policy),
-        # and recreated `home/` there once the next parametrization was
-        # handed the same directory name.
-        process.run(
-            [str(binary("clud")), "daemon", "stop"],
-            cwd=str(tmp_path),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+    result = process.run(
+        [str(binary("clud")), "--codex", "-p", "probe"],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
     assert result.returncode == 0, result.stderr
     shim_dir = next((home / ".clud" / "state" / "versions").glob("v*/rm-shim"))
     assert f"{shim_dir}|{shim_dir / 'safe-rm'}|" in result.stdout, result.stdout
-    _assert_no_daemon_left(home)
 
 
-def _assert_no_daemon_left(home: Path) -> None:
-    """#1700: the daemon a test started under its `HOME` is gone."""
-    info = home / ".clud" / "state" / "daemon.json"
+def _assert_no_daemon_left(state_dir: Path) -> None:
+    """#1700: the daemon a test started under its state dir is gone."""
+    info = state_dir / "daemon.json"
     if not info.is_file():
         return
     pid = json.loads(info.read_text(encoding="utf-8"))["pid"]

@@ -673,7 +673,9 @@ class _FakeBroker:
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
 
     def close(self) -> None:
         self.server.shutdown()
@@ -765,7 +767,9 @@ def test_a_broker_that_holds_a_read_forever_costs_one_bounded_wait(tmp_path: Pat
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     alias = _alias(tmp_path)
     real_gh = tmp_path / "real-gh"
     real_gh.write_text('#!/bin/sh\necho "real-gh $*"\n', encoding="utf-8")
@@ -779,7 +783,12 @@ def test_a_broker_that_holds_a_read_forever_costs_one_bounded_wait(tmp_path: Pat
     )
     env = os.environ.copy()
     env.update(_session(alias))
-    env.update(HOME=str(home), CLUD_GH_READ_BROKER="1", CLUD_GH_SHIM_TARGET=str(real_gh))
+    env.update(
+        HOME=str(home),
+        CLUD_GH_READ_BROKER="1",
+        CLUD_GH_BROKER_READ_TIMEOUT_MS="500",
+        CLUD_GH_SHIM_TARGET=str(real_gh),
+    )
     env["PATH"] = f"{alias.parent}{os.pathsep}{env['PATH']}"
     try:
         timings = []
@@ -800,5 +809,5 @@ def test_a_broker_that_holds_a_read_forever_costs_one_bounded_wait(tmp_path: Pat
         release.set()
         server.shutdown()
         server.server_close()
-    assert timings[0] < 20, timings
-    assert timings[1] < 2, timings
+    assert 0.4 <= timings[0] < 5, timings
+    assert timings[1] < 1, timings
