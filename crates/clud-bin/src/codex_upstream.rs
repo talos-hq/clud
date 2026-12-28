@@ -787,6 +787,8 @@ mod codex_upstream_credentials;
 #[cfg(test)]
 use codex_upstream_credentials::{base64url_decode, resolve_api_key_target};
 use codex_upstream_credentials::{new_session_id, RetryObserver};
+#[cfg(test)]
+pub(crate) use codex_upstream_credentials::{subscription_upstream_error, METERED_API_KEY_REFUSED};
 pub use codex_upstream_credentials::{
     ApiKeyCredentials, CludSubscriptionCredentials, CodexBridgeCredentialError,
     CodexCliCredentials, ResolvedCredentials, StreamOutcome, UpstreamConfig,

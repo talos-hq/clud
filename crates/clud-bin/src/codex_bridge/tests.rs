@@ -10057,3 +10057,133 @@ fn genuine_request_rejections_log_static_route_classification_without_leaking_pa
         assert_eq!(line.route.as_deref(), Some(*expected_route));
     }
 }
+
+fn render_pipeline_error_response(error: &PipelineError) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let mut socket = BridgeSocket::new(server, DEFAULT_HEADER_TIMEOUT);
+    let trace = RequestTrace::new(None, Operation::MessagesComplete);
+    write_pipeline_error(&mut socket, error, &trace, None).unwrap();
+    drop(socket);
+    let mut raw = Vec::new();
+    client.read_to_end(&mut raw).unwrap();
+    String::from_utf8(raw).unwrap()
+}
+
+#[test]
+fn lock_contention_on_expired_credentials_is_503_non_terminal_refresh_temporary() {
+    use crate::codex_auth::{self, SubscriptionCredentials, REFRESH_TEMPORARY};
+    use crate::codex_upstream::subscription_upstream_error;
+    use crate::file_lock::FileExt;
+
+    let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    codex_auth::save_at(
+        home.path(),
+        &SubscriptionCredentials {
+            access_token: "expired-access-secret".to_string(),
+            refresh_token: "expired-refresh-secret".to_string(),
+            account_id: Some("acct-secret".to_string()),
+            email: Some("person@example.test".to_string()),
+            expires_at_unix: Some(1),
+        },
+    )
+    .unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(home.path().join(".clud").join("codex-auth.lock"))
+        .unwrap();
+    lock.lock_exclusive_until(crate::sync::Deadline::after(Duration::from_secs(1)))
+        .unwrap();
+
+    let load_err =
+        codex_auth::load_fresh_typed_at_with_lock_timeout(home.path(), Duration::from_millis(50))
+            .unwrap_err();
+    let upstream = subscription_upstream_error(&load_err);
+    assert_eq!(upstream, UpstreamError::Credentials(REFRESH_TEMPORARY));
+    assert_eq!(
+        diagnostics::reason(&upstream),
+        Some(Reason::RefreshTemporary)
+    );
+
+    let pipeline_err = PipelineError::Upstream(upstream);
+    assert_eq!(pipeline_err.http_status(), 503);
+    assert!(!pipeline_err.is_terminal_account_failure());
+    let response = render_pipeline_error_response(&pipeline_err);
+    assert_eq!(status(&response), 503, "{response}");
+    assert!(
+        !response.to_ascii_lowercase().contains("x-should-retry"),
+        "transient lock contention 503 must remain retryable: {response}"
+    );
+    for secret in [
+        "expired-access-secret",
+        "expired-refresh-secret",
+        "acct-secret",
+    ] {
+        assert!(!response.contains(secret), "{response}");
+    }
+}
+
+#[test]
+fn terminal_credential_502_sets_x_should_retry_false_while_refresh_temporary_stays_retryable() {
+    use crate::codex_auth::{
+        NO_SUBSCRIPTION_LOGIN, REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY,
+    };
+    use crate::codex_upstream::{
+        CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED, METERED_API_KEY_REFUSED,
+    };
+
+    for terminal in [
+        REFRESH_REJECTED,
+        CLUD_CREDENTIALS_EXPIRED,
+        CREDENTIALS_EXPIRED,
+        NO_SUBSCRIPTION_LOGIN,
+        METERED_API_KEY_REFUSED,
+    ] {
+        let error = PipelineError::Upstream(UpstreamError::Credentials(terminal));
+        assert_eq!(error.http_status(), 502, "{terminal}");
+        assert!(error.is_terminal_account_failure(), "{terminal}");
+        assert!(
+            pipeline_error_headers(&error)
+                .iter()
+                .any(|(k, v)| k == "x-should-retry" && v == "false"),
+            "missing x-should-retry: false for {terminal}"
+        );
+        let response = render_pipeline_error_response(&error);
+        assert_eq!(status(&response), 502, "{terminal}: {response}");
+        assert!(
+            response.contains("x-should-retry: false"),
+            "wire response missing x-should-retry: false for {terminal}: {response}"
+        );
+    }
+
+    let temporary = PipelineError::Upstream(UpstreamError::Credentials(REFRESH_TEMPORARY));
+    assert_eq!(temporary.http_status(), 503);
+    assert!(!temporary.is_terminal_account_failure());
+    assert!(
+        !pipeline_error_headers(&temporary)
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-should-retry")),
+        "REFRESH_TEMPORARY must not suppress retries"
+    );
+    let temp_response = render_pipeline_error_response(&temporary);
+    assert_eq!(status(&temp_response), 503, "{temp_response}");
+    assert!(
+        !temp_response
+            .to_ascii_lowercase()
+            .contains("x-should-retry"),
+        "wire 503 must remain retryable: {temp_response}"
+    );
+
+    let malformed = PipelineError::Upstream(UpstreamError::Credentials(REFRESH_MALFORMED));
+    assert_eq!(malformed.http_status(), 502);
+    assert!(!malformed.is_terminal_account_failure());
+    assert!(
+        !pipeline_error_headers(&malformed)
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-should-retry")),
+        "non-terminal REFRESH_MALFORMED must not set x-should-retry: false"
+    );
+}

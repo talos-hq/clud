@@ -4700,21 +4700,22 @@ fn error_type_for(error: &PipelineError) -> &'static str {
     }
 }
 
-/// `Retry-After`, echoed to the client on a throttle or an exhaustion.
-///
-/// The bridge previously emitted exactly four hardcoded headers and never this
-/// one, on any status -- so a client showing a reset time was reporting its own
-/// separate accounting, about a different limit than the one that broke the
-/// turn.
+/// Additional response headers for pipeline errors:
+/// - `x-should-retry: false` on generic upstream 404s (mapped to 502) and
+///   terminal account/credential failures so SDK clients do not enter retry
+///   storms against permanently rejected or expired credentials.
+/// - `Retry-After`, echoed to the client on a throttle or an exhaustion.
 fn pipeline_error_headers(error: &PipelineError) -> Vec<(String, String)> {
-    // Preserve the permanent 404 retry policy despite the downstream 502.
-    if error.is_generic_upstream_404() {
-        return vec![("x-should-retry".to_string(), "false".to_string())];
+    let mut headers = Vec::new();
+    // Preserve the permanent 404 retry policy despite the downstream 502, and
+    // tell SDK clients not to retry terminal account/credential failures.
+    if error.is_generic_upstream_404() || error.is_terminal_account_failure() {
+        headers.push(("x-should-retry".to_string(), "false".to_string()));
     }
-    match error.retry_after_seconds() {
-        Some(seconds) => vec![("Retry-After".to_string(), seconds.to_string())],
-        None => Vec::new(),
+    if let Some(seconds) = error.retry_after_seconds() {
+        headers.push(("Retry-After".to_string(), seconds.to_string()));
     }
+    headers
 }
 
 #[track_caller]

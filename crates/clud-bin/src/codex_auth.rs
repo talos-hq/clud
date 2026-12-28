@@ -49,6 +49,8 @@ pub enum CodexAuthLoadError {
     RefreshMalformed,
     #[error("{REFRESH_REJECTED}")]
     RefreshRejected,
+    #[error("could not lock clud credentials: timed out waiting for another process")]
+    LockContended,
     #[error("clud subscription credentials are corrupted; run `clud auth logout codex`")]
     Corrupt,
     #[error("{0}")]
@@ -114,11 +116,20 @@ fn lock_path_at(home: &Path) -> PathBuf {
     home.join(".clud").join(LOCK_FILE)
 }
 
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn acquire_lock(home: &Path) -> Result<File, String> {
     acquire_lock_typed(home).map_err(|error| error.to_string())
 }
 
 fn acquire_lock_typed(home: &Path) -> Result<File, CodexAuthLoadError> {
+    acquire_lock_typed_with_timeout(home, LOCK_TIMEOUT)
+}
+
+fn acquire_lock_typed_with_timeout(
+    home: &Path,
+    timeout: Duration,
+) -> Result<File, CodexAuthLoadError> {
     let path = lock_path_at(home);
     fs::create_dir_all(
         path.parent()
@@ -135,12 +146,14 @@ fn acquire_lock_typed(home: &Path) -> Result<File, CodexAuthLoadError> {
         .map_err(|error| {
             CodexAuthLoadError::Unreadable(format!("could not open clud credential lock: {error}"))
         })?;
-    lock.lock_exclusive_until(crate::sync::Deadline::after(
-        std::time::Duration::from_secs(5),
-    ))
-    .map_err(|error| {
-        CodexAuthLoadError::Unreadable(format!("could not lock clud credentials: {error}"))
-    })?;
+    lock.lock_exclusive_until(crate::sync::Deadline::after(timeout))
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                CodexAuthLoadError::LockContended
+            } else {
+                CodexAuthLoadError::Unreadable(format!("could not lock clud credentials: {error}"))
+            }
+        })?;
     Ok(lock)
 }
 
@@ -321,16 +334,27 @@ pub fn load_fresh_at(home: &Path) -> Result<SubscriptionCredentials, String> {
 /// Typed variant of [`load_fresh_at`] preserving structured error variants
 /// (#3553).
 pub fn load_fresh_typed_at(home: &Path) -> Result<SubscriptionCredentials, CodexAuthLoadError> {
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let _lock = acquire_lock_typed(home)?;
+    load_fresh_typed_at_with_lock_timeout(home, LOCK_TIMEOUT)
+}
+
+pub(crate) fn load_fresh_typed_at_with_lock_timeout(
+    home: &Path,
+    lock_timeout: Duration,
+) -> Result<SubscriptionCredentials, CodexAuthLoadError> {
+    let now = now_unix();
+    // Fast path: `save_locked` replaces `codex-auth.json` atomically, so an
+    // unexpired record can be read without contending on `codex-auth.lock`.
+    // Any error, missing file, or expired/near-expiry record falls through to
+    // the locked slow path (including Windows atomic-replace races).
+    if let Ok(Some(current)) = load_typed_at(home) {
+        if !credentials_expired(&current, now) {
+            return Ok(current);
+        }
+    }
+    let _lock = acquire_lock_typed_with_timeout(home, lock_timeout)?;
+    let now = now_unix();
     let current = load_typed_at(home)?.ok_or(CodexAuthLoadError::Missing)?;
-    if current
-        .expires_at_unix
-        .is_none_or(|expiry| expiry > now_unix.saturating_add(60))
-    {
+    if !credentials_expired(&current, now) {
         return Ok(current);
     }
     refresh_locked_typed(home, current, refresh_remote_typed)
@@ -358,16 +382,42 @@ fn retry_refresh(
     Err(RefreshFailure::Temporary)
 }
 
+#[derive(Deserialize)]
+struct RefreshTokenResponse {
+    access_token: String,
+    refresh_token: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+const MAX_REFRESH_RESPONSE_BYTES: u64 = 64 * 1024;
+
+fn parse_refresh_tokens(
+    reader: impl Read,
+    now_unix: u64,
+) -> Result<(String, String, Option<u64>), RefreshFailure> {
+    let mut raw = Vec::new();
+    reader
+        .take(MAX_REFRESH_RESPONSE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| RefreshFailure::Ambiguous)?;
+    if raw.len() as u64 > MAX_REFRESH_RESPONSE_BYTES {
+        return Err(RefreshFailure::Malformed);
+    }
+    let tokens: RefreshTokenResponse =
+        serde_json::from_slice(&raw).map_err(|_| RefreshFailure::Malformed)?;
+    if tokens.access_token.trim().is_empty() || tokens.refresh_token.trim().is_empty() {
+        return Err(RefreshFailure::Malformed);
+    }
+    let expiry = tokens
+        .expires_in
+        .map(|seconds| now_unix.saturating_add(seconds));
+    Ok((tokens.access_token, tokens.refresh_token, expiry))
+}
+
 fn refresh_remote_once(
     refresh_token: &str,
 ) -> Result<(String, String, Option<u64>), RefreshFailure> {
-    #[derive(Deserialize)]
-    struct Tokens {
-        access_token: String,
-        refresh_token: String,
-        #[serde(default)]
-        expires_in: Option<u64>,
-    }
     let agent = crate::http_client::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(5))
@@ -389,19 +439,7 @@ fn refresh_remote_once(
                 classify_refresh_status(status, response)
             }
         })?;
-    let tokens: Tokens =
-        serde_json::from_reader(response.into_reader()).map_err(|_| RefreshFailure::Malformed)?;
-    if tokens.access_token.trim().is_empty() || tokens.refresh_token.trim().is_empty() {
-        return Err(RefreshFailure::Malformed);
-    }
-    let expiry = tokens.expires_in.map(|seconds| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            .saturating_add(seconds)
-    });
-    Ok((tokens.access_token, tokens.refresh_token, expiry))
+    parse_refresh_tokens(response.into_reader(), now_unix())
 }
 
 fn classify_refresh_status(status: u16, response: crate::http_client::Response) -> RefreshFailure {
@@ -1142,5 +1180,114 @@ mod tests {
         assert_eq!(claims.account_id.as_deref(), Some("acct-1"));
         assert_eq!(claims.expires_at_unix, Some(123));
         assert_eq!(claims.nonce.as_deref(), Some("expected-nonce"));
+    }
+
+    #[test]
+    fn fresh_credentials_load_without_waiting_on_exclusive_lock() {
+        let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let credentials = SubscriptionCredentials {
+            access_token: "fresh-access-secret".to_string(),
+            refresh_token: "fresh-refresh-secret".to_string(),
+            account_id: Some("acct-fresh".to_string()),
+            email: Some("person@example.test".to_string()),
+            expires_at_unix: Some(now_unix().saturating_add(3600)),
+        };
+        save_at(home.path(), &credentials).unwrap();
+        let _held_lock = acquire_lock_typed(home.path()).unwrap();
+
+        let started = Instant::now();
+        let loaded = load_fresh_typed_at(home.path())
+            .expect("unexpired credentials must load immediately without waiting on lock");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "fresh read waited on exclusive lock: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(loaded, credentials);
+    }
+
+    #[test]
+    fn parse_refresh_tokens_classifies_io_errors_as_ambiguous_and_bad_json_as_malformed() {
+        struct FailingReader {
+            kind: std::io::ErrorKind,
+        }
+        impl Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    self.kind,
+                    "simulated transport failure",
+                ))
+            }
+        }
+
+        struct PartialThenResetReader<'a> {
+            prefix: &'a [u8],
+            sent: bool,
+        }
+        impl Read for PartialThenResetReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let n = self.prefix.len().min(buf.len());
+                    buf[..n].copy_from_slice(&self.prefix[..n]);
+                    Ok(n)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "connection reset",
+                    ))
+                }
+            }
+        }
+
+        let timed_out = parse_refresh_tokens(
+            FailingReader {
+                kind: std::io::ErrorKind::TimedOut,
+            },
+            1_000,
+        );
+        assert_eq!(timed_out, Err(RefreshFailure::Ambiguous));
+        assert_eq!(
+            CodexAuthLoadError::from(timed_out.unwrap_err()),
+            CodexAuthLoadError::RefreshTemporary
+        );
+
+        let mid_stream_reset = parse_refresh_tokens(
+            PartialThenResetReader {
+                prefix: br#"{"access_token":"partial"#,
+                sent: false,
+            },
+            1_000,
+        );
+        assert_eq!(mid_stream_reset, Err(RefreshFailure::Ambiguous));
+
+        for invalid in [
+            b"not-json".as_slice(),
+            br#"{"access_token":"a"}"#,
+            br#"{"access_token":" ","refresh_token":"r"}"#,
+            br#"{"access_token":"a","refresh_token":""}"#,
+        ] {
+            let err = parse_refresh_tokens(invalid, 1_000).unwrap_err();
+            assert_eq!(err, RefreshFailure::Malformed);
+            assert_eq!(
+                CodexAuthLoadError::from(err),
+                CodexAuthLoadError::RefreshMalformed
+            );
+        }
+
+        let valid = parse_refresh_tokens(
+            br#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#
+                .as_slice(),
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(
+            valid,
+            (
+                "new-access".to_string(),
+                "new-refresh".to_string(),
+                Some(4_600)
+            )
+        );
     }
 }
