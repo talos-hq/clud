@@ -1,3 +1,4 @@
+# pyright: strict
 """Single source of truth for the CI target matrix.
 
 Emits the `build` and `test` matrices consumed by `.github/workflows/ci.yml`.
@@ -14,20 +15,47 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Literal
 
 from ci.ci_types import JsonValue
 from ci.path_routing import RouteSelection, route_changed_files
 from ci.windows_sensitive import windows_reasons
 
+
 # `zigbuild` is gone: the strategy was retired when soldr took ownership of
 # the Linux cross (#859); `ci/xbuild.py::cargo_argv` refuses it structurally.
 # `native` remains only as xbuild's local-development default — no CI lane
 # uses it (#863).
-Strategy = Literal["native", "soldr"]
-TargetTier = Literal["core", "full"]
-Mode = Literal["minimal", "extended", "full", "windows", "macos"]
+class Strategy(Enum):
+    NATIVE = "native"
+    SOLDR = "soldr"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+class TargetTier(Enum):
+    CORE = "core"
+    FULL = "full"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+class Mode(Enum):
+    MINIMAL = "minimal"
+    EXTENDED = "extended"
+    FULL = "full"
+    WINDOWS = "windows"
+    MACOS = "macos"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
 
 FULL_TIER_LABEL = "ci-full"
 EXTENDED_TIER_LABEL = "ci-test"
@@ -64,17 +92,53 @@ class Target:
 
 
 TARGETS: tuple[Target, ...] = (
-    Target("x86_64-unknown-linux-gnu", "ubuntu-24.04", "soldr", "core", "wheels-linux-x86"),
-    Target("x86_64-pc-windows-msvc", "windows-2025", "soldr", "core", "wheels-windows-x86"),
-    Target("aarch64-apple-darwin", "macos-15", "soldr", "full", "wheels-macos-arm"),
-    Target("aarch64-unknown-linux-gnu", "ubuntu-24.04-arm", "soldr", "full", "wheels-linux-arm"),
+    Target(
+        "x86_64-unknown-linux-gnu",
+        "ubuntu-24.04",
+        Strategy.SOLDR,
+        TargetTier.CORE,
+        "wheels-linux-x86",
+    ),
+    Target(
+        "x86_64-pc-windows-msvc",
+        "windows-2025",
+        Strategy.SOLDR,
+        TargetTier.CORE,
+        "wheels-windows-x86",
+    ),
+    Target(
+        "aarch64-apple-darwin",
+        "macos-15",
+        Strategy.SOLDR,
+        TargetTier.FULL,
+        "wheels-macos-arm",
+    ),
+    Target(
+        "aarch64-unknown-linux-gnu",
+        "ubuntu-24.04-arm",
+        Strategy.SOLDR,
+        TargetTier.FULL,
+        "wheels-linux-arm",
+    ),
     # whisper-rs is cfg-excluded on this triple (crates/clud-bin/Cargo.toml:149),
     # so there is no C++/CMake to cross at all -- the cheapest cross in the set.
-    Target("aarch64-pc-windows-msvc", "windows-11-arm", "soldr", "full", "wheels-windows-arm"),
+    Target(
+        "aarch64-pc-windows-msvc",
+        "windows-11-arm",
+        Strategy.SOLDR,
+        TargetTier.FULL,
+        "wheels-windows-arm",
+    ),
     # TEST-006 (#3423): x86_64-apple-darwin executes on Linux via Tier 1 Darling
     # (pure Rust unit tests, no Docker/VM) and Tier 2 KVM (docker-mac-x64 strictly
     # for Darwin kernel-surface tests / binary smoke), never on hosted macos-15-intel.
-    Target("x86_64-apple-darwin", "ubuntu-24.04", "soldr", "full", "wheels-macos-x86"),
+    Target(
+        "x86_64-apple-darwin",
+        "ubuntu-24.04",
+        Strategy.SOLDR,
+        TargetTier.FULL,
+        "wheels-macos-x86",
+    ),
 )
 
 #: The sdist is source-only, so exactly one target must produce it.
@@ -112,14 +176,14 @@ def resolve_tier(  # noqa: C901
             raise ValueError("full dispatch requires a 40-character candidate SHA")
         if not provenance_verified:
             raise ValueError("full dispatch requires verified source/workflow provenance")
-        return "full"
+        return Mode.FULL
     # The nightly native run on main (#1849): every lane, no labels to read.
     if event_name == "schedule":
-        return "full"
+        return Mode.FULL
     # A merge-queue group gets the lanes a main push gets (#2125): native
     # coverage stays on the nightly run, ci-full labels and releases.
     if event_name in ("push", "merge_group"):
-        return "minimal"
+        return Mode.MINIMAL
     if event_name != "pull_request":
         raise ValueError(f"unsupported CI event: {event_name}")
     labels = {label.strip() for label in pr_labels.split(",") if label.strip()}
@@ -132,19 +196,19 @@ def resolve_tier(  # noqa: C901
     if unknown:
         raise ValueError(f"unknown CI labels: {', '.join(sorted(unknown))}")
     if FULL_TIER_LABEL in labels or LEGACY_FULL_TIER_LABEL in labels:
-        return "full"
+        return Mode.FULL
     if EXTENDED_TIER_LABEL in labels:
-        return "extended"
+        return Mode.EXTENDED
     if WINDOWS_TIER_LABEL in labels and MACOS_TIER_LABEL in labels:
         # One mode per run; both native sets together is what ci-full is for.
         raise ValueError(
             f"{WINDOWS_TIER_LABEL} and {MACOS_TIER_LABEL} together: use {FULL_TIER_LABEL}"
         )
     if WINDOWS_TIER_LABEL in labels:
-        return "windows"
+        return Mode.WINDOWS
     if MACOS_TIER_LABEL in labels:
-        return "macos"
-    return "minimal"
+        return Mode.MACOS
+    return Mode.MINIMAL
 
 
 def resolve_hosted_macos_arm(
@@ -182,10 +246,10 @@ def with_auto_windows(tier: Mode, event_name: str, reasons: list[str]) -> Mode:
     """
     if event_name != "pull_request" or not reasons:
         return tier
-    if tier == "minimal":
-        return "windows"
-    if tier == "macos":
-        return "full"
+    if tier is Mode.MINIMAL:
+        return Mode.WINDOWS
+    if tier is Mode.MACOS:
+        return Mode.FULL
     return tier
 
 
@@ -211,13 +275,13 @@ def apply_path_routing(tier: Mode, event_name: str, selection: RouteSelection) -
         if selection.windows:
             effective = with_auto_windows(effective, event_name, list(selection.windows))
         if selection.macos:
-            if effective == "minimal":
-                effective = "macos"
-            elif effective in ("windows", "extended"):
-                effective = "full"
+            if effective is Mode.MINIMAL:
+                effective = Mode.MACOS
+            elif effective in (Mode.WINDOWS, Mode.EXTENDED):
+                effective = Mode.FULL
 
-    run_integration = effective in ("extended", "full")
-    run_harness = effective in ("extended", "full")
+    run_integration = effective in (Mode.EXTENDED, Mode.FULL)
+    run_harness = effective in (Mode.EXTENDED, Mode.FULL)
     if event_name in ("pull_request", "merge_group"):
         run_integration = run_integration or bool(selection.integration)
         run_harness = run_harness or bool(selection.harness)
@@ -245,16 +309,16 @@ def changed_file_routing(changed_files: str) -> RouteSelection:
 
 
 def selected(tier: Mode | TargetTier) -> list[Target]:
-    if tier == "full":
+    if tier in (Mode.FULL, TargetTier.FULL):
         return list(TARGETS)
-    if tier in ("core", "extended"):
-        return [target for target in TARGETS if target.tier == "core"]
-    if tier == "minimal":
+    if tier in (TargetTier.CORE, Mode.EXTENDED):
+        return [target for target in TARGETS if target.tier is TargetTier.CORE]
+    if tier is Mode.MINIMAL:
         return [TARGETS[0]]
-    if tier == "windows":
+    if tier is Mode.WINDOWS:
         # #1652: the routine Linux x64 lanes run too, so CI OK covers them.
         return [TARGETS[0], *(t for t in TARGETS if t.triple == "x86_64-pc-windows-msvc")]
-    if tier == "macos":
+    if tier is Mode.MACOS:
         return [TARGETS[0], *(t for t in TARGETS if t.triple.endswith("-apple-darwin"))]
     raise ValueError(f"unsupported CI tier: {tier}")
 
@@ -273,7 +337,7 @@ def build_matrix(targets: list[Target]) -> dict[str, JsonValue]:
         "include": [
             {
                 "target": target.triple,
-                "strategy": target.strategy,
+                "strategy": target.strategy.to_wire(),
                 "runs-on": target.build_runs_on,
             }
             for target in targets
@@ -305,6 +369,7 @@ def release_matrix() -> dict[str, JsonValue]:
     the artifact that ships.
     """
     base = build_matrix(list(TARGETS))["include"]
+    assert isinstance(base, list)
     by_triple = {target.triple: target for target in TARGETS}
     return {
         "include": [
@@ -314,6 +379,7 @@ def release_matrix() -> dict[str, JsonValue]:
                 "include-sdist": entry["target"] == SDIST_TARGET,
             }
             for entry in base
+            if isinstance(entry, dict)
         ]
     }
 
@@ -464,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
     targets = selected(tier)
     emit(
         {
-            "tier": tier,
+            "tier": tier.to_wire(),
             "auto_windows": json.dumps(list(selection.windows), separators=(",", ":")),
             "auto_macos": json.dumps(list(selection.macos), separators=(",", ":")),
             "run_linux_integration": "true" if run_linux_integration else "false",

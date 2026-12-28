@@ -2,21 +2,38 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import pytest
 import yaml
 
 from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan, evaluate_pre_lint_gate
+from ci.ci_types import JsonValue
 from ci.workflow_plan_dsl import serialize_typed_plan
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 
 
-def _load(name: str) -> dict[str, Any]:
-    return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+@dataclass(frozen=True)
+class _WorkflowJob:
+    needs: object
+    condition: str
+    steps: list[dict[str, JsonValue]]
+
+
+def _load_jobs(name: str) -> dict[str, _WorkflowJob]:
+    doc = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+    raw_jobs = doc["jobs"]
+    return {
+        job_name: _WorkflowJob(
+            needs=job.get("needs"),
+            condition=str(job.get("if", "")),
+            steps=list(job.get("steps", [])),
+        )
+        for job_name, job in raw_jobs.items()
+    }
 
 
 def _minimal_plan_json(*, skip_lint: bool) -> str:
@@ -55,11 +72,11 @@ def _minimal_plan_json(*, skip_lint: bool) -> str:
 def test_lint_job_skips_only_when_attested_and_otherwise_runs(
     skip_lint: bool, cache_maint: str, lint_pool: str, expected: bool
 ) -> None:
-    ci = _load("ci.yml")
-    lint = ci["jobs"]["lint"]
-    assert lint["needs"] == "pre-lint-gate"
+    jobs = _load_jobs("ci.yml")
+    lint = jobs["lint"]
+    assert lint.needs == "pre-lint-gate"
     assert (
-        lint["if"] == "${{ always() && !cancelled() && needs.pre-lint-gate.result == 'success' "
+        lint.condition == "${{ always() && !cancelled() && needs.pre-lint-gate.result == 'success' "
         "&& fromJSON(needs.pre-lint-gate.outputs.plan).allow_lint }}"
     )
     gate = evaluate_pre_lint_gate(
@@ -76,9 +93,9 @@ def test_lint_job_skips_only_when_attested_and_otherwise_runs(
 
 
 def test_lint_pool_skips_when_attested_and_runs_when_unattested() -> None:
-    lint_pool = _load("ci.yml")["jobs"]["lint-pool"]
-    assert lint_pool["needs"] == "static"
-    assert lint_pool["if"] == "${{ fromJSON(needs.static.outputs.plan).run_lint_pool }}"
+    lint_pool = _load_jobs("ci.yml")["lint-pool"]
+    assert lint_pool.needs == "static"
+    assert lint_pool.condition == "${{ fromJSON(needs.static.outputs.plan).run_lint_pool }}"
     assert (
         compute_ci_plan(
             CiPlanInput(
@@ -123,15 +140,15 @@ def test_lint_pool_skips_when_attested_and_runs_when_unattested() -> None:
 
 def test_lint_job_runs_single_soldr_lint_pass_and_retired_dylint_workflow_is_gone() -> None:
     assert not (WORKFLOWS / "_dylint.yml").exists()
-    ci = _load("ci.yml")
-    assert "dylint" not in ci["jobs"]
-    assert "lint-linux-x64" not in ci["jobs"]
-    steps = ci["jobs"]["lint"]["steps"]
+    jobs = _load_jobs("ci.yml")
+    assert "dylint" not in jobs
+    assert "lint-linux-x64" not in jobs
+    steps = jobs["lint"].steps
     assert any(
         "soldr lint rust --check --cross-dylint" in str(step.get("run", "")) for step in steps
     )
     assert not any(step.get("name") == "Test dylint crates" for step in steps)
-    dylint_test_steps = ci["jobs"]["dylint-crates"]["steps"]
+    dylint_test_steps = jobs["dylint-crates"].steps
     assert any(step.get("name") == "Test dylint crates" for step in dylint_test_steps)
     assert any(
         "soldr cargo test --locked" in str(step.get("run", "")) for step in dylint_test_steps

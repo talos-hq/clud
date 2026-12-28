@@ -1,3 +1,4 @@
+# pyright: strict
 """The `clud` package builds exactly two test harnesses (#1726).
 
 `cargo test --workspace --no-run` builds one harness per test-enabled target,
@@ -22,11 +23,17 @@ from pathlib import Path
 
 import tomllib
 
-from ci.banned_empty_harnesses import ROOT, Target, package_targets, workspace_manifests
+from ci.banned_empty_harnesses import (
+    ROOT,
+    CargoTargetKind,
+    Target,
+    package_targets,
+    workspace_manifests,
+)
 
 PACKAGE = "clud"
 #: (kind, name) of every harness the `clud` package may build.
-ALLOWED = frozenset({("lib", "clud"), ("test", "integration")})
+ALLOWED = frozenset({(CargoTargetKind.LIB, "clud"), (CargoTargetKind.TEST, "integration")})
 
 REASON = (
     "the `clud` package builds only its lib unit tests and the one `integration` "
@@ -56,7 +63,7 @@ def main() -> int:
     failures = extra_harnesses()
     for target in failures:
         where = target.manifest.relative_to(ROOT).as_posix()
-        print(f"{where}: {target.kind} `{target.name}`: BANNED -- {REASON}")
+        print(f"{where}: {target.kind.to_wire()} `{target.name}`: BANNED -- {REASON}")
     return 1 if failures else 0
 
 

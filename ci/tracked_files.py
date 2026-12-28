@@ -1,3 +1,4 @@
+# pyright: strict
 """Detect a test run that writes the checkout's tracked files (#1426).
 
 A full `bash test` once left `.claude/settings.json` and `.codex/hooks.json`
@@ -22,8 +23,12 @@ from ci import process
 
 @dataclass(frozen=True)
 class FileState:
-    status: str
+    xy: str
     digest: str | None
+
+    @property
+    def status(self) -> str:
+        return self.xy
 
 
 class Snapshot(dict[str, FileState]):
@@ -80,7 +85,7 @@ def snapshot(root: Path) -> Snapshot | None:
         status, path = entry[:2], entry[3:]
         if "R" in status or "C" in status:
             index += 1  # the rename/copy source follows as its own entry
-        result[path] = FileState(status=status, digest=_digest(root / path))
+        result[path] = FileState(xy=status, digest=_digest(root / path))
     return result
 
 

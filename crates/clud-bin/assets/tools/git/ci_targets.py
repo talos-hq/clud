@@ -47,6 +47,9 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import TypeAlias
+
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 EXIT_OK = 0
 EXIT_USAGE = 1
@@ -94,7 +97,7 @@ def _toolchain_targets(root: Path) -> list[str]:
     return found
 
 
-def discover(root: Path, host: str | None = None) -> dict[str, object]:  # noqa: C901
+def discover(root: Path, host: str | None = None) -> dict[str, JsonValue]:  # noqa: C901
     if not (root / "Cargo.toml").is_file():
         return {"rust": False, "targets": [], "skipped": []}
     seen: dict[str, str] = {}
@@ -118,7 +121,8 @@ def discover(root: Path, host: str | None = None) -> dict[str, object]:  # noqa:
     for triple in _toolchain_targets(root):
         add(triple, "rust-toolchain")
 
-    targets, skipped = [], []
+    targets: list[JsonValue] = []
+    skipped: list[JsonValue] = []
     for triple, source in seen.items():
         if triple == host:
             continue
@@ -130,7 +134,7 @@ def discover(root: Path, host: str | None = None) -> dict[str, object]:  # noqa:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="ci_targets", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(prog="ci_targets", description=(__doc__ or "").split("\n")[0])
     parser.add_argument("--root", default=".", help="repository root (default: cwd)")
     parser.add_argument("--host", help="host triple to leave out of the targets")
     try:

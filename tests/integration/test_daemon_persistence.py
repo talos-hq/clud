@@ -33,7 +33,7 @@ class TestDaemonCentralizedPersistence:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -43,6 +43,7 @@ class TestDaemonCentralizedPersistence:
             "--mock-sleep-ms",
             "30000",
         )
+        proc, session_id = launched.proc, launched.session_id
 
         wait_for_exit(proc, timeout=10)
         metadata = session_metadata(state_dir, session_id)
@@ -59,7 +60,7 @@ class TestDaemonCentralizedPersistence:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = daemon_env(mock_env, state_dir)
-        proc, session_id = launch_daemonized(
+        launched = launch_daemonized(
             clud_binary,
             env,
             "--codex",
@@ -69,6 +70,7 @@ class TestDaemonCentralizedPersistence:
             "--mock-sleep-ms",
             "3000",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             proc.kill()
             proc.wait(timeout=10)
@@ -94,7 +96,7 @@ class TestDaemonCentralizedPersistence:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = daemon_env(mock_env, state_dir)
-        proc, session_id = launch_daemonized(
+        launched = launch_daemonized(
             clud_binary,
             env,
             "--pty",
@@ -104,6 +106,7 @@ class TestDaemonCentralizedPersistence:
             "--mock-sleep-ms",
             "3000",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             proc.kill()
             proc.wait(timeout=10)
@@ -138,7 +141,7 @@ class TestDaemonCentralizedPersistence:
         paint_path.write_bytes(b"\x1b[2J\x1b[1;1H__HEADER__\x1b[5;1H__FOOTER__")
         state_dir = tmp_path / "daemon-state"
         env = daemon_env(mock_env, state_dir)
-        proc, session_id = launch_daemonized(
+        launched = launch_daemonized(
             clud_binary,
             env,
             "--pty",
@@ -150,6 +153,7 @@ class TestDaemonCentralizedPersistence:
             "--mock-sleep-ms",
             "3000",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             # Wait until the PTY worker has ingested the paint markers into its
             # TerminalCapture and flushed `<state_dir>/logs/<session_id>.log`.
@@ -195,7 +199,7 @@ class TestDaemonCentralizedPersistence:
         # whether any client is still attached.
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -205,6 +209,7 @@ class TestDaemonCentralizedPersistence:
             "--mock-sleep-ms",
             "500",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=5) == 0
 
@@ -234,7 +239,7 @@ class TestDaemonCentralizedPersistence:
         # crashing, then exit cleanly once the session is dead.
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -244,6 +249,7 @@ class TestDaemonCentralizedPersistence:
             "--mock-sleep-ms",
             "400",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=5) == 0
 
@@ -310,7 +316,7 @@ class TestDaemonCentralizedPersistence:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -320,6 +326,7 @@ class TestDaemonCentralizedPersistence:
             "--mock-sleep-ms",
             "400",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=5) == 0
 
@@ -362,7 +369,7 @@ class TestDaemonCentralizedPersistence:
                 os.fsync(stream.fileno())
 
         trace("launch initial session")
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -372,6 +379,7 @@ class TestDaemonCentralizedPersistence:
             "--mock-sleep-ms",
             "30000",
         )
+        proc, session_id = launched.proc, launched.session_id
         wait_for_exit(proc, timeout=10)
 
         # Snapshot is populated; capture all relevant pids while they're alive.
@@ -415,7 +423,7 @@ class TestDaemonCentralizedPersistence:
         # parent process calls `ensure_daemon()` -> `cleanup_stale_state()`
         # before the new daemon child starts.
         trace("launch replacement session")
-        proc2, session_id_2 = launch_detached(
+        launched2 = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -425,6 +433,7 @@ class TestDaemonCentralizedPersistence:
             "--mock-sleep-ms",
             "3000",
         )
+        proc2, session_id_2 = launched2.proc, launched2.session_id
         try:
             wait_for_exit(proc2, timeout=10)
 
@@ -463,7 +472,7 @@ class TestDaemonCentralizedPersistence:
         # Use a backend that lives long enough to outlive the eviction
         # heartbeat (2s) plus our buffer — but short enough that the
         # second attach can wait it out and exit cleanly within timeout.
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -473,7 +482,8 @@ class TestDaemonCentralizedPersistence:
             "--mock-sleep-ms",
             "8000",
         )
-        first_attach: process.Popen[str] | None = None
+        proc, session_id = launched.proc, launched.session_id
+        first_attach: process.Popen | None = None
         try:
             wait_for_exit(proc, timeout=10)
 
@@ -506,6 +516,7 @@ class TestDaemonCentralizedPersistence:
             # Force-kill (no graceful shutdown) — leaves a half-closed TCP
             # socket on the daemon's side until the heartbeat or next attach
             # evicts the dead peer.
+            assert first_attach.pid is not None
             kill_process_only(first_attach.pid)
             first_attach.wait(timeout=5)
 

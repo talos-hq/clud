@@ -9,6 +9,7 @@ a checklist entry, or when a checklist entry points at a file that is gone.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -18,13 +19,20 @@ MARKER = "<!-- manual-windows-probes -->"
 COMMAND_RE = re.compile(r"soldr cargo test -p clud --test (\S+) (\S+) -- --ignored")
 
 
-def _discover_manual_probes() -> dict[str, tuple[str, str, Path]]:
-    """Map file stem -> (test target, libtest filter, path) for manual probes.
+@dataclass(frozen=True)
+class _ManualProbe:
+    target: str
+    module: str
+    path: Path
+
+
+def _discover_manual_probes() -> dict[str, _ManualProbe]:
+    """Map file stem -> manual probe metadata.
 
     The target is the directory under `tests/` (`integration`, #1726); the
     filter is the probe's module path inside it (`reaper::wedge_watchdog_e2e`).
     """
-    probes: dict[str, tuple[str, str, Path]] = {}
+    probes: dict[str, _ManualProbe] = {}
     for path in sorted(TESTS_DIR.rglob("*.rs")):
         text = path.read_text(encoding="utf-8")
         if "#[ignore" not in text or "run manually" not in text.lower():
@@ -32,7 +40,7 @@ def _discover_manual_probes() -> dict[str, tuple[str, str, Path]]:
         rel = path.relative_to(TESTS_DIR)
         target = rel.parts[0] if len(rel.parts) > 1 else path.stem
         module = "::".join([*rel.parts[1:-1], path.stem]) if len(rel.parts) > 1 else path.stem
-        probes[path.stem] = (target, module, path)
+        probes[path.stem] = _ManualProbe(target, module, path)
     return probes
 
 
@@ -47,10 +55,10 @@ def test_every_run_manually_ignored_test_is_in_the_checklist() -> None:
         "section for manually-run Windows probes (issue #1368)."
     )
     missing = []
-    for target, module, path in _discover_manual_probes().values():
-        command = _expected_command(target, module)
+    for probe in _discover_manual_probes().values():
+        command = _expected_command(probe.target, probe.module)
         if command not in doc:
-            missing.append(f"{path.relative_to(REPO_ROOT)}: expected `{command}`")
+            missing.append(f"{probe.path.relative_to(REPO_ROOT)}: expected `{command}`")
     assert not missing, (
         "Manually-run ignored probes are not listed in "
         f"{CI_DOC.relative_to(REPO_ROOT)} (see issue #1368):\n  " + "\n  ".join(missing)

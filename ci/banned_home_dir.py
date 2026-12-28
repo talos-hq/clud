@@ -1,3 +1,4 @@
+# pyright: strict
 """clud resolves the user's home directory in exactly one place (#1836).
 
 `crates/clud-bin/src/home.rs::user_home` owns the precedence (Windows:

@@ -13,6 +13,7 @@ import os
 import shutil
 from pathlib import Path
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -35,10 +36,10 @@ def _cmd_scan_binary() -> Path:
     raise AssertionError("clud-cmd-scan test binary not found")
 
 
-def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
+def _env(tmp_path: Path, **extra: str) -> EnvDict:
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     for key in ("CLUD_REPEAT_CALL_LIMIT", "CLUD_ALLOW_ALL_CMDS", "CLUD_BAD_CMD_OVERRIDE"):
         env.pop(key, None)
     env.update(

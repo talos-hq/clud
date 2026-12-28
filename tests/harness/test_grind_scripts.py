@@ -17,9 +17,17 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Sequence
 from typing import Any
 
-from tests.harness.harness import Harness, RunResult
+from tests.harness.harness import (
+    Harness,
+    JsonMapping,
+    MockStep,
+    MutableJsonMapping,
+    RunResult,
+    WireObject,
+)
 from tests.harness.test_grind import (
     _after,
     _bash,
@@ -118,11 +126,19 @@ def _record_run_json(h: Harness, scripts: dict[str, str]) -> None:
     path.write_text(json.dumps({"verify": scripts}, indent=1), encoding="utf-8")
 
 
-def _ran(h: Harness) -> list[dict[str, Any]]:
+class _RanEntry(WireObject):
+    """One recorded lint/test script invocation in `ran.jsonl`."""
+
+
+def _ran(h: Harness) -> list[_RanEntry]:
     path = h.logs / "ran.jsonl"
     if not path.is_file():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    return [
+        _RanEntry(json.loads(line))
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line
+    ]
 
 
 # ---- scripted roles ------------------------------------------------------------
@@ -145,12 +161,12 @@ def _push_cmd(h: Harness, goal: str, *, branch_exists: bool = False) -> str:
     )
 
 
-def _pushed(goal: str) -> dict[str, Any]:
+def _pushed(goal: str) -> MockStep:
     url = f"https://github.com/o/r/pull/grind/{goal}"
     return _structured({"pushed": True, "pr_url": url, "summary": "pushed"})
 
 
-def _verify_then_push(h: Harness, goal: str) -> list[dict[str, Any]]:
+def _verify_then_push(h: Harness, goal: str) -> list[MockStep]:
     """Integrator: lint, then push, each checked green (DD-205: CI runs the suites)."""
     return [
         _bash(_in_repo(h, SCRIPTS["lint"])),
@@ -159,10 +175,12 @@ def _verify_then_push(h: Harness, goal: str) -> list[dict[str, Any]]:
     ]
 
 
-def _set_steps(roles: list[dict[str, Any]], name: str, steps: list[dict[str, Any]]) -> None:
+def _set_steps(
+    roles: Sequence[MutableJsonMapping], name: str, steps: Sequence[JsonMapping]
+) -> None:
     for role in roles:
         if role["name"] == name:
-            role["steps"] = steps
+            role["steps"] = list(steps)
             return
     raise AssertionError(f"no role {name}")
 
@@ -184,7 +202,7 @@ def _index(commands: list[str], needle: str, start: int = 0) -> int:
     raise AssertionError(f"{needle!r} not run after #{start}: {commands}")
 
 
-def _grind(h: Harness, roles: list[dict[str, Any]], **args: Any) -> RunResult:
+def _grind(h: Harness, roles: Sequence[JsonMapping], **args: Any) -> RunResult:
     extra_env = args.pop("extra_env", None)
     script = _script(h, "sequential", _goals("g"), roles, **args)
     result = h.run("start grind", script, timeout=300, extra_env=extra_env)

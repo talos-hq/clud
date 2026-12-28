@@ -14,13 +14,22 @@ from __future__ import annotations
 
 import json
 import signal
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 
+from ci.ci_types import StrMap
 from tests import process
 from tests._timeouts import scaled_float, scaled_http_conn
+
+
+@dataclass(frozen=True)
+class _RecordedRequest:
+    path: str
+    headers: StrMap
+
 
 pytestmark = pytest.mark.integration
 
@@ -41,21 +50,20 @@ def test_serve_lists_and_retrieves_gemini_models(
         "stop_reason": "end_turn",
         "usage": {"input_tokens": 1, "output_tokens": 1},
     }
-    requests: list[tuple[str, dict[str, str]]] = []
-    owner = type("Fake", (), {})()
+    requests: list[_RecordedRequest] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
             pass
 
         def do_GET(self) -> None:
-            requests.append((self.path, dict(self.headers)))
+            requests.append(_RecordedRequest(path=self.path, headers=StrMap(self.headers)))
             self.reply({"data": [{"id": "claude-test", "type": "model"}], "has_more": False})
 
         def do_POST(self) -> None:
             size = int(self.headers.get("Content-Length", "0"))
             self.rfile.read(size)
-            requests.append((self.path, dict(self.headers)))
+            requests.append(_RecordedRequest(path=self.path, headers=StrMap(self.headers)))
             self.reply(message)
 
         def reply(self, payload: dict) -> None:
@@ -66,10 +74,10 @@ def test_serve_lists_and_retrieves_gemini_models(
             self.end_headers()
             self.wfile.write(body)
 
-    owner.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    owner.thread = threading.Thread(target=owner.server.serve_forever, daemon=True)
-    owner.thread.start()
-    upstream = f"https://127.0.0.1:{owner.server.server_port}"
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    upstream = f"https://127.0.0.1:{server.server_port}"
 
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -110,10 +118,11 @@ def test_serve_lists_and_retrieves_gemini_models(
         assert isinstance(line, str), (line, child.poll())
         assert "listening at " in line, (line, child.poll())
         address = urlsplit(line.strip().split("listening at ", 1)[1])
-        assert address.hostname == "127.0.0.1"
+        host = address.hostname
+        assert host == "127.0.0.1"
 
         def call(method: str, path: str, body: dict | None = None):
-            connection = scaled_http_conn(address.hostname, address.port, timeout=20)
+            connection = scaled_http_conn(host, address.port, timeout=20)
             headers = {"x-api-key": client_token}
             if body is not None:
                 headers["content-type"] = "application/json"
@@ -168,20 +177,24 @@ def test_serve_lists_and_retrieves_gemini_models(
         assert status == 200, data
         payload = json.loads(data)
         assert payload["candidates"][0]["content"]["parts"][0]["text"] == "kimi", payload
-        posts = [(path, headers) for path, headers in requests if path.endswith("/v1/messages")]
+        posts = [req for req in requests if req.path.endswith("/v1/messages")]
         assert posts, requests
         # The turn reached the Kimi route, not another provider's.
-        assert posts[-1][1].get("Authorization") == "Bearer kimi-upstream-canary", posts[-1]
+        assert posts[-1].headers.get("Authorization") == "Bearer kimi-upstream-canary", posts[-1]
 
         child.send_signal(signal.SIGINT)
         assert child.wait(timeout=15) == 0
-        stderr = child.stderr.read()
+        assert child.stderr is not None
+        raw_stderr = child.stderr.read()
+        stderr = (
+            raw_stderr if isinstance(raw_stderr, str) else raw_stderr.decode("utf-8", "replace")
+        )
         for secret in (client_token, "kimi-upstream-canary", "deepseek-upstream-canary"):
             assert secret not in stderr
     finally:
         if child.poll() is None:
             child.terminate()
             child.wait(timeout=15)
-        owner.server.shutdown()
-        owner.server.server_close()
-        owner.thread.join(timeout=scaled_float(5))
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=scaled_float(5))

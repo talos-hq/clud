@@ -25,10 +25,12 @@ def extract(
         target = wheel_target(wheel_path.name, version)
         if target is None:
             continue
-        os_name, arch, executable = target
+        os_name, arch, executable = target.os_name, target.arch, target.executable
         if os_name != "windows":
             continue
-        candidates = [suffix for suffix, mapped in DIRECT_TARGETS.items() if mapped == target]
+        candidates = [
+            suffix for suffix, mapped in DIRECT_TARGETS.items() if mapped == target.as_tuple()
+        ]
         if len(candidates) != 1 or (os_name, arch) in found:
             raise ValueError(f"ambiguous target in {wheel_path.name}")
         found.add((os_name, arch))

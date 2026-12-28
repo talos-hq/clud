@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import poll_until, scaled_deadline
@@ -138,14 +139,14 @@ def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / "bin" / "python"
 
 
-def _trampoline_env() -> dict[str, str]:
+def _trampoline_env() -> EnvDict:
     """Run installed clud with its Windows exe-unlock path enabled."""
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     env.pop("CLUD_NO_UNLOCK", None)
     return env
 
 
-def _isolated_env(home: Path) -> dict[str, str]:
+def _isolated_env(home: Path) -> EnvDict:
     """Keep installed-binary tests independent of host clud preferences."""
     env = _trampoline_env()
     env["HOME"] = str(home)

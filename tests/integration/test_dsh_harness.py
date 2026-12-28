@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 
 from .test_mock_agents import _run
@@ -44,7 +45,7 @@ print("OK")
 """
 
 
-def _env(mock_env: dict[str, str], tmp_path: Path, **seed: str) -> dict[str, str]:
+def _env(mock_env: dict[str, str], tmp_path: Path, **seed: str) -> EnvDict:
     vault = tmp_path / "vault"
     vault.mkdir()
     for provider, secret in seed.items():
@@ -54,7 +55,7 @@ def _env(mock_env: dict[str, str], tmp_path: Path, **seed: str) -> dict[str, str
     fake = fake_dir / "dsh"
     fake.write_text(FAKE_DSH, encoding="utf-8")
     fake.chmod(0o755)
-    env = mock_env.copy()
+    env = EnvDict(mock_env)
     for name in PROVIDER_VARS:
         env.pop(name, None)
     env["PATH"] = str(fake_dir) + os.pathsep + env["PATH"]

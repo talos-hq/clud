@@ -1,3 +1,4 @@
+# pyright: strict
 """Call the interpreter `python`, never `python3`.
 
 clud normalizes the interpreter name. On Linux and macOS the system usually

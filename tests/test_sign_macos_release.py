@@ -9,6 +9,7 @@ import stat
 import struct
 import zipfile
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -235,10 +236,16 @@ def _signed_wheel(tmp_path: Path) -> Path:
     )
 
 
+class _NotaryReply(NamedTuple):
+    returncode: int
+    stdout: str
+    stderr: str
+
+
 def _fake_notary(status: str, code: int = 0):
     calls: list[list[str]] = []
 
-    def run(command: list[str]) -> tuple[int, str, str]:
+    def run(command: list[str]) -> _NotaryReply:
         calls.append(command)
         if command[0] == "ditto":
             staged = Path(command[-2])
@@ -251,12 +258,12 @@ def _fake_notary(status: str, code: int = 0):
             if IS_POSIX:
                 assert all(p.stat().st_mode & 0o111 for p in staged.rglob("*") if p.is_file())
             Path(command[-1]).write_bytes(b"zip")
-            return 0, "", ""
+            return _NotaryReply(0, "", "")
         if command[2] == "submit":
             record = {"id": "sub-1", "status": status, "message": "done"}
-            return code, json.dumps(record), "Conducting pre-submission checks..."
+            return _NotaryReply(code, json.dumps(record), "Conducting pre-submission checks...")
         issue = {"message": "The signature does not include a secure timestamp."}
-        return 0, json.dumps({"issues": [issue]}), ""
+        return _NotaryReply(0, json.dumps({"issues": [issue]}), "")
 
     return run, calls
 

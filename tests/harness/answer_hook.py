@@ -24,10 +24,22 @@ from __future__ import annotations
 import json
 import sys
 import time
-from typing import Any
+from collections.abc import Iterable, Iterator, Mapping
+from typing import Any, Protocol, TypeAlias
+
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+AnswerTable: TypeAlias = Mapping[str, str | list[str]]
 
 
-def _label(question: dict[str, Any], table: dict[str, Any]) -> str:
+class _JsonMapping(Protocol):
+    def keys(self) -> Iterable[str]: ...
+    def get(self, key: str, default: Any = None, /) -> Any: ...
+    def __getitem__(self, key: str, /) -> Any: ...
+    def __iter__(self) -> Iterator[str]: ...
+    def __len__(self) -> int: ...
+
+
+def _label(question: _JsonMapping, table: AnswerTable) -> str:
     for key in (question.get("question"), question.get("header"), "*"):
         if isinstance(key, str) and key in table:
             value = table[key]
@@ -41,14 +53,16 @@ def _label(question: dict[str, Any], table: dict[str, Any]) -> str:
 
 
 def answer(
-    tool_input: dict[str, Any],
-    table: dict[str, Any],
+    tool_input: _JsonMapping,
+    table: AnswerTable,
     log_path: str | None = None,
     agent_type: str | None = None,
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     """`tool_input` with ``answers`` filled from `table`; logs each question."""
     questions = [q for q in tool_input.get("questions") or [] if isinstance(q, dict)]
-    answers = {str(q.get("question", "")): _label(q, table) for q in questions}
+    answers: dict[str, JsonValue] = {
+        str(q.get("question", "")): _label(q, table) for q in questions
+    }
     if log_path:
         now = int(time.time() * 1000)
         with open(log_path, "a", encoding="utf-8") as log:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -44,7 +45,14 @@ def project_source(h: Harness, root: Path, name: str) -> None:
     (directory / "settings.json").write_text(json.dumps(settings))
 
 
-def prepare_probe(h: Harness) -> tuple[Path, str, Path]:
+@dataclass(frozen=True)
+class _PreparedProbe:
+    sister: Path
+    command: str
+    observed: Path
+
+
+def prepare_probe(h: Harness) -> _PreparedProbe:
     sister = h.root / "sister repo"
     sister.mkdir()
     h.git("init", "-q", "-b", "master", cwd=sister)
@@ -75,13 +83,14 @@ def prepare_probe(h: Harness) -> tuple[Path, str, Path]:
         "'session_env': os.getenv('CLAUDE_CODE_SESSION_ID')}, stream)\n"
     )
     command = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
-    return sister, command, observed
+    return _PreparedProbe(sister=sister, command=command, observed=observed)
 
 
 @pytest.mark.parametrize("selection", ["default", "agent", "workflow", "session"])
 def test_workflow_repo_context(harness: Harness, selection: str) -> None:
     h = harness
-    sister, command, observed = prepare_probe(h)
+    probe = prepare_probe(h)
+    sister, command, observed = probe.sister, probe.command, probe.observed
     call = {
         "name": "repo-context-probe",
         "args": {

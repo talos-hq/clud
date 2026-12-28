@@ -29,12 +29,14 @@ import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import pytest
 
+from ci.ci_types import EnvDict, JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -53,16 +55,35 @@ SkipUnlessRealClaude = pytest.mark.skipif(
 )
 
 
-def _sse(*events: tuple[str, dict[str, Any]]) -> bytes:
+@dataclass(frozen=True)
+class _SseEvent:
+    name: str
+    payload: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class _StubGateway:
+    base_url: str
+    log_path: Path
+    requests: list[dict[str, JsonValue]]
+
+
+@dataclass(frozen=True)
+class _EffortCase:
+    first: dict[str, JsonValue]
+    second: dict[str, JsonValue]
+
+
+def _sse(*events: _SseEvent) -> bytes:
     return "".join(
-        f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events
+        f"event: {event.name}\ndata: {json.dumps(event.payload)}\n\n" for event in events
     ).encode()
 
 
 def _completion_body(model: str) -> bytes:
     """The canned Anthropic streaming sequence the stub answers with."""
     return _sse(
-        (
+        _SseEvent(
             "message_start",
             {
                 "type": "message_start",
@@ -78,7 +99,7 @@ def _completion_body(model: str) -> bytes:
                 },
             },
         ),
-        (
+        _SseEvent(
             "content_block_start",
             {
                 "type": "content_block_start",
@@ -86,7 +107,7 @@ def _completion_body(model: str) -> bytes:
                 "content_block": {"type": "text", "text": ""},
             },
         ),
-        (
+        _SseEvent(
             "content_block_delta",
             {
                 "type": "content_block_delta",
@@ -94,8 +115,8 @@ def _completion_body(model: str) -> bytes:
                 "delta": {"type": "text_delta", "text": "fixture"},
             },
         ),
-        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-        (
+        _SseEvent("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _SseEvent(
             "message_delta",
             {
                 "type": "message_delta",
@@ -103,28 +124,33 @@ def _completion_body(model: str) -> bytes:
                 "usage": {"output_tokens": 1},
             },
         ),
-        ("message_stop", {"type": "message_stop"}),
+        _SseEvent("message_stop", {"type": "message_stop"}),
     )
 
 
-def _handler_class(log_path: Path) -> type[BaseHTTPRequestHandler]:  # noqa: C901
+class _RecordingHandler(BaseHTTPRequestHandler):
+    requests: ClassVar[list[dict[str, JsonValue]]] = []
+
+
+def _handler_class(log_path: Path) -> type[_RecordingHandler]:  # noqa: C901
     """One stub instance per turn, each with its own JSON-lines request log."""
 
-    class _StubHandler(BaseHTTPRequestHandler):
-        requests: ClassVar[list[dict[str, Any]]] = []
-
-        def _record(self, body: Any) -> None:
-            entry = {
+    class _StubHandler(_RecordingHandler):
+        def _record(self, body: JsonValue) -> None:
+            headers: dict[str, JsonValue] = {
+                name.lower(): value for name, value in self.headers.items()
+            }
+            entry: dict[str, JsonValue] = {
                 "method": self.command,
                 "path": self.path,
-                "headers": {name.lower(): value for name, value in self.headers.items()},
+                "headers": headers,
                 "body": body,
             }
             type(self).requests.append(entry)
             with log_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(entry) + "\n")
 
-        def _json(self, status: int, payload: Any) -> None:
+        def _json(self, status: int, payload: JsonValue) -> None:
             body = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -154,6 +180,7 @@ def _handler_class(log_path: Path) -> type[BaseHTTPRequestHandler]:  # noqa: C90
         def do_POST(self) -> None:
             length = int(self.headers.get("content-length", "0"))
             raw = self.rfile.read(length)
+            body: JsonValue
             try:
                 body = json.loads(raw)
             except json.JSONDecodeError:
@@ -182,7 +209,7 @@ def _handler_class(log_path: Path) -> type[BaseHTTPRequestHandler]:  # noqa: C90
 
 
 @contextmanager
-def _stub_gateway(directory: Path) -> Iterator[tuple[str, Path, list[dict[str, Any]]]]:
+def _stub_gateway(directory: Path) -> Iterator[_StubGateway]:
     """A loopback Anthropic-format stub with a JSON-lines log file."""
     directory.mkdir(parents=True, exist_ok=True)
     log_path = directory / "requests.jsonl"
@@ -192,7 +219,11 @@ def _stub_gateway(directory: Path) -> Iterator[tuple[str, Path, list[dict[str, A
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}", log_path, handler.requests
+        yield _StubGateway(
+            base_url=f"http://127.0.0.1:{server.server_port}",
+            log_path=log_path,
+            requests=handler.requests,
+        )
     finally:
         server.shutdown()
         server.server_close()
@@ -220,7 +251,7 @@ def _claude_command() -> str | None:
     return str(native) if native.is_file() else resolved
 
 
-def _isolated_claude_env(home: Path, base_url: str, capabilities: str | None) -> dict[str, str]:
+def _isolated_claude_env(home: Path, base_url: str, capabilities: str | None) -> EnvDict:
     """The minimum OS environment, plus a dummy credential and a throwaway HOME."""
     allowed = (
         "COMSPEC",
@@ -234,7 +265,7 @@ def _isolated_claude_env(home: Path, base_url: str, capabilities: str | None) ->
         "TMP",
         "WINDIR",
     )
-    env = {name: os.environ[name] for name in allowed if name in os.environ}
+    env = EnvDict({name: os.environ[name] for name in allowed if name in os.environ})
     config = home / "claude-config"
     app_data = home / "app-data"
     local_app_data = home / "local-app-data"
@@ -271,10 +302,10 @@ def _turn(
     session_id: str,
     resume: bool,
     capabilities: str | None,
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     """Run one turn against its own stub; return the captured request."""
-    with _stub_gateway(directory) as (base_url, log_path, requests):
-        env = _isolated_claude_env(home, base_url, capabilities)
+    with _stub_gateway(directory) as gateway:
+        env = _isolated_claude_env(home, gateway.base_url, capabilities)
         command = [
             claude,
             "--print",
@@ -302,18 +333,20 @@ def _turn(
         )
         messages = [
             request
-            for request in requests
-            if request["method"] == "POST" and request["path"].split("?", 1)[0] == "/v1/messages"
+            for request in gateway.requests
+            if request["method"] == "POST"
+            and isinstance(request["path"], str)
+            and request["path"].split("?", 1)[0] == "/v1/messages"
         ]
         # A reused `--session-id` makes the harness exit with "Session ID ... is
         # already in use" and send nothing at all, which would otherwise read as
         # a passing assertion about an empty request set.
         assert messages, f"Claude Code captured no Messages request for effort={effort}"
-        assert log_path.exists(), log_path
+        assert gateway.log_path.exists(), gateway.log_path
         return messages[-1]
 
 
-def _init_frame(stdout: str) -> dict[str, Any]:
+def _init_frame(stdout: str) -> dict[str, JsonValue]:
     for line in stdout.splitlines():
         try:
             frame = json.loads(line)
@@ -328,7 +361,7 @@ def _init_frame(stdout: str) -> dict[str, Any]:
     raise AssertionError(f"no system/init frame in stream-json output: {stdout!r}")
 
 
-def _appended_control(messages: list[Any]) -> dict[str, Any] | None:
+def _appended_control(messages: list[JsonValue]) -> dict[str, JsonValue] | None:
     """The trailing per-turn control message, when the harness emitted one."""
     for message in reversed(messages):
         if (
@@ -341,7 +374,7 @@ def _appended_control(messages: list[Any]) -> dict[str, Any] | None:
     return None
 
 
-def _conversation(messages: list[Any]) -> list[Any]:
+def _conversation(messages: list[JsonValue]) -> list[JsonValue]:
     """The conversation turns, with the harness's own environment block pinned.
 
     The in-conversation environment block is serialized as a content-block
@@ -352,7 +385,7 @@ def _conversation(messages: list[Any]) -> list[Any]:
     every other field (including `output_config`) is compared verbatim. The
     appended per-turn control carries `content: []` and is never rewritten.
     """
-    normalized: list[Any] = []
+    normalized: list[JsonValue] = []
     for message in messages:
         if (
             isinstance(message, dict)
@@ -365,7 +398,7 @@ def _conversation(messages: list[Any]) -> list[Any]:
     return normalized
 
 
-def _run_case(tmp_path: Path, capabilities: str | None) -> dict[str, Any]:
+def _run_case(tmp_path: Path, capabilities: str | None) -> _EffortCase:
     claude = _claude_command()
     if claude is None:
         pytest.fail("Claude Code is not installed; set CLUD_REAL_CLAUDE to its executable")
@@ -392,7 +425,17 @@ def _run_case(tmp_path: Path, capabilities: str | None) -> dict[str, Any]:
         resume=True,
         capabilities=capabilities,
     )
-    return {"first": first, "second": second}
+    return _EffortCase(first=first, second=second)
+
+
+def _as_dict(value: JsonValue) -> dict[str, JsonValue]:
+    assert isinstance(value, dict), value
+    return value
+
+
+def _as_list(value: JsonValue) -> list[JsonValue]:
+    assert isinstance(value, list), value
+    return value
 
 
 @SkipUnlessRealClaude
@@ -403,29 +446,37 @@ def test_per_turn_effort_is_injected_only_with_the_capability_env(tmp_path: Path
     green = _run_case(tmp_path, f"{WIRE_MODEL}=per_turn_effort")
 
     for label, case in (("red", red), ("green", green)):
-        first, second = case["first"], case["second"]
+        first, second = case.first, case.second
         # Both turns really went over the wire against the loopback stub.
-        assert first["path"].split("?", 1)[0] == "/v1/messages"
-        assert first["body"]["model"] == WIRE_MODEL
-        assert second["body"]["model"] == WIRE_MODEL
+        first_path = first["path"]
+        assert isinstance(first_path, str)
+        assert first_path.split("?", 1)[0] == "/v1/messages"
+        first_body = _as_dict(first["body"])
+        second_body = _as_dict(second["body"])
+        assert first_body["model"] == WIRE_MODEL
+        assert second_body["model"] == WIRE_MODEL
 
         # The effort level travels top-level on both turns either way.
-        assert first["body"]["output_config"]["effort"] == FIRST_EFFORT
-        assert second["body"]["output_config"]["effort"] == SECOND_EFFORT
+        assert _as_dict(first_body["output_config"])["effort"] == FIRST_EFFORT
+        assert _as_dict(second_body["output_config"])["effort"] == SECOND_EFFORT
 
         # Turn 1's conversation is an exact serialized prefix of turn 2's: the
         # resume replayed history rather than rebuilding it.
-        first_conversation = _conversation(first["body"]["messages"])
-        second_conversation = _conversation(second["body"]["messages"])
+        first_messages = _as_list(first_body["messages"])
+        second_messages = _as_list(second_body["messages"])
+        first_conversation = _conversation(first_messages)
+        second_conversation = _conversation(second_messages)
         assert len(second_conversation) > len(first_conversation), label
         assert json.dumps(second_conversation[: len(first_conversation)]) == json.dumps(
             first_conversation
         ), label
 
-        appended = _appended_control(second["body"]["messages"])
-        beta = second["headers"].get("anthropic-beta", "")
+        appended = _appended_control(second_messages)
+        second_headers = _as_dict(second["headers"])
+        beta = second_headers.get("anthropic-beta", "")
+        assert isinstance(beta, str)
         expected = label == "green"
-        assert (appended is not None) is expected, f"{label}: {second['body']['messages']!r}"
+        assert (appended is not None) is expected, f"{label}: {second_messages!r}"
         assert (PER_TURN_CONTROL_BETA in beta) is expected, f"{label}: {beta!r}"
         if expected:
             assert appended == {
@@ -434,8 +485,11 @@ def test_per_turn_effort_is_injected_only_with_the_capability_env(tmp_path: Path
                 "output_config": {"effort": SECOND_EFFORT},
             }
         else:
-            assert _appended_control(first["body"]["messages"]) is None
-            assert PER_TURN_CONTROL_BETA not in first["headers"].get("anthropic-beta", "")
+            assert _appended_control(first_messages) is None
+            first_headers = _as_dict(first["headers"])
+            first_beta = first_headers.get("anthropic-beta", "")
+            assert isinstance(first_beta, str)
+            assert PER_TURN_CONTROL_BETA not in first_beta
 
 
 @SkipUnlessRealClaude
@@ -453,7 +507,7 @@ def test_system_init_reports_the_per_turn_effort_capability(tmp_path: Path) -> N
     for capabilities, expected_active in expected.items():
         case = tmp_path / (capabilities or "red")
         session_id = str(uuid.uuid4())
-        with _stub_gateway(case / "turn-1") as (base_url, _log, _requests):
+        with _stub_gateway(case / "turn-1") as gateway:
             completed = process.run(
                 [
                     claude,
@@ -476,7 +530,7 @@ def test_system_init_reports_the_per_turn_effort_capability(tmp_path: Path) -> N
                 capture_output=True,
                 text=True,
                 timeout=60,
-                env=_isolated_claude_env(case / "home", base_url, capabilities),
+                env=_isolated_claude_env(case / "home", gateway.base_url, capabilities),
                 stdin=process.DEVNULL,
             )
         init = _init_frame(completed.stdout)

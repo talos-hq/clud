@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 
-from ci.workflow_plan_dsl import write_typed_plan
+from ci.workflow_plan_dsl import BuildTarget, RunnerEnv, RunnerOs, write_typed_plan
 
 
 class TestSuite(Enum):
@@ -56,20 +56,21 @@ def compute_timeout_minutes(
     target: str, suite: TestSuite, *, has_runner_labels: bool = False
 ) -> int:
     """Single source of truth for `_run-tests.yml` job `timeout-minutes`."""
+    parsed_target = BuildTarget.from_wire(target)
     if suite is TestSuite.KVM_KERNEL:
         return 60
     if suite is TestSuite.DARLING_UNIT:
         return 45
-    if "apple-darwin" in target:
+    if parsed_target.is_macos:
         return 60
-    if target == "aarch64-pc-windows-msvc" and suite is TestSuite.INTEGRATION:
+    if parsed_target is BuildTarget.WINDOWS_ARM64 and suite is TestSuite.INTEGRATION:
         return 60
     if has_runner_labels and suite in (TestSuite.INTEGRATION, TestSuite.HARNESS):
         return 45
-    if target in (
-        "x86_64-pc-windows-msvc",
-        "aarch64-pc-windows-msvc",
-        "aarch64-unknown-linux-gnu",
+    if parsed_target in (
+        BuildTarget.WINDOWS_X64,
+        BuildTarget.WINDOWS_ARM64,
+        BuildTarget.LINUX_ARM64,
     ) and suite in (TestSuite.UNIT, TestSuite.INTEGRATION):
         return 45
     return 20
@@ -77,11 +78,11 @@ def compute_timeout_minutes(
 
 def compute_timeout_scale(*, target: str, runner_os: str, runner_env: str) -> int:
     """Compute `CLUD_TEST_TIMEOUT_SCALE` for the runner class and target."""
-    if runner_env.strip().lower() == "self-hosted":
+    if RunnerEnv.from_wire(runner_env) is RunnerEnv.SELF_HOSTED:
         return 6
-    if target == "aarch64-unknown-linux-gnu":
+    if BuildTarget.from_wire(target) is BuildTarget.LINUX_ARM64:
         return 4
-    if runner_os.strip().lower() == "windows":
+    if RunnerOs.from_wire(runner_os) is RunnerOs.WINDOWS:
         return 3
     return 1
 
@@ -121,14 +122,16 @@ def compute_run_tests_plan(inp: RunTestsPlanInput) -> RunTestsPlan:
     is_darling_unit = inp.suite is TestSuite.DARLING_UNIT
     is_kvm_kernel = inp.suite is TestSuite.KVM_KERNEL
     is_standard_bundle = not (is_wheel_smoke or is_darling_unit or is_kvm_kernel)
+    parsed_target = BuildTarget.from_wire(inp.target)
     run_kitty_gui_smoke = (
-        inp.target == "x86_64-pc-windows-msvc" and inp.suite is TestSuite.INTEGRATION
+        parsed_target is BuildTarget.WINDOWS_X64 and inp.suite is TestSuite.INTEGRATION
     )
     install_glab = inp.suite is TestSuite.UNIT
     install_claude_code = inp.suite is TestSuite.HARNESS
     native_window_runtime = inp.shard in (TestShard.ALL, TestShard.PY1OF3)
     self_hosted_linux = (
-        inp.runner_os.strip().lower() == "linux" and inp.runner_env.strip().lower() == "self-hosted"
+        RunnerOs.from_wire(inp.runner_os) is RunnerOs.LINUX
+        and RunnerEnv.from_wire(inp.runner_env) is RunnerEnv.SELF_HOSTED
     )
     use_private_home = self_hosted_linux and inp.shard in (TestShard.RUST, TestShard.ALL)
     bundle_name = "" if is_wheel_smoke else f"bundle-{inp.target}"

@@ -42,9 +42,24 @@ import argparse
 import json
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeAlias
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
+
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+
+
+class CiSurface(dict[str, int]):
+    """Counts of workflow triggers in a repository's .github/workflows."""
+
+
+@dataclass(frozen=True)
+class BaseGate:
+    gate: dict[str, JsonValue]
+    label: str
+    why: list[str]
 
 TRUST_SURFACE_PATHS = [
     ".github/**",
@@ -149,7 +164,7 @@ def _jobs_cover_non_lint(jobs_block: str) -> bool:
     return False
 
 
-def detect_attestation(repo: Path) -> dict[str, object]:
+def detect_attestation(repo: Path) -> dict[str, JsonValue]:
     corpus = _push_help_corpus(repo)
     policy_path = repo / "ci-attestations.yml"
     policy = _read_text(policy_path)
@@ -169,6 +184,7 @@ def detect_attestation(repo: Path) -> dict[str, object]:
         binding = "input_keyed" if re.search(r"(?m)^\s+inputs\s*:", lanes_block) else "exact"
         fast_path_pr = (mode == "enforcing") and _jobs_cover_non_lint(jobs_block)
 
+    trust_surface: list[JsonValue] = list(TRUST_SURFACE_PATHS)
     return {
         "mode": mode,
         "fast_path_pr": fast_path_pr,
@@ -176,7 +192,7 @@ def detect_attestation(repo: Path) -> dict[str, object]:
         "push_supports_draft": "--draft" in corpus,
         "push_supports_no_pr": "--no-pr" in corpus,
         "push_supports_replace_head": "--replace-remote-head" in corpus,
-        "trust_surface_paths": list(TRUST_SURFACE_PATHS),
+        "trust_surface_paths": trust_surface,
     }
 
 
@@ -283,19 +299,21 @@ def _has_filter_keys(push_block: str) -> bool:
     return bool(re.search(r"\b(?:branches|branches-ignore|tags|tags-ignore)\s*:", push_block))
 
 
-def detect_ci_surface(repo: Path, *, base: str = "main") -> dict[str, int]:
+def detect_ci_surface(repo: Path, *, base: str = "main") -> CiSurface:
     wf_dir = repo / ".github" / "workflows"
     pr_wfs = 0
     draft_guarded = 0
     merge_group_wfs = 0
     unfiltered_push_wfs = 0
     if not wf_dir.is_dir():
-        return {
-            "pr_workflows": 0,
-            "draft_guarded_pr_workflows": 0,
-            "merge_group_workflows": 0,
-            "unfiltered_push_workflows": 0,
-        }
+        return CiSurface(
+            {
+                "pr_workflows": 0,
+                "draft_guarded_pr_workflows": 0,
+                "merge_group_workflows": 0,
+                "unfiltered_push_workflows": 0,
+            }
+        )
     for path in sorted(wf_dir.iterdir()):
         if path.suffix not in {".yml", ".yaml"} or not path.is_file():
             continue
@@ -318,16 +336,18 @@ def detect_ci_surface(repo: Path, *, base: str = "main") -> dict[str, int]:
         push_block = _trigger_subblock(on_text, "push")
         if push_block is not None and not _has_filter_keys(push_block):
             unfiltered_push_wfs += 1
-    return {
-        "pr_workflows": pr_wfs,
-        "draft_guarded_pr_workflows": draft_guarded,
-        "merge_group_workflows": merge_group_wfs,
-        "unfiltered_push_workflows": unfiltered_push_wfs,
-    }
+    return CiSurface(
+        {
+            "pr_workflows": pr_wfs,
+            "draft_guarded_pr_workflows": draft_guarded,
+            "merge_group_workflows": merge_group_wfs,
+            "unfiltered_push_workflows": unfiltered_push_wfs,
+        }
+    )
 
 
 def _select_holding_mode(
-    attestation: dict[str, object], ci_surface: dict[str, int]
+    attestation: dict[str, JsonValue], ci_surface: CiSurface
 ) -> str:
     pr_wfs = ci_surface["pr_workflows"]
     all_guarded = pr_wfs > 0 and ci_surface["draft_guarded_pr_workflows"] == pr_wfs
@@ -343,9 +363,9 @@ def detect_stacking(
     *,
     kind: str,
     land: str,
-    attestation: dict[str, object],
-    ci_surface: dict[str, int],
-) -> dict[str, object]:
+    attestation: dict[str, JsonValue],
+    ci_surface: CiSurface,
+) -> dict[str, JsonValue]:
     has_merge_queue = land == "merge_queue" or (
         land == "auto" and ci_surface["merge_group_workflows"] > 0
     )
@@ -370,47 +390,52 @@ def detect_stacking(
     }
 
 
-def _detect_base_gate(repo: Path) -> tuple[dict[str, object], str, list[str]]:
+def _detect_base_gate(repo: Path) -> BaseGate:
     why: list[str] = []
     if (repo / "push").is_file():
         why.append(
             "./push exists: it proves the attested lanes and pushes, so it is the whole gate"
         )
-        return {"push": "./push", "commands": []}, "push_script", why
+        return BaseGate({"push": "./push", "commands": []}, "push_script", why)
     if is_rust(repo):
         why.append("Rust workspace without ./push: host lint and host unit tests through soldr")
-        cmds = ["soldr lint --host-only", "SOLDR_PORCELAIN=1 soldr cargo test --workspace"]
-        return {"push": None, "commands": cmds}, "rust", why
+        cmds: list[JsonValue] = [
+            "soldr lint --host-only",
+            "SOLDR_PORCELAIN=1 soldr cargo test --workspace",
+        ]
+        return BaseGate({"push": None, "commands": cmds}, "rust", why)
     cmds = [f"./{name}" for name in ("lint", "test") if (repo / name).is_file()]
     if cmds:
         why.append(
             "repository scripts; the router may narrow ./test to a faster mode from questions"
         )
-        return {"push": None, "commands": cmds}, "scripts", why
+        return BaseGate({"push": None, "commands": cmds}, "scripts", why)
     why.append("no ./push, Rust workspace or ./lint/./test: the worker uses its focused test only")
-    return {"push": None, "commands": []}, "none", why
+    return BaseGate({"push": None, "commands": []}, "none", why)
 
 
-def detect(repo: Path, *, base: str = "main", land: str = "auto") -> dict[str, object]:
-    gate, kind, why = _detect_base_gate(repo)
+def detect(repo: Path, *, base: str = "main", land: str = "auto") -> dict[str, JsonValue]:
+    base_gate = _detect_base_gate(repo)
     attestation = detect_attestation(repo)
     ci_surface = detect_ci_surface(repo, base=base)
     stacking = detect_stacking(
-        kind=kind, land=land, attestation=attestation, ci_surface=ci_surface
+        kind=base_gate.label, land=land, attestation=attestation, ci_surface=ci_surface
     )
+    why_json: list[JsonValue] = list(base_gate.why)
+    ci_surface_json: dict[str, JsonValue] = {k: v for k, v in ci_surface.items()}
     return {
-        "gate": gate,
-        "kind": kind,
+        "gate": base_gate.gate,
+        "kind": base_gate.label,
         "land": land,
         "attestation": attestation,
-        "ci_surface": ci_surface,
+        "ci_surface": ci_surface_json,
         "stacking": stacking,
-        "why": why,
+        "why": why_json,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
+    ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n", 1)[0])
     ap.add_argument("--repo", type=Path, default=Path.cwd())
     ap.add_argument("--github-repo", help="OWNER/REPO, to read the base branch's merge-queue rule")
     ap.add_argument("--base", default="main")

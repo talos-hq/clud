@@ -5,9 +5,41 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 from installer.catalog import direct_target, linux_variant, write_catalog
+
+
+@dataclass(frozen=True)
+class _PlatformKey:
+    os: str
+    arch: str
+
+
+@dataclass(frozen=True)
+class NativeDownload:
+    os: str
+    arch: str
+    flavor: str
+    filename: str
+    url: str
+
+    def with_url(self, url: str) -> NativeDownload:
+        return NativeDownload(
+            os=self.os,
+            arch=self.arch,
+            flavor=self.flavor,
+            filename=self.filename,
+            url=url,
+        )
+
+
+@dataclass(frozen=True)
+class _InstallerEntries:
+    row: str
+    option: str
+    instruction: str
 from installer.releases_manifest import (
     RELEASES_HREF,
     RELEASES_MANIFEST_HREF,
@@ -107,13 +139,13 @@ def published_paths() -> tuple[str, ...]:
     return (*INSTALLER_SITE_FILES, *STATIC_ASSETS)
 
 
-def select_native_downloads(catalog: dict) -> list[dict[str, str]]:  # noqa: C901
+def select_native_downloads(catalog: dict) -> list[NativeDownload]:  # noqa: C901
     """Choose verified native assets from the catalog's selected stable release."""
     version = catalog["channels"]["latest-stable"]
     release = next((item for item in catalog["releases"] if item["version"] == version), None)
     if release is None:
         raise ValueError("latest-stable release is absent from the catalog")
-    chosen: dict[tuple[str, str], dict[str, str]] = {}
+    chosen: dict[_PlatformKey, NativeDownload] = {}
     for item in release["platforms"]:
         asset = item.get("asset")
         if not isinstance(asset, dict) or asset.get("media_type") != "application/octet-stream":
@@ -124,8 +156,9 @@ def select_native_downloads(catalog: dict) -> list[dict[str, str]]:  # noqa: C90
         target = direct_target(filename, version)
         if target is None:
             continue
-        os_name, arch, _executable = target
-        extra, variant = linux_variant(filename, os_name)
+        os_name, arch = target.os_name, target.arch
+        lv = linux_variant(filename, os_name)
+        extra, variant = lv.platform_extra(), lv.variant()
         if item["platform"] != {"os": os_name, "arch": arch, **extra}:
             raise ValueError(f"native asset platform disagrees with filename: {filename}")
         if item.get("variant", {}) != variant:
@@ -133,26 +166,26 @@ def select_native_downloads(catalog: dict) -> list[dict[str, str]]:  # noqa: C90
         urls = asset.get("urls")
         if not isinstance(urls, list) or len(urls) != 1 or not isinstance(urls[0], str):
             raise ValueError(f"native asset lacks one verified URL: {filename}")
-        row = {
-            "os": os_name,
-            "arch": arch,
-            "flavor": variant.get("flavor", "native"),
-            "filename": filename,
-            "url": urls[0],
-        }
-        key = (os_name, arch)
+        row = NativeDownload(
+            os=os_name,
+            arch=arch,
+            flavor=lv.flavor or "native",
+            filename=filename,
+            url=urls[0],
+        )
+        key = _PlatformKey(os_name, arch)
         previous = chosen.get(key)
         if previous is None:
             chosen[key] = row
-        elif previous["flavor"] == row["flavor"]:
+        elif previous.flavor == row.flavor:
             raise ValueError(f"duplicate native asset for {os_name}/{arch}")
-        elif row["flavor"] == "static-musl":
+        elif row.flavor == "static-musl":
             chosen[key] = row
     order = {"windows": 0, "darwin": 1, "linux": 2}
-    return sorted(chosen.values(), key=lambda row: (order[row["os"]], row["arch"]))
+    return sorted(chosen.values(), key=lambda row: (order[row.os], row.arch))
 
 
-def macos_installer(releases: list[dict], version: str, fetch_bytes) -> dict[str, str] | None:
+def macos_installer(releases: list[dict], version: str, fetch_bytes) -> NativeDownload | None:
     """The stapled installer disk image of ``version`` (#2863), verified.
 
     The catalog keeps macOS on the per-architecture wheels for installed
@@ -175,18 +208,18 @@ def macos_installer(releases: list[dict], version: str, fetch_bytes) -> dict[str
     ) != len(data):
         raise ValueError(f"published asset digest/size mismatch: {name}")
     verify_udif(data)
-    return {
-        "os": "darwin",
-        "arch": "universal",
-        "flavor": "installer",
-        "filename": name,
-        "url": asset["browser_download_url"],
-    }
+    return NativeDownload(
+        os="darwin",
+        arch="universal",
+        flavor="installer",
+        filename=name,
+        url=asset["browser_download_url"],
+    )
 
 
-def download_path(row: dict[str, str]) -> str:
+def download_path(row: NativeDownload) -> str:
     """Same-origin bytes let browsers honor the download filename."""
-    return f"/clud/downloads/{row['os']}/{row['arch']}/{row['filename']}"
+    return f"/clud/downloads/{row.os}/{row.arch}/{row.filename}"
 
 
 def publish_downloads(destination: Path, catalog: dict, fetch_bytes) -> None:
@@ -195,19 +228,19 @@ def publish_downloads(destination: Path, catalog: dict, fetch_bytes) -> None:
             item["asset"]
             for release in catalog["releases"]
             for item in release["platforms"]
-            if item.get("asset", {}).get("urls") == [row["url"]]
+            if item.get("asset", {}).get("urls") == [row.url]
         )
-        payload = fetch_bytes(row["url"])
+        payload = fetch_bytes(row.url)
         if hashlib.sha256(payload).hexdigest() != asset["sha256"]:
-            raise ValueError(f"download checksum changed: {row['filename']}")
+            raise ValueError(f"download checksum changed: {row.filename}")
         path = destination / download_path(row).removeprefix("/clud/")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
 
 
-def _installer_entries(installer: dict[str, str]) -> tuple[str, str, str]:
-    url = html.escape(installer["url"], quote=True)
-    filename = html.escape(installer["filename"])
+def _installer_entries(installer: NativeDownload) -> _InstallerEntries:
+    url = html.escape(installer.url, quote=True)
+    filename = html.escape(installer.filename)
     platform = "macOS (Apple Silicon and Intel)"
     row = (
         f'<li>{platform}: <a class="native-download" data-os="darwin" data-arch="universal" '
@@ -222,13 +255,13 @@ def _installer_entries(installer: dict[str, str]) -> tuple[str, str, str]:
         f"<li>{platform}: open <code>{filename}</code> and double-click "
         "<strong>Install clud</strong>. It shows what it will install and asks first.</li>"
     )
-    return row, option, instruction
+    return _InstallerEntries(row=row, option=option, instruction=instruction)
 
 
-def _platform_help(downloads: list[dict[str, str]], installer: dict[str, str] | None) -> str:
+def _platform_help(downloads: list[NativeDownload], installer: NativeDownload | None) -> str:
     """Platform compatibility notes shown in the download launch card."""
     notes: list[str] = []
-    if any(row["os"] == "windows" for row in downloads):
+    if any(row.os == "windows" for row in downloads):
         notes.append(
             "<p><strong>Windows requirements:</strong> both <code>clud.exe</code> and "
             "<code>clud-setup.exe</code> require <strong>64-bit Windows 10 or newer</strong> "
@@ -243,7 +276,7 @@ def _platform_help(downloads: list[dict[str, str]], installer: dict[str, str] | 
             "Settings &gt; Privacy &amp; Security, choose Open Anyway, then confirm Open. "
             '<a href="https://support.apple.com/en-us/102445">Apple instructions</a>.</p>'
         )
-    elif any(row["os"] == "darwin" for row in downloads):
+    elif any(row.os == "darwin" for row in downloads):
         notes.append(
             "<p>If macOS blocks the downloaded executable, try the terminal command first. "
             "If you trust the download, open System Settings &gt; Privacy &amp; Security, "
@@ -254,40 +287,40 @@ def _platform_help(downloads: list[dict[str, str]], installer: dict[str, str] | 
     return "\n".join(notes)
 
 
-def render_page(catalog: dict, installer: dict[str, str] | None = None) -> str:
+def render_page(catalog: dict, installer: NativeDownload | None = None) -> str:
     latest = html.escape(catalog["channels"]["latest-stable"])
     downloads = select_native_downloads(catalog)
     rows = []
     options = []
     instructions = []
     if installer:
-        row, option, instruction = _installer_entries(installer)
-        rows.append(row)
-        options.append(option)
-        instructions.append(instruction)
+        entries = _installer_entries(installer)
+        rows.append(entries.row)
+        options.append(entries.option)
+        instructions.append(entries.instruction)
     labels = {"windows": "Windows", "darwin": "macOS", "linux": "Linux"}
     for row in downloads:
-        platform = f"{labels[row['os']]} {row['arch']}"
-        if row["os"] == "linux":
-            platform += " (static musl)" if row["flavor"] == "static-musl" else " (glibc)"
-        url = html.escape(row["url"], quote=True)
-        filename = html.escape(row["filename"])
-        normal_name = "clud.exe" if row["os"] == "windows" else "clud"
+        platform = f"{labels[row.os]} {row.arch}"
+        if row.os == "linux":
+            platform += " (static musl)" if row.flavor == "static-musl" else " (glibc)"
+        url = html.escape(row.url, quote=True)
+        filename = html.escape(row.filename)
+        normal_name = "clud.exe" if row.os == "windows" else "clud"
         setup_name = normal_name.replace("clud", "clud-setup")
         local_url = html.escape(download_path(row), quote=True)
         rows.append(
             f'<li>{html.escape(platform)}: <a class="native-download" '
-            f'data-os="{row["os"]}" data-arch="{row["arch"]}" '
-            f'data-flavor="{row["flavor"]}" href="{local_url}" '
+            f'data-os="{row.os}" data-arch="{row.arch}" '
+            f'data-flavor="{row.flavor}" href="{local_url}" '
             f'download="{normal_name}">{filename}</a> '
             f'<a href="{local_url}" download="{setup_name}">Setup</a></li>'
         )
         options.append(
-            f'<option value="{url}" data-os="{row["os"]}" data-arch="{row["arch"]}" '
+            f'<option value="{url}" data-os="{row.os}" data-arch="{row.arch}" '
             f'data-download-url="{local_url}" data-download-name="{normal_name}" '
             f'data-filename="{filename}">{html.escape(platform)}: {filename}</option>'
         )
-        if row["os"] == "windows":
+        if row.os == "windows":
             command = f'& "$HOME\\Downloads\\{normal_name}" --installer'
             instructions.append(
                 f"<li>{html.escape(platform)} (Windows 10+): open PowerShell and run "
@@ -365,7 +398,7 @@ installation only when no <code>clud</code> executable is found on PATH.</p>
 """
 
 
-def root_page(catalog: dict, installer: dict[str, str] | None = None) -> str:
+def root_page(catalog: dict, installer: NativeDownload | None = None) -> str:
     """The site root serves the same download page as ``install/index.html``."""
     return render_page(catalog, installer)
 
@@ -385,7 +418,7 @@ def build_site(
     )
     publish_downloads(destination, catalog, fetch_bytes)
     latest_version = catalog["channels"]["latest-stable"]
-    same_origin = {row["filename"]: download_path(row) for row in select_native_downloads(catalog)}
+    same_origin = {row.filename: download_path(row) for row in select_native_downloads(catalog)}
     releases_manifest = write_releases_manifest(
         destination / "releases" / "manifest.json",
         releases,

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import io
 import json
+from email.message import Message
 from pathlib import Path
-from typing import Any
 from urllib.error import HTTPError
 
 import pytest
 
 from ci import ci_ok_attempt as attempt
+from ci.ci_types import JsonValue
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 
@@ -32,22 +33,29 @@ def test_ci_ok_wires_attempt_verifier_without_github_script() -> None:
     assert "python -m ci.ci_ok_attempt" in str(guard["run"])
 
 
-def _config(**overrides: Any) -> attempt.AttemptConfig:
-    defaults: dict[str, Any] = {
-        "repo": "talos-hq/clud",
-        "run_id": 1000,
-        "attempt": 1,
-        "head_sha": "a" * 40,
-        "token": "tok",
-    }
-    defaults.update(overrides)
-    return attempt.AttemptConfig(**defaults)
+def _config(
+    *,
+    repo: str = "talos-hq/clud",
+    run_id: int = 1000,
+    attempt_num: int = 1,
+    head_sha: str = "a" * 40,
+    token: str = "tok",
+    allow_superseded: bool = True,
+) -> attempt.AttemptConfig:
+    return attempt.AttemptConfig(
+        repo=repo,
+        run_id=run_id,
+        attempt=attempt_num,
+        head_sha=head_sha,
+        token=token,
+        allow_superseded=allow_superseded,
+    )
 
 
 def test_all_green_jobs_pass() -> None:
     cfg = _config()
 
-    def fetch(path: str) -> dict[str, Any]:
+    def fetch(path: str) -> JsonValue:
         assert path == "actions/runs/1000/attempts/1/jobs?per_page=100&page=1"
         return {
             "jobs": [
@@ -76,7 +84,7 @@ def test_empty_jobs_fails() -> None:
 def test_hard_failures_always_fail_even_when_superseded(conclusion: str) -> None:
     cfg = _config()
 
-    def fetch(path: str) -> dict[str, Any]:
+    def fetch(path: str) -> JsonValue:
         if path.startswith("actions/runs/1000/attempts/1/jobs"):
             return {
                 "jobs": [
@@ -110,7 +118,7 @@ def test_hard_failures_always_fail_even_when_superseded(conclusion: str) -> None
 def test_cancelled_without_newer_run_fails_as_uncovered() -> None:
     cfg = _config()
 
-    def fetch(path: str) -> dict[str, Any]:
+    def fetch(path: str) -> JsonValue:
         if path.startswith("actions/runs/1000/attempts/1/jobs"):
             return {
                 "jobs": [
@@ -138,7 +146,7 @@ def test_cancelled_without_newer_run_fails_as_uncovered() -> None:
 def test_cancelled_with_newer_run_passes_with_notice() -> None:
     cfg = _config()
 
-    def fetch(path: str) -> dict[str, Any]:
+    def fetch(path: str) -> JsonValue:
         if path.startswith("actions/runs/1000/attempts/1/jobs"):
             return {
                 "jobs": [
@@ -167,7 +175,7 @@ def test_cancelled_with_newer_run_passes_with_notice() -> None:
 def test_release_mode_never_queries_other_runs() -> None:
     cfg = _config(allow_superseded=False)
 
-    def fetch(path: str) -> dict[str, Any]:
+    def fetch(path: str) -> JsonValue:
         assert path.startswith("actions/runs/1000/attempts/1/jobs"), path
         return {
             "jobs": [
@@ -188,12 +196,12 @@ def test_release_mode_never_queries_other_runs() -> None:
 
 
 def test_paginate_items_fetches_all_pages() -> None:
-    pages = {
+    pages: dict[int, JsonValue] = {
         1: {"jobs": [{"name": f"j{i}", "conclusion": "success"} for i in range(100)]},
         2: {"jobs": [{"name": "j100", "conclusion": "failure", "html_url": "https://example/100"}]},
     }
 
-    def fetch(path: str) -> dict[str, Any]:
+    def fetch(path: str) -> JsonValue:
         page = int(path.rsplit("page=", 1)[1])
         return pages[page]
 
@@ -220,7 +228,9 @@ def test_fetch_repo_json_retries_transient_502(monkeypatch: pytest.MonkeyPatch) 
         assert timeout == 30
         calls += 1
         if calls < 2:
-            raise HTTPError("https://api.github.com/x", 502, "Bad Gateway", {}, io.BytesIO(b""))
+            raise HTTPError(
+                "https://api.github.com/x", 502, "Bad Gateway", Message(), io.BytesIO(b"")
+            )
         return _Resp()
 
     sleeps: list[float] = []

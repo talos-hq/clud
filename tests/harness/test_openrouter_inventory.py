@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import StrMap
 from tests.harness.harness import Harness
 
 MODEL = "deepseek/deepseek-v4.1-flash-1017"
@@ -73,7 +74,7 @@ def _request(h: Harness, *, args: list[str] | None = None) -> dict:
     return requests[0]
 
 
-def _catalog(request: dict) -> dict[str, str]:
+def _catalog(request: dict) -> StrMap:
     texts = []
     for message in request["messages"]:
         content = message["content"]
@@ -83,7 +84,7 @@ def _catalog(request: dict) -> dict[str, str]:
             else [block["text"] for block in content if block.get("type") == "text"]
         )
     # The project fixture has no other name:description bullet list.
-    return dict(re.findall(r"^- ([\w-]+): (.+)$", "\n".join(texts), re.MULTILINE))
+    return StrMap(re.findall(r"^- ([\w-]+): (.+)$", "\n".join(texts), re.MULTILINE))
 
 
 def _normalized_legacy(
@@ -166,7 +167,9 @@ def test_openrouter_compact_role_catalog_preserves_capabilities(harness: Harness
     for role, description in LEGACY.items():
         path = h.config / "agents" / f"{role}.md"
         originals[path] = path.read_text(encoding="utf-8")
-        descriptions[role] = re.search(r"^description: (.*)$", originals[path], re.MULTILINE)[1]
+        match = re.search(r"^description: (.*)$", originals[path], re.MULTILINE)
+        assert match is not None
+        descriptions[role] = match[1]
         restored, count = re.subn(
             r"^description:.*$",
             f"description: {description}",

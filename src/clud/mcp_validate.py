@@ -1,3 +1,4 @@
+# pyright: strict
 """Up-front input validation for the clud MCP bridge (#2521).
 
 Every check here is pure: it reads its arguments (and, for ``cwd``, the
@@ -18,7 +19,7 @@ import re
 import shlex
 import shutil
 
-from clud.backend_protocol import Backend
+from clud.backend_protocol import Backend, WirePayload
 
 #: Claude Code rejects a ``/goal`` condition longer than this (#2372, #2522).
 GOAL_CONDITION_LIMIT = 4000
@@ -49,15 +50,17 @@ class ToolError(Exception):
         self.fix = fix
         self.candidates = list(candidates or [])
 
-    def payload(self) -> dict:
-        return {
-            "ok": False,
-            "code": self.code,
-            "message": self.message,
-            "fix": self.fix,
-            "candidates": self.candidates,
-            "error": self.message,
-        }
+    def payload(self) -> WirePayload:
+        return WirePayload(
+            {
+                "ok": False,
+                "code": self.code,
+                "message": self.message,
+                "fix": self.fix,
+                "candidates": self.candidates,
+                "error": self.message,
+            }
+        )
 
 
 def check_backend(backend: str, tool: str) -> ToolError | None:
@@ -166,8 +169,8 @@ def check_extra_flags(extra_flags: str) -> ToolError | None:
     return None
 
 
-def check_seconds(name: str, value: int, *, minimum: int, tool: str) -> ToolError | None:
-    if isinstance(value, int) and value >= minimum:
+def check_seconds(name: str, value: object, *, minimum: int, tool: str) -> ToolError | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= minimum:
         return None
     example = 0 if minimum == 0 else 300
     return ToolError(
@@ -232,20 +235,23 @@ def first_error(*checks: ToolError | None) -> ToolError | None:
     return None
 
 
-def normalize(payload: dict) -> dict:
+# stringly: edge
+def normalize(payload: WirePayload) -> WirePayload:
     """Give any tool payload the ``{ok, code, message, fix}`` shape."""
     if "ok" in payload:
-        return payload
+        return WirePayload(payload)
     if "error" not in payload:
-        return {"ok": True, **payload}
+        return WirePayload({"ok": True, **payload})
     message = str(payload["error"])
-    return {
-        "ok": False,
-        "code": payload.get("code") or "tool_failed",
-        "message": message,
-        "fix": payload.get("fix")
-        or "Read `message`; if it names a session_id, probe it with session_status "
-        "before retrying instead of relaunching the work.",
-        "candidates": payload.get("candidates", []),
-        **payload,
-    }
+    return WirePayload(
+        {
+            "ok": False,
+            "code": payload.get("code") or "tool_failed",
+            "message": message,
+            "fix": payload.get("fix")
+            or "Read `message`; if it names a session_id, probe it with session_status "
+            "before retrying instead of relaunching the work.",
+            "candidates": payload.get("candidates", []),
+            **payload,
+        }
+    )

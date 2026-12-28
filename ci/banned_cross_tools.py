@@ -78,7 +78,11 @@ class RustScanResult:
 class CrossToolViolation:
     line: int
     tool: str
-    reason: str
+    detail: str
+
+    @property
+    def reason(self) -> str:
+        return self.detail
 
 
 #: Triples soldr owns end-to-end. A conditional tool aimed at one of these is a

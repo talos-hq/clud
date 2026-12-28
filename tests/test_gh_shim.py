@@ -6,10 +6,12 @@ import json
 import os
 import shutil
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.shim_env import session_env, session_key_names
@@ -40,7 +42,7 @@ def _alias(tmp_path: Path, name: str = "gh") -> Path:
     return alias
 
 
-def _session(alias: Path) -> dict[str, str]:
+def _session(alias: Path) -> EnvDict:
     return session_env(_binary("clud-shim"), alias.parent)
 
 
@@ -350,9 +352,9 @@ def _recording_gh(directory: Path) -> Path:
     return real
 
 
-def _no_session(env: dict[str, str]) -> dict[str, str]:
+def _no_session(env: dict[str, str]) -> EnvDict:
     names = session_key_names(_binary("clud-shim"))
-    return {key: value for key, value in env.items() if key not in names}
+    return EnvDict({key: value for key, value in env.items() if key not in names})
 
 
 @pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
@@ -552,7 +554,15 @@ def test_windows_gh_alias_dispatches_watch_and_relay(tmp_path: Path) -> None:
     ]
 
 
-def _run_watch_world(tmp_path: Path) -> tuple[Path, dict[str, str], Path, Path]:
+@dataclass(frozen=True)
+class _RunWatchWorld:
+    alias: Path
+    env: EnvDict
+    real_gh_log: Path
+    clud_log: Path
+
+
+def _run_watch_world(tmp_path: Path) -> _RunWatchWorld:
     alias = _alias(tmp_path)
     real_gh_log = tmp_path / "real-gh-args"
     real_gh = tmp_path / "real-gh"
@@ -564,14 +574,14 @@ def _run_watch_world(tmp_path: Path) -> tuple[Path, dict[str, str], Path, Path]:
     fake_clud = tmp_path / "fake-clud"
     fake_clud.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CLUD_LOG"\nexit 6\n', encoding="utf-8")
     fake_clud.chmod(0o755)
-    env = os.environ.copy() | _session(alias)
+    env = EnvDict(os.environ.copy() | _session(alias))
     env.update(
         CLUD_GH_SHIM_TARGET=str(real_gh),
         CLUD_EXE=str(fake_clud),
         REAL_GH_LOG=str(real_gh_log),
         CLUD_LOG=str(clud_log),
     )
-    return alias, env, real_gh_log, clud_log
+    return _RunWatchWorld(alias=alias, env=env, real_gh_log=real_gh_log, clud_log=clud_log)
 
 
 @pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
@@ -580,7 +590,8 @@ def test_run_watch_routes_to_the_bundled_run_watcher(tmp_path: Path, fail_fast: 
     """`gh run watch` re-polls REST every 3 s for the whole run; the alias
     hands it to `github/run_watch.py` (30 s floor, ETag revalidation)
     whatever the PR fail-fast setting says, and keeps the watcher's exit."""
-    alias, env, real_gh_log, clud_log = _run_watch_world(tmp_path)
+    world = _run_watch_world(tmp_path)
+    alias, env, real_gh_log, clud_log = world.alias, world.env, world.real_gh_log, world.clud_log
     env["CLUD_GH_SHIM_FAIL_FAST"] = fail_fast
     result = process.run(
         [str(alias), "run", "watch", "4242", "--exit-status", "-R", "o/r", "-i", "5"],
@@ -609,7 +620,8 @@ def test_run_watch_routes_to_the_bundled_run_watcher(tmp_path: Path, fail_fast: 
     "argv", [["run", "watch"], ["run", "watch", "4242", "--bogus"]], ids=["no-id", "unknown-flag"]
 )
 def test_run_watch_that_cannot_be_upgraded_is_refused(tmp_path: Path, argv: list[str]) -> None:
-    alias, env, real_gh_log, clud_log = _run_watch_world(tmp_path)
+    world = _run_watch_world(tmp_path)
+    alias, env, real_gh_log, clud_log = world.alias, world.env, world.real_gh_log, world.clud_log
     result = process.run(
         [str(alias), *argv], env=env, cwd=tmp_path, capture_output=True, text=True, timeout=15
     )
@@ -622,7 +634,8 @@ def test_run_watch_that_cannot_be_upgraded_is_refused(tmp_path: Path, argv: list
 
 @pytest.mark.skipif(IS_WINDOWS, reason="POSIX recording fixtures")
 def test_run_watch_without_clud_exe_is_refused_not_relayed(tmp_path: Path) -> None:
-    alias, env, real_gh_log, _ = _run_watch_world(tmp_path)
+    world = _run_watch_world(tmp_path)
+    alias, env, real_gh_log = world.alias, world.env, world.real_gh_log
     del env["CLUD_EXE"]
     result = process.run(
         [str(alias), "run", "watch", "4242"],
@@ -718,16 +731,20 @@ def test_gh_api_finishes_fast_with_stdin_closed(
         PATH=os.pathsep.join([str(alias.parent), str(ghd.parent), env["PATH"]]),
     )
     argv = [str(alias), "api", "user"]
-    kwargs: dict[str, object] = {}
-    if stdin == "dev-null":
-        kwargs["stdin"] = process.DEVNULL
-    else:
+    stdin_mode = process.DEVNULL if stdin == "dev-null" else None
+    if stdin != "dev-null":
         # fd 0 itself is closed, not merely empty.
         argv = ["/bin/sh", "-c", 'exec "$@" <&-', "sh", *argv]
     started = time.monotonic()
     try:
         result = process.run(
-            argv, env=env, cwd=tmp_path, capture_output=True, text=True, timeout=20, **kwargs
+            argv,
+            env=env,
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            **({"stdin": stdin_mode} if stdin_mode is not None else {}),
         )
     finally:
         if fake is not None:

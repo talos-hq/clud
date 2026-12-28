@@ -19,11 +19,20 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
-from tests.harness.harness import Harness, RunResult
-from tests.harness.worlds import STAGED, _issue, _world
+from ci.ci_types import StrIntMap
+from tests.harness.harness import (
+    Harness,
+    JsonMapping,
+    MockRole,
+    MockScript,
+    MockStep,
+    RunResult,
+    WireObject,
+)
+from tests.harness.worlds import STAGED, PrRecord, _issue, _world
 
 MARK = {
     "prework": "You are the /grind prework role",
@@ -48,47 +57,51 @@ PLAN_URL = f"https://github.com/o/r/issues/{META}#issuecomment-1000"
 OK = {"is_error": False}
 
 
-def _structured(value: dict[str, Any]) -> dict[str, Any]:
-    return {"tool_use": {"name": "StructuredOutput", "input": value}}
+def _structured(value: JsonMapping) -> MockStep:
+    return MockStep({"tool_use": {"name": "StructuredOutput", "input": value}})
 
 
-def _bash(command: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+def _bash(command: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+    )
 
 
-def _after(expect: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def _after(expect: JsonMapping, step: JsonMapping) -> MockStep:
     """`step`, first checking the previous step's tool results."""
-    return {**step, "expect": expect}
+    return MockStep({**step, "expect": expect})
 
 
-def _role(
-    name: str, role: str, prompt: str | list[str], steps: list[dict[str, Any]]
-) -> dict[str, Any]:
-    return {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": steps}
+def _role(name: str, role: str, prompt: str | list[str], steps: Sequence[JsonMapping]) -> MockRole:
+    return MockRole(
+        {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": list(steps)}
+    )
 
 
 # ---- world ---------------------------------------------------------------------
 
 
-def _feature_pr(head: str, state: str) -> dict[str, Any]:
-    return {
-        "number": FEATURE_PR,
-        "head": head,
-        "state": state,
-        "title": f"feature {head}",
-        "base": "main",
-        "draft": state == "OPEN",
-        "body": f"Refs #{META}",
-    }
+def _feature_pr(head: str, state: str) -> PrRecord:
+    return PrRecord(
+        {
+            "number": FEATURE_PR,
+            "head": head,
+            "state": state,
+            "title": f"feature {head}",
+            "base": "main",
+            "draft": state == "OPEN",
+            "body": f"Refs #{META}",
+        }
+    )
 
 
-def _seed(h: Harness, prs: list[dict[str, Any]]) -> None:
+def _seed(h: Harness, prs: Sequence[JsonMapping]) -> None:
     """Meta #100 with children 101-106 as sub-issues, plus `prs`."""
     issues = {int(META): _issue("meta: backlog", "Tracked as sub-issues.")}
     for n in (101, 102, 103, 104, 105, 106):
         issues[n] = _issue(f"child {n}", f"do {n}", parent=int(META))
     world = _world(issues)
-    world["prs"] = prs
+    world["prs"] = list(prs)
     h.write_gh_state(world)
     h.git("push", "-q", "origin", f"main:{FEATURE}")
     run = h.run_facts_path()
@@ -96,7 +109,7 @@ def _seed(h: Harness, prs: list[dict[str, Any]]) -> None:
     run.write_text(json.dumps({"mode": "sequential", "meta": META}), encoding="utf-8")
 
 
-def _waiting_in(state: dict[str, Any], meta: str) -> int | None:
+def _waiting_in(state: JsonMapping, meta: str) -> int | None:
     """The router's rule (skill section 1b): an open PR into `main` whose head
     is `grind/meta-<X>-…`, where X is the top meta or one of its sub-issues
     (a meta of metas names each feature branch after its sub-meta)."""
@@ -124,37 +137,39 @@ def _branch(goal: str) -> str:
 
 def _plan(
     bugs: list[str], features: list[str], *, waiting: int | None, merge: str = "later"
-) -> dict[str, Any]:
-    plan: dict[str, Any] = {
-        "schema": "grind-plan/v1",
-        "run_id": RUN_ID,
-        "meta": int(META),
-        "original": 95,
-        "repo": "o/r",
-        "main": "main",
-        "mode": "sequential",
-        "preflight": {"action": "none", "branch": "main"},
-        "structure": "simple",
-        "stages": [
-            {"stage": "bugs", "base": "main", "children": [int(b) for b in bugs]},
-            {
-                "stage": "feature",
-                "group": "auth rework",
-                "sub_meta": None,
-                "branch": FEATURE,
-                "base": FEATURE,
-                "children": [int(f) for f in features],
-                "depends_on_bugs": {},
-            },
-        ],
-        "deferred_groups": [],
-        "feature_merge": merge,
-        "problem_reporting": "issue",
-        "models": {},
-        "ci": False,
-        "scripts": {},
-        "rules": {"stuck_bug": "block_dependents_only", "no_overlap": "bugs_only"},
-    }
+) -> WireObject:
+    plan = WireObject(
+        {
+            "schema": "grind-plan/v1",
+            "run_id": RUN_ID,
+            "meta": int(META),
+            "original": 95,
+            "repo": "o/r",
+            "main": "main",
+            "mode": "sequential",
+            "preflight": {"action": "none", "branch": "main"},
+            "structure": "simple",
+            "stages": [
+                {"stage": "bugs", "base": "main", "children": [int(b) for b in bugs]},
+                {
+                    "stage": "feature",
+                    "group": "auth rework",
+                    "sub_meta": None,
+                    "branch": FEATURE,
+                    "base": FEATURE,
+                    "children": [int(f) for f in features],
+                    "depends_on_bugs": {},
+                },
+            ],
+            "deferred_groups": [],
+            "feature_merge": merge,
+            "problem_reporting": "issue",
+            "models": {},
+            "ci": False,
+            "scripts": {},
+            "rules": {"stuck_bug": "block_dependents_only", "no_overlap": "bugs_only"},
+        }
+    )
     if waiting is not None:
         plan["waiting_on_pr"] = waiting
     return plan
@@ -163,7 +178,7 @@ def _plan(
 # ---- scripted roles ------------------------------------------------------------
 
 
-def _prework() -> dict[str, Any]:
+def _prework() -> MockRole:
     steps = [
         _bash(f"gh issue comment {META} --repo o/r --body '{MARKER}{RUN_ID} -->'"),
         _after(OK, _structured({"posted": True, "plan_url": PLAN_URL, "part_urls": [PLAN_URL]})),
@@ -171,7 +186,7 @@ def _prework() -> dict[str, Any]:
     return _role("prework", "prework", "/grind-prework", steps)
 
 
-def _goal_roles(h: Harness, goal: str) -> list[dict[str, Any]]:
+def _goal_roles(h: Harness, goal: str) -> list[MockRole]:
     """One goal's planner, worker, reviewer, integrator and lander."""
     branch = _branch(goal)
     repo = str(h.repo)
@@ -218,7 +233,7 @@ def _goal_roles(h: Harness, goal: str) -> list[dict[str, Any]]:
     ]
 
 
-def _feature_lander() -> dict[str, Any]:
+def _feature_lander() -> MockRole:
     """Lands the feature PR itself under `feature_merge: auto`."""
     steps = [
         # One GitHub mutation per command (#1979).
@@ -231,20 +246,22 @@ def _feature_lander() -> dict[str, Any]:
 
 def _script(
     h: Harness,
-    roles: list[dict[str, Any]],
+    roles: Sequence[JsonMapping],
     goals: list[str],
-    plan: dict[str, Any],
-    feature: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    args: dict[str, Any] = {
-        "repo": str(h.repo),
-        "github_repo": "o/r",
-        "main": "main",
-        "mode": "sequential",
-        "goals": [{"id": g, "title": f"child {g}", "brief": f"do {g}"} for g in goals],
-        "meta": META,
-        "plan": plan,
-    }
+    plan: JsonMapping,
+    feature: JsonMapping | None = None,
+) -> MockScript:
+    args = WireObject(
+        {
+            "repo": str(h.repo),
+            "github_repo": "o/r",
+            "main": "main",
+            "mode": "sequential",
+            "goals": [{"id": g, "title": f"child {g}", "brief": f"do {g}"} for g in goals],
+            "meta": META,
+            "plan": plan,
+        }
+    )
     if feature is not None:
         args["feature"] = feature
     main = {
@@ -262,15 +279,15 @@ def _script(
             {"text": "GRIND_DONE"},
         ],
     }
-    return {"default_text": "OK", "roles": [_prework(), *roles, main]}
+    return MockScript({"default_text": "OK", "roles": [_prework(), *roles, main]})
 
 
 # ---- helpers -------------------------------------------------------------------
 
 
-def _first(result: RunResult) -> dict[str, int]:
+def _first(result: RunResult) -> StrIntMap:
     """Each scripted role's first request number, i.e. the order agents started."""
-    seen: dict[str, int] = {}
+    seen = StrIntMap()
     for r in result.requests:
         seen[r["role"]] = min(seen.get(r["role"], r["n"]), r["n"])
     return seen
@@ -286,14 +303,14 @@ def _told(result: RunResult) -> str:
     return json.dumps(seen, ensure_ascii=False) + result.stdout
 
 
-def _roles(h: Harness, goals: list[str]) -> list[dict[str, Any]]:
-    roles: list[dict[str, Any]] = []
+def _roles(h: Harness, goals: list[str]) -> list[MockRole]:
+    roles: list[MockRole] = []
     for g in goals:
         roles += _goal_roles(h, g)
     return roles
 
 
-def _run(h: Harness, script: dict[str, Any]) -> RunResult:
+def _run(h: Harness, script: MockScript | JsonMapping) -> RunResult:
     result = h.run("start grind", script, timeout=600)
     assert result.returncode == 0, result.stdout[-3000:]
     return result

@@ -82,7 +82,8 @@ class ResponsesServerState:
         inp = payload.get("input") or []
         kinds = StrIntMap()
         for item in inp if isinstance(inp, list) else []:
-            k = item.get("type", "other") if isinstance(item, dict) else "other"
+            raw_type = item.get("type", "other") if isinstance(item, dict) else "other"
+            k = raw_type if isinstance(raw_type, str) else "other"
             kinds[k] = kinds.get(k, 0) + 1
         blob = json.dumps(inp)
         sentinels = [
@@ -105,7 +106,9 @@ class ResponsesServerState:
             input_count=len(inp) if isinstance(inp, list) else 0,
             input_kinds=kinds,
             body_bytes=raw_bytes,
-            scope=self.scopes.setdefault(key, len(self.scopes) + 1) if key else None,
+            scope=self.scopes.setdefault(key, len(self.scopes) + 1)
+            if isinstance(key, str) and key
+            else None,
             sentinels_present=sentinels,
             has_compact_prompt_hint=hint,
         )
@@ -508,7 +511,8 @@ def run_real_claude_bridge_c3(
             "--no-session-persistence",
         ]
         proc = RunningProcess(cmd, cwd=tmp, env=env, timeout=120)
-        rc = proc.wait(timeout=120)
+        raw_rc = proc.wait(timeout=120)
+        rc = raw_rc if isinstance(raw_rc, int) else -1
         server.shutdown()
         server.server_close()
 
@@ -579,15 +583,17 @@ def run_a5_switch_and_reactive(clud_bin: str) -> dict[str, JsonValue]:
             "drv",
         ]
         p = RunningProcess(cmd, cwd=tmp, env=env, timeout=45)
-        rc = p.wait(timeout=45)
+        raw_rc = p.wait(timeout=45)
+        rc = raw_rc if isinstance(raw_rc, int) else -1
         srv.shutdown()
         srv.server_close()
+        driver_results: JsonValue = (
+            json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
+        )
         return {
             "scenario": "a5_mid_session_switch_and_reactive_recovery",
             "exit_code": rc,
-            "driver_results": json.loads(out_json.read_text(encoding="utf-8"))
-            if out_json.exists()
-            else {},
+            "driver_results": driver_results,
             "upstream_records": [r.__dict__ for r in st.records],
         }
     finally:
@@ -647,7 +653,8 @@ def run_idle_ticks_c6(clud_bin: str, claude_bin: str) -> dict[str, JsonValue]:
             "--no-session-persistence",
         ]
         p = RunningProcess(cmd, cwd=tmp, env=env, timeout=60)
-        rc = p.wait(timeout=60)
+        raw_rc = p.wait(timeout=60)
+        rc = raw_rc if isinstance(raw_rc, int) else -1
         srv.shutdown()
         srv.server_close()
         return {
@@ -713,11 +720,14 @@ def run_protocol_driver_suite(clud_bin: str, status: int = 200) -> dict[str, Jso
             "driver",
         ]
         proc = RunningProcess(cmd, cwd=tmp, env=env, timeout=90)
-        rc = proc.wait(timeout=90)
+        raw_rc = proc.wait(timeout=90)
+        rc = raw_rc if isinstance(raw_rc, int) else -1
         server.shutdown()
         server.server_close()
 
-        driver_data = json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
+        driver_data: JsonValue = (
+            json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
+        )
         bridge_events = []
         for p in state_dir.rglob("bridge.jsonl"):
             for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -1026,7 +1036,7 @@ OUT.write_text(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--clud", default=str(Path("target/debug/clud").resolve()))
     parser.add_argument("--claude", default=shutil.which("claude") or "claude")
     parser.add_argument("--output", type=Path, default=None)

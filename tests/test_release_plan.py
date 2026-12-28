@@ -26,7 +26,7 @@ from ci.release_plan import (
     evaluate_pre_sign_gate,
     evaluate_pre_smoke_gate,
 )
-from ci.workflow_plan_dsl import serialize_typed_plan
+from ci.workflow_plan_dsl import PlanObject, PoolMode, serialize_typed_plan
 
 
 def _plan_json(*, notarize_only: bool = False, resume_run_id: str = "", pool: bool = True) -> str:
@@ -40,20 +40,22 @@ def _plan_json(*, notarize_only: bool = False, resume_run_id: str = "", pool: bo
             notarize_only=notarize_only,
             resume_run_id=resume_run_id,
             forge_pool_labels='["self-hosted","forge-pool"]' if pool else "",
-            pool_mode="",
+            pool_mode=PoolMode.AUTO,
             is_fork=False,
         )
     )
     return serialize_typed_plan(plan)
 
 
-def _preflight_need(*, notarize_only: bool = False, resume_run_id: str = "") -> dict[str, object]:
-    return {
-        "result": "success",
-        "outputs": {
-            "plan": _plan_json(notarize_only=notarize_only, resume_run_id=resume_run_id),
-        },
-    }
+def _preflight_need(*, notarize_only: bool = False, resume_run_id: str = "") -> PlanObject:
+    return PlanObject(
+        {
+            "result": "success",
+            "outputs": {
+                "plan": _plan_json(notarize_only=notarize_only, resume_run_id=resume_run_id),
+            },
+        }
+    )
 
 
 def test_release_plan_normal_vs_notarize_only_vs_resume() -> None:
@@ -67,7 +69,7 @@ def test_release_plan_normal_vs_notarize_only_vs_resume() -> None:
             notarize_only=False,
             resume_run_id="",
             forge_pool_labels='["self-hosted","forge-pool"]',
-            pool_mode="",
+            pool_mode=PoolMode.AUTO,
             is_fork=False,
         )
     )
@@ -88,7 +90,7 @@ def test_release_plan_normal_vs_notarize_only_vs_resume() -> None:
             notarize_only=True,
             resume_run_id="",
             forge_pool_labels="",
-            pool_mode="",
+            pool_mode=PoolMode.AUTO,
             is_fork=False,
         )
     )
@@ -108,7 +110,7 @@ def test_release_plan_normal_vs_notarize_only_vs_resume() -> None:
             notarize_only=False,
             resume_run_id="555",
             forge_pool_labels="",
-            pool_mode="",
+            pool_mode=PoolMode.AUTO,
             is_fork=False,
         )
     )

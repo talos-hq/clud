@@ -1,6 +1,7 @@
 """voice/transcribe.py parses real voxtype output and refuses bad input."""
 
 import importlib.util
+import sys
 import wave
 from pathlib import Path
 
@@ -28,6 +29,7 @@ def tool():
     assert spec
     assert spec.loader
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 

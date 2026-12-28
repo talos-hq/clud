@@ -12,6 +12,7 @@ without needing the integration harness to be enabled.
 
 from __future__ import annotations
 
+from ci.ci_types import StrIntMap
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -23,7 +24,7 @@ CREATE_NO_WINDOW: int = 0x0800_0000
 CREATE_NEW_PROCESS_GROUP: int = 0x0000_0200
 
 
-def windows_no_window_flags() -> dict[str, int]:
+def windows_no_window_flags() -> StrIntMap:
     """Return ``{"creationflags": CREATE_NO_WINDOW}`` on Windows, ``{}`` else.
 
     Use this helper when launching a piped, non-interactive child process
@@ -41,11 +42,11 @@ def windows_no_window_flags() -> dict[str, int]:
     other launch semantics.
     """
     if not IS_WINDOWS:
-        return {}
+        return StrIntMap()
     # ``getattr`` keeps the helper safe on hypothetical Python builds where
     # ``process.CREATE_NO_WINDOW`` was not exposed; the documented bit
     # pattern is the source of truth.
-    return {"creationflags": getattr(process, "CREATE_NO_WINDOW", CREATE_NO_WINDOW)}
+    return StrIntMap({"creationflags": getattr(process, "CREATE_NO_WINDOW", CREATE_NO_WINDOW)})
 
 
 def add_windows_create_no_window(kwargs: dict) -> None:

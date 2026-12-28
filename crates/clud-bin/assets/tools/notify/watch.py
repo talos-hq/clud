@@ -54,6 +54,7 @@ State lives in $CLUD_WATCH_DIR (default ~/.clud/state/watch/).
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import sys
@@ -62,13 +63,98 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypeAlias
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bus import publish_event  # stdlib sibling: notify/bus.py
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+
+
+@dataclass(frozen=True)
+class RunOutput:
+    code: int
+    stdout: str
+    stderr: str
+
+
+@dataclass(frozen=True)
+class DaemonApi:
+    base_url: str
+    token: str
+
+
+@dataclass(frozen=True)
+class SessionTurn:
+    turn_id: str
+    disposition: str
+    tail: str
+
+
+@dataclass(frozen=True)
+class TurnOutcome:
+    event_type: str
+    ok: bool
+    summary: str
+
+
+@dataclass(frozen=True)
+class SessionCheck:
+    label: str
+    detail: str
+    key: str
+    extra: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class PollResult:
+    active: int
+    errored: bool
+
+
+@dataclass(frozen=True)
+class PrSubject:
+    owner: str
+    name: str
+    number: int
+
+
+@dataclass(frozen=True)
+class PrTransition:
+    event_type: str
+    detail: str
+    key: str
+
+
+class EnvMap(dict[str, str]):
+    """KEY=VALUE pairs parsed from an env file."""
+
+
+@dataclass(frozen=True)
+class TelegramCreds:
+    bot_token: str
+    channel: str
+
+
+def _load_publish_event():
+    try:
+        from bus import publish_event as fn
+
+        return fn
+    except ImportError:
+        bus_path = Path(__file__).resolve().with_name("bus.py")
+        spec = importlib.util.spec_from_file_location("notify_bus", bus_path)
+        if spec is None or spec.loader is None:
+            raise
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod.publish_event
+
+
+publish_event = _load_publish_event()  # stdlib sibling: notify/bus.py
 
 SEEN_LIMIT = 4096
 TAIL_CHARS = 1500
@@ -175,12 +261,12 @@ def read_events(base: Path) -> list[dict]:
 # ---------------------------------------------------------------- processes
 
 
-def run(argv: list[str], timeout: int = 60) -> tuple[int, str, str]:
+def run(argv: list[str], timeout: int = 60) -> RunOutput:
     try:
         res = RunningProcess.run(argv, capture_output=True, stderr=PIPE, text=True, timeout=timeout)
     except (OSError, TimeoutError, TimeoutExpired) as exc:
-        return 124, "", f"{argv[0]}: {exc}"
-    return res.returncode, res.stdout or "", res.stderr or ""
+        return RunOutput(124, "", f"{argv[0]}: {exc}")
+    return RunOutput(res.returncode, res.stdout or "", res.stderr or "")
 
 
 def clud_exe() -> str:
@@ -194,25 +280,25 @@ class DaemonDownError(Exception):
     pass
 
 
-def run_clud(subargs: list[str], timeout: int) -> tuple[int, str, str]:
+def run_clud(subargs: list[str], timeout: int) -> RunOutput:
     """Run a clud subcommand, retrying with `--harness default` on legacy Antigravity refusal."""
-    code, out, err = run([clud_exe(), *subargs], timeout=timeout)
-    if code != 0 and "antigravity cannot be combined" in err.lower():
-        code, out, err = run([clud_exe(), "--harness", "default", *subargs], timeout=timeout)
-    return code, out, err
+    res = run([clud_exe(), *subargs], timeout=timeout)
+    if res.code != 0 and "antigravity cannot be combined" in res.stderr.lower():
+        res = run([clud_exe(), "--harness", "default", *subargs], timeout=timeout)
+    return res
 
 
-def daemon_info() -> tuple[str, str]:
-    code, out, err = run_clud(["daemon", "api-info", "--json"], timeout=20)
+def daemon_info() -> DaemonApi:
+    res = run_clud(["daemon", "api-info", "--json"], timeout=20)
     try:
-        info = json.loads(out)
+        info = json.loads(res.stdout)
     except ValueError:
         raise DaemonDownError(
-            f"`clud daemon api-info` failed (exit {code}): {err.strip()[:200]}"
+            f"`clud daemon api-info` failed (exit {res.code}): {res.stderr.strip()[:200]}"
         ) from None
     if not info.get("base_url"):
         raise DaemonDownError("`clud daemon api-info` returned no base_url")
-    return info["base_url"], info.get("token", "")
+    return DaemonApi(info["base_url"], info.get("token", ""))
 
 
 def fetch_session(base_url: str, token: str, sid: str) -> dict | None:
@@ -234,10 +320,10 @@ def fetch_session(base_url: str, token: str, sid: str) -> dict | None:
 
 def pty_running_ids() -> set[str]:
     """Ids in the RUNNING table of `clud list` (stops at the API table)."""
-    code, out, err = run_clud(["list"], timeout=30)
-    if code != 0:
-        raise DaemonDownError(f"`clud list` failed (exit {code}): {err.strip()[:200]}")
-    return parse_pty_running(out)
+    res = run_clud(["list"], timeout=30)
+    if res.code != 0:
+        raise DaemonDownError(f"`clud list` failed (exit {res.code}): {res.stderr.strip()[:200]}")
+    return parse_pty_running(res.stdout)
 
 
 def parse_pty_running(text: str) -> set[str]:
@@ -260,25 +346,29 @@ def result_tail(record: dict, turn_id: str) -> str:
     return ""
 
 
-def session_verdict(record: dict) -> tuple[str, str, str] | None:
-    """(turn_id, disposition, tail) when the latest turn sealed, else None."""
+def session_verdict(record: dict) -> SessionTurn | None:
+    """Sealed turn info when the latest turn sealed, else None."""
     turns = record.get("turns") or []
     if not turns:
-        return None if record.get("state") == "running" else ("none", record.get("state", "?"), "")
+        return (
+            None
+            if record.get("state") == "running"
+            else SessionTurn("none", record.get("state", "?"), "")
+        )
     turn = turns[-1]
     if turn.get("state") == "running":
         return None
     disposition = turn.get("disposition") or turn.get("state", "?")
-    return turn["id"], disposition, result_tail(record, turn["id"])
+    return SessionTurn(turn["id"], disposition, result_tail(record, turn["id"]))
 
 
-def classify_outcome(turn_state: str, disposition: str) -> tuple[str, bool, str]:
-    """(kind, ok, plain verdict) for a finished turn. Only a clean exit is ok."""
+def classify_outcome(turn_state: str, disposition: str) -> TurnOutcome:
+    """Outcome record for a finished turn. Only a clean exit is ok."""
     if {turn_state, disposition} & TERMINATED_STATES or disposition.endswith("_kill"):
-        return "session-terminated", False, "KILLED — aborted, did not finish"
+        return TurnOutcome("session-terminated", False, "KILLED — aborted, did not finish")
     if disposition in ("exit_0", "completed") and turn_state in ("completed", "idle"):
-        return "session-sealed", True, "completed successfully"
-    return "session-failed", False, f"FAILED ({disposition}) — did not succeed"
+        return TurnOutcome("session-sealed", True, "completed successfully")
+    return TurnOutcome("session-failed", False, f"FAILED ({disposition}) — did not succeed")
 
 
 def last_activity(record: dict) -> str:
@@ -296,32 +386,35 @@ def progress_mark(record: dict) -> str:
 
 
 def check_session(
-    sid: str, watch: dict, api: tuple[str, str], pty_ids: set[str]
-) -> tuple[str, str, str, dict]:
-    """('running'|kind|'unknown', detail, key, extra fields)."""
+    sid: str, watch: dict, api: DaemonApi, pty_ids: set[str]
+) -> SessionCheck:
+    """Return the check result ('running'|kind|'unknown', detail, key, extra fields)."""
     name = watch.get("label") or sid
-    record = fetch_session(api[0], api[1], sid)
+    record = fetch_session(api.base_url, api.token, sid)
     if record is not None:
         verdict = session_verdict(record)
         if verdict is None:
-            return "running", last_activity(record), progress_mark(record), {}
-        turn_id, disposition, tail = verdict
+            return SessionCheck("running", last_activity(record), progress_mark(record), {})
         turns = record.get("turns") or [{}]
-        kind, ok, plain = classify_outcome(turns[-1].get("state", "?"), disposition)
-        detail = f"{name} {plain} [{disposition}]" + (f"\n{tail}" if tail else "")
-        extra = {"ok": ok, "disposition": disposition}
-        return kind, detail, f"{kind}:{sid}:{turn_id}", extra
+        outcome = classify_outcome(turns[-1].get("state", "?"), verdict.disposition)
+        detail = f"{name} {outcome.summary} [{verdict.disposition}]" + (
+            f"\n{verdict.tail}" if verdict.tail else ""
+        )
+        extra: dict[str, JsonValue] = {"ok": outcome.ok, "disposition": verdict.disposition}
+        return SessionCheck(
+            outcome.event_type, detail, f"{outcome.event_type}:{sid}:{verdict.turn_id}", extra
+        )
     if sid in pty_ids:
-        return "running", "", "", {}
+        return SessionCheck("running", "", "", {})
     if watch.get("seen_running"):
         detail = f"{name} pty session exited — outcome unknown, not confirmed successful"
-        return (
+        return SessionCheck(
             "session-failed",
             detail,
             f"session-failed:{sid}:pty",
             {"ok": False, "disposition": "pty_exit"},
         )
-    return "unknown", "session id not found in the daemon or `clud list`", "", {}
+    return SessionCheck("unknown", "session id not found in the daemon or `clud list`", "", {})
 
 
 def note_progress(
@@ -347,51 +440,51 @@ def note_progress(
 
 def poll_sessions(
     base: Path, data: dict, stall_after: float = DEFAULT_STALL_AFTER_MIN
-) -> tuple[int, bool]:
-    """Returns (number still running, whether an error was emitted)."""
+) -> PollResult:
+    """Returns count still running and whether an error was emitted."""
     if not data["sessions"]:
-        return 0, False
+        return PollResult(0, False)
     try:
         api = daemon_info()
         pty_ids = pty_running_ids()
     except DaemonDownError as exc:
         emit_error(base, data, "daemon", "clud-daemon", str(exc))
-        return len(data["sessions"]), True
+        return PollResult(len(data["sessions"]), True)
     running, errored = 0, False
     for sid, watch in list(data["sessions"].items()):
         try:
-            status, detail, key, extra = check_session(sid, watch, api, pty_ids)
+            checked = check_session(sid, watch, api, pty_ids)
         except DaemonDownError as exc:
             emit_error(base, data, "daemon", sid, str(exc))
             errored = True
             continue
-        if status == "running":
+        if checked.label == "running":
             watch["seen_running"] = True
             running += 1
-            note_progress(base, data, sid, watch, key, detail, stall_after)
-        elif status.startswith("session-"):
-            emit(base, data, status, sid, detail, key, **extra)
+            note_progress(base, data, sid, watch, checked.key, checked.detail, stall_after)
+        elif checked.label.startswith("session-"):
+            emit(base, data, checked.label, sid, checked.detail, checked.key, **checked.extra)
             del data["sessions"][sid]
         else:
-            emit_error(base, data, "session", sid, detail)
+            emit_error(base, data, "session", sid, checked.detail)
             errored = True
-    return running, errored
+    return PollResult(running, errored)
 
 
 # ---------------------------------------------------------------- PRs
 
 
-def parse_pr_subject(subject: str) -> tuple[str, str, int]:
+def parse_pr_subject(subject: str) -> PrSubject:
     repo, _, num = subject.partition("#")
     owner, _, name = repo.partition("/")
     if not owner or not name or not num.isdigit():
         raise ValueError(f"PR subject must look like OWNER/REPO#N, got {subject!r}")
-    return owner, name, int(num)
+    return PrSubject(owner, name, int(num))
 
 
 def fetch_pr(subject: str) -> dict:
-    owner, name, num = parse_pr_subject(subject)
-    code, out, err = run(
+    parsed = parse_pr_subject(subject)
+    res = run(
         [
             "gh",
             "api",
@@ -399,16 +492,18 @@ def fetch_pr(subject: str) -> dict:
             "-f",
             f"query={PR_QUERY}",
             "-f",
-            f"o={owner}",
+            f"o={parsed.owner}",
             "-f",
-            f"r={name}",
+            f"r={parsed.name}",
             "-F",
-            f"n={num}",
+            f"n={parsed.number}",
         ]
     )
-    if code != 0:
-        raise RuntimeError(f"gh api graphql exit {code}: {(err or out).strip()[:300]}")
-    pr = ((json.loads(out).get("data") or {}).get("repository") or {}).get("pullRequest")
+    if res.code != 0:
+        raise RuntimeError(
+            f"gh api graphql exit {res.code}: {(res.stderr or res.stdout).strip()[:300]}"
+        )
+    pr = ((json.loads(res.stdout).get("data") or {}).get("repository") or {}).get("pullRequest")
     if pr is None:
         raise RuntimeError("PR not found (or token lacks access)")
     return pr
@@ -422,15 +517,15 @@ def rollup_state(pr: dict) -> str:
 
 def pr_transitions(
     subject: str, pr: dict, watch: dict, now: float, queue_timeout: int
-) -> list[tuple[str, str, str]]:
-    """Pure: the (kind, detail, key) events this observation implies."""
-    out: list[tuple[str, str, str]] = []
+) -> list[PrTransition]:
+    """Pure: the events this observation implies."""
+    out: list[PrTransition] = []
     entry = pr.get("mergeQueueEntry")
     prev_enqueued = watch.get("enqueued_at")
     if pr.get("merged"):
         sha = (pr.get("mergeCommit") or {}).get("oid", "")
         out.append(
-            (
+            PrTransition(
                 "pr-merged",
                 f"merged {sha[:12]} at {pr.get('mergedAt')}",
                 f"pr-merged:{subject}:{sha}",
@@ -439,20 +534,32 @@ def pr_transitions(
         return out
     if pr.get("state") == "CLOSED":
         out.append(
-            ("pr-closed", "closed without merging", f"pr-closed:{subject}:{pr.get('headRefOid')}")
+            PrTransition(
+                "pr-closed",
+                "closed without merging",
+                f"pr-closed:{subject}:{pr.get('headRefOid')}",
+            )
         )
         return out
     if entry:
         enq = entry.get("enqueuedAt", "")
-        out.append(("pr-queued", f"entered the merge queue at {enq}", f"pr-queued:{subject}:{enq}"))
+        out.append(
+            PrTransition(
+                "pr-queued", f"entered the merge queue at {enq}", f"pr-queued:{subject}:{enq}"
+            )
+        )
         if entry.get("state") == "UNMERGEABLE":
             out.append(
-                ("pr-ejected", "merge queue entry is UNMERGEABLE", f"pr-ejected:{subject}:{enq}")
+                PrTransition(
+                    "pr-ejected",
+                    "merge queue entry is UNMERGEABLE",
+                    f"pr-ejected:{subject}:{enq}",
+                )
             )
         age = now - datetime.fromisoformat(enq.replace("Z", "+00:00")).timestamp() if enq else 0
         if age > queue_timeout:
             out.append(
-                (
+                PrTransition(
                     "checks-timed-out",
                     f"queued {int(age // 60)}m (> {queue_timeout // 60}m)",
                     f"checks-timed-out:{subject}:{enq}",
@@ -460,7 +567,7 @@ def pr_transitions(
             )
     elif prev_enqueued:
         out.append(
-            (
+            PrTransition(
                 "pr-ejected",
                 "left the merge queue without merging",
                 f"pr-ejected:{subject}:{prev_enqueued}",
@@ -469,7 +576,7 @@ def pr_transitions(
     if rollup_state(pr) in ("FAILURE", "ERROR"):
         head = pr.get("headRefOid", "")
         out.append(
-            (
+            PrTransition(
                 "pr-failed",
                 f"checks {rollup_state(pr)} on {head[:12]}",
                 f"pr-failed:{subject}:{head}",
@@ -478,7 +585,7 @@ def pr_transitions(
     return out
 
 
-def poll_prs(base: Path, data: dict, queue_timeout: int) -> tuple[int, bool]:
+def poll_prs(base: Path, data: dict, queue_timeout: int) -> PollResult:
     open_count, errored = 0, False
     for subject, watch in list(data["prs"].items()):
         try:
@@ -488,22 +595,22 @@ def poll_prs(base: Path, data: dict, queue_timeout: int) -> tuple[int, bool]:
             errored = True
             open_count += 1
             continue
-        for kind, detail, key in pr_transitions(subject, pr, watch, time.time(), queue_timeout):
-            emit(base, data, kind, subject, detail, key)
+        for transition in pr_transitions(subject, pr, watch, time.time(), queue_timeout):
+            emit(base, data, transition.event_type, subject, transition.detail, transition.key)
         entry = pr.get("mergeQueueEntry")
         watch["enqueued_at"] = entry.get("enqueuedAt") if entry else None
         if pr.get("merged") or pr.get("state") == "CLOSED":
             del data["prs"][subject]
         else:
             open_count += 1
-    return open_count, errored
+    return PollResult(open_count, errored)
 
 
 # ---------------------------------------------------------------- telegram
 
 
-def load_env_file(path: Path) -> dict[str, str]:
-    out: dict[str, str] = {}
+def load_env_file(path: Path) -> EnvMap:
+    out = EnvMap()
     if not path.exists():
         return out
     for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -514,18 +621,20 @@ def load_env_file(path: Path) -> dict[str, str]:
     return out
 
 
-def telegram_creds(env_path: str | None) -> tuple[str, str] | None:
+def telegram_creds(env_path: str | None) -> TelegramCreds | None:
     if not env_path:
         return None
     env = load_env_file(Path(env_path).expanduser())
-    return env.get("TELEGRAM_BOT_TOKEN", ""), env.get("TELEGRAM_HOME_CHANNEL", "")
+    return TelegramCreds(env.get("TELEGRAM_BOT_TOKEN", ""), env.get("TELEGRAM_HOME_CHANNEL", ""))
 
 
-def telegram(creds: tuple[str, str], method: str, fields: dict[str, str]) -> str | None:
+def telegram(creds: TelegramCreds, method: str, fields: dict[str, str]) -> str | None:
     """None on success, else the error text. Plain text only: no parse_mode,
     so a worker's stray `_` or `*` cannot 400 the message."""
-    payload = urllib.parse.urlencode({"chat_id": creds[1], **fields}).encode()
-    req = urllib.request.Request(TELEGRAM_API.format(token=creds[0], method=method), data=payload)
+    payload = urllib.parse.urlencode({"chat_id": creds.channel, **fields}).encode()
+    req = urllib.request.Request(
+        TELEGRAM_API.format(token=creds.bot_token, method=method), data=payload
+    )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             return None if json.loads(resp.read()).get("ok") else "telegram returned ok=false"
@@ -533,12 +642,12 @@ def telegram(creds: tuple[str, str], method: str, fields: dict[str, str]) -> str
         return f"telegram {method}: {exc}"
 
 
-def deliver(base: Path, data: dict, creds: tuple[str, str] | None) -> bool:
+def deliver(base: Path, data: dict, creds: TelegramCreds | None) -> bool:
     """Post every event after the delivery cursor; stop at the first failure
     so it is retried next pass instead of lost."""
     if creds is None:
         return False
-    if not creds[0] or not creds[1]:
+    if not creds.bot_token or not creds.channel:
         emit_error(
             base, data, "telegram", "config", "TELEGRAM_BOT_TOKEN or TELEGRAM_HOME_CHANNEL missing"
         )
@@ -558,31 +667,29 @@ def deliver(base: Path, data: dict, creds: tuple[str, str] | None) -> bool:
 # ---------------------------------------------------------------- commands
 
 
-def poll_once(args: argparse.Namespace) -> tuple[int, bool]:
+def poll_once(args: argparse.Namespace) -> PollResult:
     base = state_dir()
     with locked(base):
         data = load_state(base)
-        running, err_s = poll_sessions(base, data, args.stall_after)
-        open_prs, err_p = poll_prs(base, data, args.queue_timeout)
+        sess = poll_sessions(base, data, args.stall_after)
+        prs = poll_prs(base, data, args.queue_timeout)
         err_t = deliver(base, data, telegram_creds(args.telegram_env))
         save_state(base, data)
-    return running + open_prs, err_s or err_p or err_t
+    return PollResult(sess.active + prs.active, sess.errored or prs.errored or err_t)
 
 
 def cmd_poll(args: argparse.Namespace) -> int:
-    _, errored = poll_once(args)
-    return 2 if errored else 0
+    return 2 if poll_once(args).errored else 0
 
 
 def cmd_loop(args: argparse.Namespace) -> int:
     creds = telegram_creds(args.telegram_env)
     while True:  # ci-lint: allow GHAPI-001 exits when active==0 (terminal PRs removed)
-        active, _ = poll_once(args)
-        if active == 0:
+        if poll_once(args).active == 0:
             return 0
         deadline = time.monotonic() + args.interval
         while time.monotonic() < deadline:
-            if creds and creds[0] and load_state(state_dir())["sessions"]:
+            if creds and creds.bot_token and load_state(state_dir())["sessions"]:
                 telegram(creds, "sendChatAction", {"action": "typing"})
             time.sleep(min(TYPING_EVERY_S, args.interval))
 
@@ -601,7 +708,7 @@ def cmd_since(args: argparse.Namespace) -> int:
 
 
 def cmd_tick(args: argparse.Namespace) -> int:
-    _, errored = poll_once(args)
+    errored = poll_once(args).errored
     for event in read_events(state_dir())[-args.tail :]:
         print(format_event(event))
     return 2 if errored else 0

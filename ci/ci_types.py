@@ -1,11 +1,12 @@
+# pyright: strict
 """Shared wire-boundary and typed-mapping primitives for `ci/` (PY-002)."""
 
 from __future__ import annotations
 
-from typing import Any, TypeAlias
+from typing import TypeAlias
 
-#: Wire-boundary JSON value type recognized by `ci-lint` PY-002.
-JsonValue: TypeAlias = Any
+#: Concrete recursive JSON value union recognized by `ci-lint` PY-002.
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 
 class EnvDict(dict[str, str]):

@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
+from ci.ci_types import EnvDict
 from tests import process
 
 FAKE_KEY = "sk-or-v1-" + "0123456789abcdef" * 4
 
 
-def _world(tmp_path: Path) -> tuple[str, dict[str, str]]:
+@dataclass(frozen=True)
+class _MigrationWorld:
+    binary: str
+    env: EnvDict
+
+
+def _world(tmp_path: Path) -> _MigrationWorld:
     binary = os.environ.get("CLUD_TEST_BINARY")
     assert binary, "run with the built CI bundle"
     home = tmp_path / "home"
@@ -25,11 +33,13 @@ def _world(tmp_path: Path) -> tuple[str, dict[str, str]]:
         "XDG_RUNTIME_DIR",
         "DBUS_SESSION_BUS_ADDRESS",
     }
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(("CLUD_", "HERMES_")) and key not in excluded
-    }
+    env = EnvDict(
+        {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(("CLUD_", "HERMES_")) and key not in excluded
+        }
+    )
     env.update(
         {
             "HOME": str(home),
@@ -42,11 +52,12 @@ def _world(tmp_path: Path) -> tuple[str, dict[str, str]]:
             "OPENROUTER_API_KEY": FAKE_KEY,
         }
     )
-    return binary, env
+    return _MigrationWorld(binary=binary, env=env)
 
 
 def test_explicit_provider_subset_keeps_codex_and_its_service_unconfigured(tmp_path: Path) -> None:
-    binary, env = _world(tmp_path)
+    world = _world(tmp_path)
+    binary, env = world.binary, world.env
     env.update(
         {
             "OPENAI_API_KEY": "fake-openai-key",
@@ -82,7 +93,8 @@ def test_explicit_provider_subset_keeps_codex_and_its_service_unconfigured(tmp_p
 
 
 def test_requested_unavailable_provider_copies_nothing(tmp_path: Path) -> None:
-    binary, env = _world(tmp_path)
+    world = _world(tmp_path)
+    binary, env = world.binary, world.env
     result = process.run(
         [
             binary,
@@ -105,7 +117,8 @@ def test_requested_unavailable_provider_copies_nothing(tmp_path: Path) -> None:
 
 
 def test_configure_only_target_overrides_hermes_home(tmp_path: Path) -> None:
-    binary, env = _world(tmp_path)
+    world = _world(tmp_path)
+    binary, env = world.binary, world.env
     env_home = tmp_path / "environment-hermes"
     env_home.mkdir()
     original = "# environment config\n"

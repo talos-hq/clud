@@ -63,6 +63,7 @@ def _load_sibling(name: str):
         sys.stderr.write(f"docker-build: cannot load spec for {src}\n")
         sys.exit(2)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
 

@@ -10,10 +10,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any
 
 import pytest
 from running_process import PIPE, RunningProcess
+
+from ci.ci_types import EnvDict, JsonValue
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -28,8 +29,8 @@ def scanner(tmp_path: Path) -> str:
     pytest.skip("build clud (cargo build -p clud --bins) or set CLUD_TEST_BINARY")
 
 
-def clean_env(state_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = {key: value for key, value in os.environ.items() if not key.startswith("CLUD")}
+def clean_env(state_dir: Path, extra: dict[str, str] | None = None) -> EnvDict:
+    env = EnvDict({key: value for key, value in os.environ.items() if not key.startswith("CLUD")})
     env["CLUD_DAEMON_STATE_DIR"] = str(state_dir)
     env.update(extra or {})
     return env
@@ -41,7 +42,7 @@ def scan(
     session: str,
     command: str,
     extra: dict[str, str] | None = None,
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     payload = {
         "hook_event_name": "PreToolUse",
         "session_id": session,
@@ -66,8 +67,14 @@ def scan(
     return json.loads(proc.stdout) if proc.stdout.strip() else {}
 
 
-def context(output: dict[str, Any]) -> str:
-    return (output.get("hookSpecificOutput") or {}).get("additionalContext") or ""
+def _hook_output(output: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    raw = output.get("hookSpecificOutput")
+    return raw if isinstance(raw, dict) else {}
+
+
+def context(output: dict[str, JsonValue]) -> str:
+    value = _hook_output(output).get("additionalContext")
+    return value if isinstance(value, str) else ""
 
 
 def test_the_poll_note_appears_at_six_and_twenty_four_only(tmp_path: Path) -> None:
@@ -104,9 +111,10 @@ def test_the_note_never_denies(tmp_path: Path) -> None:
     binary = scanner(tmp_path)
     state = tmp_path / "state"
     state.mkdir()
+    output: dict[str, JsonValue] = {}
     for _ in range(6):
         output = scan(binary, state, "s4", "git status --short")
-    assert (output.get("hookSpecificOutput") or {}).get("permissionDecision") is None
+    assert _hook_output(output).get("permissionDecision") is None
 
 
 # ---- #2631 follow-up: the notes are advisory, the third step stops ----------
@@ -118,8 +126,9 @@ OBS_POLL = (
 )
 
 
-def decision(output: dict[str, Any]) -> str | None:
-    return (output.get("hookSpecificOutput") or {}).get("permissionDecision")
+def decision(output: dict[str, JsonValue]) -> str | None:
+    value = _hook_output(output).get("permissionDecision")
+    return value if isinstance(value, str) else None
 
 
 def fast_forward(state: Path, calls: int) -> None:
@@ -187,11 +196,13 @@ def test_the_poll_limit_env_moves_the_stop(tmp_path: Path) -> None:
     state = tmp_path / "state"
     state.mkdir()
     denied: list[int] = []
+    output: dict[str, JsonValue] = {}
     for index in range(1, 8):
         output = scan(binary, state, "env", OBS_POLL, extra={"CLUD_POLL_CALL_LIMIT": "6"})
         if decision(output) == "deny":
             denied.append(index)
     assert denied == [7]
-    reason = (output.get("hookSpecificOutput") or {}).get("permissionDecisionReason") or ""
+    reason = _hook_output(output).get("permissionDecisionReason") or ""
+    assert isinstance(reason, str)
     assert "wait/until.py" in reason
     assert "CLUD_ALLOW_REPEAT=1" in reason

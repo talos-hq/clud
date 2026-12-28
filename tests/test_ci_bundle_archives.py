@@ -3,6 +3,7 @@
 import shutil
 import stat
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -123,15 +124,20 @@ def test_copy_prefers_reflink_and_falls_back_to_copy2(
     src.write_bytes(b"binary-content")
     src.chmod(0o644)
 
+    @dataclass(frozen=True)
+    class _CopyCall:
+        source: Path
+        dest: Path
+
     real_copy2 = shutil.copy2
-    copy2_calls: list[tuple[Path, Path]] = []
+    copy2_calls: list[_CopyCall] = []
 
     def fake_reflink(source: Path, dest: Path) -> bool:
         dest.write_bytes(source.read_bytes())
         return True
 
     def unexpected_copy2(source: Path, dest: Path) -> None:
-        copy2_calls.append((source, dest))
+        copy2_calls.append(_CopyCall(source, dest))
 
     monkeypatch.setattr(bundle, "_try_reflink", fake_reflink)
     monkeypatch.setattr(bundle.shutil, "copy2", unexpected_copy2)

@@ -64,7 +64,9 @@ def _report(watcher, monkeypatch, job: list, run: list):
     monkeypatch.setattr(watcher, "gh", fake)
     sleeps: list[float] = []
     monkeypatch.setattr(watcher.time, "sleep", sleeps.append)
-    check = watcher.CheckRow(name="unit", bucket="fail", state="FAILURE", link=LINK)
+    check = watcher.CheckRow(
+        name="unit", bucket="fail", state=watcher.CheckRowState.FAILURE, link=LINK
+    )
     report = watcher._build_failure_report(check, "o/r")
     return report, fake, sleeps
 

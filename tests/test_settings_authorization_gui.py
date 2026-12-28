@@ -20,7 +20,8 @@ pytestmark = pytest.mark.daemon
 @pytest.mark.skipif(not IS_LINUX, reason="X11 native approval acceptance")
 @pytest.mark.parametrize("action", ["approve", "cancel", "enter", "roots", "changed", "target"])
 def test_settings_authorization_native_window(tmp_path: Path, action: str) -> None:
-    binary, env, repo, settings = _world(tmp_path)
+    world = _world(tmp_path)
+    binary, env, repo, settings = world.binary, world.env, world.repo, world.settings
     assert shutil.which("xvfb-run"), "settings approval acceptance requires Xvfb"
     assert shutil.which("xdotool"), "settings approval acceptance requires xdotool"
     document = json.loads(settings.read_bytes())

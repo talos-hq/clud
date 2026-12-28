@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -32,7 +33,7 @@ def _clud_binary() -> Path:
     return candidate
 
 
-def _translate(request: dict[str, object]) -> process.CompletedProcess[object]:
+def _translate(request: dict[str, JsonValue]) -> process.CompletedProcess[str]:
     return process.run(
         [str(_clud_binary()), "__openai-chat-translate"],
         input=json.dumps(request),
@@ -98,8 +99,8 @@ def test_openai_chat_request_becomes_a_messages_request() -> None:
 
 
 def _translate_response(
-    payload: dict[str, object] | str, *args: str
-) -> process.CompletedProcess[object]:
+    payload: dict[str, JsonValue] | str, *args: str
+) -> process.CompletedProcess[str]:
     body = payload if isinstance(payload, str) else json.dumps(payload)
     return process.run(
         [str(_clud_binary()), "__openai-chat-translate", "--response", *args],
@@ -281,7 +282,7 @@ def test_missing_model_is_refused() -> None:
 
 
 def test_client_cache_breakpoints_survive_translation() -> None:
-    control = {"type": "ephemeral", "ttl": "1h"}
+    control: dict[str, JsonValue] = {"type": "ephemeral", "ttl": "1h"}
     result = _translate(
         {
             "model": "claude-test",
@@ -302,7 +303,7 @@ def test_client_cache_breakpoints_survive_translation() -> None:
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_thinking_signatures_survive_a_tool_loop(streaming: bool) -> None:
-    blocks = [
+    blocks: list[JsonValue] = [
         {"type": "thinking", "thinking": "plan\nλ", "signature": "opaque+/=\nλ"},
         {"type": "redacted_thinking", "data": "redacted+/="},
         {"type": "tool_use", "id": "call", "name": "read", "input": {}},
@@ -324,7 +325,7 @@ def test_thinking_signatures_survive_a_tool_loop(streaming: bool) -> None:
             for line in completed.stdout.splitlines()
             if line.strip()
         ]
-        message = {
+        message: dict[str, JsonValue] = {
             "role": "assistant",
             "reasoning_details": [
                 item for delta in deltas for item in delta.get("reasoning_details", [])

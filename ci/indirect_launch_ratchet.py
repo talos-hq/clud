@@ -152,6 +152,7 @@ class Finding:
     detail: str
 
 
+# stringly: edge
 def _is_ident_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
 
@@ -186,6 +187,7 @@ def _classify_py_argv(node: ast.expr) -> str | None:
     return None
 
 
+# stringly: edge
 def _has_shell_true(call: ast.Call) -> bool:
     return any(
         kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True
@@ -193,9 +195,13 @@ def _has_shell_true(call: ast.Call) -> bool:
     )
 
 
-def _scope_argv_bindings(scope: ast.AST) -> dict[str, str]:
+class _ArgvBindings(dict[str, str]):
+    """Local variable name -> classified shell argv label within a scope."""
+
+
+def _scope_argv_bindings(scope: ast.AST) -> _ArgvBindings:
     body: list[ast.stmt] = getattr(scope, "body", [])
-    bindings: dict[str, str] = {}
+    bindings = _ArgvBindings()
     for stmt in body:
         if (
             isinstance(stmt, ast.Assign)
@@ -208,7 +214,7 @@ def _scope_argv_bindings(scope: ast.AST) -> dict[str, str]:
     return bindings
 
 
-def _scan_py_call(rel_path: str, node: ast.Call, locals_map: dict[str, str]) -> list[Finding]:
+def _scan_py_call(rel_path: str, node: ast.Call, locals_map: _ArgvBindings) -> list[Finding]:
     name = _callee_name(node.func)
     if name in OS_ZERO_TOLERANCE_CALLEES:
         return [Finding(rel_path, node.lineno, FindingKind.PY_OS_SYSTEM, name)]
@@ -350,6 +356,7 @@ def _is_manifest_file(name: str) -> bool:
     )
 
 
+# stringly: edge
 def _audit_tool_manifest_file(tool_name: str, tool_dir: Path) -> list[str]:
     from ci.banned_imports import _rust_code_only
 

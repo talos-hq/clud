@@ -122,9 +122,8 @@ def test_unparseable_sub_issues_exits_2(meta, monkeypatch, capsys):
 
 
 def test_url_argument_supplies_repo_and_number(meta, monkeypatch, capsys):
-    assert meta.parse_issue_arg("https://github.com/octo/demo/issues/42", None) == (
-        "octo/demo",
-        42,
+    assert meta.parse_issue_arg("https://github.com/octo/demo/issues/42", None) == meta.IssueTarget(
+        "octo/demo", 42
     )
     calls: list = []
     monkeypatch.setattr(meta, "gh", fake_gh(meta, calls=calls))

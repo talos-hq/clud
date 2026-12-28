@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.test_hello import _isolated_clud_env, _session_clud_copy
@@ -26,15 +27,15 @@ ECHO = ["--", "cmd", "/d", "/c", "echo RAN-ELEVATED& exit /b 7"]
 def _clud() -> Path:
     # One image for every call: the broker and its clients check that the
     # other end is the same clud executable.
-    return _session_clud_copy()[1]
+    return _session_clud_copy().copy
 
 
-def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
+def _env(tmp_path: Path, **extra: str) -> EnvDict:
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     state = tmp_path / "state"
     state.mkdir(exist_ok=True)
-    env = _isolated_clud_env(_clud(), home, state)
+    env = EnvDict(_isolated_clud_env(_clud(), home, state))
     env.update(
         CLUD_INTEGRATION_TESTS="1",
         CLUD_TEST_SUDO_FORCE_BROKER="1",
@@ -55,7 +56,7 @@ def _sudo(env: dict[str, str], *args: str) -> process.CompletedProcess[str]:
     )
 
 
-def _session(tmp_path: Path, **extra: str) -> dict[str, str]:
+def _session(tmp_path: Path, **extra: str) -> EnvDict:
     return _env(
         tmp_path,
         CLUD_SESSION_ID=f"pytest-{os.getpid()}-{tmp_path.name}",

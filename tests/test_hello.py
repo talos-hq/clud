@@ -11,10 +11,12 @@ import socket
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_LINUX, IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled
@@ -102,9 +104,35 @@ CLUD = _clud_binary()
 PROJECT_VERSION = _project_version()
 
 
-def copied_clud_env(_source: Path) -> dict[str, str]:
+@dataclass(frozen=True)
+class _SessionCludCopy:
+    holder: tempfile.TemporaryDirectory[str]
+    copy: Path
+
+
+@dataclass(frozen=True)
+class _TreeEntry:
+    is_dir: bool
+    mtime_ns: int
+    size: int | None
+    content: bytes | None
+
+
+@dataclass(frozen=True)
+class _CodexDefault:
+    wire_model: str
+    effort: str
+
+
+@dataclass(frozen=True)
+class _TtyRunResult:
+    returncode: int
+    output: str
+
+
+def copied_clud_env(_source: Path) -> EnvDict:
     """Return an environment that can launch a copied clud binary."""
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     # Suppress unlock_exe()'s in-place rename trampoline when the
     # launched binary lives in a tmpdir (every _run() invocation).
     # Without this, the trampoline renames `<tmpdir>/clud.exe` to
@@ -127,7 +155,7 @@ def _copied_clud_tempdir() -> tempfile.TemporaryDirectory:
 
 
 @functools.lru_cache(maxsize=1)
-def _session_clud_copy() -> tuple[tempfile.TemporaryDirectory, Path]:
+def _session_clud_copy() -> _SessionCludCopy:
     """One copy per session, on the temp volume so launches can hardlink to it.
 
     The build output can be on another volume (Windows runners), where a link
@@ -137,7 +165,7 @@ def _session_clud_copy() -> tuple[tempfile.TemporaryDirectory, Path]:
     source = Path(CLUD)
     copy = Path(holder.name) / source.name
     shutil.copy2(source, copy)
-    return holder, copy
+    return _SessionCludCopy(holder=holder, copy=copy)
 
 
 def _copy_clud_for_test(temp_dir: str) -> Path:
@@ -147,7 +175,7 @@ def _copy_clud_for_test(temp_dir: str) -> Path:
     launched file, and a rename only moves that one name, so the shared inode
     is not observable; argv[0] and `current_exe` still name `temp_dir`.
     """
-    _, copy = _session_clud_copy()
+    copy = _session_clud_copy().copy
     launch = Path(temp_dir) / copy.name
     try:
         os.link(copy, launch)
@@ -171,7 +199,7 @@ def test_launch_copy_falls_back_when_it_cannot_link(
     copied_dir.mkdir()
     copied = _copy_clud_for_test(str(copied_dir))
     assert copied.stat().st_size == Path(CLUD).stat().st_size
-    assert not copied.samefile(_session_clud_copy()[1])
+    assert not copied.samefile(_session_clud_copy().copy)
 
 
 #: Must stay >= MIN_UNIFIED_CLAUDE_CODE_VERSION in
@@ -200,7 +228,7 @@ def _fake_claude_on_path(bin_dir: Path) -> None:
         fake.chmod(0o755)
 
 
-def _offline_gh_on_path(bin_dir: Path) -> dict[str, str]:
+def _offline_gh_on_path(bin_dir: Path) -> EnvDict:
     """Shadow `gh` with a stub that fails at once, so `clud do`'s issue
     preflight never reaches the network from a test (#3092 merge queue)."""
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -210,7 +238,7 @@ def _offline_gh_on_path(bin_dir: Path) -> dict[str, str]:
         fake = bin_dir / "gh"
         fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         fake.chmod(0o755)
-    return {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+    return EnvDict({"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"})
 
 
 def _fake_harnesses_on_path(bin_dir: Path) -> None:
@@ -253,7 +281,7 @@ def _run(
         )
 
 
-def _isolated_clud_env(source: Path, home: Path, state_dir: Path) -> dict[str, str]:
+def _isolated_clud_env(source: Path, home: Path, state_dir: Path) -> EnvDict:
     env = copied_clud_env(source)
     env["HOME"] = str(home)
     env["USERPROFILE"] = str(home)
@@ -281,7 +309,9 @@ def _shutdown_daemon(state_dir: Path) -> None:
             sock.recv(4096)
     except OSError:
         return
-    deadline = time.monotonic() + scaled(10)
+    budget = scaled(10)
+    assert budget is not None
+    deadline = time.monotonic() + budget
     while (info_path.exists() or _pid_is_alive(pid)) and time.monotonic() < deadline:
         time.sleep(0.05)
 
@@ -309,15 +339,15 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
-def _snapshot_tree(root: Path) -> dict[str, tuple[bool, int, int | None, bytes | None]]:
-    snapshot: dict[str, tuple[bool, int, int | None, bytes | None]] = {}
+def _snapshot_tree(root: Path) -> dict[str, _TreeEntry]:
+    snapshot: dict[str, _TreeEntry] = {}
     for path in sorted(root.rglob("*")):
         stat = path.stat()
         rel = path.relative_to(root).as_posix()
         if path.is_file():
-            snapshot[rel] = (False, stat.st_mtime_ns, stat.st_size, path.read_bytes())
+            snapshot[rel] = _TreeEntry(False, stat.st_mtime_ns, stat.st_size, path.read_bytes())
         else:
-            snapshot[rel] = (True, stat.st_mtime_ns, None, None)
+            snapshot[rel] = _TreeEntry(True, stat.st_mtime_ns, None, None)
     return snapshot
 
 
@@ -443,7 +473,9 @@ def test_gc_all_prunes_uv_cache_and_registered_trash() -> None:
             )
 
             assert result.returncode == 0, result.stderr
-            deadline = time.monotonic() + scaled(10)
+            budget = scaled(10)
+            assert budget is not None
+            deadline = time.monotonic() + budget
             while time.monotonic() < deadline:
                 trash_empty = not trash_root.exists() or not any(trash_root.iterdir())
                 if not uv_env.exists() and trash_empty:
@@ -698,18 +730,19 @@ def test_cliproxyapi_paren_thinking_suffix_is_accepted_on_the_model_id() -> None
     assert 'model_reasoning_effort="high"' in data["command"]
 
 
-def _built_in_codex_default() -> tuple[str, str]:
+def _built_in_codex_default() -> _CodexDefault:
     settings = json.loads(
         (
             Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/server-settings.json"
         ).read_text(encoding="utf-8")
     )
     codex = settings["sections"]["codex"]
-    return codex["default_model"], codex["default_effort"]
+    return _CodexDefault(wire_model=codex["default_model"], effort=codex["default_effort"])
 
 
 def test_dry_run_codex() -> None:
-    expected_wire, expected_effort = _built_in_codex_default()
+    codex_default = _built_in_codex_default()
+    expected_wire, expected_effort = codex_default.wire_model, codex_default.effort
     expected_family = expected_wire.rsplit("-", 1)[-1]
     result = _run("--dry-run", "--codex", "-p", "hello")
     assert result.returncode == 0
@@ -1436,7 +1469,8 @@ def test_dry_run_reports_independent_provider_and_harness() -> None:
     assert data["harness_source"] == "cli"
     assert data["backend"] == "claude"
     assert "--harness" not in data["command"]
-    expected_wire, expected_effort = _built_in_codex_default()
+    codex_default = _built_in_codex_default()
+    expected_wire, expected_effort = codex_default.wire_model, codex_default.effort
     expected_family = expected_wire.rsplit("-", 1)[-1]
     model_index = data["command"].index("--model")
     assert data["model_selection"]["model"] == f"codex-{expected_family}"
@@ -1686,7 +1720,7 @@ def test_saved_harness_override_is_announced_once_in_green_on_tty(
     assert f"\x1b[32m{notice}\x1b[0m" in text
 
 
-def _run_on_tty(launch: Path, env: dict[str, str], cwd: Path, args: list[str]) -> tuple[int, str]:
+def _run_on_tty(launch: Path, env: dict[str, str], cwd: Path, args: list[str]) -> _TtyRunResult:
     """Run `clud` with a real pty on all three stdio fds, return (rc, output).
 
     The plan-mode and harness-override notices are both TTY-gated, so a piped
@@ -1712,7 +1746,9 @@ def _run_on_tty(launch: Path, env: dict[str, str], cwd: Path, args: list[str]) -
         os.close(slave)
 
     output = bytearray()
-    deadline = time.monotonic() + scaled(15)
+    budget = scaled(15)
+    assert budget is not None
+    deadline = time.monotonic() + budget
     try:
         while time.monotonic() < deadline:
             readable, _, _ = select.select([master], [], [], 0.1)
@@ -1729,14 +1765,15 @@ def _run_on_tty(launch: Path, env: dict[str, str], cwd: Path, args: list[str]) -
     finally:
         os.close(master)
 
-    return returncode, output.decode(errors="replace") or str(child.stdout.read())
+    child_out = str(child.stdout.read()) if child.stdout is not None else ""
+    return _TtyRunResult(returncode=returncode, output=output.decode(errors="replace") or child_out)
 
 
 def _run_picker_on_tty(
     launch: Path,
     env: dict[str, str],
     cwd: Path,
-) -> tuple[int, str]:
+) -> _TtyRunResult:
     """Run a bare launch through the harness picker."""
     terminal_before = cwd / f"terminal-before-{time.time_ns()}"
     terminal_after = cwd / f"terminal-after-{time.time_ns()}"
@@ -1768,7 +1805,10 @@ raise SystemExit(os.waitstatus_to_exitcode(status))
     )
 
     assert terminal_before.read_text(encoding="utf-8") == terminal_after.read_text(encoding="utf-8")
-    return result.returncode, (result.stdout or "") + (result.stderr or "")
+    return _TtyRunResult(
+        returncode=result.returncode,
+        output=(result.stdout or "") + (result.stderr or ""),
+    )
 
 
 def test_installed_harness_picker_launches_default_and_restores_terminal(
@@ -1799,8 +1839,8 @@ def test_installed_harness_picker_launches_default_and_restores_terminal(
         env["PATH"] = str(fake_bin) + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
         env["HARNESS_LOG"] = str(harness_log)
 
-        returncode, output = _run_picker_on_tty(launch, env, repo)
-        assert returncode == 0, output
+        tty_result = _run_picker_on_tty(launch, env, repo)
+        assert tty_result.returncode == 0, tty_result.output
         assert harness_log.read_text(encoding="utf-8").splitlines() == ["claude"]
 
 
@@ -1852,35 +1892,35 @@ def test_plan_mode_suppression_is_announced_once_in_green_on_tty(
         env = _isolated_clud_env(source, home, state_dir)
         env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
 
-        def run(args: list[str]) -> tuple[int, str]:
+        def run(args: list[str]) -> _TtyRunResult:
             return _run_on_tty(launch, env, repo, args)
 
-        rc, text = run([*base, *bridge, "-p", "hello"])
-        assert rc == 0, text
+        res = run([*base, *bridge, "-p", "hello"])
+        assert res.returncode == 0, res.output
         # `count == 1` is the assertion that matters: a substring check would
         # pass just as happily on a duplicated emission.
-        assert text.count(notice_marker) == 1, text
-        assert f"\x1b[32m{notice_marker}" in text, text
+        assert res.output.count(notice_marker) == 1, res.output
+        assert f"\x1b[32m{notice_marker}" in res.output, res.output
         # The override has to reach the user in the message itself, not only in
         # `--help` — the notice is the only place they learn it exists.
-        assert "--allow-plan-mode" in text, text
+        assert "--allow-plan-mode" in res.output, res.output
 
         # Opted out: nothing suppressed, so nothing announced.
-        rc, text = run([*base, *bridge, "--allow-plan-mode", "-p", "hello"])
-        assert rc == 0, text
-        assert notice_marker not in text, text
+        res = run([*base, *bridge, "--allow-plan-mode", "-p", "hello"])
+        assert res.returncode == 0, res.output
+        assert notice_marker not in res.output, res.output
 
         # The rule is scoped to the bridge. A plain Claude launch keeps plan
         # mode and must stay silent.
-        rc, text = run([*base, "-p", "hello"])
-        assert rc == 0, text
-        assert notice_marker not in text, text
+        res = run([*base, "-p", "hello"])
+        assert res.returncode == 0, res.output
+        assert notice_marker not in res.output, res.output
 
         # `--dry-run` exits before the notice block, keeping machine-readable
         # output clean. This pins that ordering.
-        rc, text = run([*base, *bridge, "--dry-run", "-p", "hello"])
-        assert rc == 0, text
-        assert notice_marker not in text, text
+        res = run([*base, *bridge, "--dry-run", "-p", "hello"])
+        assert res.returncode == 0, res.output
+        assert notice_marker not in res.output, res.output
 
 
 def test_dry_run_rejects_unsupported_claude_provider_via_codex_harness() -> None:

@@ -31,6 +31,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled_float
@@ -57,14 +58,14 @@ def _playwright_or_skip():
         )
 
 
-def _dashboard_env(base: dict[str, str], state_dir: Path, registry_dir: Path) -> dict[str, str]:
+def _dashboard_env(base: dict[str, str], state_dir: Path, registry_dir: Path) -> EnvDict:
     """Build an env that isolates the dashboard's state and registry from the host.
 
     The daemon writes to CLUD_DAEMON_STATE_DIR; the redb registry honors
     CLUD_SESSION_DB / CLUD_SESSION_LOCK. Pin all three so the test never
     touches the user's real `~/.clud/state` or `%LOCALAPPDATA%\\clud`.
     """
-    env = dict(base)
+    env = EnvDict(base)
     env["CLUD_DAEMON_STATE_DIR"] = str(state_dir)
     env["CLUD_SESSION_DB"] = str(registry_dir / "sessions.redb")
     env["CLUD_SESSION_LOCK"] = str(registry_dir / "sessions.lock")
@@ -189,7 +190,7 @@ class TestUiDashboardShowsLiveSessions:
                 clud_proc.terminate()
                 clud_proc.wait(timeout=10)
             except process.TimeoutExpired:
-                if IS_WINDOWS:
+                if IS_WINDOWS and clud_proc.pid is not None:
                     process.terminate_process_tree(clud_proc.pid)
                 else:
                     clud_proc.kill()

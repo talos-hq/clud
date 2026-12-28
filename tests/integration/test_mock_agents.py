@@ -12,11 +12,12 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import pytest
 
+from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._subprocess_helpers import is_ctrl_c_exit
@@ -300,6 +301,24 @@ def _responses_sse(reply_index: int, input_tokens: int, cached_tokens: int) -> b
     )
 
 
+@dataclass(frozen=True)
+class _CacheSlot:
+    model: str
+    cache_key: str
+
+
+@dataclass(frozen=True)
+class _SplitRequest:
+    head: bytes
+    body: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class _BigFileRepo:
+    repo: Path
+    name: str
+
+
 class _FakeResponsesServer:
     """A deterministic OpenAI-Responses-shaped upstream.
 
@@ -319,7 +338,7 @@ class _FakeResponsesServer:
         # Strict cache oracle: credit only a model-visible append to the
         # previous request for the same model/key. The ledger has counts only.
         self.cache_observations: list[dict[str, int | bool]] = []
-        self._cache_inputs: dict[tuple[str, str], list[Any]] = {}
+        self._cache_inputs: dict[_CacheSlot, list[JsonValue]] = {}
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
@@ -361,7 +380,7 @@ class _FakeResponsesServer:
                     input_items = payload.get("input", [])
                     if not isinstance(input_items, list):
                         input_items = []
-                    cache_slot = (model, cache_key)
+                    cache_slot = _CacheSlot(model, cache_key)
                     previous = self._cache_inputs.get(cache_slot)
                     prefix_is_stable = (
                         previous is not None and input_items[: len(previous)] == previous
@@ -476,7 +495,7 @@ class _FakeAnthropicServer:
 class _ModelDocumentServer:
     """Serve one published-document fixture over the same HTTP path as Pages."""
 
-    def __init__(self, document: dict[str, Any]) -> None:
+    def __init__(self, document: dict[str, JsonValue]) -> None:
         body = json.dumps(document).encode()
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -921,9 +940,9 @@ class TestCodexBridgeForeground:
         }
         assert "unified-session" not in json.dumps(probe)
 
-        def split(raw: bytes) -> tuple[bytes, dict[str, Any]]:
+        def split(raw: bytes) -> _SplitRequest:
             head, _, body = raw.partition(b"\r\n\r\n")
-            return head, json.loads(body)
+            return _SplitRequest(head=head, body=json.loads(body))
 
         def header_value(head: bytes, name: bytes) -> bytes | None:
             for line in head.split(b"\r\n"):
@@ -944,25 +963,28 @@ class TestCodexBridgeForeground:
             requests = fake_anthropic_upstreams[route].requests
             assert len(requests) == count
             parsed = [split(raw) for raw in requests]
-            assert all(head.startswith(b"POST /v1/messages HTTP/1.1") for head, _ in parsed)
-            assert [body["model"] for _, body in parsed] == models
-            for head, body in parsed:
-                assert body["system"][0]["cache_control"] == {"type": "ephemeral"}
-                assert "prompt_cache_key" not in body
-                assert b"session-id:" not in head.lower()
-                assert b"thread-id:" not in head.lower()
-                assert b"ambient-key-must-not-reach-routed-fakes" not in head
-                assert header_value(head, b"x-clud-gateway-token") is None
+            assert all(req.head.startswith(b"POST /v1/messages HTTP/1.1") for req in parsed)
+            assert [req.body["model"] for req in parsed] == models
+            for req in parsed:
+                system = req.body["system"]
+                assert isinstance(system, list)
+                assert isinstance(system[0], dict)
+                assert system[0]["cache_control"] == {"type": "ephemeral"}
+                assert "prompt_cache_key" not in req.body
+                assert b"session-id:" not in req.head.lower()
+                assert b"thread-id:" not in req.head.lower()
+                assert b"ambient-key-must-not-reach-routed-fakes" not in req.head
+                assert header_value(req.head, b"x-clud-gateway-token") is None
                 if route == "claude":
-                    assert b"clud-test-deepseek-key" not in head
-                    assert b"clud-test-openrouter-key" not in head
+                    assert b"clud-test-deepseek-key" not in req.head
+                    assert b"clud-test-openrouter-key" not in req.head
 
         for route, fixture_key in {
             "deepseek": b"clud-test-deepseek-key",
             "openrouter": b"clud-test-openrouter-key",
         }.items():
             for raw in fake_anthropic_upstreams[route].requests:
-                head, _ = split(raw)
+                head = split(raw).head
                 assert header_value(head, b"authorization") == b"Bearer " + fixture_key
                 other_key = (
                     b"clud-test-openrouter-key"
@@ -972,13 +994,15 @@ class TestCodexBridgeForeground:
                 assert other_key not in head
 
         assert len(fake_responses.requests) == 4
-        codex_bodies = []
+        codex_bodies: list[dict[str, JsonValue]] = []
         for raw in fake_responses.requests:
-            head, body = split(raw)
-            assert head.startswith(b"POST /v1/responses HTTP/1.1")
-            assert body["model"].endswith("-terra"), body["model"]
-            assert "messages" not in body
-            codex_bodies.append(body)
+            req = split(raw)
+            assert req.head.startswith(b"POST /v1/responses HTTP/1.1")
+            model = req.body["model"]
+            assert isinstance(model, str)
+            assert model.endswith("-terra"), model
+            assert "messages" not in req.body
+            codex_bodies.append(req.body)
             assert b"unified-session" not in raw
             assert b"unified-agent-codex" not in raw
 
@@ -986,7 +1010,11 @@ class TestCodexBridgeForeground:
         # the child turn is deliberately isolated from that cache scope. After
         # DeepSeek/OpenRouter the final main turn retains identity but is a
         # fresh route epoch, so it cannot replay Codex-private response items.
-        assert codex_bodies[1]["input"][: len(codex_bodies[0]["input"])] == codex_bodies[0]["input"]
+        codex_input_0 = codex_bodies[0]["input"]
+        codex_input_1 = codex_bodies[1]["input"]
+        assert isinstance(codex_input_0, list)
+        assert isinstance(codex_input_1, list)
+        assert codex_input_1[: len(codex_input_0)] == codex_input_0
         assert codex_bodies[0]["prompt_cache_key"] == codex_bodies[1]["prompt_cache_key"]
         assert codex_bodies[2]["prompt_cache_key"] != codex_bodies[1]["prompt_cache_key"]
         assert codex_bodies[3]["prompt_cache_key"] == codex_bodies[1]["prompt_cache_key"]
@@ -1696,7 +1724,8 @@ class TestInterruptReporting:
                 ) from exc
         finally:
             if proc.poll() is None:
-                kill_process(proc.pid)
+                if proc.pid is not None:
+                    kill_process(proc.pid)
                 proc.wait(timeout=5)
 
         combined = f"{stdout}\n{stderr}"
@@ -1713,7 +1742,7 @@ class TestInterruptReporting:
         self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
     ) -> None:
         started = tmp_path / "pty-ctrl-c-started.json"
-        kwargs: dict[str, Any] = {}
+        kwargs: dict[str, int] = {}
         if IS_WINDOWS:
             kwargs["creationflags"] = process.CREATE_NEW_PROCESS_GROUP
 
@@ -1747,7 +1776,9 @@ class TestInterruptReporting:
         )
 
         try:
-            wait_for_file(started, timeout=scaled(30))
+            wait_timeout = scaled(30)
+            assert wait_timeout is not None
+            wait_for_file(started, timeout=wait_timeout)
             if IS_WINDOWS:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:
@@ -1764,7 +1795,8 @@ class TestInterruptReporting:
             assert proc.returncode == 130
 
         if proc.returncode == 130:
-            assert "[clud] interrupted via Ctrl+C (pty" in stderr
+            stderr_text = stderr if isinstance(stderr, str) else stderr.decode("utf-8", "replace")
+            assert "[clud] interrupted via Ctrl+C (pty" in stderr_text
 
 
 class TestStdinForwarding:
@@ -1898,19 +1930,20 @@ class TestLargeFileWarningStartup:
     startup while `--dry-run` (which never starts a backend) showed them.
     """
 
-    def _repo_with_big_file(self, tmp_path: Path) -> tuple[Path, str]:
+    def _repo_with_big_file(self, tmp_path: Path) -> _BigFileRepo:
         repo = tmp_path / "repo"
         repo.mkdir()
         (repo / ".git").mkdir()
         name = "huge.rs"
         # Comfortably over the 40 kB / ~1000 LOC guard threshold.
         (repo / name).write_text("x" * (60 * 1024))
-        return repo, name
+        return _BigFileRepo(repo=repo, name=name)
 
     def test_entries_present_on_normal_codex_startup(
         self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
     ) -> None:
-        repo, name = self._repo_with_big_file(tmp_path)
+        fixture = self._repo_with_big_file(tmp_path)
+        repo, name = fixture.repo, fixture.name
         result = _run(clud_binary, "--codex", "--verbose", "-p", "hello", env=mock_env, cwd=repo)
         assert result.returncode == 0, f"stderr: {result.stderr}"
         assert "large source files" in result.stderr, (
@@ -1924,7 +1957,8 @@ class TestLargeFileWarningStartup:
     def test_normal_startup_matches_dry_run_entries(
         self, clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
     ) -> None:
-        repo, name = self._repo_with_big_file(tmp_path)
+        fixture = self._repo_with_big_file(tmp_path)
+        repo, name = fixture.repo, fixture.name
         normal = _run(clud_binary, "--codex", "--verbose", "-p", "hello", env=mock_env, cwd=repo)
         dry = _run(
             clud_binary, "--codex", "--verbose", "--dry-run", "-p", "hello", env=mock_env, cwd=repo

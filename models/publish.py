@@ -8,12 +8,20 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from installer.site import published_paths
-from models.manifest import merge_manifest, should_publish, validate_manifest
+from models.manifest import JsonValue, merge_manifest, should_publish, validate_manifest
+
+
+@dataclass(frozen=True)
+class SelectionPolicy:
+    blocked_chatgpt_backend_models: tuple[str, ...] = ()
+    default_codex_family: str | None = None
+    default_codex_model: str | None = None
+    default_codex_effort: str | None = None
 
 PAGES = "https://talos-hq.github.io/clud"
 # GitHub-owned fallback for the model document (published by model-pages.yml).
@@ -37,22 +45,25 @@ def fetch(url: str, *, max_response: int = MAX_RESPONSE) -> bytes:
     return body
 
 
-def fetch_json(url: str) -> dict[str, Any]:
+def fetch_json(url: str) -> dict[str, JsonValue]:
     result = json.loads(fetch(url))
     if not isinstance(result, dict):
         raise ValueError(f"expected JSON object: {url}")
     return result
 
 
-def _model_ids(payload: dict[str, Any], *, openrouter: bool) -> set[str]:
+def _model_ids(payload: dict[str, JsonValue], *, openrouter: bool) -> set[str]:
     entries = payload.get("data")
     if not isinstance(entries, list):
         raise ValueError("model catalog has no data array")
-    ids = set()
+    ids: set[str] = set()
     for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+        if not isinstance(entry, dict):
             continue
-        model_id = entry["id"]
+        raw_id = entry.get("id")
+        if not isinstance(raw_id, str):
+            continue
+        model_id = raw_id
         if openrouter:
             if not model_id.startswith("openai/"):
                 continue
@@ -61,11 +72,14 @@ def _model_ids(payload: dict[str, Any], *, openrouter: bool) -> set[str]:
     return ids
 
 
-def _models_dev_ids(payload: dict[str, Any]) -> set[str]:
+def _models_dev_ids(payload: dict[str, JsonValue]) -> set[str]:
     openai = payload.get("openai")
-    if not isinstance(openai, dict) or not isinstance(openai.get("models"), dict):
+    if not isinstance(openai, dict):
         raise ValueError("models.dev has no OpenAI model catalog")
-    return set(openai["models"])
+    models = openai.get("models")
+    if not isinstance(models, dict):
+        raise ValueError("models.dev has no OpenAI model catalog")
+    return set(models)
 
 
 def observed_model_ids() -> set[str]:
@@ -82,7 +96,7 @@ def observed_model_ids() -> set[str]:
     return observed
 
 
-def load_policy(policy_path: Path | None = None) -> dict[str, Any]:
+def load_policy(policy_path: Path | None = None) -> SelectionPolicy:
     """Read and validate ``models/selection-policy.json``."""
     path = policy_path or POLICY_PATH
     policy = json.loads(path.read_text(encoding="utf-8"))
@@ -97,15 +111,15 @@ def load_policy(policy_path: Path | None = None) -> dict[str, Any]:
         val = policy.get(key)
         if val is not None and not isinstance(val, str):
             raise ValueError(f"invalid {key} in selection policy")
-    return {
-        "blocked_chatgpt_backend_models": blocked_ids,
-        "default_codex_family": policy.get("default_codex_family"),
-        "default_codex_model": policy.get("default_codex_model"),
-        "default_codex_effort": policy.get("default_codex_effort"),
-    }
+    return SelectionPolicy(
+        blocked_chatgpt_backend_models=tuple(blocked_ids),
+        default_codex_family=policy.get("default_codex_family"),
+        default_codex_model=policy.get("default_codex_model"),
+        default_codex_effort=policy.get("default_codex_effort"),
+    )
 
 
-def _previous_document() -> dict[str, Any] | None:
+def _previous_document() -> dict[str, JsonValue] | None:
     error: Exception | None = None
     for url in MODEL_MANIFEST_URLS:
         try:
@@ -140,17 +154,17 @@ def stage_site(
     policy = load_policy()
     explicit_family = (default_family or "").strip()
     explicit_model = (default_model or "").strip()
-    effective_family = explicit_family or policy["default_codex_family"]
+    effective_family = explicit_family or policy.default_codex_family
     effective_model = explicit_model or (
-        None if explicit_family else policy["default_codex_model"]
+        None if explicit_family else policy.default_codex_model
     )
-    effective_effort = (default_effort or "").strip() or policy["default_codex_effort"]
+    effective_effort = (default_effort or "").strip() or policy.default_codex_effort
     document = merge_manifest(
         previous,
         observed_model_ids(),
         checked_at=checked_at,
         trigger=trigger,
-        blocked_ids=policy["blocked_chatgpt_backend_models"],
+        blocked_ids=policy.blocked_chatgpt_backend_models,
         default_family=effective_family,
         default_model=effective_model,
         default_effort=effective_effort,

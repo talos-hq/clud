@@ -10,16 +10,26 @@ from __future__ import annotations
 import asyncio
 import json
 import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import JsonValue
+
 pytest.importorskip("mcp")
+
+
+@dataclass(frozen=True)
+class _ApiCall:
+    method: str
+    path: str
+    body: JsonValue = None
 
 
 @pytest.fixture
 def fake_api(bridge, monkeypatch):
-    calls: list[tuple[str, str, object]] = []
+    calls: list[_ApiCall] = []
     board: list[dict] = []
 
     async def discover():
@@ -27,14 +37,14 @@ def fake_api(bridge, monkeypatch):
 
     async def api(endpoint, method, path, body=None, headers=None):
         del endpoint, headers
-        calls.append((method, path, body))
-        if method == "POST":
-            message = {**body, "cursor": len(board) + 1}
+        calls.append(_ApiCall(method, path, body))
+        if method is bridge.HttpMethod.POST:
+            message = {**(body or {}), "cursor": len(board) + 1}
             board.append(message)
-            return 201, message
+            return bridge.ApiResponse(201, message)
         after = int(path.split("after=")[1])
         page = [m for m in board if m["cursor"] > after]
-        return 200, {"messages": page, "next_cursor": len(board)}
+        return bridge.ApiResponse(200, {"messages": page, "next_cursor": len(board)})
 
     monkeypatch.setattr(bridge, "_discover_api", discover)
     monkeypatch.setattr(bridge, "_api", api)
@@ -57,8 +67,8 @@ def test_board_tools_are_discoverable(bridge) -> None:
 def test_post_carries_the_agents_id(bridge, fake_api) -> None:
     out = json.loads(asyncio.run(bridge.board_post("all", "hello")))
     assert out["from"] == "sess-1"
-    assert fake_api[0] == (
-        "POST",
+    assert fake_api[0] == _ApiCall(
+        bridge.HttpMethod.POST,
         "/v1/board/messages",
         {"to": "all", "from": "sess-1", "body": "hello"},
     )
@@ -68,7 +78,7 @@ def test_read_resumes_from_the_last_cursor(bridge, fake_api) -> None:
     asyncio.run(bridge.board_post("sess-1", "first"))
     first = json.loads(asyncio.run(bridge.board_read()))
     assert [m["body"] for m in first["messages"]] == ["first"]
-    assert "to=sess-1" in fake_api[-1][1]
+    assert "to=sess-1" in fake_api[-1].path
     asyncio.run(bridge.board_post("sess-1", "second"))
     second = json.loads(asyncio.run(bridge.board_read()))
     assert [m["body"] for m in second["messages"]] == ["second"]
@@ -158,16 +168,16 @@ def _late_message_api(bridge, monkeypatch, bridge_after_polls: int, body: str = 
 
     async def api(endpoint, method, path, body_=None, headers=None):
         del endpoint, headers
-        if method == "POST":
+        if method is bridge.HttpMethod.POST:
             message = {**(body_ or {}), "cursor": len(board) + 1}
             board.append(message)
-            return 201, message
+            return bridge.ApiResponse(201, message)
         paths.append(path)
         if len(paths) > bridge_after_polls and not board:
             board.append({"cursor": 1, "from": "clud", "to": "sess-1", "body": body})
         after = int(path.split("after=")[1])
         page = [m for m in board if m["cursor"] > after]
-        return 200, {"messages": page, "next_cursor": len(board)}
+        return bridge.ApiResponse(200, {"messages": page, "next_cursor": len(board)})
 
     monkeypatch.setattr(bridge, "_discover_api", discover)
     monkeypatch.setattr(bridge, "_api", api)
@@ -243,11 +253,12 @@ def fake_directory(bridge, fake_api, monkeypatch):
 
     async def api(endpoint, method, path, body=None, headers=None):
         if path.startswith("/v1/board/repos"):
-            fake_api.append((method, path, body))
-            return 200, {"repos": []}
+            fake_api.append(_ApiCall(method, path, body))
+            return bridge.ApiResponse(200, {"repos": []})
         if path.startswith("/v1/board/agents"):
-            fake_api.append((method, path, body))
-            if method == "POST":
+            fake_api.append(_ApiCall(method, path, body))
+            if method is bridge.HttpMethod.POST:
+                assert isinstance(body, dict)
                 card = {**cards.get(body["id"], {}), **body}
                 cards[body["id"]] = card
                 conflicts = [
@@ -258,12 +269,18 @@ def fake_directory(bridge, fake_api, monkeypatch):
                     and other.get("worktree")
                     and other.get("worktree") == card.get("worktree")
                 ]
-                return 200, ({**card, "conflicts": conflicts} if conflicts else card)
+                return bridge.ApiResponse(
+                    200, {**card, "conflicts": conflicts} if conflicts else card
+                )
             ident = path.removeprefix("/v1/board/agents").lstrip("/").split("?")[0]
             if ident:
                 found = cards.get(urllib.parse.unquote(ident))
-                return (200, found) if found else (404, {"code": "not_found"})
-            return 200, {"agents": list(cards.values())}
+                return (
+                    bridge.ApiResponse(200, found)
+                    if found
+                    else bridge.ApiResponse(404, {"code": "not_found"})
+                )
+            return bridge.ApiResponse(200, {"agents": list(cards.values())})
         return await message_api(endpoint, method, path, body, headers)
 
     monkeypatch.setattr(bridge, "_api", api)
@@ -302,7 +319,7 @@ def test_a_subagent_speaks_and_reads_as_itself(bridge, fake_api, fake_directory)
     assert posted["from"] == sub
     asyncio.run(bridge.board_post(sub, "next: fix it"))
     mail = json.loads(asyncio.run(bridge.board_read(agent_id=sub)))
-    assert "to=sess-1%2Fexplore-abc" in fake_api[-1][1]
+    assert "to=sess-1%2Fexplore-abc" in fake_api[-1].path
     assert [m["body"] for m in mail["messages"]][-1] == "next: fix it"
     # The subagent's cursor is its own: the parent's first read still starts at 0.
     assert bridge._board_cursor == 0
@@ -342,7 +359,7 @@ def test_board_status_lease_seconds_and_conflict_warning(
 
     # Default lease_seconds=0 omits lease_ttl_ms on the wire.
     asyncio.run(bridge.board_status("step 1"))
-    assert "lease_ttl_ms" not in fake_api[-1][2]
+    assert "lease_ttl_ms" not in fake_api[-1].body
 
     # Explicit lease_seconds>0 forwards lease_ttl_ms and warns on active peer conflict.
     fake_directory["other-worker"] = {
@@ -352,7 +369,7 @@ def test_board_status_lease_seconds_and_conflict_warning(
         "working_on": "editing tests",
     }
     res = json.loads(asyncio.run(bridge.board_status("step 2", lease_seconds=15)))
-    assert fake_api[-1][2]["lease_ttl_ms"] == 15_000
+    assert fake_api[-1].body["lease_ttl_ms"] == 15_000
     assert [c["id"] for c in res["conflicts"]] == ["other-worker"]
     assert "other-worker" in res["warning"]
 
@@ -390,7 +407,7 @@ def test_board_agents_and_repos_forward_filters(bridge, fake_api, fake_directory
     asyncio.run(
         bridge.board_agents(parent="boss", repo="talos-hq/clud", cwd=str(target), active_only=True)
     )
-    _, agents_path, _ = fake_api[-1]
+    agents_path = fake_api[-1].path
     assert agents_path.startswith("/v1/board/agents?")
     agents_qs = urllib.parse.parse_qs(urllib.parse.urlparse(agents_path).query)
     assert agents_qs["parent"] == ["boss"]
@@ -399,7 +416,7 @@ def test_board_agents_and_repos_forward_filters(bridge, fake_api, fake_directory
     assert agents_qs["active_only"] == ["true"]
 
     asyncio.run(bridge.board_repos(repo="talos-hq/clud", cwd=str(target), active_only=True))
-    _, repos_path, _ = fake_api[-1]
+    repos_path = fake_api[-1].path
     assert repos_path.startswith("/v1/board/repos?")
     repos_qs = urllib.parse.parse_qs(urllib.parse.urlparse(repos_path).query)
     assert repos_qs["repo"] == ["talos-hq/clud"]
@@ -453,7 +470,11 @@ def test_fallback_mcp_identity_when_env_vars_unset_and_shutdown_release(
 
     monkeypatch.setattr(bridge, "_discover_api", _fail_discover)
     asyncio.run(_run_lifespan())
-    assert fake_api[-1] == ("POST", "/v1/board/agents", {"id": first_id, "release": True})
+    assert fake_api[-1] == _ApiCall(
+        bridge.HttpMethod.POST,
+        "/v1/board/agents",
+        {"id": first_id, "release": True},
+    )
     assert bridge._fallback_lease_claimed is False
     assert bridge._fallback_lease_endpoint is None
 
@@ -469,21 +490,21 @@ def test_board_read_sends_dedup_direct_and_wait_ms_for_default_cursor_only(
 ) -> None:
     asyncio.run(bridge.board_post("sess-1", "hi"))
     asyncio.run(bridge.board_read())
-    _, default_path, _ = fake_api[-1]
+    default_path = fake_api[-1].path
     default_qs = urllib.parse.parse_qs(urllib.parse.urlparse(default_path).query)
     assert default_qs["dedup_direct"] == ["true"]
     assert "wait_ms" not in default_qs
 
     # Explicit after=0 replay omits dedup_direct so history replay stays intact.
     asyncio.run(bridge.board_read(after=0))
-    _, replay_path, _ = fake_api[-1]
+    replay_path = fake_api[-1].path
     replay_qs = urllib.parse.parse_qs(urllib.parse.urlparse(replay_path).query)
     assert "dedup_direct" not in replay_qs
 
     # Blocking wait passes server-side wait_ms bounded by the slice cap.
     asyncio.run(bridge.board_post("sess-1", "wake"))
     asyncio.run(bridge.board_read(wait_seconds=30))
-    _, wait_path, _ = fake_api[-1]
+    wait_path = fake_api[-1].path
     wait_qs = urllib.parse.parse_qs(urllib.parse.urlparse(wait_path).query)
     assert wait_qs["dedup_direct"] == ["true"]
     assert int(wait_qs["wait_ms"][0]) <= int(bridge._BOARD_LONG_POLL_SLICE_SECONDS * 1000)
@@ -495,13 +516,16 @@ def test_peek_unread_board_hint_reports_unread_without_consuming(bridge, monkeyp
     async def api(endpoint, method, path, body=None, headers=None):
         del endpoint, method, body, headers
         seen_paths.append(path)
-        return 200, {
-            "messages": [
-                {"cursor": 4, "from": "hermes", "to": "sess-1", "body": "pivot"},
-                {"cursor": 7, "from": "clud", "to": "sess-1", "body": "status?"},
-            ],
-            "next_cursor": 7,
-        }
+        return bridge.ApiResponse(
+            200,
+            {
+                "messages": [
+                    {"cursor": 4, "from": "hermes", "to": "sess-1", "body": "pivot"},
+                    {"cursor": 7, "from": "clud", "to": "sess-1", "body": "status?"},
+                ],
+                "next_cursor": 7,
+            },
+        )
 
     monkeypatch.setattr(bridge, "_api", api)
     monkeypatch.setattr(bridge, "_board_cursor", 2)
@@ -527,12 +551,15 @@ def test_peek_unread_board_hint_reports_unread_without_consuming(bridge, monkeyp
 def test_peek_unread_board_hint_ignores_broadcasts_from_older_daemon(bridge, monkeypatch) -> None:
     async def api(endpoint, method, path, body=None, headers=None):
         del endpoint, method, path, body, headers
-        return 200, {
-            "messages": [
-                {"cursor": 1, "from": "clud", "to": "all", "body": "broadcast only"},
-            ],
-            "next_cursor": 1,
-        }
+        return bridge.ApiResponse(
+            200,
+            {
+                "messages": [
+                    {"cursor": 1, "from": "clud", "to": "all", "body": "broadcast only"},
+                ],
+                "next_cursor": 1,
+            },
+        )
 
     monkeypatch.setattr(bridge, "_api", api)
     monkeypatch.setenv("CLUD_SESSION_ID", "sess-1")

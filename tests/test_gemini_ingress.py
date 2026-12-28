@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 
+from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -31,7 +32,7 @@ def _clud_binary() -> Path:
     return candidate
 
 
-def _translate(request: dict[str, object], *extra: str) -> process.CompletedProcess[object]:
+def _translate(request: dict[str, JsonValue], *extra: str) -> process.CompletedProcess[str]:
     return process.run(
         [str(_clud_binary()), "__claude-gemini-translate", *extra],
         input=json.dumps(request),
@@ -172,7 +173,7 @@ _GEMINI_RESPONSE = {
 }
 
 
-def _translate_response(payload: str, *extra: str) -> process.CompletedProcess[object]:
+def _translate_response(payload: str, *extra: str) -> process.CompletedProcess[str]:
     return process.run(
         [str(_clud_binary()), "__claude-gemini-translate", "--response", *extra],
         input=payload,

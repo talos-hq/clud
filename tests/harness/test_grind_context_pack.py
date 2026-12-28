@@ -14,9 +14,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any
 
-from tests.harness.harness import Harness, RunResult
+from tests.harness.harness import Harness, JsonMapping, MockRole, RequestRecord, RunResult
 from tests.harness.test_grind import _after, _goal_roles, _goals, _role, _script, _structured
 
 # Claude Code's workflow harness indents every line of computed task text,
@@ -34,7 +33,7 @@ def _file(goal: str, task: str) -> str:
     return f"{goal}.txt" if task == "t1" else f"{goal}-{task}.txt"
 
 
-def _pack_goal(h: Harness, goal: str) -> list[dict[str, Any]]:
+def _pack_goal(h: Harness, goal: str) -> list[MockRole]:
     """One goal whose plan carries a pack and three parallel tasks."""
     roles = _goal_roles(h, goal)
     plan = {
@@ -68,11 +67,11 @@ def _pack_goal(h: Harness, goal: str) -> list[dict[str, Any]]:
     return [planner, *workers, *rest]
 
 
-def _first(result: RunResult, role: str) -> dict[str, Any]:
+def _first(result: RunResult, role: str) -> RequestRecord:
     return next(r for r in result.requests if r["role"] == role)
 
 
-def _prefix(request: dict[str, Any]) -> str:
+def _prefix(request: JsonMapping) -> str:
     """Everything the model sees, serialized, up to the end of the pack."""
     whole = json.dumps({"system": request.get("system"), "messages": request.get("messages")})
     marker = PACK_END

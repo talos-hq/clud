@@ -73,6 +73,18 @@ def assemble_report(
     }
 
 
+def _as_float(value: JsonValue) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"expected numeric value, got {value!r}")
+    return float(value)
+
+
+def _as_int(value: JsonValue) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"expected integer value, got {value!r}")
+    return value
+
+
 def budget_violations(
     report: Mapping[str, JsonValue], baseline: Mapping[str, JsonValue]
 ) -> list[str]:
@@ -84,13 +96,13 @@ def budget_violations(
     violations: list[str] = []
 
     for key in ("client_cpu_seconds", "daemon_cpu_seconds"):
-        limit = float(expected[key]) * (1 + CPU_MARGIN)
-        actual = float(measured[key])
+        limit = _as_float(expected[key]) * (1 + CPU_MARGIN)
+        actual = _as_float(measured[key])
         if actual > limit:
             violations.append(f"{key} {actual:.6f} exceeds {limit:.6f} (baseline +20%)")
 
-    event_limit = int(expected["event_lines_appended"]) + EVENT_LINE_SLACK
-    event_actual = int(measured["event_lines_appended"])
+    event_limit = _as_int(expected["event_lines_appended"]) + EVENT_LINE_SLACK
+    event_actual = _as_int(measured["event_lines_appended"])
     if event_actual > event_limit:
         violations.append(
             f"event_lines_appended {event_actual} exceeds {event_limit} "

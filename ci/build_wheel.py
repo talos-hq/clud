@@ -10,8 +10,8 @@ import shutil
 import sys
 import tempfile
 import zipfile
+from enum import Enum
 from pathlib import Path
-from typing import Literal
 
 from ci import platforms as host_platform
 from ci import process
@@ -32,7 +32,12 @@ from ci.wheel_rewrite import WheelMember, rewrite_wheel, write_wheel
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
 
-BuildMode = Literal["dev", "release"]
+
+class BuildMode(Enum):
+    DEV = "dev"
+    RELEASE = "release"
+
+
 # Every executable a shipped wheel carries: exactly one (#1551). `clud` is
 # multicall: it installs itself at launch under every helper name
 # (`clud-cmd-scan`, `clud-shim`, `python`, `rm`, `gh`, ...), so no installer
@@ -243,12 +248,12 @@ def build_local_webterm_companion(*, mode: BuildMode, target: str, env: dict[str
         "--manifest-path",
         str(ROOT / "clud-webterm" / "Cargo.toml"),
     ]
-    if mode == "release":
+    if mode is BuildMode.RELEASE:
         command.append("--release")
     result = process.run(command, cwd=ROOT, check=False, env=env, timeout=1800)
     if result.returncode != 0:
         raise RuntimeError("failed to build clud-webterm companion")
-    profile = "release" if mode == "release" else "debug"
+    profile = "release" if mode is BuildMode.RELEASE else "debug"
     # build_env sets CARGO_BUILD_TARGET on desktop hosts, so Cargo places the
     # artifact under the target triple even though this local invocation does
     # not repeat `--target` on its command line.
@@ -270,7 +275,7 @@ def build_local_kitty_paste_helper(*, mode: BuildMode, env: dict[str, str]) -> P
         "--target",
         KITTY_TARGET,
     ]
-    if mode == "release":
+    if mode is BuildMode.RELEASE:
         command.append("--release")
     result = process.run(command, cwd=ROOT, check=False, env=env, timeout=1800)
     if result.returncode != 0:
@@ -278,7 +283,7 @@ def build_local_kitty_paste_helper(*, mode: BuildMode, env: dict[str, str]) -> P
     target_root = Path(env.get("CARGO_TARGET_DIR", ROOT / "target"))
     if not target_root.is_absolute():
         target_root = ROOT / target_root
-    profile = "release" if mode == "release" else "debug"
+    profile = "release" if mode is BuildMode.RELEASE else "debug"
     helper = target_root / KITTY_TARGET / profile / KITTY_PASTE_HELPER
     read_kitty_paste_helper(helper)
     return helper
@@ -289,7 +294,7 @@ def build_command(mode: BuildMode, env: dict[str, str] | None = None) -> list[st
 
     extra_args = ["--out", str(DIST)]
     host_glibc = False
-    if mode == "dev":
+    if mode is BuildMode.DEV:
         if host_platform.host_system() == "Linux":
             extra_args.extend(["--compatibility", "linux"])
     elif host_platform.host_system() == "Linux":
@@ -301,7 +306,7 @@ def build_command(mode: BuildMode, env: dict[str, str] | None = None) -> list[st
     else:
         extra_args.extend(["--compatibility", "pypi"])
     return soldr_wheel_argv(
-        release=mode == "release",
+        release=mode is BuildMode.RELEASE,
         host_glibc=host_glibc,
         maturin_args=extra_args,
         env=env,
@@ -738,7 +743,7 @@ def run_build(mode: BuildMode) -> int:
         verify = verify_wheel_scripts(wheel)
         if verify != 0:
             return verify
-    if mode != "dev":
+    if mode is not BuildMode.DEV:
         return 0
 
     wheel = latest_wheel()
@@ -755,13 +760,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None, *, default_mode: BuildMode = "release") -> int:
+def main(argv: list[str] | None = None, *, default_mode: BuildMode = BuildMode.RELEASE) -> int:
     args = parse_args(argv)
     mode: BuildMode = default_mode
     if args.dev:
-        mode = "dev"
+        mode = BuildMode.DEV
     if args.release:
-        mode = "release"
+        mode = BuildMode.RELEASE
     return run_build(mode)
 
 

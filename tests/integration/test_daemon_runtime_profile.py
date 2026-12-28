@@ -7,10 +7,12 @@ import shlex
 import shutil
 import time
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict, JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scale, scaled, scaled_urlopen
@@ -29,11 +31,17 @@ from ._daemon_helpers import (
 pytestmark = pytest.mark.integration
 
 
+@dataclass(frozen=True)
+class _ProcessIdentity:
+    pid: int
+    start_time: int
+
+
 def _start_daemon(
     clud_binary: Path,
     env: dict[str, str],
     state_dir: Path,
-) -> dict[str, object]:
+) -> dict[str, JsonValue]:
     result = process.run(
         [str(clud_binary), "daemon", "restart"],
         capture_output=True,
@@ -45,6 +53,11 @@ def _start_daemon(
     return json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
 
 
+def _as_int(value: object) -> int:
+    assert isinstance(value, (int, str))
+    return int(value)
+
+
 def _scaled_timeout(timeout: float) -> float:
     value = scaled(timeout)
     assert value is not None
@@ -52,15 +65,15 @@ def _scaled_timeout(timeout: float) -> float:
 
 
 def _wait_for_identity_exit(
-    info: dict[str, object],
+    info: dict[str, JsonValue],
     timeout: float = 10.0,
     state_dir: Path | None = None,
 ) -> None:
     deadline = time.monotonic() + _scaled_timeout(timeout)
     while time.monotonic() < deadline:
         if not process_identity_is_alive(
-            int(info["pid"]),
-            int(info["pid_start"]),
+            _as_int(info["pid"]),
+            _as_int(info["pid_start"]),
         ):
             return
         time.sleep(0.05)
@@ -113,17 +126,17 @@ def _daemon_diagnostics(state_dir: Path, session_id: str | None = None) -> str:
 
 
 def _assert_daemon_alive(
-    info: dict[str, object],
+    info: dict[str, JsonValue],
     state_dir: Path,
     session_id: str | None = None,
 ) -> None:
-    assert process_identity_is_alive(int(info["pid"]), int(info["pid_start"])), (
+    assert process_identity_is_alive(_as_int(info["pid"]), _as_int(info["pid_start"])), (
         f"daemon {info['pid']} (start {info['pid_start']}) is gone\n"
         + _daemon_diagnostics(state_dir, session_id)
     )
 
 
-def _poll_dashboard(info: dict[str, object], state_dir: Path) -> None:
+def _poll_dashboard(info: dict[str, JsonValue], state_dir: Path) -> None:
     """One authenticated `/state.json` poll that reports the daemon's state on failure."""
     started = time.monotonic()
     try:
@@ -141,7 +154,7 @@ def _wait_for_owned_identities(
     state_dir: Path,
     session_id: str,
     timeout: float = 10.0,
-) -> list[tuple[int, int]]:
+) -> list[_ProcessIdentity]:
     deadline = time.monotonic() + _scaled_timeout(timeout)
     while time.monotonic() < deadline:
         metadata = session_metadata(state_dir, session_id)
@@ -151,26 +164,26 @@ def _wait_for_owned_identities(
         worker_start = int(metadata.get("worker_pid_start", 0))
         if root_pid is not None and root_start > 0 and worker_pid is not None and worker_start > 0:
             return [
-                (int(worker_pid), worker_start),
-                (int(root_pid), root_start),
+                _ProcessIdentity(int(worker_pid), worker_start),
+                _ProcessIdentity(int(root_pid), root_start),
             ]
         time.sleep(0.05)
     raise AssertionError(f"worker/backend identities were not recorded for session {session_id}")
 
 
 def _wait_for_identities_exit(
-    identities: list[tuple[int, int]],
+    identities: list[_ProcessIdentity],
     timeout: float = 10.0,
 ) -> None:
     deadline = time.monotonic() + _scaled_timeout(timeout)
     while time.monotonic() < deadline:
-        if not any(process_identity_is_alive(pid, start_time) for pid, start_time in identities):
+        if not any(process_identity_is_alive(item.pid, item.start_time) for item in identities):
             return
         time.sleep(0.05)
     raise AssertionError(f"owned process identities survived daemon exit: {identities}")
 
 
-def _events(state_dir: Path) -> list[dict[str, object]]:
+def _events(state_dir: Path) -> list[dict[str, JsonValue]]:
     path = state_dir / "daemon-events.jsonl"
     if not path.is_file():
         return []
@@ -179,7 +192,7 @@ def _events(state_dir: Path) -> list[dict[str, object]]:
     ]
 
 
-def _bounded_client_output(client: process.Popen[str], stream: str) -> str:
+def _bounded_client_output(client: process.Popen, stream: str) -> str:
     """Drain up to a few buffered lines without blocking on an inherited pipe."""
     lines: list[str] = []
     reader = client.next_stdout if stream == "stdout" else client.next_stderr
@@ -199,7 +212,7 @@ def _wait_for_events(
     expected_ops: set[str],
     timeout: float = 10.0,
     *,
-    client: process.Popen[str] | None = None,
+    client: process.Popen | None = None,
 ) -> set[str]:
     deadline = time.monotonic() + _scaled_timeout(timeout)
     ops: set[str] = set()
@@ -225,7 +238,7 @@ def _wait_for_events(
     )
 
 
-def _dashboard_state_request(info: dict[str, object]) -> urllib.request.Request:
+def _dashboard_state_request(info: dict[str, JsonValue]) -> urllib.request.Request:
     """Build an authenticated request for the daemon's capability dashboard."""
     dashboard_port = info.get("dashboard_port")
     dashboard_token = info.get("dashboard_token")
@@ -239,9 +252,9 @@ def _dashboard_state_request(info: dict[str, object]) -> urllib.request.Request:
 
 def _production_idle_env(
     mock_env: dict[str, str], state_dir: Path, home: Path, timeout_secs: int
-) -> dict[str, str]:
+) -> EnvDict:
     """Isolated production-mode daemon environment with an explicit timeout."""
-    env = mock_env.copy()
+    env = EnvDict(mock_env)
     for name in (
         "CLUD_DAEMON_TEST_MODE",
         "CLUD_DAEMON_TEST_MAX_LIFETIME_SECS",
@@ -262,11 +275,9 @@ def _production_idle_env(
     return env
 
 
-def _production_default_idle_env(
-    mock_env: dict[str, str], state_dir: Path, home: Path
-) -> dict[str, str]:
+def _production_default_idle_env(mock_env: dict[str, str], state_dir: Path, home: Path) -> EnvDict:
     """Production profile using the seeded 900-second daemon setting."""
-    env = mock_env.copy()
+    env = EnvDict(mock_env)
     for name in (
         "CLUD_DAEMON_TEST_MODE",
         "CLUD_DAEMON_TEST_MAX_LIFETIME_SECS",
@@ -294,7 +305,7 @@ def test_test_daemon_exits_at_hard_max_without_another_request(
     hard_max = max(12, min(20, round(5 * scale())))
     env["CLUD_DAEMON_TEST_MAX_LIFETIME_SECS"] = str(hard_max)
     env["CLUD_DAEMON_TEST_IDLE_TIMEOUT_SECS"] = str(hard_max + 30)
-    proc, session_id = launch_daemonized(
+    launched = launch_daemonized(
         clud_binary,
         env,
         "--codex",
@@ -306,6 +317,7 @@ def test_test_daemon_exits_at_hard_max_without_another_request(
         "--mock-sleep-ms",
         str((hard_max + 25) * 1000),
     )
+    proc, session_id = launched.proc, launched.session_id
     proc.kill()
     proc.wait(timeout=10)
     owned_identities = _wait_for_owned_identities(state_dir, session_id)
@@ -315,7 +327,7 @@ def test_test_daemon_exits_at_hard_max_without_another_request(
     _wait_for_identities_exit(owned_identities)
 
     assert not (state_dir / "daemon.json").exists()
-    assert "daemon_test_max_lifetime_expired" in {event["op"] for event in _events(state_dir)}
+    assert "daemon_test_max_lifetime_expired" in {str(event["op"]) for event in _events(state_dir)}
 
 
 def _delay_login(env: dict[str, str], tmp_path: Path) -> None:
@@ -356,8 +368,8 @@ def test_test_daemon_exits_after_safe_idle_window(
     expired = next(event for event in events if event["op"] == "daemon_test_idle_expired")
     if slow_login:
         starting = next(event for event in events if event["op"] == "daemon_starting")
-        assert int(started["ts_ms"]) - int(starting["ts_ms"]) >= 2500, events
-    assert int(expired["ts_ms"]) - int(started["ts_ms"]) >= 2000, events
+        assert _as_int(started["ts_ms"]) - _as_int(starting["ts_ms"]) >= 2500, events
+    assert _as_int(expired["ts_ms"]) - _as_int(started["ts_ms"]) >= 2000, events
 
 
 def test_configured_production_idle_timeout_exits_and_next_client_restarts(
@@ -382,9 +394,9 @@ def test_configured_production_idle_timeout_exits_and_next_client_restarts(
     } <= shutdown.keys()
 
     second = _start_daemon(clud_binary, env, state_dir)
-    assert (int(second["pid"]), int(second["pid_start"])) != (
-        int(first["pid"]),
-        int(first["pid_start"]),
+    assert (_as_int(second["pid"]), _as_int(second["pid_start"])) != (
+        _as_int(first["pid"]),
+        _as_int(first["pid_start"]),
     )
     stop = process.run(
         [str(clud_binary), "daemon", "stop"],
@@ -444,11 +456,11 @@ def test_dashboard_polling_blocks_configured_production_idle_timeout(
 
     _wait_for_identity_exit(info, timeout=6, state_dir=state_dir)
     events = _events(state_dir)
-    assert "daemon_idle_shutdown" in {event["op"] for event in events}
+    assert "daemon_idle_shutdown" in {str(event["op"]) for event in events}
     if slow_login:
         starting = next(event for event in events if event["op"] == "daemon_starting")
         started = next(event for event in events if event["op"] == "daemon_started")
-        assert int(started["ts_ms"]) - int(starting["ts_ms"]) >= 2500, events
+        assert _as_int(started["ts_ms"]) - _as_int(starting["ts_ms"]) >= 2500, events
 
 
 def test_detached_worker_blocks_configured_production_idle_timeout(
@@ -470,7 +482,7 @@ def test_detached_worker_blocks_configured_production_idle_timeout(
     state_dir = tmp_path / "daemon-state"
     env = _production_idle_env(mock_env, state_dir, tmp_path / "home", 2)
     release = tmp_path / "release-worker"
-    proc, session_id = launch_detached(
+    launched = launch_detached(
         clud_binary,
         env,
         "--codex",
@@ -484,6 +496,7 @@ def test_detached_worker_blocks_configured_production_idle_timeout(
         "--mock-wait-for-file",
         str(release),
     )
+    proc, session_id = launched.proc, launched.session_id
     assert wait_for_exit(proc, timeout=10) == 0
     info = json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
     owned_identities = _wait_for_owned_identities(state_dir, session_id)
@@ -491,9 +504,9 @@ def test_detached_worker_blocks_configured_production_idle_timeout(
     # Longer than the 2 s idle timeout with no client traffic at all: only the
     # held worker can be keeping the daemon up now.
     time.sleep(3)
-    for pid, start_time in owned_identities:
-        assert process_identity_is_alive(pid, start_time), (
-            f"held worker/backend {pid} exited before release\n"
+    for item in owned_identities:
+        assert process_identity_is_alive(item.pid, item.start_time), (
+            f"held worker/backend {item.pid} exited before release\n"
             + _daemon_diagnostics(state_dir, session_id)
         )
     _assert_daemon_alive(info, state_dir, session_id)
@@ -551,7 +564,7 @@ def test_foreground_client_lease_blocks_configured_production_idle_timeout(
         # one idle interval with no daemon RPC during that interval.
         time.sleep(3)
         assert client.poll() is None, "foreground client exited before release"
-        assert process_identity_is_alive(int(info["pid"]), int(info["pid_start"])), (
+        assert process_identity_is_alive(_as_int(info["pid"]), _as_int(info["pid_start"])), (
             _daemon_diagnostics(state_dir)
             + f"\nforeground client exit: {client.poll()}"
             + f"\nforeground stdout: {client.stdout.read() if client.stdout else '<not captured>'}"
@@ -565,7 +578,7 @@ def test_foreground_client_lease_blocks_configured_production_idle_timeout(
     )
     _wait_for_identity_exit(info, timeout=8, state_dir=state_dir)
     events = _events(state_dir)
-    assert "daemon_idle_shutdown" in {event["op"] for event in events}
+    assert "daemon_idle_shutdown" in {str(event["op"]) for event in events}
     started = [event for event in events if event["op"] == "daemon_started"]
     assert len(started) == 1, _daemon_diagnostics(state_dir)
 
@@ -609,7 +622,7 @@ def test_dashboard_activity_defers_test_idle_expiry(
         time.sleep(0.25)
 
     _wait_for_identity_exit(info, timeout=6, state_dir=state_dir)
-    assert "daemon_test_idle_expired" in {event["op"] for event in _events(state_dir)}
+    assert "daemon_test_idle_expired" in {str(event["op"]) for event in _events(state_dir)}
 
 
 def test_test_session_starts_no_host_scanners(
@@ -619,7 +632,7 @@ def test_test_session_starts_no_host_scanners(
 ) -> None:
     state_dir = tmp_path / "daemon-state"
     env = managed_env(mock_env, state_dir)
-    proc, _session_id = launch_detached(
+    proc = launch_detached(
         clud_binary,
         env,
         "--codex",
@@ -630,11 +643,11 @@ def test_test_session_starts_no_host_scanners(
         "--",
         "--mock-sleep-ms",
         "300",
-    )
+    ).proc
     assert wait_for_exit(proc, timeout=10) == 0
     events = _events(state_dir)
     profile = next(event for event in events if event["op"] == "daemon_runtime_profile")
-    ops = {event["op"] for event in events}
+    ops = {str(event["op"]) for event in events}
 
     assert profile["test_mode"] is True
     assert profile["host_scans_enabled"] is False

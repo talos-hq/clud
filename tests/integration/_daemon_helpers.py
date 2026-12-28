@@ -18,10 +18,13 @@ import signal
 import tempfile
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 import psutil
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scale, scaled, scaled_float
@@ -130,6 +133,9 @@ def run_clud(
     finally:
         with contextlib.suppress(OSError):
             os.unlink(trace_path)
+    assert proc.returncode is not None
+    assert isinstance(stdout, str)
+    assert isinstance(stderr, str)
     return process.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
 
@@ -172,14 +178,14 @@ _ANSI_RE = re.compile(
 DETACH_EXIT_TIMEOUT = 10.0
 
 
-def daemon_env(mock_env: dict[str, str], state_dir: Path) -> dict[str, str]:
+def daemon_env(mock_env: dict[str, str], state_dir: Path) -> EnvDict:
     env = managed_env(mock_env, state_dir)
     env["CLUD_EXPERIMENTAL_DAEMON"] = "1"
     return env
 
 
-def managed_env(mock_env: dict[str, str], state_dir: Path) -> dict[str, str]:
-    env = mock_env.copy()
+def managed_env(mock_env: dict[str, str], state_dir: Path) -> EnvDict:
+    env = EnvDict(mock_env)
     for name in (
         "CLUD_DAEMON_TEST_MAX_LIFETIME_SECS",
         "CLUD_DAEMON_TEST_IDLE_TIMEOUT_SECS",
@@ -231,8 +237,32 @@ def extract_session_id(line: str) -> str | None:
 _SESSION_ID_TIMEOUT = 45.0
 
 
+class _ReadablePipe(Protocol):
+    def readline(self) -> str | bytes: ...
+
+
+class _SessionLauncher(Protocol):
+    @property
+    def stderr(self) -> _ReadablePipe | None: ...
+    @property
+    def returncode(self) -> int | None: ...
+    def poll(self) -> int | None: ...
+    def next_stdout(self, timeout: float) -> object: ...
+    def next_stderr(self, timeout: float) -> object: ...
+
+
+class _WaitableProcess(Protocol):
+    def wait(self, *, timeout: float) -> object: ...
+
+
+def _scaled_timeout(seconds: float) -> float:
+    value = scaled(seconds)
+    assert value is not None
+    return value
+
+
 def read_session_id(
-    proc: process.Popen[str],
+    proc: _SessionLauncher,
     timeout: float = _SESSION_ID_TIMEOUT,
     *,
     describe: Callable[[], str] | None = None,
@@ -246,15 +276,15 @@ def read_session_id(
     may hold the write ends after the launcher is gone.
     """
     assert proc.stderr is not None
-    budget = scaled(timeout)
-    assert budget is not None
+    budget = _scaled_timeout(timeout)
     deadline = time.time() + budget
     seen: list[str] = []
     while time.time() < deadline:
         line = proc.stderr.readline()
         if line:
-            seen.append(line.rstrip("\n"))
-            session_id = extract_session_id(line)
+            line_text = line if isinstance(line, str) else line.decode("utf-8", "replace")
+            seen.append(line_text.rstrip("\n"))
+            session_id = extract_session_id(line_text)
             if session_id is not None:
                 return session_id
             # Drain any already-buffered stderr lines before checking exit,
@@ -283,7 +313,7 @@ def read_session_id(
     )
 
 
-def _pending(proc: process.Popen[str], stream: str) -> str:
+def _pending(proc: _SessionLauncher, stream: str) -> str:
     """The next line on `stream` within 0.2s, never an unbounded read."""
     try:
         next_line = (
@@ -323,7 +353,7 @@ def read_session_id_from_text(stderr: str) -> str:
 
 
 def wait_for_file(path: Path, timeout: float = 10.0) -> None:
-    deadline = time.time() + scaled(timeout)
+    deadline = time.time() + _scaled_timeout(timeout)
     while time.time() < deadline:
         if path.is_file():
             return
@@ -336,7 +366,7 @@ def strip_ansi(text: str) -> str:
 
 
 def wait_for_tree_pids(path: Path, minimum: int, timeout: float = 10.0) -> list[int]:
-    deadline = time.time() + scaled(timeout)
+    deadline = time.time() + _scaled_timeout(timeout)
     while time.time() < deadline:
         if path.is_file():
             pids = []
@@ -356,7 +386,7 @@ def wait_for_tree_pids(path: Path, minimum: int, timeout: float = 10.0) -> list[
 def session_metadata(state_dir: Path, session_id: str, timeout: float = 5.0) -> dict:
     path = state_dir / "sessions" / f"{session_id}.json"
     wait_for_file(path)
-    deadline = time.time() + scaled(timeout)
+    deadline = time.time() + _scaled_timeout(timeout)
     while True:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
@@ -404,7 +434,7 @@ def attach_for_report(
     distinguishes "the agent is still running" from "it exited having produced
     nothing".
     """
-    deadline = time.time() + scaled(timeout)
+    deadline = time.time() + _scaled_timeout(timeout)
     last_stdout = ""
     last_stderr = ""
     attempts = 0
@@ -502,7 +532,7 @@ def _report_from_session_log(
 
 
 def wait_for_session_exit(state_dir: Path, session_id: str, timeout: float = 15.0) -> dict:
-    deadline = time.time() + scaled(timeout)
+    deadline = time.time() + _scaled_timeout(timeout)
     while time.time() < deadline:
         metadata = session_metadata(state_dir, session_id)
         if metadata["exit_code"] is not None:
@@ -545,7 +575,7 @@ def run_until(
     On timeout the last observed stdout/stderr is included: a bare "timed out"
     from a flaky-test fix would be strictly worse than the sleep it replaced.
     """
-    deadline = time.time() + scaled(deadline_secs)
+    deadline = time.time() + _scaled_timeout(deadline_secs)
     attempts = 0
     result: process.CompletedProcess[str] | None = None
     while True:
@@ -643,7 +673,7 @@ def _recorded_process(pid: int | None, start_time: int | None) -> psutil.Process
         return None
 
 
-def _wait_for_recorded_process_exit(recorded: psutil.Process | None) -> str:
+def _wait_for_recorded_process_exit(recorded: _WaitableProcess | None) -> str:
     """Wait for the retained process; return how the wait ended."""
     if recorded is None:
         return "no verified handle retained before stop"
@@ -904,7 +934,7 @@ def tail_file(path: Path, limit: int = 2000) -> str:
 
 
 def wait_for_pids_to_exit(pids: list[int], timeout: float = 15.0) -> None:
-    deadline = time.time() + scaled(timeout)
+    deadline = time.time() + _scaled_timeout(timeout)
     while time.time() < deadline:
         if not any(pid_is_alive(pid) for pid in pids):
             return
@@ -912,11 +942,23 @@ def wait_for_pids_to_exit(pids: list[int], timeout: float = 15.0) -> None:
     raise AssertionError(f"timed out waiting for pids to exit: {pids}")
 
 
+@dataclass(frozen=True)
+class LaunchedSession:
+    proc: process.Popen
+    session_id: str
+
+
+@dataclass(frozen=True)
+class _TracedEnv:
+    env: EnvDict
+    trace_path: str
+
+
 def launch_daemonized(
     clud_binary: Path,
     env: dict[str, str],
     *args: str,
-) -> tuple[process.Popen[str], str]:
+) -> LaunchedSession:
     proc = process.Popen(
         [str(clud_binary), *args],
         stdout=process.PIPE,
@@ -925,7 +967,7 @@ def launch_daemonized(
         env=env,
     )
     session_id = read_session_id(proc)
-    return proc, session_id
+    return LaunchedSession(proc=proc, session_id=session_id)
 
 
 def launch_detached(
@@ -933,19 +975,21 @@ def launch_detached(
     env: dict[str, str],
     *args: str,
     cwd: Path | None = None,
-) -> tuple[process.Popen[str], str]:
-    env, trace_path = _with_exit_trace(env)
+) -> LaunchedSession:
+    traced = _with_exit_trace(env)
     proc = process.Popen(
         [str(clud_binary), "--detach", *args],
         stdout=process.PIPE,
         stderr=process.PIPE,
         text=True,
-        env=env,
+        env=traced.env,
         cwd=cwd,
     )
-    _EXIT_TRACES[id(proc)] = trace_path
-    session_id = read_session_id(proc, describe=lambda: _describe_launch(trace_path, env))
-    return proc, session_id
+    _EXIT_TRACES[id(proc)] = traced.trace_path
+    session_id = read_session_id(
+        proc, describe=lambda: _describe_launch(traced.trace_path, traced.env)
+    )
+    return LaunchedSession(proc=proc, session_id=session_id)
 
 
 # `wait_for_exit` budgets start *after* `read_session_id` saw the id, i.e.
@@ -956,22 +1000,22 @@ def launch_detached(
 _EXIT_TRACES: dict[int, str] = {}
 
 
-def _with_exit_trace(env: dict[str, str]) -> tuple[dict[str, str], str]:
-    env = dict(env)
+def _with_exit_trace(env: dict[str, str]) -> _TracedEnv:
+    out = EnvDict(env)
     trace_fd, trace_path = tempfile.mkstemp(prefix="clud-exit-stage-", suffix=".log")
     os.close(trace_fd)
-    env["CLUD_EXIT_TIMING_FILE"] = trace_path
-    return env, trace_path
+    out["CLUD_EXIT_TIMING_FILE"] = trace_path
+    return _TracedEnv(env=out, trace_path=trace_path)
 
 
-def _discard_exit_trace(proc: process.Popen[str]) -> None:
+def _discard_exit_trace(proc: process.Popen) -> None:
     trace_path = _EXIT_TRACES.pop(id(proc), None)
     if trace_path:
         with contextlib.suppress(OSError):
             os.unlink(trace_path)
 
 
-def wait_for_exit(proc: process.Popen[str], timeout: float = 10.0) -> int:
+def wait_for_exit(proc: process.Popen, timeout: float = 10.0) -> int:
     """Wait for `proc`, reporting what it had emitted if it overruns.
 
     Issue #594: `Popen.wait` captures nothing, so the two integration victims

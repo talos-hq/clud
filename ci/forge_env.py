@@ -1,3 +1,4 @@
+# pyright: strict
 """Single environment probe and persistent Forge node-cache controller (#3177).
 
 Modeled directly on ``forge-ci/soldr/.github/scripts/forge_env.py``:
@@ -30,8 +31,9 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Literal
+from typing import cast
 from uuid import uuid4
 
 CONTRACT_VERSION = "1"
@@ -57,8 +59,26 @@ RUNNER_CACHE_DIRS = (
     "RUSTUP_HOME",
 )
 
-Trust = Literal["trusted", "internal", "fork", "hosted"]
-CacheMode = Literal["node", "actions", "none"]
+
+class Trust(Enum):
+    TRUSTED = "trusted"
+    INTERNAL = "internal"
+    FORK = "fork"
+    HOSTED = "hosted"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+class CacheMode(Enum):
+    NODE = "node"
+    ACTIONS = "actions"
+    NONE = "none"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
 
 
 @dataclass(frozen=True)
@@ -80,21 +100,25 @@ class ForgeContract:
     cache_mode: CacheMode
     cache_root: str
     cache_warm: bool
-    reason: str
+    detail: str
     extra_env: tuple[EnvEntry, ...] = ()
+
+    @property
+    def reason(self) -> str:
+        return self.detail
 
     def env_entries(self) -> tuple[EnvEntry, ...]:
         entries: list[EnvEntry] = [
             EnvEntry("FORGE_ENV_VERSION", self.version),
             EnvEntry("FORGE_CI", "1" if self.forge_ci else "0"),
             EnvEntry("FORGE_LEASED", "1" if self.leased else "0"),
-            EnvEntry("FORGE_TRUST", self.trust),
-            EnvEntry("FORGE_CACHE_MODE", self.cache_mode),
+            EnvEntry("FORGE_TRUST", self.trust.to_wire()),
+            EnvEntry("FORGE_CACHE_MODE", self.cache_mode.to_wire()),
             EnvEntry("FORGE_CACHE_ROOT", self.cache_root),
             EnvEntry("FORGE_CACHE_WARM", "1" if self.cache_warm else "0"),
-            EnvEntry("FORGE_REASON", self.reason),
+            EnvEntry("FORGE_REASON", self.detail),
         ]
-        if self.cache_mode == "node" and self.cache_root:
+        if self.cache_mode is CacheMode.NODE and self.cache_root:
             entries.append(EnvEntry("ZCCACHE_CACHE_SIZE_BYTES", str(FORGE_ZCCACHE_MAX_BYTES)))
         entries.extend(self.extra_env)
         return tuple(entries)
@@ -104,18 +128,22 @@ class ForgeContract:
             EnvEntry("FORGE_ENV_VERSION", self.version),
             EnvEntry("FORGE_CI", "1" if self.forge_ci else "0"),
             EnvEntry("FORGE_LEASED", "1" if self.leased else "0"),
-            EnvEntry("FORGE_TRUST", self.trust),
-            EnvEntry("FORGE_CACHE_MODE", self.cache_mode),
+            EnvEntry("FORGE_TRUST", self.trust.to_wire()),
+            EnvEntry("FORGE_CACHE_MODE", self.cache_mode.to_wire()),
             EnvEntry("FORGE_CACHE_WARM", "1" if self.cache_warm else "0"),
-            EnvEntry("FORGE_REASON", self.reason),
+            EnvEntry("FORGE_REASON", self.detail),
         )
 
 
 @dataclass(frozen=True)
 class SlotAcquisition:
     slot: Path | None
-    reason: str
+    detail: str
     warm: bool = False
+
+    @property
+    def reason(self) -> str:
+        return self.detail
 
 
 def _parse_labels(raw: str) -> tuple[str, ...]:
@@ -124,14 +152,21 @@ def _parse_labels(raw: str) -> tuple[str, ...]:
         return ()
     if text.startswith("["):
         try:
-            parsed = json.loads(text)
+            parsed: object = json.loads(text)
             if isinstance(parsed, list):
+                items = cast(list[object], parsed)
                 return tuple(
-                    item.strip() for item in parsed if isinstance(item, str) and item.strip()
+                    item.strip() for item in items if isinstance(item, str) and item.strip()
                 )
         except ValueError:
             pass
     return tuple(token for token in re.split(r"[\s,]+", text) if token)
+
+
+def _dict_get(mapping: object, key: str) -> object:
+    if isinstance(mapping, dict):
+        return cast(dict[object, object], mapping).get(key)
+    return None
 
 
 def _fork_from_event_payload(env: Mapping[str, str]) -> bool:
@@ -139,20 +174,21 @@ def _fork_from_event_payload(env: Mapping[str, str]) -> bool:
     if not event_path:
         return False
     try:
-        payload = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        payload: object = json.loads(Path(event_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return True
-    pr = payload.get("pull_request") if isinstance(payload, dict) else None
-    head = pr.get("head") if isinstance(pr, dict) else None
-    head_repo = head.get("repo") if isinstance(head, dict) else None
-    head_full = head_repo.get("full_name") if isinstance(head_repo, dict) else None
+    pr = _dict_get(payload, "pull_request")
+    head = _dict_get(pr, "head")
+    head_repo = _dict_get(head, "repo")
+    head_full = _dict_get(head_repo, "full_name")
     if not isinstance(head_full, str) or not head_full.strip():
         return True
-    repo = payload.get("repository") if isinstance(payload, dict) else None
+    repo = _dict_get(payload, "repository")
+    repo_full = _dict_get(repo, "full_name")
     base_full = env.get("GITHUB_REPOSITORY", "").strip() or (
-        repo.get("full_name", "") if isinstance(repo, dict) else ""
+        repo_full if isinstance(repo_full, str) else ""
     )
-    if not isinstance(base_full, str) or not base_full.strip():
+    if not base_full.strip():
         return True
     return head_full.strip().casefold() != base_full.strip().casefold()
 
@@ -208,19 +244,19 @@ def _is_leased(env: Mapping[str, str], *, forge_ci: bool) -> bool:
 
 def _resolve_trust(env: Mapping[str, str], *, forge_ci: bool, is_fork: bool) -> Trust:
     if is_fork:
-        return "fork"
+        return Trust.FORK
     if not forge_ci:
-        return "hosted"
+        return Trust.HOSTED
     raw = env.get("FORGE_NODE_CACHE_TRUST", "").strip().lower()
     if raw == "trusted":
-        return "trusted"
+        return Trust.TRUSTED
     if raw == "internal":
-        return "internal"
+        return Trust.INTERNAL
     if raw == "fork":
-        return "fork"
+        return Trust.FORK
     if env.get("FORGE_NODE_CACHE") == "1":
-        return "internal" if env.get("GITHUB_EVENT_NAME") == "pull_request" else "trusted"
-    return "internal"
+        return Trust.INTERNAL if env.get("GITHUB_EVENT_NAME") == "pull_request" else Trust.TRUSTED
+    return Trust.INTERNAL
 
 
 def _writable_dir(raw: str | None) -> Path | None:
@@ -439,7 +475,7 @@ def _heal_cargo_registry(
 
 def _zccache_mount_only(env: Mapping[str, str], trust: Trust) -> bool:
     raw_trust = env.get("FORGE_NODE_CACHE_TRUST", "").strip().lower()
-    if raw_trust not in ("trusted", "internal") or trust not in ("trusted", "internal"):
+    if raw_trust not in ("trusted", "internal") or trust not in (Trust.TRUSTED, Trust.INTERNAL):
         return False
     return _writable_dir(env.get("ZCCACHE_CACHE_DIR")) is not None
 
@@ -786,7 +822,7 @@ def _acquire_node_slot(
     _write_text_atomic(runner_temp / STATE_FILE, str(slot))
     _write_text_atomic(runner_temp / LEASE_OWNER_FILE, owner + "\n")
     warm = _reuse_dylint(slot, runner_temp, workspace, env)
-    return SlotAcquisition(slot=slot, reason=reason, warm=warm)
+    return SlotAcquisition(slot=slot, detail=reason, warm=warm)
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
@@ -831,11 +867,11 @@ def _safe_error_contract(exc: BaseException) -> ForgeContract:
         version=CONTRACT_VERSION,
         forge_ci=False,
         leased=False,
-        trust="hosted",
-        cache_mode="actions",
+        trust=Trust.HOSTED,
+        cache_mode=CacheMode.ACTIONS,
         cache_root="",
         cache_warm=False,
-        reason=reason,
+        detail=reason,
     )
 
 
@@ -853,7 +889,7 @@ def _probe_impl(
     cache_disabled = env.get("FORGE_CACHE_DISABLE", "").strip() == "1"
     slot_acq = SlotAcquisition(None, "disabled")
     relocations: tuple[EnvEntry, ...] = ()
-    if not cache_disabled and forge_ci and trust != "fork":
+    if not cache_disabled and forge_ci and trust is not Trust.FORK:
         _log_mount_headroom(workspace, env)
         slot_acq = _acquire_node_slot(env, scope, runner_temp, workspace, trust=trust)
         relocations = _relocate_full_tool_homes(env)
@@ -865,31 +901,31 @@ def _probe_impl(
             forge_ci=forge_ci,
             leased=leased,
             trust=trust,
-            cache_mode="none",
+            cache_mode=CacheMode.NONE,
             cache_root="",
             cache_warm=False,
-            reason="cache-disabled",
+            detail="cache-disabled",
         )
 
     if slot_acq.slot is not None:
         domain = slot_acq.slot / "host-ci"
         _prepare_domain_dir(domain)
         prefix = "" if leased else "no-lease:"
-        reason = f"{prefix}{slot_acq.reason}-{trust}"
+        reason = f"{prefix}{slot_acq.reason}-{trust.to_wire()}"
         print(f"forge_env: prepared {domain} (persistent node cache, reason={reason})")
         return ForgeContract(
             version=CONTRACT_VERSION,
             forge_ci=forge_ci,
             leased=leased,
             trust=trust,
-            cache_mode="node",
+            cache_mode=CacheMode.NODE,
             cache_root=str(domain),
             cache_warm=slot_acq.warm,
-            reason=reason,
+            detail=reason,
             extra_env=relocations,
         )
 
-    if trust == "fork":
+    if trust is Trust.FORK:
         reason = "fork-pr"
     elif not forge_ci:
         reason = "hosted-github"
@@ -900,10 +936,10 @@ def _probe_impl(
         forge_ci=forge_ci,
         leased=leased,
         trust=trust,
-        cache_mode="actions",
+        cache_mode=CacheMode.ACTIONS,
         cache_root="",
         cache_warm=False,
-        reason=reason,
+        detail=reason,
         extra_env=relocations,
     )
 

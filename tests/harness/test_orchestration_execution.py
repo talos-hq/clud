@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 
 import pytest
 
-from tests.harness.harness import Harness
+from tests.harness.harness import Harness, MockRole, MutableJsonMapping
 from tests.harness.test_grind import (
     _after,
     _bash,
@@ -23,7 +24,7 @@ from tests.harness.test_grind_gate_binding import install_outcome_guard
 from tests.harness.test_grind_tracks import _told
 
 
-def report_upstream_artifacts(roles: list[dict]) -> None:
+def report_upstream_artifacts(roles: Sequence[MutableJsonMapping]) -> None:
     upstream_lander = next(role for role in roles if role["name"] == "chaperone:a:0")
     upstream_lander["steps"][-1]["tool_use"]["input"]["artifacts"] = {
         "version": "0.9.0",
@@ -148,16 +149,19 @@ def test_reported_release_artifacts_do_not_open_publication_gate(
     h.write_run_facts({"phase": "execute", "orchestration": graph})
     install_outcome_guard(h, monkeypatch)
     roles.append(
-        {
-            "name": "gate:b",
-            "match": "You are the /grind gate checker",
-            "steps": [
-                _bash("gh release view v0.9.0 --repo o/r"),
-                _after(
-                    {"is_error": True}, _structured({"ready": False, "evidence": "check failed"})
-                ),
-            ],
-        }
+        MockRole(
+            {
+                "name": "gate:b",
+                "match": "You are the /grind gate checker",
+                "steps": [
+                    _bash("gh release view v0.9.0 --repo o/r"),
+                    _after(
+                        {"is_error": True},
+                        _structured({"ready": False, "evidence": "check failed"}),
+                    ),
+                ],
+            }
+        )
     )
     result = h.run(
         "Do not infer publication from reported artifacts.",

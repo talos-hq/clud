@@ -23,6 +23,7 @@ import re
 import struct
 import tarfile
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -51,21 +52,34 @@ def _extract_const(text: str, name: str) -> str:
     return match.group(1)
 
 
-def _parse_macho64(data: bytes) -> tuple[tuple[int, int, int] | None, list[str]]:
+@dataclass(frozen=True, order=True)
+class _MachoVersion:
+    major: int
+    minor: int
+    patch: int
+
+
+@dataclass(frozen=True)
+class _MachoInfo:
+    minos: _MachoVersion | None
+    dylibs: list[str]
+
+
+def _parse_macho64(data: bytes) -> _MachoInfo:
     magic = struct.unpack_from("<I", data, 0)[0]
     assert magic == 0xFEEDFACF, f"expected 64-bit Mach-O, got {hex(magic)}"
     ncmds = struct.unpack_from("<I", data, 16)[0]
     off = 32
-    minos: tuple[int, int, int] | None = None
+    minos: _MachoVersion | None = None
     dylibs: list[str] = []
     for _ in range(ncmds):
         cmd, cmdsize = struct.unpack_from("<II", data, off)
         if cmd == 0x32:
             mo = struct.unpack_from("<I", data, off + 12)[0]
-            minos = (mo >> 16, (mo >> 8) & 0xFF, mo & 0xFF)
+            minos = _MachoVersion(mo >> 16, (mo >> 8) & 0xFF, mo & 0xFF)
         elif cmd == 0x24:
             mo = struct.unpack_from("<I", data, off + 8)[0]
-            minos = (mo >> 16, (mo >> 8) & 0xFF, mo & 0xFF)
+            minos = _MachoVersion(mo >> 16, (mo >> 8) & 0xFF, mo & 0xFF)
         elif cmd in (0x0C, 0x80000018, 0x8000001F, 0x80000023, 0x20):
             str_off = struct.unpack_from("<I", data, off + 8)[0]
             raw = data[off + str_off : off + cmdsize].split(b"\x00", 1)[0]
@@ -73,7 +87,7 @@ def _parse_macho64(data: bytes) -> tuple[tuple[int, int, int] | None, list[str]]
             if path:
                 dylibs.append(path)
         off += cmdsize
-    return minos, dylibs
+    return _MachoInfo(minos=minos, dylibs=dylibs)
 
 
 def test_pinned_node_and_claude_js_constants_preserve_macos_11_floor() -> None:
@@ -142,13 +156,13 @@ def test_pinned_upstream_macos_fallback_tarballs_pass_full_macho_audit() -> None
             re.search(
                 r'platform_tag:\s*"darwin-arm64",\s*sha256:\s*"([0-9a-f]{64})"', fallback_text
             ),
-            (11, 0, 0),
+            _MachoVersion(11, 0, 0),
         ),
         (
             node_ver,
             "darwin-x64",
             re.search(r'platform_tag:\s*"darwin-x64",\s*sha256:\s*"([0-9a-f]{64})"', fallback_text),
-            (11, 0, 0),
+            _MachoVersion(11, 0, 0),
         ),
     ]
     for ver, tag, sha_match, max_minos in node_targets:
@@ -163,10 +177,12 @@ def test_pinned_upstream_macos_fallback_tarballs_pass_full_macho_audit() -> None
             extracted = tf.extractfile(node_member)
             assert extracted is not None
             data = extracted.read()
-        minos, dylibs = _parse_macho64(data)
-        assert minos is not None, f"node {ver} {tag} missing minos"
-        assert minos <= max_minos, f"node {ver} {tag} minos={minos}"
-        assert set(dylibs) <= BASELINE_MACOS_11_DYLIBS, f"node {ver} {tag} unexpected: {dylibs}"
+        info = _parse_macho64(data)
+        assert info.minos is not None, f"node {ver} {tag} missing minos"
+        assert info.minos <= max_minos, f"node {ver} {tag} minos={info.minos}"
+        assert set(info.dylibs) <= BASELINE_MACOS_11_DYLIBS, (
+            f"node {ver} {tag} unexpected: {info.dylibs}"
+        )
         assert b"_ubrk_clone" not in data
 
     # Verify 2017 Intel Mac Catalina (10.15.0) Node archive.
@@ -182,10 +198,14 @@ def test_pinned_upstream_macos_fallback_tarballs_pass_full_macho_audit() -> None
         extracted = tf.extractfile(node_member)
         assert extracted is not None
         legacy_data = extracted.read()
-    minos, dylibs = _parse_macho64(legacy_data)
-    assert minos is not None, "legacy intel node missing minos"
-    assert minos <= (10, 15, 0), f"legacy intel node minos={minos}"
-    assert set(dylibs) <= BASELINE_MACOS_11_DYLIBS, f"legacy intel node dylibs: {dylibs}"
+    legacy_info = _parse_macho64(legacy_data)
+    assert legacy_info.minos is not None, "legacy intel node missing minos"
+    assert legacy_info.minos <= _MachoVersion(10, 15, 0), (
+        f"legacy intel node minos={legacy_info.minos}"
+    )
+    assert set(legacy_info.dylibs) <= BASELINE_MACOS_11_DYLIBS, (
+        f"legacy intel node dylibs: {legacy_info.dylibs}"
+    )
     assert b"_ubrk_clone" not in legacy_data
 
     meta = json.loads(
@@ -202,10 +222,12 @@ def test_pinned_upstream_macos_fallback_tarballs_pass_full_macho_audit() -> None
             assert extracted is not None
             data = extracted.read()
             if data[:4] == b"\xcf\xfa\xed\xfe":
-                minos, dylibs = _parse_macho64(data)
-                assert minos is not None, f"{member.name} missing minos"
-                assert minos <= (11, 0, 0), f"{member.name} minos={minos}"
-                assert set(dylibs) <= BASELINE_MACOS_11_DYLIBS, (
-                    f"{member.name} unexpected dylibs: {dylibs}"
+                pkg_info = _parse_macho64(data)
+                assert pkg_info.minos is not None, f"{member.name} missing minos"
+                assert pkg_info.minos <= _MachoVersion(11, 0, 0), (
+                    f"{member.name} minos={pkg_info.minos}"
+                )
+                assert set(pkg_info.dylibs) <= BASELINE_MACOS_11_DYLIBS, (
+                    f"{member.name} unexpected dylibs: {pkg_info.dylibs}"
                 )
                 assert b"_ubrk_clone" not in data

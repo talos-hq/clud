@@ -30,11 +30,21 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tests.harness.harness import Harness, RunResult
-from tests.harness.worlds import STAGED, _issue, _world, with_user_sub_meta
+from tests.harness.harness import (
+    Harness,
+    JsonMapping,
+    MockRole,
+    MockScript,
+    MockStep,
+    RunResult,
+    WireObject,
+)
+from tests.harness.worlds import STAGED, GhState, _issue, _world, with_user_sub_meta
 
 MARK = {
     "prework": "You are the /grind prework role",
@@ -58,30 +68,40 @@ FEATURE_BRANCH = f"grind/meta-{META}-{RUN_ID}"
 NOTIFIED = "</task-notification>"
 
 
-def _structured(value: dict[str, Any]) -> dict[str, Any]:
-    return {"tool_use": {"name": "StructuredOutput", "input": value}}
+@dataclass(frozen=True)
+class _FullRun:
+    result: RunResult
+    plan: WireObject
+    local: Path
+    facts: WireObject
 
 
-def _bash(command: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+def _structured(value: JsonMapping) -> MockStep:
+    return MockStep({"tool_use": {"name": "StructuredOutput", "input": value}})
 
 
-def _after(expect: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def _bash(command: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+    )
+
+
+def _after(expect: JsonMapping, step: JsonMapping) -> MockStep:
     """`step`, first checking the previous step's tool results."""
-    return {**step, "expect": expect}
+    return MockStep({**step, "expect": expect})
 
 
-def _role(
-    name: str, role: str, prompt: str | list[str], steps: list[dict[str, Any]]
-) -> dict[str, Any]:
-    return {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": steps}
+def _role(name: str, role: str, prompt: str | list[str], steps: Sequence[JsonMapping]) -> MockRole:
+    return MockRole(
+        {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": list(steps)}
+    )
 
 
 def _comment_url(meta: str, cid: int = FIRST_COMMENT_ID) -> str:
     return f"https://github.com/o/r/issues/{meta}#issuecomment-{cid}"
 
 
-def _seed(h: Harness, children: list[int]) -> dict[str, Any]:
+def _seed(h: Harness, children: list[int]) -> GhState:
     """Meta #100 with `children` as native sub-issues; returns the state."""
     issues = {int(META): _issue("meta: backlog", "Tracked as sub-issues.")}
     for n in children:
@@ -90,74 +110,80 @@ def _seed(h: Harness, children: list[int]) -> dict[str, Any]:
     return h.read_gh_state()
 
 
-def _run_facts(h: Harness, meta: str) -> dict[str, Any]:
+def _run_facts(h: Harness, meta: str) -> WireObject:
     """the run facts as the router writes it in section 3; returns it."""
     run = h.run_facts_path()
     run.parent.mkdir(parents=True, exist_ok=True)
-    facts = {
-        "mode": "sequential",
-        "meta": int(meta),
-        "preflight": {"action": "stash", "branch": START_BRANCH, "stash": STASH},
-        "feature_merge": "auto",
-        "problem_reporting": "issue",
-    }
+    facts = WireObject(
+        {
+            "mode": "sequential",
+            "meta": int(meta),
+            "preflight": {"action": "stash", "branch": START_BRANCH, "stash": STASH},
+            "feature_merge": "auto",
+            "problem_reporting": "issue",
+        }
+    )
     run.write_text(json.dumps(facts), encoding="utf-8")
     return facts
 
 
 def _plan(
-    h: Harness, meta: str, children: list[Any], *, feature: dict[str, Any] | None = None
-) -> dict[str, Any]:
+    h: Harness, meta: str, children: list[Any], *, feature: JsonMapping | None = None
+) -> WireObject:
     """The router's assembled plan (section 3b), local-only fields included.
 
     The bugs stage also carries a `checkout` path: local-only keys are
     stripped wherever they sit, not just under `preflight`.
     """
-    stages: list[dict[str, Any]] = [
-        {"stage": "bugs", "base": "main", "checkout": str(h.repo), "children": children}
+    stages: list[JsonMapping] = [
+        WireObject({"stage": "bugs", "base": "main", "checkout": str(h.repo), "children": children})
     ]
     if feature is not None:
         stages.append(feature)
-    return {
-        "schema": "grind-plan/v1",
-        "run_id": RUN_ID,
-        "meta": int(meta),
-        "original": None,
-        "repo": "o/r",
-        "main": "main",
-        "mode": "sequential",
-        "preflight": {
-            "action": "stash",
-            "branch": START_BRANCH,
-            "stash": STASH,
-            "repo_path": str(h.repo),
-        },
-        "structure": "simple",
-        "stages": stages,
-        "deferred_groups": [],
-        "feature_merge": "auto",
-        "problem_reporting": "issue",
-        "models": {},
-        "ci": False,
-        "scripts": {},
-        "rules": {"stuck_bug": "block_dependents_only", "no_overlap": "bugs_only"},
-    }
+    return WireObject(
+        {
+            "schema": "grind-plan/v1",
+            "run_id": RUN_ID,
+            "meta": int(meta),
+            "original": None,
+            "repo": "o/r",
+            "main": "main",
+            "mode": "sequential",
+            "preflight": {
+                "action": "stash",
+                "branch": START_BRANCH,
+                "stash": STASH,
+                "repo_path": str(h.repo),
+            },
+            "structure": "simple",
+            "stages": stages,
+            "deferred_groups": [],
+            "feature_merge": "auto",
+            "problem_reporting": "issue",
+            "models": {},
+            "ci": False,
+            "scripts": {},
+            "rules": {"stuck_bug": "block_dependents_only", "no_overlap": "bugs_only"},
+        }
+    )
 
 
-def _feature_stage() -> dict[str, Any]:
+def _feature_stage() -> WireObject:
     """A feature stage no goal of the run belongs to: recorded, never run."""
-    return {
-        "stage": "feature",
-        "group": "auth rework",
-        "sub_meta": None,
-        "branch": FEATURE_BRANCH,
-        "base": FEATURE_BRANCH,
-        "children": [102],
-        "depends_on_bugs": {"102": [101]},
-    }
+    return WireObject(
+        {
+            "stage": "feature",
+            "group": "auth rework",
+            "sub_meta": None,
+            "branch": FEATURE_BRANCH,
+            "base": FEATURE_BRANCH,
+            "children": [102],
+            "depends_on_bugs": {"102": [101]},
+        }
+    )
 
 
-def _save_local_plan(h: Harness, plan: dict[str, Any]) -> Path:
+def _save_local_plan(h: Harness, plan: JsonMapping) -> Path:
     """`.clud/grind/plan.json`: the full plan, as the router keeps it locally."""
     path = Path(h.repo) / ".clud" / "grind" / "plan.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -165,29 +191,29 @@ def _save_local_plan(h: Harness, plan: dict[str, Any]) -> Path:
     return path
 
 
-def _public(plan: dict[str, Any]) -> dict[str, Any]:
-    pub = json.loads(json.dumps(plan))
+def _public(plan: JsonMapping) -> WireObject:
+    pub = WireObject(json.loads(json.dumps(plan)))
     pub["preflight"] = "handled"
     for stage in pub["stages"]:
         stage.pop("checkout", None)
     return pub
 
 
-def _public_body(plan: dict[str, Any]) -> str:
+def _public_body(plan: JsonMapping) -> str:
     """What the scripted prework posts: marker plus the public plan."""
     pub = json.dumps(_public(plan), indent=1)
     return f"{MARKER}{plan['run_id']} -->\n~~~json\n{pub}\n~~~"
 
 
-def _post(meta: str, body: str) -> dict[str, Any]:
+def _post(meta: str, body: str) -> MockStep:
     """`/grind-prework`'s posting shape: the body piped from `printf '%s'`."""
     assert "'" not in body, body
     return _bash(f"printf '%s' '{body}' | gh issue comment {meta} --repo o/r --body-file -")
 
 
 def _prework(
-    meta: str, steps: list[dict[str, Any]] | None = None, *, body: str = "", cid: int = 1000
-) -> dict:
+    meta: str, steps: Sequence[JsonMapping] | None = None, *, body: str = "", cid: int = 1000
+) -> MockRole:
     url = _comment_url(meta, cid)
     default = [
         _post(meta, body),
@@ -199,7 +225,7 @@ def _prework(
     return _role("prework", "prework", "/grind-prework", steps or default)
 
 
-def _goal_roles(h: Harness, goal: str) -> list[dict[str, Any]]:
+def _goal_roles(h: Harness, goal: str) -> list[MockRole]:
     """One goal's planner, worker, reviewer, integrator and lander."""
     branch = f"grind/{goal}"
     repo = str(h.repo)
@@ -251,7 +277,7 @@ def _goal_roles(h: Harness, goal: str) -> list[dict[str, Any]]:
     ]
 
 
-def _workflow(h: Harness, meta: str, goals: list[str], plan: dict[str, Any]) -> dict[str, Any]:
+def _workflow(h: Harness, meta: str, goals: list[str], plan: JsonMapping) -> MockStep:
     args = {
         "repo": str(h.repo),
         "github_repo": "o/r",
@@ -261,27 +287,29 @@ def _workflow(h: Harness, meta: str, goals: list[str], plan: dict[str, Any]) -> 
         "plan": plan,
         "goals": [{"id": g, "title": f"child {g}", "brief": f"do {g}"} for g in goals],
     }
-    return {
-        "tool_use": {
-            "name": "Workflow",
-            "input": {
-                "name": "grind-run",
-                "args": {**STAGED, **args},
-            },
+    return MockStep(
+        {
+            "tool_use": {
+                "name": "Workflow",
+                "input": {
+                    "name": "grind-run",
+                    "args": {**STAGED, **args},
+                },
+            }
         }
-    }
+    )
 
 
 def _script(
     h: Harness,
     meta: str,
     goals: list[str],
-    plan: dict[str, Any],
-    roles: list[dict[str, Any]],
+    plan: JsonMapping,
+    roles: Sequence[JsonMapping],
     *,
-    before: list[dict[str, Any]] | None = None,
-    finish: list[dict[str, Any]] | None = None,
-) -> dict[str, Any]:
+    before: Sequence[JsonMapping] | None = None,
+    finish: Sequence[JsonMapping] | None = None,
+) -> MockScript:
     """The main session: `before`, the Workflow, then `finish` once notified.
 
     The Workflow returns at once; its result arrives as a later
@@ -290,12 +318,12 @@ def _script(
     whose steps are padded to the main session's assistant-turn count.
     """
     first = [*(before or []), _workflow(h, meta, goals, plan), {"text": "GRIND_STARTED"}]
-    mains: list[dict[str, Any]] = []
+    mains: list[MockRole] = []
     if finish:
         pad = [{"text": "unused"}] * len(first)
-        mains.append({"name": "main", "match_prompt": NOTIFIED, "steps": [*pad, *finish]})
-    mains.append({"name": "main", "steps": first})
-    return {"default_text": "OK", "roles": [*roles, *mains]}
+        mains.append(MockRole({"name": "main", "match_prompt": NOTIFIED, "steps": [*pad, *finish]}))
+    mains.append(MockRole({"name": "main", "steps": first}))
+    return MockScript({"default_text": "OK", "roles": [*roles, *mains]})
 
 
 def _text(value: Any) -> str:
@@ -332,15 +360,15 @@ def _built_bodies(result: RunResult) -> list[str]:
     return bodies
 
 
-def _json_block(body: str) -> dict[str, Any]:
+def _json_block(body: str) -> WireObject:
     match = re.search(r"~~~json\n(.*?)\n[ \t]*~~~", body, re.DOTALL)
     assert match, body[:2000]
-    return json.loads(match.group(1))
+    return WireObject(json.loads(match.group(1)))
 
 
-def _plan_comments(h: Harness, meta: str) -> list[dict[str, Any]]:
+def _plan_comments(h: Harness, meta: str) -> list[WireObject]:
     comments = h.read_gh_state()["issues"][meta].get("comments", [])
-    return [c for c in comments if MARKER in c.get("body", "")]
+    return [WireObject(c) for c in comments if MARKER in c.get("body", "")]
 
 
 def _no_notes(result: RunResult) -> None:
@@ -353,7 +381,7 @@ def _told(result: RunResult) -> str:
     return json.dumps(seen, ensure_ascii=False) + result.stdout
 
 
-def _full_run(h: Harness) -> tuple[RunResult, dict[str, Any], Path, dict[str, Any]]:
+def _full_run(h: Harness) -> _FullRun:
     _seed(h, [101])
     facts = _run_facts(h, META)
     plan = _plan(h, META, [101], feature=_feature_stage())
@@ -362,11 +390,12 @@ def _full_run(h: Harness) -> tuple[RunResult, dict[str, Any], Path, dict[str, An
     result = h.run("start grind", _script(h, META, ["101"], plan, roles), timeout=300)
     assert result.returncode == 0, result.stdout[-3000:]
     _no_notes(result)
-    return result, plan, local, facts
+    return _FullRun(result=result, plan=plan, local=local, facts=facts)
 
 
 def test_plan_comment_is_posted_once_with_the_public_plan(harness: Harness) -> None:
-    result, plan, local, facts = _full_run(harness)
+    run = _full_run(harness)
+    result, plan, local, facts = run.result, run.plan, run.local, run.facts
     # P1: exactly one plan comment on the meta issue, with a grind-plan/v1 block.
     posted = _plan_comments(harness, META)
     assert len(posted) == 1, posted
@@ -401,7 +430,7 @@ def test_plan_comment_is_posted_once_with_the_public_plan(harness: Harness) -> N
 
 
 def test_every_later_role_is_told_the_plan_url(harness: Harness) -> None:
-    result, _, _, _ = _full_run(harness)
+    result = _full_run(harness).result
     url = _comment_url(META)
     # P4: each later role's first request carries the plan comment URL.
     for role in ("planner:101", "worker:101", "reviewer:101", "integrator:101", "chaperone:101"):

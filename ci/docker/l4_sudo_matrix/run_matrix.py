@@ -8,11 +8,9 @@ import shutil
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+from ci.process import run
 
-from ci.process import run  # noqa: E402
+ROOT = Path(__file__).resolve().parents[3]
 
 MATRIX_DIR = Path(__file__).resolve().parent
 DISTROS: tuple[str, ...] = ("debian12", "fedora", "arch", "ubuntu2510", "opensuse")

@@ -66,7 +66,7 @@ def test_native_downloads_have_exact_names_and_architectures(tmp_path) -> None:
 def test_uploaded_arm_binary_is_verified_before_execution(tmp_path) -> None:
     path = tmp_path / "clud-2.9.0-aarch64-unknown-linux-musl"
     path.write_bytes(native_payload("elf", "aarch64"))
-    assert verify_one(tmp_path, "2.9.0", "aarch64-unknown-linux-musl")[0] == 256
+    assert verify_one(tmp_path, "2.9.0", "aarch64-unknown-linux-musl").size_bytes == 256
     path.write_bytes(native_payload("elf", "x86_64"))
     with pytest.raises(ValueError, match="architecture"):
         verify_one(tmp_path, "2.9.0", "aarch64-unknown-linux-musl")

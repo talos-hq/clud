@@ -20,6 +20,7 @@ from __future__ import annotations
 import re
 import sys
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 import tomllib
@@ -43,12 +44,22 @@ REASON = (
 )
 
 
+class CargoTargetKind(Enum):
+    LIB = "lib"
+    BIN = "bin"
+    TEST = "test"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
 @dataclass(frozen=True)
 class Target:
     """One harness-producing cargo target: its manifest, kind, name and root file."""
 
     manifest: Path
-    kind: str
+    kind: CargoTargetKind
     name: str
     root: Path
 
@@ -160,12 +171,14 @@ def package_targets(manifest: Path) -> list[Target]:
     lib = data.get("lib", {})
     lib_root = pkg_dir / lib.get("path", "src/lib.rs")
     if lib_root.is_file() and lib.get("test", True):
-        targets.append(Target(manifest, "lib", lib.get("name", pkg["name"]), lib_root))
+        targets.append(
+            Target(manifest, CargoTargetKind.LIB, lib.get("name", pkg["name"]), lib_root)
+        )
     bins = _merge(
         data.get("bin", []), _auto_bins(pkg_dir, pkg["name"]), pkg.get("autobins", True), pkg_dir
     )
     tests = _merge(data.get("test", []), _auto_tests(pkg_dir), pkg.get("autotests", True), pkg_dir)
-    for kind, entries in (("bin", bins), ("test", tests)):
+    for kind, entries in ((CargoTargetKind.BIN, bins), (CargoTargetKind.TEST, tests)):
         for entry in entries:
             if entry.test_enabled and entry.path.is_file():
                 targets.append(Target(manifest, kind, entry.name, entry.path))

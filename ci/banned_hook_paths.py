@@ -1,3 +1,4 @@
+# pyright: strict
 """Committed hook configs must stay portable (#1334).
 
 clud's launch rollout once rewrote the repo's tracked `.claude/settings.json`
@@ -17,6 +18,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import cast
 
 from ci import process
 
@@ -58,13 +60,14 @@ def is_hook_config(rel: str) -> bool:
 def _commands(value: object) -> list[str]:
     found: list[str] = []
     if isinstance(value, dict):
-        command = value.get("command")
+        mapping = cast(dict[object, object], value)
+        command = mapping.get("command")
         if isinstance(command, str):
             found.append(command)
-        for child in value.values():
+        for child in mapping.values():
             found.extend(_commands(child))
     elif isinstance(value, list):
-        for child in value:
+        for child in cast(list[object], value):
             found.extend(_commands(child))
     return found
 

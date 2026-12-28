@@ -30,6 +30,8 @@ SCRIPT = ROOT / "crates" / "clud-bin" / "assets" / "tools" / "docker" / "docker_
 @pytest.fixture(scope="module")
 def mod():
     spec = importlib.util.spec_from_file_location("docker_build_soldr", SCRIPT)
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules["docker_build_soldr"] = module
     spec.loader.exec_module(module)

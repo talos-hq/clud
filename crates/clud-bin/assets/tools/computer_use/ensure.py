@@ -34,6 +34,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -64,19 +65,46 @@ OVERRIDE_ENV = "CLUD_CUA_DRIVER"
 CREDENTIAL_TOKENS = ("API_KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "PRIVATE_KEY")
 
 
-def host_spec() -> tuple[str, str, str, str]:
-    """Return (manifest_os, manifest_arch, target_label, binary_rel)."""
+@dataclass(frozen=True)
+class HostSpec:
+    os_name: str
+    arch: str
+    target: str
+    binary_rel: str
+
+
+@dataclass(frozen=True)
+class LegacyInstall:
+    binary: Path
+    version: str
+
+
+@dataclass(frozen=True)
+class ResolvedDriver:
+    path: Path
+    source: str
+    version: str
+
+
+class DriverEnv(dict[str, str]):
+    """Sanitized environment mapping for cua-driver."""
+
+
+def host_spec() -> HostSpec:
+    """Return host platform specification for the computer-use manifest."""
     sys_name = platform.system().lower()
     machine = platform.machine().lower()
     is_arm = machine in {"arm64", "aarch64"}
     arch = "aarch64" if is_arm else "x86_64"
     short_arch = "arm64" if is_arm else "x64"
     if sys_name == "linux":
-        return ("linux", arch, f"linux-{short_arch}", "cua-driver")
+        return HostSpec("linux", arch, f"linux-{short_arch}", "cua-driver")
     if sys_name == "darwin":
-        return ("darwin", arch, f"darwin-{short_arch}", "ComputerUse.app/Contents/MacOS/cua-driver")
+        return HostSpec(
+            "darwin", arch, f"darwin-{short_arch}", "ComputerUse.app/Contents/MacOS/cua-driver"
+        )
     if sys_name == "windows":
-        return ("windows", arch, f"win32-{short_arch}", "cua-driver.exe")
+        return HostSpec("windows", arch, f"win32-{short_arch}", "cua-driver.exe")
     raise RuntimeError(f"unsupported OS for computer-use: {sys_name}")
 
 
@@ -165,7 +193,7 @@ def write_active_record(home: Path, version: str, target: str, sha256: str, bina
         raise
 
 
-def _scan_legacy_managed(home: Path, binary_rel: str) -> tuple[Path, str] | None:
+def _scan_legacy_managed(home: Path, binary_rel: str) -> LegacyInstall | None:
     """Find a verified managed install written before active.json existed."""
     root = home / ".clud" / "libexec" / "cua-driver"
     if not root.is_dir():
@@ -182,28 +210,28 @@ def _scan_legacy_managed(home: Path, binary_rel: str) -> tuple[Path, str] | None
             continue
         binary = verified_managed(entry, lines[0], binary_rel)
         if binary is not None:
-            return (binary, version)
+            return LegacyInstall(binary, version)
     return None
 
 
-def resolve_existing(home: Path, target: str, binary_rel: str = "") -> tuple[Path, str, str] | None:
-    """Return (driver_path, source, version) if an override or verified install exists."""
+def resolve_existing(home: Path, target: str, binary_rel: str = "") -> ResolvedDriver | None:
+    """Return the resolved driver if an override or verified install exists."""
     override = os.environ.get(OVERRIDE_ENV, "").strip()
     if override:
         path = Path(override)
         if not path.is_file():
             raise RuntimeError(f"{OVERRIDE_ENV}={override} is not an executable file")
-        return (path, "override", "override")
+        return ResolvedDriver(path, "override", "override")
     record = read_active_record(home, target)
     if record:
         directory = managed_dir(home, record["version"], record["sha256"])
         binary = verified_managed(directory, record["sha256"], record["binary"])
         if binary is not None:
-            return (binary, "managed", record["version"])
+            return ResolvedDriver(binary, "managed", record["version"])
     if binary_rel:
         legacy = _scan_legacy_managed(home, binary_rel)
         if legacy is not None:
-            return (legacy[0], "managed", legacy[1])
+            return ResolvedDriver(legacy.binary, "managed", legacy.version)
     return None
 
 
@@ -435,29 +463,33 @@ def ensure_driver(
     *,
     channel: str = "latest-stable",
     force_check: bool = False,
-) -> tuple[Path, str, str]:
-    os_name, arch, target, binary_rel = host_spec()
+) -> ResolvedDriver:
+    host = host_spec()
     if not force_check:
-        found = resolve_existing(home, target, binary_rel)
+        found = resolve_existing(home, host.target, host.binary_rel)
         if found is not None:
             return found
     catalog = fetch_catalog()
-    spec = resolve_catalog_asset(catalog, os_name, arch, target, binary_rel, channel=channel)
+    spec = resolve_catalog_asset(
+        catalog, host.os_name, host.arch, host.target, host.binary_rel, channel=channel
+    )
     print(
         f"[clud] computer-use: downloading {spec['filename']} "
         f"({spec['size_bytes'] / 1_000_000:.1f} MB, SHA-256 verified)",
         file=sys.stderr,
     )
     binary = install_from_spec(home, spec)
-    return (binary, "managed", spec["version"])
+    return ResolvedDriver(binary, "managed", spec["version"])
 
 
-def driver_env() -> dict[str, str]:
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not any(token in key.upper() for token in CREDENTIAL_TOKENS)
-    }
+def driver_env() -> DriverEnv:
+    env = DriverEnv(
+        {
+            key: value
+            for key, value in os.environ.items()
+            if not any(token in key.upper() for token in CREDENTIAL_TOKENS)
+        }
+    )
     env.setdefault("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
     env["CUA_DRIVER_RS_UPDATE_CHECK"] = "0"
     if platform.system().lower() == "linux" and env.get("WAYLAND_DISPLAY"):
@@ -467,22 +499,22 @@ def driver_env() -> dict[str, str]:
 
 
 def cmd_status(home: Path, as_json: bool) -> int:
-    os_name, arch, target, binary_rel = host_spec()
-    found = resolve_existing(home, target, binary_rel)
+    host = host_spec()
+    found = resolve_existing(home, host.target, host.binary_rel)
     payload = {
-        "os": os_name,
-        "arch": arch,
-        "target": target,
+        "os": host.os_name,
+        "arch": host.arch,
+        "target": host.target,
         "manifest_url": ONLINE_URL,
         "installed": found is not None,
-        "driver": str(found[0]) if found else None,
-        "source": found[1] if found else None,
-        "version": found[2] if found else None,
+        "driver": str(found.path) if found else None,
+        "source": found.source if found else None,
+        "version": found.version if found else None,
     }
     if as_json:
         print(json.dumps(payload, indent=2))
     elif found:
-        print(f"cua-driver {found[2]} ready at {found[0]} ({found[1]})")
+        print(f"cua-driver {found.version} ready at {found.path} ({found.source})")
     else:
         print(f"cua-driver not installed yet; first use downloads from {ONLINE_URL}")
     return 0
@@ -494,9 +526,9 @@ def cmd_run(home: Path, args: list[str], channel: str) -> int:
     if not args:
         print("usage: ensure.py run -- <cua-driver args...>", file=sys.stderr)
         return 64
-    driver, _, _ = ensure_driver(home, channel=channel)
+    resolved = ensure_driver(home, channel=channel)
     res = RunningProcess.run(
-        [str(driver), *args],
+        [str(resolved.path), *args],
         env=driver_env(),
         capture_output=False,
         timeout=None,  # timeout-ok: long-lived cua-driver MCP server; caller owns lifetime
@@ -526,12 +558,12 @@ def main(argv: list[str] | None = None) -> int:
     if ns.command == "status":
         return cmd_status(home, ns.json)
     if ns.command == "path":
-        driver, _, _ = ensure_driver(home, channel=ns.channel)
-        print(driver)
+        resolved = ensure_driver(home, channel=ns.channel)
+        print(resolved.path)
         return 0
     if ns.command == "install":
-        driver, source, version = ensure_driver(home, channel=ns.channel, force_check=True)
-        print(f"cua-driver {version} ready at {driver} ({source})")
+        resolved = ensure_driver(home, channel=ns.channel, force_check=True)
+        print(f"cua-driver {resolved.version} ready at {resolved.path} ({resolved.source})")
         return 0
     if ns.command == "run":
         return cmd_run(home, ns.driver_args, ns.channel)

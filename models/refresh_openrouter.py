@@ -7,31 +7,34 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
+from models.manifest import FamilyMap, ModelCandidate
 from models.publish import OPENROUTER_MODELS, _model_ids, fetch_json
 
 MODEL_ID = re.compile(r"^gpt-([1-9][0-9]*)(?:\.([0-9]+))?-(astra|sol|luna|terra)$")
 DESTINATION = Path(__file__).resolve().parent.parent / "crates/clud-bin/assets/codex-models.json"
 
 
-def latest_models(ids: set[str]) -> dict[str, str]:
+def latest_models(ids: set[str]) -> FamilyMap:
     """Pick one stable model per family, excluding preview and pro variants."""
-    found: dict[str, tuple[tuple[int, int], str]] = {}
+    found: dict[str, ModelCandidate] = {}
     for model_id in ids:
         match = MODEL_ID.fullmatch(model_id)
         if match is None:
             continue
         major, minor, family = match.groups()
-        entry = ((int(major), int(minor or 0)), model_id)
+        entry = ModelCandidate(int(major), int(minor or 0), model_id)
         if family not in found or entry > found[family]:
             found[family] = entry
     required = {"sol", "luna", "terra"}
     if not required.issubset(found):
         raise ValueError("OpenRouter is missing a stable Sol, Luna, or Terra model")
-    return {
-        family: found[family][1]
-        for family in ("astra", "sol", "terra", "luna")
-        if family in found
-    }
+    return FamilyMap(
+        {
+            family: found[family].model_id
+            for family in ("astra", "sol", "terra", "luna")
+            if family in found
+        }
+    )
 
 
 def main() -> None:

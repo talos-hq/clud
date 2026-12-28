@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 
 from ._daemon_helpers import copy_launcher, run_clud
@@ -26,10 +27,10 @@ pytestmark = [
 _TIMEOUT = 30
 
 
-def _env_without_claude(mock_env: dict[str, str], tmp_path: Path) -> dict[str, str]:
+def _env_without_claude(mock_env: dict[str, str], tmp_path: Path) -> EnvDict:
     """`mock_env` with no `claude` reachable on PATH and a private temp dir."""
     (tmp_path / "claude").unlink()
-    env = dict(mock_env)
+    env = EnvDict(mock_env)
     parts = env["PATH"].split(os.pathsep)
     env["PATH"] = os.pathsep.join(p for p in parts if p and not (Path(p) / "claude").exists())
     temp_root = tmp_path / "tmpfs"

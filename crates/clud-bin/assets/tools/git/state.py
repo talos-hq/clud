@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from typing import NamedTuple
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
@@ -56,16 +57,21 @@ MAX_STASHES = 5
 MAX_WORKTREES = 5
 
 
-def git(*args: str) -> tuple[int, str]:
+class GitOutput(NamedTuple):
+    code: int
+    stdout: str
+
+
+def git(*args: str) -> GitOutput:
     try:
         res = RunningProcess.run(
             ["git", *args], capture_output=True, stderr=PIPE, text=True, timeout=TIMEOUT, check=False
         )
     except (TimeoutError, TimeoutExpired):
-        return 124, ""
+        return GitOutput(124, "")
     except FileNotFoundError:
-        return 127, ""
-    return res.returncode, res.stdout or ""
+        return GitOutput(127, "")
+    return GitOutput(res.returncode, res.stdout or "")
 
 
 def parse_status(text: str) -> dict:

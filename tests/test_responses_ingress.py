@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 
+from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -30,7 +31,7 @@ def _clud_binary() -> Path:
     return candidate
 
 
-def _translate(request: dict[str, object]) -> process.CompletedProcess[object]:
+def _translate(request: dict[str, JsonValue]) -> process.CompletedProcess[str]:
     return process.run(
         [str(_clud_binary()), "__openai-responses-translate"],
         input=json.dumps(request),
@@ -40,7 +41,7 @@ def _translate(request: dict[str, object]) -> process.CompletedProcess[object]:
     )
 
 
-def _translate_response(body: object, *flags: str) -> process.CompletedProcess[object]:
+def _translate_response(body: object, *flags: str) -> process.CompletedProcess[str]:
     return process.run(
         [str(_clud_binary()), "__openai-responses-translate", "--response", *flags],
         input=body if isinstance(body, str) else json.dumps(body),
@@ -148,7 +149,7 @@ def test_a_request_without_a_model_is_refused() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _messages_answer() -> dict[str, object]:
+def _messages_answer() -> dict[str, JsonValue]:
     return {
         "id": "msg_py_1",
         "type": "message",
@@ -283,7 +284,7 @@ def test_a_response_body_that_is_not_json_is_refused() -> None:
 
 
 def test_client_cache_breakpoints_survive_translation() -> None:
-    control = {"type": "ephemeral", "ttl": "1h"}
+    control: dict[str, JsonValue] = {"type": "ephemeral", "ttl": "1h"}
     result = _translate(
         {
             "model": "claude-test",

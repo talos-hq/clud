@@ -48,7 +48,8 @@ import argparse
 import json
 import re
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -56,59 +57,138 @@ if TYPE_CHECKING:
     from tree_sitter import Language, Node
 
 
+class OutlineKind(Enum):
+    FN = "fn"
+    TEST = "test"
+    STRUCT = "struct"
+    ENUM = "enum"
+    UNION = "union"
+    TRAIT = "trait"
+    IMPL = "impl"
+    MOD = "mod"
+    MACRO = "macro"
+    CONST = "const"
+    STATIC = "static"
+    TYPE = "type"
+    DEF = "def"
+    CLASS = "class"
+    FUNCTION = "function"
+    METHOD = "method"
+    INTERFACE = "interface"
+    NAMESPACE = "namespace"
+    H1 = "h1"
+    H2 = "h2"
+    H3 = "h3"
+    H4 = "h4"
+    H5 = "h5"
+    H6 = "h6"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: str) -> OutlineKind:
+        return cls(value)
+
+
+class ItemWire(dict[str, object]):
+    """JSON wire dictionary for ``outline --json`` output."""
+
+
 @dataclass
 class Item:
-    kind: str
+    kind: OutlineKind
     name: str
     start: int
     end: int
     children: list[Item] = field(default_factory=list)
 
+    # stringly: edge
+    def to_dict(self) -> ItemWire:
+        return ItemWire(
+            {
+                "kind": self.kind.to_wire(),
+                "name": self.name,
+                "start": self.start,
+                "end": self.end,
+                "children": [child.to_dict() for child in self.children],
+            }
+        )
+
+
+@dataclass(frozen=True)
+class _MarkdownHeading:
+    level: int
+    start: int
+    title: str
+
+
+@dataclass(frozen=True)
+class _StackEntry:
+    level: int
+    item: Item
+
 
 # Node type -> outline kind, per language.
-KINDS: dict[str, dict[str, str]] = {
-    "rust": {
-        "function_item": "fn",
-        "function_signature_item": "fn",
-        "struct_item": "struct",
-        "enum_item": "enum",
-        "union_item": "union",
-        "trait_item": "trait",
-        "impl_item": "impl",
-        "mod_item": "mod",
-        "macro_definition": "macro",
-        "const_item": "const",
-        "static_item": "static",
-        "type_item": "type",
-    },
-    "python": {"function_definition": "def", "class_definition": "class"},
-    "javascript": {
-        "function_declaration": "function",
-        "generator_function_declaration": "function",
-        "class_declaration": "class",
-        "method_definition": "method",
-    },
-    "c": {
-        "function_definition": "fn",
-        "struct_specifier": "struct",
-        "enum_specifier": "enum",
-        "union_specifier": "union",
-    },
+class KindMap(dict[str, str]):
+    """Tree-sitter node type -> outline kind map for one language."""
+
+
+KINDS: dict[str, KindMap] = {
+    "rust": KindMap(
+        {
+            "function_item": "fn",
+            "function_signature_item": "fn",
+            "struct_item": "struct",
+            "enum_item": "enum",
+            "union_item": "union",
+            "trait_item": "trait",
+            "impl_item": "impl",
+            "mod_item": "mod",
+            "macro_definition": "macro",
+            "const_item": "const",
+            "static_item": "static",
+            "type_item": "type",
+        }
+    ),
+    "python": KindMap({"function_definition": "def", "class_definition": "class"}),
+    "javascript": KindMap(
+        {
+            "function_declaration": "function",
+            "generator_function_declaration": "function",
+            "class_declaration": "class",
+            "method_definition": "method",
+        }
+    ),
+    "c": KindMap(
+        {
+            "function_definition": "fn",
+            "struct_specifier": "struct",
+            "enum_specifier": "enum",
+            "union_specifier": "union",
+        }
+    ),
 }
-KINDS["typescript"] = {
-    **KINDS["javascript"],
-    "interface_declaration": "interface",
-    "type_alias_declaration": "type",
-    "enum_declaration": "enum",
-    "abstract_class_declaration": "class",
-    "module": "namespace",
-    "internal_module": "namespace",
-}
-KINDS["cpp"] = {
-    **KINDS["c"],
-    "class_specifier": "class",
-    "namespace_definition": "namespace",
-}
+KINDS["typescript"] = KindMap(
+    {
+        **KINDS["javascript"],
+        "interface_declaration": "interface",
+        "type_alias_declaration": "type",
+        "enum_declaration": "enum",
+        "abstract_class_declaration": "class",
+        "module": "namespace",
+        "internal_module": "namespace",
+    }
+)
+KINDS["cpp"] = KindMap(
+    {
+        **KINDS["c"],
+        "class_specifier": "class",
+        "namespace_definition": "namespace",
+    }
+)
 
 SUFFIXES = {
     ".rs": "rust",
@@ -224,7 +304,12 @@ def walk(node: Node, lang: str, kinds: dict[str, str]) -> list[Item]:
             continue
         # Python decorators belong to the definition's range.
         outer = child.parent if child.parent is not None and child.parent.type == "decorated_definition" else child
-        item = Item(kind, name or "<anonymous>", outer.start_point[0] + 1, outer.end_point[0] + 1)
+        item = Item(
+            OutlineKind.from_wire(kind),
+            name or "<anonymous>",
+            outer.start_point[0] + 1,
+            outer.end_point[0] + 1,
+        )
         item.children = walk(child, lang, kinds)
         items.append(item)
     return items
@@ -237,7 +322,7 @@ HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
 def markdown(source: str) -> list[Item]:
     """ATX headings, each spanning to the line before the next heading of the same or higher level."""
     lines = source.splitlines()
-    flat: list[tuple[int, int, str]] = []
+    flat: list[_MarkdownHeading] = []
     fence = ""
     for number, line in enumerate(lines, 1):
         if m := FENCE.match(line):
@@ -248,16 +333,16 @@ def markdown(source: str) -> list[Item]:
                 fence = ""
             continue
         if not fence and (m := HEADING.match(line)):
-            flat.append((len(m.group(1)), number, m.group(2)))
+            flat.append(_MarkdownHeading(len(m.group(1)), number, m.group(2)))
     root: list[Item] = []
-    stack: list[tuple[int, Item]] = []
-    for i, (level, start, title) in enumerate(flat):
-        end = next((s - 1 for lv, s, _ in flat[i + 1 :] if lv <= level), len(lines))
-        item = Item(f"h{level}", title, start, end)
-        while stack and stack[-1][0] >= level:
+    stack: list[_StackEntry] = []
+    for i, heading in enumerate(flat):
+        end = next((h.start - 1 for h in flat[i + 1 :] if h.level <= heading.level), len(lines))
+        item = Item(OutlineKind.from_wire(f"h{heading.level}"), heading.title, heading.start, end)
+        while stack and stack[-1].level >= heading.level:
             stack.pop()
-        (stack[-1][1].children if stack else root).append(item)
-        stack.append((level, item))
+        (stack[-1].item.children if stack else root).append(item)
+        stack.append(_StackEntry(heading.level, item))
     return root
 
 
@@ -279,13 +364,13 @@ def render(items: list[Item], depth: int = 1) -> list[str]:
     out: list[str] = []
     for item in items:
         span = f"{item.start}-{item.end}"
-        out.append(f"{'  ' * depth}{span:<9}{'  ' * (depth - 1)}{item.kind} {item.name}")
+        out.append(f"{'  ' * depth}{span:<9}{'  ' * (depth - 1)}{item.kind.to_wire()} {item.name}")
         out.extend(render(item.children, depth + 1))
     return out
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="outline.py", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(prog="outline.py", description=(__doc__ or "").split("\n")[0])
     parser.add_argument("--json", action="store_true", help="print one JSON object per file")
     parser.add_argument("files", nargs="+", type=Path)
     args = parser.parse_args(argv)
@@ -298,7 +383,7 @@ def main(argv: list[str]) -> int:
             status = 2
             continue
         if args.json:
-            print(json.dumps({"path": str(path), "items": [asdict(i) for i in items]}))
+            print(json.dumps({"path": str(path), "items": [i.to_dict() for i in items]}))
         else:
             print(path)
             print("\n".join(render(items)))

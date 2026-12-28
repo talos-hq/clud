@@ -17,7 +17,16 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from ci.workflow_plan_dsl import append_github_file, write_typed_plan
+from ci.workflow_plan_dsl import (
+    BuildTarget,
+    GithubFileEntry,
+    RunnerEnv,
+    RunnerOs,
+    WorkflowEvent,
+    append_github_file,
+    parse_bool_flag,
+    write_typed_plan,
+)
 
 
 class BuildProfile(Enum):
@@ -47,7 +56,7 @@ def parse_build_strategy(raw: str) -> BuildStrategy:
 
 
 def _parse_bool(raw: str) -> bool:
-    return raw.strip().lower() == "true"
+    return parse_bool_flag(raw)
 
 
 @dataclass(frozen=True)
@@ -137,23 +146,28 @@ def compute_build_target_plan(inp: BuildTargetPlanInput) -> BuildTargetPlan:
     _validate_build_guards(inp)
 
     is_release = inp.profile is BuildProfile.RELEASE
-    is_windows = "windows" in inp.target
-    is_macos = "apple-darwin" in inp.target
-    is_linux_x64 = inp.target == "x86_64-unknown-linux-gnu"
+    target = BuildTarget.from_wire(inp.target)
+    event = WorkflowEvent.from_wire(inp.event_name)
+    runner_os = RunnerOs.from_wire(inp.runner_os)
+    runner_env = RunnerEnv.from_wire(inp.runner_env)
+
+    is_windows = target.is_windows
+    is_macos = target.is_macos
+    is_linux_x64 = target is BuildTarget.LINUX_X64
     is_linux_gnu = inp.target.endswith("-unknown-linux-gnu")
-    is_musl_arm64 = inp.target == "aarch64-unknown-linux-musl"
+    is_musl_arm64 = target is BuildTarget.LINUX_MUSL_ARM64
 
     has_wheel = bool(inp.wheel_artifact)
     has_standalone = bool(inp.standalone_artifact)
     has_candidate = bool(inp.candidate_artifact)
     has_runner_labels = bool(inp.runner_labels)
-    self_hosted = inp.runner_env.strip().lower() == "self-hosted"
-    is_linux_runner = inp.runner_os.strip().lower() == "linux"
+    self_hosted = runner_env is RunnerEnv.SELF_HOSTED
+    is_linux_runner = runner_os is RunnerOs.LINUX
     self_hosted_linux = self_hosted and is_linux_runner
 
     build_wheel = inp.bundle or has_wheel
     use_webterm_cache = build_wheel and (is_windows or is_macos)
-    is_main_push = inp.event_name == "push" and inp.ref == "refs/heads/main"
+    is_main_push = event is WorkflowEvent.PUSH and inp.ref == "refs/heads/main"
     setup_local_uv_cache = has_runner_labels and self_hosted_linux
 
     wheel_max_mb: int | None = None
@@ -163,7 +177,7 @@ def compute_build_target_plan(inp: BuildTargetPlanInput) -> BuildTargetPlan:
 
     if self_hosted:
         timeout_scale = 6
-    elif inp.runner_os.strip().lower() == "windows":
+    elif runner_os is RunnerOs.WINDOWS:
         timeout_scale = 3
     else:
         timeout_scale = 1
@@ -180,12 +194,14 @@ def compute_build_target_plan(inp: BuildTargetPlanInput) -> BuildTargetPlan:
         build_binaries=inp.compile_bins and (not has_standalone) and (not has_candidate),
         build_wheel=build_wheel,
         build_standalone=has_standalone,
-        build_candidate=inp.event_name == "pull_request" and has_candidate,
-        fetch_kitty_bundle=(inp.target == "x86_64-pc-windows-msvc") and build_wheel,
+        build_candidate=event is WorkflowEvent.PULL_REQUEST and has_candidate,
+        fetch_kitty_bundle=(target is BuildTarget.WINDOWS_X64) and build_wheel,
         use_webterm_cache=use_webterm_cache,
         save_webterm_cache_eligible=use_webterm_cache and is_main_push,
         verify_linux_glibc=is_release and is_linux_gnu and has_wheel,
-        sign_windows_release=inp.sign_windows and is_release and inp.event_name != "pull_request",
+        sign_windows_release=inp.sign_windows
+        and is_release
+        and event is not WorkflowEvent.PULL_REQUEST,
         verify_windows_wheel=is_windows and build_wheel,
         verify_release_dist_symbols=is_release and has_wheel,
         stage_debuginfo=is_release and (has_wheel or has_standalone),
@@ -245,6 +261,7 @@ class WebtermCacheDecision:
     target_dir: str | None
 
 
+# stringly: edge
 def resolve_webterm_cache(env: Mapping[str, str]) -> WebtermCacheDecision:
     """Resolve persistent Forge-CI or ephemeral `$RUNNER_TEMP` clud-webterm cache."""
     target_dir = "/tmp/clud-webterm-target" if env.get("RUNNER_OS", "") == "Linux" else None
@@ -270,15 +287,17 @@ def resolve_webterm_cache(env: Mapping[str, str]) -> WebtermCacheDecision:
 
 def _cmd_prepare_webterm_cache() -> int:
     decision = resolve_webterm_cache(os.environ)
-    env_entries: list[tuple[str, str]] = [("CLUD_WEBTERM_CACHE_DIR", decision.cache_dir)]
+    env_entries: list[GithubFileEntry] = [
+        GithubFileEntry("CLUD_WEBTERM_CACHE_DIR", decision.cache_dir)
+    ]
     if decision.target_dir is not None:
-        env_entries.append(("CLUD_WEBTERM_TARGET_DIR", decision.target_dir))
+        env_entries.append(GithubFileEntry("CLUD_WEBTERM_TARGET_DIR", decision.target_dir))
     append_github_file(os.environ.get("GITHUB_ENV"), env_entries)
     append_github_file(
         os.environ.get("GITHUB_OUTPUT"),
         [
-            ("dir", decision.cache_dir),
-            ("persistent", "true" if decision.persistent else "false"),
+            GithubFileEntry("dir", decision.cache_dir),
+            GithubFileEntry("persistent", "true" if decision.persistent else "false"),
         ],
     )
     kind = "persistent Forge-CI" if decision.persistent else "ephemeral"

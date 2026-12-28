@@ -1,10 +1,17 @@
+# pyright: strict
 """Host-platform boundary for the shipped `clud` Python package (LAYOUT-001)."""
 
 from __future__ import annotations
 
 import os
 
-IS_WINDOWS: bool = os.name == "nt"
+
+# stringly: edge
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+IS_WINDOWS: bool = _is_windows()
 
 
 def exe_name(name: str) -> str:

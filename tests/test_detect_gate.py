@@ -5,11 +5,43 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "crates/clud-bin/assets/tools/grind/detect_gate.py"
+
+
+@dataclass(frozen=True)
+class _AttestationSummary:
+    mode: str
+    fast_path_pr: bool
+    binding: str
+    push_supports_draft: bool
+    push_supports_no_pr: bool
+    push_supports_replace_head: bool
+
+
+@dataclass(frozen=True)
+class _StackingSummary:
+    recommended: bool
+    default_size: int
+    holding_mode: str
+
+
+@dataclass(frozen=True)
+class _CiSurfaceSummary:
+    pr_workflows: int
+    draft_guarded_pr_workflows: int
+    unfiltered_push_workflows: int
+
+
+@dataclass(frozen=True)
+class _DetectResult:
+    kind: str
+    attestation: _AttestationSummary
+    stacking: _StackingSummary
+    ci_surface: _CiSurfaceSummary
 
 
 def _load_detect_gate():
@@ -30,10 +62,33 @@ def _write(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def _run_detect(repo: Path, base: str = "main", land: str = "merge_queue") -> dict[str, Any]:
+def _run_detect(repo: Path, base: str = "main", land: str = "merge_queue") -> _DetectResult:
     out = DG.detect(repo, base=base, land=land)
     assert isinstance(out, dict)
-    return out
+    att = out["attestation"]
+    stk = out["stacking"]
+    cis = out["ci_surface"]
+    return _DetectResult(
+        kind=str(out["kind"]),
+        attestation=_AttestationSummary(
+            mode=str(att["mode"]),
+            fast_path_pr=bool(att["fast_path_pr"]),
+            binding=str(att["binding"]),
+            push_supports_draft=bool(att["push_supports_draft"]),
+            push_supports_no_pr=bool(att["push_supports_no_pr"]),
+            push_supports_replace_head=bool(att["push_supports_replace_head"]),
+        ),
+        stacking=_StackingSummary(
+            recommended=bool(stk["recommended"]),
+            default_size=int(stk["default_size"]),
+            holding_mode=str(stk["holding_mode"]),
+        ),
+        ci_surface=_CiSurfaceSummary(
+            pr_workflows=int(cis["pr_workflows"]),
+            draft_guarded_pr_workflows=int(cis["draft_guarded_pr_workflows"]),
+            unfiltered_push_workflows=int(cis["unfiltered_push_workflows"]),
+        ),
+    )
 
 
 def test_enforcing_fast_path_repo_uses_draft_pr_and_recommends_stack_of_5(tmp_path: Path) -> None:
@@ -66,16 +121,16 @@ jobs:
 """,
     )
     out = _run_detect(tmp_path)
-    assert out["kind"] == "push_script"
-    assert out["attestation"]["mode"] == "enforcing"
-    assert out["attestation"]["fast_path_pr"] is True
-    assert out["attestation"]["binding"] == "exact"
-    assert out["attestation"]["push_supports_draft"] is True
-    assert out["attestation"]["push_supports_no_pr"] is True
-    assert out["attestation"]["push_supports_replace_head"] is True
-    assert out["stacking"]["recommended"] is True
-    assert out["stacking"]["default_size"] == 5
-    assert out["stacking"]["holding_mode"] == "draft_pr"
+    assert out.kind == "push_script"
+    assert out.attestation.mode == "enforcing"
+    assert out.attestation.fast_path_pr is True
+    assert out.attestation.binding == "exact"
+    assert out.attestation.push_supports_draft is True
+    assert out.attestation.push_supports_no_pr is True
+    assert out.attestation.push_supports_replace_head is True
+    assert out.stacking.recommended is True
+    assert out.stacking.default_size == 5
+    assert out.stacking.holding_mode == "draft_pr"
 
 
 def test_enforcing_lint_only_repo_defaults_to_branch_only(tmp_path: Path) -> None:
@@ -103,11 +158,11 @@ jobs:
 """,
     )
     out = _run_detect(tmp_path)
-    assert out["attestation"]["mode"] == "enforcing"
-    assert out["attestation"]["fast_path_pr"] is False
-    assert out["stacking"]["recommended"] is True
-    assert out["stacking"]["default_size"] == 5
-    assert out["stacking"]["holding_mode"] == "branch_only"
+    assert out.attestation.mode == "enforcing"
+    assert out.attestation.fast_path_pr is False
+    assert out.stacking.recommended is True
+    assert out.stacking.default_size == 5
+    assert out.stacking.holding_mode == "branch_only"
 
 
 def test_shadow_input_keyed_repo_detects_shadow_and_branch_only(tmp_path: Path) -> None:
@@ -142,14 +197,14 @@ jobs:
 """,
     )
     out = _run_detect(tmp_path)
-    assert out["attestation"]["mode"] == "shadow"
-    assert out["attestation"]["binding"] == "input_keyed"
-    assert out["attestation"]["fast_path_pr"] is False
-    assert out["attestation"]["push_supports_draft"] is True
-    assert out["ci_surface"]["unfiltered_push_workflows"] == 0
-    assert out["stacking"]["recommended"] is True
-    assert out["stacking"]["default_size"] == 5
-    assert out["stacking"]["holding_mode"] == "branch_only"
+    assert out.attestation.mode == "shadow"
+    assert out.attestation.binding == "input_keyed"
+    assert out.attestation.fast_path_pr is False
+    assert out.attestation.push_supports_draft is True
+    assert out.ci_surface.unfiltered_push_workflows == 0
+    assert out.stacking.recommended is True
+    assert out.stacking.default_size == 5
+    assert out.stacking.holding_mode == "branch_only"
 
 
 def test_non_attested_scripts_repo_recommends_stack_of_5_with_branch_only(tmp_path: Path) -> None:
@@ -167,13 +222,13 @@ jobs:
 """,
     )
     out = _run_detect(tmp_path, land="merge")
-    assert out["kind"] == "scripts"
-    assert out["attestation"]["mode"] == "none"
-    assert out["ci_surface"]["pr_workflows"] == 1
-    assert out["ci_surface"]["draft_guarded_pr_workflows"] == 0
-    assert out["stacking"]["recommended"] is True
-    assert out["stacking"]["default_size"] == 5
-    assert out["stacking"]["holding_mode"] == "branch_only"
+    assert out.kind == "scripts"
+    assert out.attestation.mode == "none"
+    assert out.ci_surface.pr_workflows == 1
+    assert out.ci_surface.draft_guarded_pr_workflows == 0
+    assert out.stacking.recommended is True
+    assert out.stacking.default_size == 5
+    assert out.stacking.holding_mode == "branch_only"
 
 
 def test_draft_guarded_pr_workflows_allow_draft_pr_holding(tmp_path: Path) -> None:
@@ -191,11 +246,11 @@ jobs:
 """,
     )
     out = _run_detect(tmp_path, land="merge")
-    assert out["kind"] == "rust"
-    assert out["ci_surface"]["pr_workflows"] == 1
-    assert out["ci_surface"]["draft_guarded_pr_workflows"] == 1
-    assert out["stacking"]["recommended"] is True
-    assert out["stacking"]["holding_mode"] == "draft_pr"
+    assert out.kind == "rust"
+    assert out.ci_surface.pr_workflows == 1
+    assert out.ci_surface.draft_guarded_pr_workflows == 1
+    assert out.stacking.recommended is True
+    assert out.stacking.holding_mode == "draft_pr"
 
 
 def test_unfiltered_push_workflow_falls_back_to_local_branch(tmp_path: Path) -> None:
@@ -212,17 +267,17 @@ jobs:
 """,
     )
     out = _run_detect(tmp_path, land="merge")
-    assert out["ci_surface"]["unfiltered_push_workflows"] == 1
-    assert out["stacking"]["holding_mode"] == "local_branch"
+    assert out.ci_surface.unfiltered_push_workflows == 1
+    assert out.stacking.holding_mode == "local_branch"
 
 
 def test_zero_ci_repo_recommends_single_pr_mode(tmp_path: Path) -> None:
     _write(tmp_path / "Cargo.toml", "[package]\nname = 'lokr'\n")
     out = _run_detect(tmp_path, land="merge")
-    assert out["ci_surface"]["pr_workflows"] == 0
-    assert out["stacking"]["recommended"] is False
-    assert out["stacking"]["default_size"] == 1
-    assert out["stacking"]["holding_mode"] == "draft_pr"
+    assert out.ci_surface.pr_workflows == 0
+    assert out.stacking.recommended is False
+    assert out.stacking.default_size == 1
+    assert out.stacking.holding_mode == "draft_pr"
 
 
 def test_no_local_gate_repo_recommends_single_pr_mode(tmp_path: Path) -> None:
@@ -237,9 +292,9 @@ jobs:
 """,
     )
     out = _run_detect(tmp_path, land="merge")
-    assert out["kind"] == "none"
-    assert out["stacking"]["recommended"] is False
-    assert out["stacking"]["default_size"] == 1
+    assert out.kind == "none"
+    assert out.stacking.recommended is False
+    assert out.stacking.default_size == 1
 
 
 def test_cli_no_network_prints_extended_json(tmp_path: Path, capsys) -> None:
@@ -288,9 +343,9 @@ jobs:
 """,
     )
     out = _run_detect(tmp_path, land="merge")
-    assert out["ci_surface"]["pr_workflows"] == 1
-    assert out["ci_surface"]["draft_guarded_pr_workflows"] == 0
-    assert out["stacking"]["holding_mode"] == "branch_only"
+    assert out.ci_surface.pr_workflows == 1
+    assert out.ci_surface.draft_guarded_pr_workflows == 0
+    assert out.stacking.holding_mode == "branch_only"
 
 
 def test_disabled_attestation_mode_is_treated_as_none(tmp_path: Path) -> None:
@@ -300,5 +355,5 @@ def test_disabled_attestation_mode_is_treated_as_none(tmp_path: Path) -> None:
         "version: 1\nmode: disabled\njobs:\n  ci.yml:tests: [rust/test]\n",
     )
     out = _run_detect(tmp_path, land="merge")
-    assert out["attestation"]["mode"] == "none"
-    assert out["attestation"]["fast_path_pr"] is False
+    assert out.attestation.mode == "none"
+    assert out.attestation.fast_path_pr is False

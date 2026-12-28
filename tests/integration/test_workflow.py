@@ -8,10 +8,12 @@ each reply by prompt substring.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from tests import process
 
 pytestmark = pytest.mark.integration
@@ -43,18 +45,24 @@ def _run(clud: Path, *args: str, env: dict[str, str], cwd: Path) -> process.Comp
     )
 
 
-def _setup(tmp_path: Path, mock_env: dict[str, str], table: dict) -> tuple[dict[str, str], Path]:
+@dataclass(frozen=True)
+class _WorkflowSetup:
+    env: EnvDict
+    responses: Path
+
+
+def _setup(tmp_path: Path, mock_env: dict[str, str], table: dict) -> _WorkflowSetup:
     responses = tmp_path / "responses.json"
     responses.write_text(json.dumps(table))
-    env = dict(mock_env)
+    env = EnvDict(mock_env)
     env["MOCK_AGENT_WORKFLOW_RESPONSES"] = str(responses)
-    return env, responses
+    return _WorkflowSetup(env=env, responses=responses)
 
 
 def test_workflow_pipeline_parallel_schema_end_to_end(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
 ) -> None:
-    env, responses = _setup(
+    setup = _setup(
         tmp_path,
         mock_env,
         {
@@ -65,6 +73,7 @@ def test_workflow_pipeline_parallel_schema_end_to_end(
             "verify c": {"result": "real"},
         },
     )
+    env, responses = setup.env, setup.responses
     script = tmp_path / "review.js"
     script.write_text(REVIEW)
 
@@ -97,7 +106,7 @@ def test_workflow_pipeline_parallel_schema_end_to_end(
 def test_workflow_agent_error_fails_run_and_is_recorded(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
 ) -> None:
-    env, _ = _setup(tmp_path, mock_env, {"explode": {"result": "rate limited", "is_error": True}})
+    env = _setup(tmp_path, mock_env, {"explode": {"result": "rate limited", "is_error": True}}).env
     script = tmp_path / "boom.js"
     script.write_text(
         "export const meta = { name: 'boom', description: 'fails' }\nawait agent('explode')\n"
@@ -125,7 +134,8 @@ def test_workflow_reuse_skips_unchanged_calls(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
 ) -> None:
     """`--reuse` returns cached results; an edited prompt re-runs only that call."""
-    env, responses = _setup(tmp_path, mock_env, {})
+    setup = _setup(tmp_path, mock_env, {})
+    env, responses = setup.env, setup.responses
     calls = Path(f"{responses}.calls")
     script = tmp_path / "two.js"
 

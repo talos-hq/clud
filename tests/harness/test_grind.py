@@ -14,9 +14,20 @@ step, so an expectation about a command sits on the step after it.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
-from tests.harness.harness import Harness, RunResult
+from tests.harness.harness import (
+    GoalItem,
+    Harness,
+    JsonMapping,
+    MockRole,
+    MockScript,
+    MockStep,
+    RequestRecord,
+    RunResult,
+)
 from tests.harness.worlds import STAGED
 
 MARK = {
@@ -29,23 +40,37 @@ MARK = {
 }
 
 
-def _structured(value: dict[str, Any]) -> dict[str, Any]:
-    return {"tool_use": {"name": "StructuredOutput", "input": value}}
+class _RoleTurns(dict[str, list[int]]):
+    """Request sequence numbers grouped by scripted role."""
 
 
-def _bash(command: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+@dataclass(frozen=True)
+class _TimeSpan:
+    """Inclusive start/end lifetime of one scripted role in milliseconds."""
+
+    start: int
+    end: int
 
 
-def _after(expect: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def _structured(value: JsonMapping) -> MockStep:
+    return MockStep({"tool_use": {"name": "StructuredOutput", "input": value}})
+
+
+def _bash(command: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+    )
+
+
+def _after(expect: JsonMapping, step: JsonMapping) -> MockStep:
     """`step`, first checking the previous step's tool results."""
-    return {**step, "expect": expect}
+    return MockStep({**step, "expect": expect})
 
 
-def _role(
-    name: str, role: str, prompt: str | list[str], steps: list[dict[str, Any]]
-) -> dict[str, Any]:
-    return {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": steps}
+def _role(name: str, role: str, prompt: str | list[str], steps: Sequence[JsonMapping]) -> MockRole:
+    return MockRole(
+        {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": list(steps)}
+    )
 
 
 def _goal_roles(
@@ -54,8 +79,8 @@ def _goal_roles(
     *,
     depends_on: list[str] | None = None,
     land: list[str] | None = None,
-    worker_steps: list[dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
+    worker_steps: Sequence[JsonMapping] | None = None,
+) -> list[MockRole]:
     """Scripts for one goal's five roles.
 
     `land` is the lander's verdict per round (default: merged at once). A
@@ -75,8 +100,8 @@ def _goal_roles(
         "tasks": [{"id": "t1", "files": [f"{goal}.txt"], "instructions": f"write {goal}.txt"}],
     }
     write = {"file_path": f"{repo}/{goal}.txt", "content": f"{goal}\n"}
-    worker = worker_steps or [
-        {"tool_use": {"name": "Write", "input": write}},
+    worker: Sequence[JsonMapping] = worker_steps or [
+        MockStep({"tool_use": {"name": "Write", "input": write}}),
         _after(ok, _structured({"files_touched": [f"{goal}.txt"], "summary": "wrote it"})),
     ]
     push = (
@@ -124,8 +149,8 @@ def _goal_roles(
 
 
 def _script(
-    h: Harness, mode: str, goals: list[dict[str, Any]], roles: list[dict[str, Any]], **args: Any
-) -> dict[str, Any]:
+    h: Harness, mode: str, goals: Sequence[JsonMapping], roles: Sequence[JsonMapping], **args: Any
+) -> MockScript:
     workflow_args = {
         "repo": str(h.repo),
         "github_repo": (args.get("plan") or {}).get("repo", "o/r"),
@@ -140,15 +165,15 @@ def _script(
         "name": "main",
         "steps": [{"tool_use": {"name": "Workflow", "input": call}}, {"text": "GRIND_STARTED"}],
     }
-    return {"default_text": "OK", "roles": [*roles, main]}
+    return MockScript({"default_text": "OK", "roles": [*roles, main]})
 
 
-def _goals(*ids: str) -> list[dict[str, Any]]:
-    return [{"id": g, "title": g, "brief": g} for g in ids]
+def _goals(*ids: str) -> list[GoalItem]:
+    return [GoalItem({"id": g, "title": g, "brief": g}) for g in ids]
 
 
-def _by_role(result: RunResult) -> dict[str, list[int]]:
-    seen: dict[str, list[int]] = {}
+def _by_role(result: RunResult) -> _RoleTurns:
+    seen = _RoleTurns()
     for request in result.requests:
         seen.setdefault(request["role"], []).append(request["n"])
     return seen
@@ -164,17 +189,19 @@ def _no_notes(result: RunResult) -> None:
     assert not notes, notes
 
 
-def _intervals(result: RunResult) -> dict[str, tuple[int, int]]:
+def _intervals(result: RunResult) -> dict[str, _TimeSpan]:
     """Each scripted role's lifetime: first request start to last reply end."""
-    spans: dict[str, tuple[int, int]] = {}
+    spans: dict[str, _TimeSpan] = {}
     for r in result.requests:
-        lo, hi = spans.get(r["role"], (r["t_start"], r["t_end"]))
-        spans[r["role"]] = (min(lo, r["t_start"]), max(hi, r["t_end"]))
+        prev = spans.get(r["role"])
+        lo = min(prev.start, r["t_start"]) if prev is not None else r["t_start"]
+        hi = max(prev.end, r["t_end"]) if prev is not None else r["t_end"]
+        spans[r["role"]] = _TimeSpan(start=lo, end=hi)
     return spans
 
 
-def _max_overlap(spans: list[tuple[int, int]]) -> int:
-    edges = sorted([(s, 1) for s, _ in spans] + [(e, -1) for _, e in spans])
+def _max_overlap(spans: list[_TimeSpan]) -> int:
+    edges = sorted([(s.start, 1) for s in spans] + [(s.end, -1) for s in spans])
     live = peak = 0
     for _, delta in edges:
         live += delta
@@ -203,7 +230,7 @@ def test_sequential_two_goals_land_in_order(harness: Harness) -> None:
 
 def test_parallel_caps_light_agents_at_four_and_integrators_at_one(harness: Harness) -> None:
     ids = [f"p{i}" for i in range(6)]
-    roles: list[dict[str, Any]] = []
+    roles: list[MockRole] = []
     for g in ids:
         roles += _goal_roles(harness, g)
     for role in roles:
@@ -234,7 +261,7 @@ def test_dependent_goal_integrates_after_its_dependency_merges(harness: Harness)
     assert result.returncode == 0, result.stdout[-3000:]
     assert _merged(harness) == ["grind/a", "grind/b"]
     spans = _intervals(result)
-    assert spans["integrator:b"][0] >= spans["chaperone:a:0"][1]
+    assert spans["integrator:b"].start >= spans["chaperone:a:0"].end
 
 
 def test_fix_round_then_merge(harness: Harness) -> None:
@@ -308,7 +335,7 @@ def test_each_agent_runs_as_its_type_with_its_procedure(harness: Harness) -> Non
         "start grind", _script(harness, "sequential", _goals("r"), roles), timeout=300
     )
     assert result.returncode == 0, result.stdout[-3000:]
-    first: dict[str, dict[str, Any]] = {}
+    first: dict[str, RequestRecord] = {}
     for r in result.requests:
         first.setdefault(r["role"].split(":")[0], r)
     leaf = {

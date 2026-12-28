@@ -17,9 +17,11 @@ from __future__ import annotations
 import json
 import os
 import threading
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+from ci.ci_types import JsonValue, StrMap
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -37,12 +39,25 @@ def _clud_binary() -> Path:
     return candidate
 
 
+@dataclass(frozen=True)
+class _TokenResponse:
+    status: int
+    payload: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class _RecordedOAuthRequest:
+    path: str
+    body: str
+    headers: StrMap
+
+
 class _KimiOAuthServer:
     """A scripted Kimi-shaped OAuth server on loopback."""
 
-    def __init__(self, token_responses: list[tuple[int, dict[str, object]]]) -> None:
+    def __init__(self, token_responses: list[_TokenResponse]) -> None:
         self.token_responses = list(token_responses)
-        self.requests: list[tuple[str, str, dict[str, str]]] = []
+        self.requests: list[_RecordedOAuthRequest] = []
         self._server = HTTPServer(("127.0.0.1", 0), self._handler())
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -63,8 +78,10 @@ class _KimiOAuthServer:
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(length).decode()
-                headers = {name.lower(): value for name, value in self.headers.items()}
-                outer.requests.append((self.path, body, headers))
+                headers = StrMap({name.lower(): value for name, value in self.headers.items()})
+                outer.requests.append(
+                    _RecordedOAuthRequest(path=self.path, body=body, headers=headers)
+                )
                 if self.path == "/device":
                     self._respond(
                         200,
@@ -83,8 +100,8 @@ class _KimiOAuthServer:
                 if not outer.token_responses:
                     self._respond(200, json.dumps({"error": "test_exhausted"}).encode())
                     return
-                status, payload = outer.token_responses.pop(0)
-                self._respond(status, json.dumps(payload).encode())
+                next_response = outer.token_responses.pop(0)
+                self._respond(next_response.status, json.dumps(next_response.payload).encode())
 
             def _respond(self, status: int, body: bytes) -> None:
                 self.send_response(status)
@@ -106,7 +123,7 @@ class _KimiOAuthServer:
         self._thread.join(timeout=5)
 
 
-def _run(args: list[str]) -> process.CompletedProcess[object]:
+def _run(args: list[str]) -> process.CompletedProcess[str]:
     return process.run(
         [str(_clud_binary()), "__kimi-device-login", *args],
         capture_output=True,
@@ -134,8 +151,8 @@ def _loopback_args(server: _KimiOAuthServer, *, domain: str | None = None) -> li
 def test_device_login_reports_the_code_then_authorizes() -> None:
     with _KimiOAuthServer(
         [
-            (200, {"error": "authorization_pending"}),
-            (
+            _TokenResponse(200, {"error": "authorization_pending"}),
+            _TokenResponse(
                 200,
                 {
                     "access_token": "access-1",
@@ -161,22 +178,22 @@ def test_device_login_reports_the_code_then_authorizes() -> None:
         # The seam must never print a token.
         assert "access-1" not in completed.stdout
         assert "refresh-1" not in completed.stdout
-        token_polls = [
-            (body, headers) for path, body, headers in server.requests if path == "/token"
-        ]
+        token_polls = [req for req in server.requests if req.path == "/token"]
         assert len(token_polls) == 2
         device_grant = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
-        assert all(device_grant in body for body, _headers in token_polls)
+        assert all(device_grant in req.body for req in token_polls)
         # Every request carries Kimi's device identity headers.
-        for _path, _body, headers in server.requests:
-            assert headers["x-msh-device-id"]
-            assert headers["x-msh-platform"] == "CLUD"
-            assert headers["x-msh-version"]
-            assert headers["x-msh-device-model"]
+        for req in server.requests:
+            assert req.headers["x-msh-device-id"]
+            assert req.headers["x-msh-platform"] == "CLUD"
+            assert req.headers["x-msh-version"]
+            assert req.headers["x-msh-device-model"]
 
 
 def test_domain_ai_selects_the_kimi_ai_api_base() -> None:
-    with _KimiOAuthServer([(200, {"access_token": "access-1", "expires_in": 60})]) as server:
+    with _KimiOAuthServer(
+        [_TokenResponse(200, {"access_token": "access-1", "expires_in": 60})]
+    ) as server:
         completed = _run(_loopback_args(server, domain="ai"))
         assert completed.returncode == 0, completed.stderr
         events = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
@@ -185,14 +202,14 @@ def test_domain_ai_selects_the_kimi_ai_api_base() -> None:
 
 
 def test_denied_authorization_exits_nonzero_with_the_reason() -> None:
-    with _KimiOAuthServer([(200, {"error": "access_denied"})]) as server:
+    with _KimiOAuthServer([_TokenResponse(200, {"error": "access_denied"})]) as server:
         completed = _run(_loopback_args(server))
         assert completed.returncode == 1
         assert "kimi device authorization denied" in completed.stderr
 
 
 def test_expired_code_exits_nonzero() -> None:
-    with _KimiOAuthServer([(200, {"error": "expired_token"})]) as server:
+    with _KimiOAuthServer([_TokenResponse(200, {"error": "expired_token"})]) as server:
         completed = _run(_loopback_args(server))
         assert completed.returncode == 1
         assert "kimi device code expired" in completed.stderr

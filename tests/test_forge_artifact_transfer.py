@@ -17,9 +17,11 @@ import time
 import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 
 
@@ -886,7 +888,7 @@ def test_direct_r2_handoff_telemetry_normalization(
     ]
     for payload in cases:
         telem = MOD._parse_native_handoff_telemetry(json.dumps(payload), "direct")
-        assert telem.mode == "direct-r2", payload
+        assert telem.mode is MOD.TransferMode.DIRECT_R2, payload
         assert telem.size_bytes == payload["size_bytes"]
 
     monkeypatch.setattr(MOD, "_native_subcommand_supports_flag", lambda _n, _s, _f: False)
@@ -915,9 +917,21 @@ def test_direct_r2_handoff_telemetry_normalization(
     ) in out
 
 
+@dataclass(frozen=True)
+class _OidcRequest:
+    path: str
+    authorization: str | None
+
+
+@dataclass(frozen=True)
+class _OidcServerHandle:
+    server: _OidcMockServer
+    base_url: str
+
+
 @dataclass
 class _OidcMockState:
-    oidc_requests: list[tuple[str, str | None]]
+    oidc_requests: list[_OidcRequest]
     exchange_jwts: list[str]
     auth_headers: list[str | None]
     expected_req_token: str = "gh-oidc-req-secret"
@@ -941,7 +955,7 @@ class _OidcMockHandler(http.server.BaseHTTPRequestHandler):
         assert isinstance(self.server, _OidcMockServer)
         return self.server.state
 
-    def _send_json(self, status: int, body: dict[str, object]) -> None:
+    def _send_json(self, status: int, body: dict[str, JsonValue]) -> None:
         raw = json.dumps(body).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -954,7 +968,9 @@ class _OidcMockHandler(http.server.BaseHTTPRequestHandler):
         if not self.path.startswith("/gh-oidc"):
             self._send_json(404, {"error": "not found"})
             return
-        st.oidc_requests.append((self.path, self.headers.get("Authorization")))
+        st.oidc_requests.append(
+            _OidcRequest(path=self.path, authorization=self.headers.get("Authorization"))
+        )
         if st.fail_oidc:
             self._send_json(500, {"error": "oidc unavailable"})
             return
@@ -998,13 +1014,13 @@ class _OidcMockHandler(http.server.BaseHTTPRequestHandler):
 
 def _start_oidc_and_cache_server(
     state: _OidcMockState,
-) -> tuple[_OidcMockServer, str]:
+) -> _OidcServerHandle:
     srv = _OidcMockServer(("127.0.0.1", 0), _OidcMockHandler)
     srv.state = state
     port = srv.server_address[1]
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
-    return srv, f"http://127.0.0.1:{port}"
+    return _OidcServerHandle(server=srv, base_url=f"http://127.0.0.1:{port}")
 
 
 def test_exchange_github_oidc_token_and_resolution_fallback(
@@ -1025,7 +1041,8 @@ def test_exchange_github_oidc_token_and_resolution_fallback(
         issued_jwt=jwt_secret,
         exchanged_token=fo1_secret,
     )
-    srv, base_url = _start_oidc_and_cache_server(state)
+    handle = _start_oidc_and_cache_server(state)
+    srv, base_url = handle.server, handle.base_url
     try:
         monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", f"{base_url}/gh-oidc?api-version=2.0")
         monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", req_secret)
@@ -1035,7 +1052,8 @@ def test_exchange_github_oidc_token_and_resolution_fallback(
         tok = MOD.exchange_github_oidc_token(f"{base_url}/")
         assert tok == fo1_secret
         assert state.exchange_jwts == [jwt_secret]
-        req_path, req_auth = state.oidc_requests[-1]
+        last_req = state.oidc_requests[-1]
+        req_path, req_auth = last_req.path, last_req.authorization
         assert req_auth == f"Bearer {req_secret}"
         assert "api-version=2.0&audience=" in req_path
         assert "http%3A%2F%2F127.0.0.1%3A" in req_path
@@ -1043,7 +1061,7 @@ def test_exchange_github_oidc_token_and_resolution_fallback(
         # URL without query string uses ?audience=...
         monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", f"{base_url}/gh-oidc")
         assert MOD.exchange_github_oidc_token(base_url, audience="custom-aud") == fo1_secret
-        assert state.oidc_requests[-1][0] == "/gh-oidc?audience=custom-aud"
+        assert state.oidc_requests[-1].path == "/gh-oidc?audience=custom-aud"
 
         # Auto-OIDC when --token is omitted and OIDC env vars are present
         dist = tmp_path / "dist"
@@ -1098,7 +1116,8 @@ def test_purge_prefix_success_oidc_and_best_effort(
         exchanged_token=fo1_secret,
         purge_paths=[],
     )
-    srv, base_url = _start_oidc_and_cache_server(state)
+    handle = _start_oidc_and_cache_server(state)
+    srv, base_url = handle.server, handle.base_url
     try:
         monkeypatch.delenv("ACTIONS_ID_TOKEN_REQUEST_URL", raising=False)
         monkeypatch.delenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", raising=False)
@@ -1227,7 +1246,8 @@ def test_native_fetch_receives_oidc_resolved_token(
         auth_headers=[],
         exchanged_token=fo1_secret,
     )
-    srv, base_url = _start_oidc_and_cache_server(state)
+    handle = _start_oidc_and_cache_server(state)
+    srv, base_url = handle.server, handle.base_url
     try:
         monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", f"{base_url}/gh-oidc")
         monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", state.expected_req_token)
@@ -1262,16 +1282,43 @@ def test_native_fetch_receives_oidc_resolved_token(
         srv.server_close()
 
 
+@dataclass(frozen=True)
+class _DirectR2JsonRequest:
+    key: str
+    authorization: str | None
+    payload: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class _DirectR2PartPut:
+    part_num: int
+    authorization: str | None
+    body: bytes
+
+
+@dataclass(frozen=True)
+class _DirectR2RelayUpload:
+    key: str
+    authorization: str | None
+    body: bytes
+
+
+@dataclass(frozen=True)
+class _DirectR2ServerHandle:
+    server: _DirectR2MockServer
+    state: _DirectR2MockState
+
+
 @dataclass
 class _DirectR2MockState:
     lock: threading.Lock
     base_url: str
     init_mode: str  # "direct_r2", "relay_chunked", or HTTP status string like "404"/"501"
     part_size: int
-    init_requests: list[tuple[str, str | None, dict[str, object]]]
-    part_puts: list[tuple[int, str | None, bytes]]
-    complete_requests: list[tuple[str, str | None, dict[str, object]]]
-    relay_uploads: list[tuple[str, str | None, bytes]]
+    init_requests: list[_DirectR2JsonRequest]
+    part_puts: list[_DirectR2PartPut]
+    complete_requests: list[_DirectR2JsonRequest]
+    relay_uploads: list[_DirectR2RelayUpload]
     fail_part_once: set[int]
 
 
@@ -1287,7 +1334,7 @@ class _DirectR2MockHandler(http.server.BaseHTTPRequestHandler):
         assert isinstance(self.server, _DirectR2MockServer)
         return self.server.state
 
-    def _send_json(self, status: int, body: dict[str, object]) -> None:
+    def _send_json(self, status: int, body: dict[str, JsonValue]) -> None:
         raw = json.dumps(body).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -1295,10 +1342,14 @@ class _DirectR2MockHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _handle_init(self, st: _DirectR2MockState, payload: dict[str, object]) -> None:
+    def _handle_init(self, st: _DirectR2MockState, payload: dict[str, JsonValue]) -> None:
         key = self.path.removeprefix("/v1/direct-r2/init/")
         with st.lock:
-            st.init_requests.append((key, self.headers.get("Authorization"), payload))
+            st.init_requests.append(
+                _DirectR2JsonRequest(
+                    key=key, authorization=self.headers.get("Authorization"), payload=payload
+                )
+            )
             mode = st.init_mode
         if mode.isdigit():
             self._send_json(int(mode), {"error": f"status {mode}"})
@@ -1310,7 +1361,7 @@ class _DirectR2MockHandler(http.server.BaseHTTPRequestHandler):
             )
             return
         size_bytes = int(str(payload["size_bytes"]))
-        parts: list[dict[str, object]] = []
+        parts: list[JsonValue] = []
         offset = 0
         part_num = 1
         while offset < size_bytes:
@@ -1338,10 +1389,14 @@ class _DirectR2MockHandler(http.server.BaseHTTPRequestHandler):
             },
         )
 
-    def _handle_complete(self, st: _DirectR2MockState, payload: dict[str, object]) -> None:
+    def _handle_complete(self, st: _DirectR2MockState, payload: dict[str, JsonValue]) -> None:
         key = self.path.removeprefix("/v1/direct-r2/complete/")
         with st.lock:
-            st.complete_requests.append((key, self.headers.get("Authorization"), payload))
+            st.complete_requests.append(
+                _DirectR2JsonRequest(
+                    key=key, authorization=self.headers.get("Authorization"), payload=payload
+                )
+            )
         self._send_json(
             200,
             {
@@ -1374,7 +1429,13 @@ class _DirectR2MockHandler(http.server.BaseHTTPRequestHandler):
             part_str = self.path.removeprefix("/r2-part/").split("?")[0]
             part_num = int(part_str)
             with st.lock:
-                st.part_puts.append((part_num, self.headers.get("Authorization"), body))
+                st.part_puts.append(
+                    _DirectR2PartPut(
+                        part_num=part_num,
+                        authorization=self.headers.get("Authorization"),
+                        body=body,
+                    )
+                )
                 should_fail = part_num in st.fail_part_once
                 if should_fail:
                     st.fail_part_once.remove(part_num)
@@ -1390,7 +1451,11 @@ class _DirectR2MockHandler(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/v1/upload/"):
             key = self.path.removeprefix("/v1/upload/")
             with st.lock:
-                st.relay_uploads.append((key, self.headers.get("Authorization"), body))
+                st.relay_uploads.append(
+                    _DirectR2RelayUpload(
+                        key=key, authorization=self.headers.get("Authorization"), body=body
+                    )
+                )
             sha = hashlib.sha256(body).hexdigest()
             self._send_json(200, {"size_bytes": len(body), "sha256": sha})
             return
@@ -1399,7 +1464,7 @@ class _DirectR2MockHandler(http.server.BaseHTTPRequestHandler):
 
 def _start_direct_r2_server(
     *, init_mode: str = "direct_r2", part_size: int = 4096
-) -> tuple[_DirectR2MockServer, _DirectR2MockState]:
+) -> _DirectR2ServerHandle:
     state = _DirectR2MockState(
         lock=threading.Lock(),
         base_url="",
@@ -1415,7 +1480,7 @@ def _start_direct_r2_server(
     state.base_url = f"http://127.0.0.1:{srv.server_address[1]}"
     srv.state = state
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, state
+    return _DirectR2ServerHandle(server=srv, state=state)
 
 
 def test_python_direct_r2_multipart_upload_no_auth_on_presigned_and_telemetry(
@@ -1423,7 +1488,8 @@ def test_python_direct_r2_multipart_upload_no_auth_on_presigned_and_telemetry(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    srv, state = _start_direct_r2_server(init_mode="direct_r2", part_size=4096)
+    handle = _start_direct_r2_server(init_mode="direct_r2", part_size=4096)
+    srv, state = handle.server, handle.state
     state.fail_part_once.add(2)  # Force retry + backoff on part 2
     try:
         monkeypatch.setattr(MOD, "DIRECT_R2_MIN_BYTES", 1024)
@@ -1449,7 +1515,8 @@ def test_python_direct_r2_multipart_upload_no_auth_on_presigned_and_telemetry(
         # Zero bytes went through Render relay PUT /v1/upload
         assert state.relay_uploads == []
         assert len(state.init_requests) == 1
-        init_key, init_auth, init_payload = state.init_requests[0]
+        init_req = state.init_requests[0]
+        init_key, init_auth, init_payload = init_req.key, init_req.authorization, init_req.payload
         assert init_key == key
         assert init_auth == "Bearer upload-secret"
         assert init_payload["content_type"] == "application/octet-stream"
@@ -1458,9 +1525,11 @@ def test_python_direct_r2_multipart_upload_no_auth_on_presigned_and_telemetry(
         # Presigned PUTs MUST carry ZERO Authorization header; part 2 retried once
         assert len(state.part_puts) >= 4
         part_bodies: dict[int, bytes] = {}
-        for part_num, auth_hdr, body in state.part_puts:
-            assert auth_hdr is None, f"presigned PUT leaked auth header: {auth_hdr!r}"
-            part_bodies[part_num] = body
+        for part in state.part_puts:
+            assert part.authorization is None, (
+                f"presigned PUT leaked auth header: {part.authorization!r}"
+            )
+            part_bodies[part.part_num] = part.body
 
         reassembled = b"".join(part_bodies[n] for n in sorted(part_bodies))
         assert len(reassembled) == init_payload["size_bytes"]
@@ -1468,7 +1537,8 @@ def test_python_direct_r2_multipart_upload_no_auth_on_presigned_and_telemetry(
 
         # Complete request carries upload_id, r2_upload_id, sorted parts with ETags, sha256
         assert len(state.complete_requests) == 1
-        comp_key, comp_auth, comp_payload = state.complete_requests[0]
+        comp_req = state.complete_requests[0]
+        comp_key, comp_auth, comp_payload = comp_req.key, comp_req.authorization, comp_req.payload
         assert comp_key == key
         assert comp_auth == "Bearer upload-secret"
         assert comp_payload["upload_id"] == "up-direct-1"
@@ -1500,7 +1570,8 @@ def test_python_direct_r2_fallbacks_relay_chunked_and_http_unsupported(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    srv, state = _start_direct_r2_server(init_mode="relay_chunked", part_size=4096)
+    handle = _start_direct_r2_server(init_mode="relay_chunked", part_size=4096)
+    srv, state = handle.server, handle.state
     try:
         monkeypatch.setattr(MOD, "DIRECT_R2_MIN_BYTES", 1024)
         tar_path = tmp_path / "payload.tar"
@@ -1513,9 +1584,11 @@ def test_python_direct_r2_fallbacks_relay_chunked_and_http_unsupported(
             res = MOD.upload_direct_streaming(
                 state.base_url, "up-tok", key, tar_path, ttl_secs=3600
             )
-            assert res.mode == "direct"
+            assert res.mode is MOD.TransferMode.DIRECT
             assert res.size_bytes == len(payload)
-            assert state.relay_uploads[-1] == (key, "Bearer up-tok", payload)
+            assert state.relay_uploads[-1] == _DirectR2RelayUpload(
+                key=key, authorization="Bearer up-tok", body=payload
+            )
             assert state.part_puts == []
             assert state.complete_requests == []
 
@@ -1525,7 +1598,7 @@ def test_python_direct_r2_fallbacks_relay_chunked_and_http_unsupported(
         res_small = MOD.upload_direct_streaming(
             state.base_url, "up-tok", "soldr/90/small.tar", tar_path, ttl_secs=3600
         )
-        assert res_small.mode == "direct"
+        assert res_small.mode is MOD.TransferMode.DIRECT
         assert len(state.init_requests) == init_count_before
 
         # End-to-end cmd_handoff with relay_chunked emits mode=direct
@@ -1603,7 +1676,7 @@ def test_download_plain_retries_transient_500_and_fails_fast_on_403(
             initial_backoff_s=0.01,
         )
         assert state.attempts == 3
-        assert res.mode == "redirect-r2"
+        assert res.mode is MOD.TransferMode.REDIRECT_R2
         assert res.size_bytes == len(payload)
         assert res.sha256 == expected_sha
         assert dest_ok.read_bytes() == payload
@@ -1659,7 +1732,7 @@ def test_acquire_lease_polls_409_direct_r2_until_ready() -> None:
         token: str | None = None,
         payload_json: str | None = None,
         timeout: float = 30.0,
-    ) -> MOD.HttpResponse:
+    ) -> Any:
         del method, url, token, payload_json, timeout
         idx = len(calls)
         calls.append(idx)
@@ -1675,7 +1748,7 @@ def test_acquire_lease_polls_409_direct_r2_until_ready() -> None:
             direct_r2_min_wait_secs=5.0,
             poll_interval_secs=0.01,
         )
-        assert lease.mode == "r2_direct"
+        assert lease.mode is MOD.LeaseMode.R2_DIRECT
         assert lease.url == "https://r2.example/k"
         assert len(calls) == 3
 
@@ -1744,6 +1817,7 @@ def test_fetch_rerun_attempt_404_falls_back_cleanly_without_traceback(
                     self.wfile.write(body)
                     return
                 if "/1/" in key:
+                    assert isinstance(self.server, http.server.HTTPServer)
                     base = f"http://127.0.0.1:{self.server.server_port}"
                     body = json.dumps(
                         {"mode": "redirect_r2", "url": f"{base}/blob", "sha256": tar_sha}

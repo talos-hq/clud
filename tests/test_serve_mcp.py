@@ -6,6 +6,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -17,6 +18,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from clud import mcp_server  # noqa: E402
+from clud.backend_protocol import WirePayload  # noqa: E402
 from clud.serve_mcp import _STDERR_TAIL_LIMIT, GatewayManager  # noqa: E402
 
 
@@ -36,12 +38,12 @@ def test_gateway_startup_failure_surfaces_bounded_redacted_stderr(tmp_path: Path
         encoding="utf-8",
     )
 
-    async def _run() -> dict[str, object]:
+    async def _run() -> WirePayload:
         mgr = GatewayManager()
         # Invoke sys.executable directly with a tiny fake wrapper script via monkeypatch.
         real_exec = asyncio.create_subprocess_exec
 
-        async def _redirect(_binary: str, *args: str, **kwargs: object):
+        async def _redirect(_binary: str, *args: str, **kwargs: Any):
             return await real_exec(sys.executable, str(script), *args, **kwargs)
 
         orig = asyncio.create_subprocess_exec
@@ -62,11 +64,11 @@ def test_gateway_startup_failure_surfaces_bounded_redacted_stderr(tmp_path: Path
 def test_mcp_communicate_bounded_kills_and_reaps_on_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def _run() -> tuple[object, str]:
+    async def _run() -> mcp_server._ApiDiscoveryResult:
         monkeypatch.setattr(mcp_server, "_CLI_API_INFO_TIMEOUT", 0.2)
         real_exec = asyncio.create_subprocess_exec
 
-        async def _slow_exec(_binary: str, *args: str, **kwargs: object):
+        async def _slow_exec(_binary: str, *args: str, **kwargs: Any):
             return await real_exec(
                 sys.executable,
                 "-c",
@@ -78,9 +80,9 @@ def test_mcp_communicate_bounded_kills_and_reaps_on_timeout(
         monkeypatch.setattr(asyncio, "create_subprocess_exec", _slow_exec)
         return await mcp_server._run_api_info_cli("clud")
 
-    endpoint, err = asyncio.run(_run())
-    assert endpoint is None
-    assert "timed out" in err
+    found = asyncio.run(_run())
+    assert found.endpoint is None
+    assert "timed out" in found.error
 
 
 def test_mcp_dry_run_returns_error_json_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

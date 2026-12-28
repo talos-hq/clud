@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import dataclass
 
 import psutil
 import pytest
@@ -76,7 +77,14 @@ def _wait_until(predicate, timeout: float) -> bool:
     return predicate()
 
 
-def _orphan_with_stale_parent() -> tuple[process.RunningChild, int, psutil.Process]:
+@dataclass(frozen=True)
+class _OrphanFixture:
+    keeper: process.RunningChild
+    stale_parent: int
+    orphan: psutil.Process
+
+
+def _orphan_with_stale_parent() -> _OrphanFixture:
     """Leave a ping.exe whose parent PID names an exited cmd.exe.
 
     Returns `(keeper, dead parent PID, orphan)`. The outer cmd.exe (the
@@ -137,7 +145,7 @@ def _orphan_with_stale_parent() -> tuple[process.RunningChild, int, psutil.Proce
             if (p.info["create_time"] or 0) >= started - 1
         ]
         pytest.fail(f"no ping.exe with an exited parent appeared; recent processes: {tree}")
-    return keeper, orphan[0].ppid(), orphan[0]
+    return _OrphanFixture(keeper=keeper, stale_parent=orphan[0].ppid(), orphan=orphan[0])
 
 
 def _recycle(pid: int) -> process.RunningChild | None:
@@ -158,7 +166,8 @@ def _recycle(pid: int) -> process.RunningChild | None:
 
 
 def test_tree_kill_spares_older_process_whose_parent_pid_was_recycled() -> None:
-    keeper, stale_parent, orphan = _orphan_with_stale_parent()
+    fixture = _orphan_with_stale_parent()
+    keeper, stale_parent, orphan = fixture.keeper, fixture.stale_parent, fixture.orphan
     orphan_created = orphan.create_time()
     holder = None
     try:
@@ -184,4 +193,5 @@ def test_tree_kill_spares_older_process_whose_parent_pid_was_recycled() -> None:
             orphan.kill()
         except psutil.Error:
             pass
-        process.terminate_process_tree(keeper.pid)
+        if keeper.pid is not None:
+            process.terminate_process_tree(keeper.pid)

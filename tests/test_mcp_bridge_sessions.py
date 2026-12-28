@@ -13,12 +13,14 @@ import asyncio
 import json
 import threading
 import time
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from ci.ci_types import JsonValue, StrMap
 from tests.test_mcp_server import _fake_clud, _FakeCtx
 
 
@@ -31,13 +33,21 @@ def _seal_context() -> SimpleNamespace:
     return SimpleNamespace(session=SimpleNamespace(send_log_message=AsyncMock()))
 
 
+@dataclass(frozen=True)
+class _RecordedRequest:
+    method: str
+    path: str
+    headers: StrMap
+    body: JsonValue = None
+
+
 class _DaemonState:
     """Mutable state shared with the fake daemon's request handler."""
 
     def __init__(self) -> None:
         self.seal_after_polls = 1
         self.polls = 0
-        self.requests: list[tuple[str, str, dict, object]] = []
+        self.requests: list[_RecordedRequest] = []
         self.events: list[dict] = []
         self.created_at_ms = int(time.time() * 1000) - 5000
         #: None = the default (running until `seal_after_polls`), else one of
@@ -74,7 +84,12 @@ def _make_handler(state: _DaemonState):  # noqa: C901
         def _record(self, method: str, body=None) -> str:
             path = self.path
             state.requests.append(
-                (method, path, {k.lower(): v for k, v in self.headers.items()}, body)
+                _RecordedRequest(
+                    method,
+                    path,
+                    StrMap({k.lower(): v for k, v in self.headers.items()}),
+                    body,
+                )
             )
             return path
 
@@ -305,16 +320,16 @@ def test_session_start_returns_handle_immediately_without_waiting(bridge, wired,
     assert payload["state"] == "submitted"
     # The turn POST carries an idempotency key so a client retry cannot start a
     # second run.
-    turn_posts = [r for r in wired.requests if r[1].endswith("/turns")]
+    turn_posts = [r for r in wired.requests if r.path.endswith("/turns")]
     assert len(turn_posts) == 1
-    assert turn_posts[0][2].get("idempotency-key")
+    assert turn_posts[0].headers.get("idempotency-key")
 
 
 def test_session_start_declares_mcp_origin_at_creation(bridge, wired, tmp_path):
     _run(bridge.session_start("hello", _seal_context(), cwd=str(tmp_path), wait_seconds=0))
-    creates = [r for r in wired.requests if r[0] == "POST" and r[1] == "/v1/sessions"]
+    creates = [r for r in wired.requests if r.method == "POST" and r.path == "/v1/sessions"]
     assert len(creates) == 1
-    assert creates[0][3]["origin"] == "mcp"
+    assert creates[0].body["origin"] == "mcp"
 
 
 def test_session_start_with_wait_returns_the_sealed_answer(bridge, wired, tmp_path):
@@ -376,7 +391,9 @@ def test_session_start_announces_seal_once(
     )
     monkeypatch.setattr(bridge, "_WAIT_TICK_SECONDS", 0)
     monkeypatch.setattr(
-        bridge, "_resolve_and_start", AsyncMock(return_value=(endpoint, "sess-1", "turn-1"))
+        bridge,
+        "_resolve_and_start",
+        AsyncMock(return_value=bridge.ResolvedStart(endpoint, "sess-1", "turn-1")),
     )
     ctx = _seal_context()
 
@@ -415,7 +432,9 @@ def test_seal_watcher_swallows_send_failure(bridge, monkeypatch, caplog):
     sealed = bridge.SessionRecord.from_wire(
         {"state": "failed", "turns": [{"id": "turn-1", "state": "failed"}]}
     )
-    monkeypatch.setattr(bridge, "_wait_for_turn", AsyncMock(return_value=(sealed, 0)))
+    monkeypatch.setattr(
+        bridge, "_wait_for_turn", AsyncMock(return_value=bridge.TurnWaitResult(sealed, 0))
+    )
     monkeypatch.setattr(
         bridge,
         "_collect_events",
@@ -486,7 +505,7 @@ def test_session_start_resumes_an_existing_session_without_creating_one(bridge, 
         )
     )
     assert payload["session_id"] == "sess-old"
-    assert not [r for r in wired.requests if r[0] == "POST" and r[1] == "/v1/sessions"]
+    assert not [r for r in wired.requests if r.method == "POST" and r.path == "/v1/sessions"]
 
 
 # --------------------------------------------------------------------------- #
@@ -750,7 +769,7 @@ def test_session_result_can_include_the_raw_events(bridge, wired):
 def test_session_kill_reports_termination(bridge, wired):
     payload = _result(_run(bridge.session_kill("sess-x", _FakeCtx())))
     assert payload == {"ok": True, "session_id": "sess-x", "status": "terminated"}
-    assert [r for r in wired.requests if r[0] == "DELETE"]
+    assert [r for r in wired.requests if r.method == "DELETE"]
 
 
 def test_session_kill_surfaces_a_failure_with_the_handle(bridge, wired):
@@ -765,7 +784,7 @@ def test_session_kill_surfaces_a_failure_with_the_handle(bridge, wired):
 
 
 def _inject_posts(daemon) -> list:
-    return [r for r in daemon.requests if r[0] == "POST" and r[1].endswith("/inject")]
+    return [r for r in daemon.requests if r.method == "POST" and r.path.endswith("/inject")]
 
 
 def test_session_inject_queues_a_user_turn_and_returns_the_contract(bridge, wired):
@@ -779,9 +798,10 @@ def test_session_inject_queues_a_user_turn_and_returns_the_contract(bridge, wire
     assert payload["accepted"] is True
     assert payload["state"] == "queued"
     assert payload["seq"] == 1
-    (_, path, headers, body) = _inject_posts(wired)[0]
-    assert path == "/v1/sessions/sess-x/inject"
-    assert headers["authorization"] == "Bearer tok"
+    req = _inject_posts(wired)[0]
+    assert req.path == "/v1/sessions/sess-x/inject"
+    assert req.headers["authorization"] == "Bearer tok"
+    body = req.body
     assert body["message"] == "use the v2 API"
     assert body["client_msg_id"] == "m-1"
     assert body["interrupt"] is False
@@ -791,7 +811,7 @@ def test_session_inject_queues_a_user_turn_and_returns_the_contract(bridge, wire
 def test_session_inject_defaults_a_stable_client_msg_id_so_retries_dedupe(bridge, wired):
     first = _result(_run(bridge.session_inject("sess-x", "same", _FakeCtx())))
     again = _result(_run(bridge.session_inject("sess-x", "same", _FakeCtx())))
-    ids = {r[3]["client_msg_id"] for r in _inject_posts(wired)}
+    ids = {r.body["client_msg_id"] for r in _inject_posts(wired)}
     assert len(ids) == 1
     assert first["seq"] == again["seq"]
     assert again["duplicate"] is True
@@ -799,12 +819,12 @@ def test_session_inject_defaults_a_stable_client_msg_id_so_retries_dedupe(bridge
 
 def test_session_inject_defaults_kind_to_directive(bridge, wired):
     _run(bridge.session_inject("sess-x", "use v2", _FakeCtx()))
-    assert _inject_posts(wired)[0][3]["kind"] == "directive"
+    assert _inject_posts(wired)[0].body["kind"] == "directive"
 
 
 def test_session_inject_passes_note_kind_through(bridge, wired):
     _run(bridge.session_inject("sess-x", "fyi", _FakeCtx(), kind="note"))
-    assert _inject_posts(wired)[0][3]["kind"] == "note"
+    assert _inject_posts(wired)[0].body["kind"] == "note"
 
 
 def test_session_inject_rejects_an_unknown_kind_without_calling_the_daemon(bridge, wired):
@@ -820,7 +840,7 @@ def test_session_inject_instructions_mention_the_tool(bridge):
 
 def test_session_inject_passes_interrupt_through(bridge, wired):
     _run(bridge.session_inject("sess-x", "stop and do Y", _FakeCtx(), interrupt=True))
-    assert _inject_posts(wired)[0][3]["interrupt"] is True
+    assert _inject_posts(wired)[0].body["interrupt"] is True
 
 
 def test_session_inject_reports_a_sealed_session(bridge, wired):
@@ -937,9 +957,9 @@ def test_older_bridge_drives_newer_daemon_sessions_across_version_skew(
     assert waited["done"] is True
     assert waited["text"] == "completed across version skew"
     # Verify Bearer token from daemon.json was sent on every /v1 request.
-    health_reqs = [req for req in daemon.requests if req[1] == "/v1/health"]
+    health_reqs = [req for req in daemon.requests if req.path == "/v1/health"]
     assert health_reqs, "bridge must verify /v1/health before trusting daemon.json"
-    assert health_reqs[0][2]["authorization"] == "Bearer newer-daemon-tok"
+    assert health_reqs[0].headers["authorization"] == "Bearer newer-daemon-tok"
 
 
 def test_collect_events_filters_turn_id_before_cap_and_reports_truncated(
@@ -965,9 +985,13 @@ def test_collect_events_filters_turn_id_before_cap_and_reports_truncated(
         after = int(dict(part.split("=", 1) for part in query.split("&"))["after"])
         page_idx = after // 128
         if page_idx >= len(pages):
-            return 200, {"events": [], "next_cursor": after, "retention_gap": False}
+            return bridge.ApiResponse(
+                200, {"events": [], "next_cursor": after, "retention_gap": False}
+            )
         evs = pages[page_idx]
-        return 200, {"events": evs, "next_cursor": after + len(evs), "retention_gap": False}
+        return bridge.ApiResponse(
+            200, {"events": evs, "next_cursor": after + len(evs), "retention_gap": False}
+        )
 
     monkeypatch.setattr(bridge, "_api", fake_api)
     endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
@@ -986,13 +1010,16 @@ def test_collect_events_filters_turn_id_before_cap_and_reports_truncated(
 
     async def fake_api_with_session(ep, method, path, body=None, headers=None):
         if path == "/v1/sessions/sess-1":
-            return 200, {
-                "id": "sess-1",
-                "backend": "codex",
-                "state": "idle",
-                "current_turn_id": "turn-1",
-                "turns": [{"id": "turn-1", "state": "completed"}],
-            }
+            return bridge.ApiResponse(
+                200,
+                {
+                    "id": "sess-1",
+                    "backend": "codex",
+                    "state": "idle",
+                    "current_turn_id": "turn-1",
+                    "turns": [{"id": "turn-1", "state": "completed"}],
+                },
+            )
         return await fake_api(ep, method, path, body, headers)
 
     monkeypatch.setattr(bridge, "_discover_api", fake_discover)

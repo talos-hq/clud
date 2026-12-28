@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 import pytest
 
 from installer import verify_site
 from installer.catalog import TARGETS
 from installer.releases_manifest import RELEASES_MANIFEST_URL, render_releases_page
-from installer.site import render_page
+from installer.site import NativeDownload, render_page
 
 
-def write_site(destination, targets: set[tuple[str, str]]) -> None:
+@dataclass(frozen=True, order=True)
+class _SiteTarget:
+    os_name: str
+    arch: str
+
+
+def write_site(destination, targets: set[_SiteTarget]) -> None:
     (destination / "install").mkdir(parents=True)
     (destination / "releases").mkdir(parents=True)
     (destination / "index.html").write_text("Latest stable release: 2.10.0", encoding="utf-8")
@@ -23,7 +30,8 @@ def write_site(destination, targets: set[tuple[str, str]]) -> None:
             {
                 "version": "2.10.0",
                 "platforms": [
-                    {"platform": {"os": os_name, "arch": arch}} for os_name, arch in sorted(targets)
+                    {"platform": {"os": target.os_name, "arch": target.arch}}
+                    for target in sorted(targets)
                 ],
             }
         ],
@@ -67,14 +75,14 @@ def write_site(destination, targets: set[tuple[str, str]]) -> None:
 
 
 def test_verify_site_accepts_six_targets(tmp_path) -> None:
-    targets = {(os_name, arch) for os_name, arch, _ in TARGETS.values()}
+    targets = {_SiteTarget(os_name, arch) for os_name, arch, _ in TARGETS.values()}
     write_site(tmp_path, targets)
 
     assert verify_site.verify(tmp_path) == "2.10.0"
 
 
 def test_verify_site_accepts_both_linux_static_variants(tmp_path) -> None:
-    targets = {(os_name, arch) for os_name, arch, _ in TARGETS.values()}
+    targets = {_SiteTarget(os_name, arch) for os_name, arch, _ in TARGETS.values()}
     write_site(tmp_path, targets)
     manifest = tmp_path / "install" / "manifest.json"
     catalog = json.loads(manifest.read_text(encoding="utf-8"))
@@ -95,8 +103,8 @@ def test_verify_site_accepts_both_linux_static_variants(tmp_path) -> None:
 
 
 def test_verify_site_rejects_unexpected_target(tmp_path) -> None:
-    targets = {(os_name, arch) for os_name, arch, _ in TARGETS.values()}
-    targets.add(("unknown", "x86_64"))
+    targets = {_SiteTarget(os_name, arch) for os_name, arch, _ in TARGETS.values()}
+    targets.add(_SiteTarget("unknown", "x86_64"))
     write_site(tmp_path, targets)
 
     with pytest.raises(ValueError, match="incomplete"):
@@ -104,7 +112,7 @@ def test_verify_site_rejects_unexpected_target(tmp_path) -> None:
 
 
 def test_verify_site_keeps_catalog_stable_when_newer_release_is_incomplete(tmp_path) -> None:
-    targets = {(os_name, arch) for os_name, arch, _ in TARGETS.values()}
+    targets = {_SiteTarget(os_name, arch) for os_name, arch, _ in TARGETS.values()}
     write_site(tmp_path, targets)
     manifest = tmp_path / "install" / "manifest.json"
     catalog = json.loads(manifest.read_text(encoding="utf-8"))
@@ -114,7 +122,7 @@ def test_verify_site_keeps_catalog_stable_when_newer_release_is_incomplete(tmp_p
 
 
 def test_verify_site_rejects_download_url_not_in_catalog(tmp_path) -> None:
-    targets = {(os_name, arch) for os_name, arch, _ in TARGETS.values()}
+    targets = {_SiteTarget(os_name, arch) for os_name, arch, _ in TARGETS.values()}
     write_site(tmp_path, targets)
     manifest = tmp_path / "install" / "manifest.json"
     catalog = json.loads(manifest.read_text(encoding="utf-8"))
@@ -139,18 +147,18 @@ def test_verify_site_rejects_download_url_not_in_catalog(tmp_path) -> None:
 
 @pytest.mark.parametrize("tag", ["2.10.0", "v2.10.0"])
 def test_verify_site_accepts_the_latest_macos_installer(tmp_path, tag) -> None:
-    targets = {(os_name, arch) for os_name, arch, _ in TARGETS.values()}
+    targets = {_SiteTarget(os_name, arch) for os_name, arch, _ in TARGETS.values()}
     write_site(tmp_path, targets)
     catalog = json.loads((tmp_path / "install" / "manifest.json").read_text(encoding="utf-8"))
     filename = "clud-2.10.0-macos.dmg"
     url = f"https://github.com/talos-hq/clud/releases/download/{tag}/{filename}"
-    installer = {
-        "os": "darwin",
-        "arch": "universal",
-        "flavor": "installer",
-        "filename": filename,
-        "url": url,
-    }
+    installer = NativeDownload(
+        os="darwin",
+        arch="universal",
+        flavor="installer",
+        filename=filename,
+        url=url,
+    )
     for path in (tmp_path / "index.html", tmp_path / "install" / "index.html"):
         path.write_text(render_page(catalog, installer), encoding="utf-8")
 
@@ -161,22 +169,23 @@ def test_verify_site_accepts_the_latest_macos_installer(tmp_path, tag) -> None:
     "tamper", ["wrong-origin", "wrong-tag", "wrong-dropdown", "wrong-button-target"]
 )
 def test_verify_site_rejects_unverified_macos_installer_links(tmp_path, tamper) -> None:
-    targets = {(os_name, arch) for os_name, arch, _ in TARGETS.values()}
+    targets = {_SiteTarget(os_name, arch) for os_name, arch, _ in TARGETS.values()}
     write_site(tmp_path, targets)
     catalog = json.loads((tmp_path / "install" / "manifest.json").read_text(encoding="utf-8"))
     filename = "clud-2.10.0-macos.dmg"
     url = f"https://github.com/talos-hq/clud/releases/download/2.10.0/{filename}"
-    installer = {
-        "os": "darwin",
-        "arch": "universal",
-        "flavor": "installer",
-        "filename": filename,
-        "url": url,
-    }
+    tampered_url = url
     if tamper == "wrong-origin":
-        installer["url"] = url.replace("github.com", "example.com")
+        tampered_url = url.replace("github.com", "example.com")
     elif tamper == "wrong-tag":
-        installer["url"] = url.replace("/2.10.0/", "/2.9.0/")
+        tampered_url = url.replace("/2.10.0/", "/2.9.0/")
+    installer = NativeDownload(
+        os="darwin",
+        arch="universal",
+        flavor="installer",
+        filename=filename,
+        url=tampered_url,
+    )
     page = render_page(catalog, installer)
     if tamper == "wrong-dropdown":
         page = page.replace(f'value="{url}"', 'value="https://example.com/wrong.dmg"')

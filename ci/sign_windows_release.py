@@ -51,8 +51,12 @@ from ci.wheel_rewrite import rewrite_wheel
 
 @dataclass(frozen=True)
 class AuthenticodeStatus:
-    status: str
+    verdict_text: str
     subject: str
+
+    @property
+    def status(self) -> str:
+        return self.verdict_text
 
 
 JSIGN_VERSION = "7.6"
@@ -360,7 +364,7 @@ def authenticode_status(path: Path) -> AuthenticodeStatus:
         timeout=60,
     )
     status, _, subject = completed.stdout.strip().partition("|")
-    return AuthenticodeStatus(status=status, subject=subject)
+    return AuthenticodeStatus(verdict_text=status, subject=subject)
 
 
 def smoke_dist(dist_dir: Path, version: str | None) -> None:

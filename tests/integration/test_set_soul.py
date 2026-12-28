@@ -12,10 +12,12 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from tests import process
 from tests._timeouts import scaled_urlopen
 
@@ -24,18 +26,24 @@ from ._daemon_helpers import daemon_env
 pytestmark = pytest.mark.integration
 
 
-def _write_soul_dir(root: Path, name: str, skills: list[tuple[str, str]]) -> Path:
+@dataclass(frozen=True)
+class _SkillSpec:
+    slug: str
+    description: str
+
+
+def _write_soul_dir(root: Path, name: str, skills: list[_SkillSpec]) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     (root / "SOUL.md").write_text(f"# {name}\nBe direct and rigorous.\n", encoding="utf-8")
     (root / "soul.json").write_text(
         json.dumps({"name": name, "description": f"{name} description"}),
         encoding="utf-8",
     )
-    for slug, desc in skills:
-        sdir = root / "skills" / slug
+    for skill in skills:
+        sdir = root / "skills" / skill.slug
         sdir.mkdir(parents=True, exist_ok=True)
         (sdir / "SKILL.md").write_text(
-            f"---\nname: {slug}\ndescription: {desc}\n---\n# {slug}\n",
+            f"---\nname: {skill.slug}\ndescription: {skill.description}\n---\n# {skill.slug}\n",
             encoding="utf-8",
         )
     return root
@@ -52,8 +60,8 @@ def _make_org_repo(root: Path, org: str, repo: str = "demo") -> Path:
     return root
 
 
-def _isolated_home_env(mock_env: dict[str, str], home: Path) -> dict[str, str]:
-    env = mock_env.copy()
+def _isolated_home_env(mock_env: dict[str, str], home: Path) -> EnvDict:
+    env = EnvDict(mock_env)
     home.mkdir(parents=True, exist_ok=True)
     env["HOME"] = str(home)
     env["USERPROFILE"] = str(home)
@@ -70,12 +78,12 @@ def test_set_soul_cli_org_auto_attach_launch_notice_and_no_soul(
     personal = _write_soul_dir(
         tmp_path / "personal-soul",
         "Personal Soul",
-        [("shared-skill", "personal"), ("personal-only", "mine")],
+        [_SkillSpec("shared-skill", "personal"), _SkillSpec("personal-only", "mine")],
     )
     org_soul = _write_soul_dir(
         tmp_path / "talos-soul",
         "Talos Org Soul",
-        [("shared-skill", "org-override"), ("talos-only", "org")],
+        [_SkillSpec("shared-skill", "org-override"), _SkillSpec("talos-only", "org")],
     )
     work_repo = _make_org_repo(tmp_path / "talos-demo", "talos-hq")
 
@@ -213,7 +221,7 @@ def test_set_soul_cli_org_auto_attach_launch_notice_and_no_soul(
     spaced_soul = _write_soul_dir(
         tmp_path / "My Spaced Soul",
         "Spaced Soul",
-        [("spaced-skill", "works with spaces")],
+        [_SkillSpec("spaced-skill", "works with spaces")],
     )
     r_spaced = process.run(
         [str(clud_binary), "set-soul", str(spaced_soul), "--json"],
@@ -474,7 +482,7 @@ def test_set_soul_rejects_symlinks_and_propagates_to_centralized_daemon(
     real_soul = _write_soul_dir(
         tmp_path / "real-soul",
         "Centralized Soul",
-        [("safe-skill", "regular files only")],
+        [_SkillSpec("safe-skill", "regular files only")],
     )
     if symlinks_supported:
         (real_soul / "skills" / "safe-skill" / "leak.txt").symlink_to(secret)

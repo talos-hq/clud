@@ -10,6 +10,7 @@ from pathlib import Path
 import psutil
 import pytest
 
+from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled_deadline
@@ -23,7 +24,7 @@ class EventLogTooLargeError(ValueError):
     pass
 
 
-def _events(state_dir: Path) -> list[dict[str, object]]:
+def _events(state_dir: Path) -> list[dict[str, JsonValue]]:
     path = state_dir / "daemon-events.jsonl"
     if not path.is_file():
         return []
@@ -103,8 +104,8 @@ def _wait_for_lease_event(
     client_pid: int | None,
     timeout: float = LEASE_TIMEOUT,
     *,
-    proc: process.Popen[str] | None = None,
-) -> dict[str, object]:
+    proc: process.Popen | None = None,
+) -> dict[str, JsonValue]:
     """Wait for ``op`` (for ``client_pid``, or any client when ``None``).
 
     Returns as soon as the event is logged; ``timeout`` is only an upper bound.
@@ -163,7 +164,7 @@ def _launch_direct_client(
     env: dict[str, str],
     sleep_ms: int,
     log_dir: Path | None = None,
-) -> process.Popen[str]:
+) -> process.Popen:
     # Capture to files, not pipes: a file can be tailed while the client is
     # still running, a pipe cannot without blocking.
     stdout: object = process.DEVNULL
@@ -195,7 +196,7 @@ def _launch_direct_client(
             stderr.close()  # type: ignore[attr-defined]
 
 
-def _kill_client_tree(proc: process.Popen[str], daemon_pid: int) -> None:
+def _kill_client_tree(proc: process.Popen, daemon_pid: int) -> None:
     """Forcibly kill the client and its backend children — but never the daemon.
 
     The daemon is spawned *by* the client, so on Windows it sits inside the
@@ -216,6 +217,7 @@ def _kill_client_tree(proc: process.Popen[str], daemon_pid: int) -> None:
         ]
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         descendants = []
+    assert proc.pid is not None
     kill_process_only(proc.pid)
     try:
         proc.wait(timeout=10)
@@ -236,6 +238,7 @@ def _managed_client(clud_binary: Path, env: dict[str, str], sleep_ms: int, state
         if proc.poll() is None:
             # Without an acquired lease there is no verified daemon identity.
             # Kill only the client; the isolated daemon fixture owns its cleanup.
+            assert proc.pid is not None
             kill_process_only(proc.pid)
             proc.wait(timeout=10)
 
@@ -279,6 +282,7 @@ def test_forcibly_killed_client_is_pruned_without_release_rpc(
         acquired = _wait_for_lease_event(state_dir, "client_lease_acquired", proc.pid, proc=proc)
 
         daemon_pid = acquired["daemon_pid"]
+        assert isinstance(daemon_pid, int)
         _kill_client_tree(proc, daemon_pid)
         pruned = _wait_for_lease_event(
             state_dir,

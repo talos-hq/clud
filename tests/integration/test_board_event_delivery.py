@@ -36,6 +36,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import JsonValue
 from tests import process
 from tests._timeouts import scaled_float, scaled_urlopen
 from tests.test_mcp_server import _FakeCtx
@@ -79,7 +80,7 @@ def _run_post_tool_use(
     agent_type: str | None = None,
     event: str = "PostToolUse",
 ):
-    payload: dict[str, object] = {
+    payload: dict[str, JsonValue] = {
         "session_id": env.get("CLUD_SESSION_ID", "sess-hook"),
         "cwd": str(cwd),
         "tool_name": tool_name,

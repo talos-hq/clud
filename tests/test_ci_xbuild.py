@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import struct
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ import pytest
 from running_process import PIPE, RunningProcess
 
 from ci import build_wheel, bundle, wheel_repair, xbuild
+from ci.ci_types import EnvDict
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -240,11 +242,17 @@ def test_release_linux_wheel_env_sets_no_whisper_vars(monkeypatch) -> None:
     bundle. soldr's catalogue sysroot (gcc-13.3.0-glibc-2.17-1, soldr#2238) is
     the whole manylinux_2_17 floor now.
     """
+
+    @dataclass(frozen=True)
+    class _RunCall:
+        argv: list[str]
+        env: EnvDict
+
     monkeypatch.delenv("WHISPER_LINK_CXX_STATIC", raising=False)
-    calls: list[tuple[list[str], dict[str, str]]] = []
+    calls: list[_RunCall] = []
 
     def fake_run(argv: list[str], env: dict[str, str]) -> int:
-        calls.append((argv, env))
+        calls.append(_RunCall(argv=argv, env=EnvDict(env)))
         # Stop before maturin actually runs -- the env is the whole assertion.
         return 1
 
@@ -255,7 +263,7 @@ def test_release_linux_wheel_env_sets_no_whisper_vars(monkeypatch) -> None:
     assert xbuild.cmd_wheel(args) == 1
 
     assert len(calls) == 1, "the GNU release wheel is a single soldr wheel invocation"
-    argv, env = calls[0]
+    argv, env = calls[0].argv, calls[0].env
     assert argv[1:4] == ["wheel", "--release", "--target"]
     assert argv[4] == "x86_64-unknown-linux-gnu"
     assert "WHISPER_LINK_CXX_STATIC" not in env
@@ -265,9 +273,15 @@ def test_release_linux_wheel_env_sets_no_whisper_vars(monkeypatch) -> None:
 
 def test_release_wheel_stripping_receives_the_explicit_cross_target(monkeypatch, tmp_path) -> None:
     """The wheel post-processing parent must not rely on maturin's child env."""
+
+    @dataclass(frozen=True)
+    class _StripCall:
+        candidate: Path
+        target: str | None
+
     target = "aarch64-unknown-linux-gnu"
     wheel = tmp_path / "clud.whl"
-    stripped: list[tuple[Path, str | None]] = []
+    stripped: list[_StripCall] = []
 
     monkeypatch.setattr(xbuild, "build_env", lambda *_args: {})
     monkeypatch.setattr(xbuild, "run", lambda *_args, **_kwargs: 0)
@@ -276,7 +290,7 @@ def test_release_wheel_stripping_receives_the_explicit_cross_target(monkeypatch,
     monkeypatch.setattr(
         build_wheel,
         "remove_elf_debug_metadata",
-        lambda candidate, *, target=None: stripped.append((candidate, target)) or True,
+        lambda candidate, *, target=None: stripped.append(_StripCall(candidate, target)) or True,
     )
     monkeypatch.setattr(build_wheel, "verify_no_elf_debug_sections", lambda _wheel: None)
     monkeypatch.setattr(build_wheel, "verify_wheel_scripts", lambda _wheel: 0)
@@ -286,7 +300,7 @@ def test_release_wheel_stripping_receives_the_explicit_cross_target(monkeypatch,
 
     args = argparse.Namespace(target=target, strategy="soldr", profile="release")
     assert xbuild.cmd_wheel(args) == 0
-    assert stripped == [(wheel, target)]
+    assert stripped == [_StripCall(wheel, target)]
 
 
 def test_windows_wheel_resolves_cargo_target_dir_for_binaries_and_companion(
@@ -381,11 +395,16 @@ def test_cmd_wheel_honors_webterm_target_dir_override(monkeypatch, tmp_path) -> 
     """Cold clud-webterm compiles can build outside the 40 GiB tmpfs workspace."""
     from ci import build_wheel, webterm_wheel
 
+    @dataclass
+    class _SeenWebterm:
+        webterm_cargo_target_dir: str | None = None
+        companion: Path | None = None
+
     target = "x86_64-pc-windows-msvc"
     wheel = tmp_path / "dist" / "clud-2.0.0-py3-none-win_amd64.whl"
     wheel.parent.mkdir()
     wheel.write_bytes(b"")
-    seen: dict[str, object] = {}
+    seen = _SeenWebterm()
 
     monkeypatch.setattr(xbuild, "ROOT", tmp_path)
     monkeypatch.setattr(
@@ -395,24 +414,23 @@ def test_cmd_wheel_honors_webterm_target_dir_override(monkeypatch, tmp_path) -> 
     )
 
     def fake_run(argv, env):
-        seen["webterm_cargo_target_dir"] = env.get("CARGO_TARGET_DIR")
+        seen.webterm_cargo_target_dir = env.get("CARGO_TARGET_DIR")
         return 0
+
+    def record_companion(_wheel, companion: Path, _target) -> None:
+        seen.companion = companion
 
     monkeypatch.setattr(xbuild, "run", fake_run)
     monkeypatch.setattr(xbuild, "_project_version", lambda: "2.0.0")
     monkeypatch.setattr(build_wheel, "build_windows_wheel_from_binaries", lambda **_kw: wheel)
     monkeypatch.setattr(build_wheel, "verify_wheel_scripts", lambda _wheel: 0)
     monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
-    monkeypatch.setattr(
-        webterm_wheel,
-        "add_companion",
-        lambda _wheel, companion, _target: seen.update(companion=companion),
-    )
+    monkeypatch.setattr(webterm_wheel, "add_companion", record_companion)
 
     args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
     assert xbuild.cmd_wheel(args) == 0
-    assert seen["webterm_cargo_target_dir"] == str(tmp_path / "off-tmpfs")
-    assert seen["companion"] == tmp_path / "off-tmpfs" / target / "debug" / "clud-webterm.exe"
+    assert seen.webterm_cargo_target_dir == str(tmp_path / "off-tmpfs")
+    assert seen.companion == tmp_path / "off-tmpfs" / target / "debug" / "clud-webterm.exe"
 
 
 def test_cargo_target_dir_preserves_absolute_and_default_paths(monkeypatch, tmp_path) -> None:
@@ -541,12 +559,18 @@ def test_linux_debuginfo_is_split_from_the_wheel_outside_dist(tmp_path, monkeypa
     """
     from ci import symbols
 
+    @dataclass(frozen=True)
+    class _SplitCall:
+        wheel: Path
+        target: str
+        out: Path
+
     target = "x86_64-unknown-linux-gnu"
     wheel = tmp_path / "dist" / "clud.whl"
-    calls: list[tuple[Path, str, Path]] = []
+    calls: list[_SplitCall] = []
 
     def split(wheel_arg: Path, target_arg: str, out: Path) -> Path:
-        calls.append((wheel_arg, target_arg, out))
+        calls.append(_SplitCall(wheel_arg, target_arg, out))
         return out / f"clud-{target_arg}.debug"
 
     monkeypatch.setattr(symbols, "split_wheel", split)
@@ -554,7 +578,7 @@ def test_linux_debuginfo_is_split_from_the_wheel_outside_dist(tmp_path, monkeypa
 
     staged = xbuild.collect_debuginfo(target, "release", [wheel])
 
-    assert calls == [(wheel, target, tmp_path / "dist-debuginfo")]
+    assert calls == [_SplitCall(wheel, target, tmp_path / "dist-debuginfo")]
     assert staged == [tmp_path / "dist-debuginfo" / f"clud-{target}.debug"]
 
 

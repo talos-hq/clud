@@ -100,7 +100,10 @@ test = [
 ]
 dev = [
     { include-group = "test" },
-    "basedpyright>=1.29.0",
+    # Pinned to 1.40.0 (#3550): 1.40.1+ embeds pyright 1.1.414, which
+    # unconditionally appends `**/.*` even when `exclude` is explicit and
+    # silently skips `.github/scripts/` and `.codex/hooks/`.
+    "basedpyright==1.40.0",
     "cmake>=3.26",
 ]
 # soldr is intentionally NOT a Python dev dep — install it via ./install
@@ -170,8 +173,35 @@ markers = [
 [tool.basedpyright]
 typeCheckingMode = "basic"
 pythonVersion = "3.11"
-include = ["src", "ci"]
-extraPaths = [".", "src"]
+reportMatchNotExhaustive = "error"
+include = [
+    "src",
+    "ci",
+    "tests",
+    "crates/clud-bin/assets/tools",
+    "installer",
+    "models",
+    ".github/scripts",
+    ".codex/hooks",
+    "bench",
+]
+exclude = [
+    "target",
+    ".venv",
+    ".git",
+    "**/__pycache__",
+    "**/node_modules",
+    "**/__editable__.*",
+]
+extraPaths = [
+    ".",
+    "src",
+    "tests",
+    "crates/clud-bin/assets/tools",
+    "crates/clud-bin/assets/tools/notify",
+    ".github/scripts",
+]
+executionEnvironments = [{ root = "src", pythonVersion = "3.10" }]
 
 [tool.ruff]
 target-version = "py310"

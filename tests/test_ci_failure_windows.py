@@ -1,6 +1,7 @@
 """Windows CI diagnostics fail closed until protected artifacts are supported (#2246)."""
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ def test_windows_does_not_create_unprotected_artifact():
     assert spec
     assert spec.loader
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     with pytest.raises(ValueError, match="Windows artifact privacy"):
         module.save_artifact(b"sensitive")
@@ -33,6 +35,7 @@ def test_windows_cli_refuses_before_downloading(monkeypatch, tmp_path, capsys):
     assert spec
     assert spec.loader
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     monkeypatch.setenv("CLUD_TOOL_OUTPUT_DIR", str(tmp_path))
     monkeypatch.setattr(

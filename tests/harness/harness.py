@@ -39,15 +39,17 @@ import shutil
 import sys
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, TypeAlias, cast
 
+from ci.ci_types import EnvDict, JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled
+from tests.harness.worlds import GhState
 from tests.metered_consent import consent_for
 from tests.shim_env import session_env
 
@@ -75,19 +77,106 @@ def claude_executable() -> str | None:
     return shutil.which("claude")
 
 
+AnswerTable: TypeAlias = Mapping[str, str | list[str]]
+
+
+class JsonMapping(Protocol):
+    """Read-only JSON-object mapping accepted at wire boundaries."""
+
+    def keys(self) -> Iterable[str]: ...
+    def get(self, key: str, default: Any = None, /) -> Any: ...
+    def items(self) -> Iterable[Any]: ...
+    def values(self) -> Iterable[Any]: ...
+    def __getitem__(self, key: str, /) -> Any: ...
+    def __contains__(self, key: object, /) -> bool: ...
+    def __iter__(self) -> Iterator[str]: ...
+    def __len__(self) -> int: ...
+
+
+class MutableJsonMapping(JsonMapping, Protocol):
+    """Mutable JSON-object mapping for in-place wire payload helpers."""
+
+    def __setitem__(self, key: str, value: Any, /) -> None: ...
+    def setdefault(self, key: str, default: Any = None, /) -> Any: ...
+
+
+class WireObject(dict[str, Any]):
+    """Concrete JSON object crossing the Claude Code / mock-agent boundary."""
+
+
+class MockExpect(WireObject):
+    """Mock-agent step expectation JSON object."""
+
+
+class MockStep(WireObject):
+    """Mock-agent scripted assistant step JSON object."""
+
+
+class MockRole(WireObject):
+    """Mock-agent scripted role JSON object."""
+
+
+class MockScript(WireObject):
+    """Mock-agent top-level script JSON object."""
+
+
+class GoalItem(WireObject):
+    """Workflow goal entry JSON object."""
+
+
+class AskQuestion(WireObject):
+    """AskUserQuestion entry JSON object."""
+
+
+class RequestRecord(WireObject):
+    """Captured mock-agent HTTP request log entry."""
+
+
+class HookRecord(WireObject):
+    """Captured Claude Code hook log entry."""
+
+
+class EventRecord(WireObject):
+    """Captured Claude Code stream-json event entry."""
+
+
+class QuestionRecord(WireObject):
+    """Captured answered AskUserQuestion log entry."""
+
+
+class ToolResultBlock(WireObject):
+    """Captured tool_result content block."""
+
+
+class _HookCommand(WireObject):
+    """Claude Code hook command entry."""
+
+
+class _HookEntry(WireObject):
+    """Claude Code PreToolUse matcher entry."""
+
+
+@dataclass(frozen=True)
+class QuestionSplit:
+    """AskUserQuestion hook records partitioned at a role's first hook event."""
+
+    before: list[HookRecord]
+    after: list[HookRecord]
+
+
 @dataclass
 class RunResult:
     returncode: int
     stdout: str
-    requests: list[dict[str, Any]]
-    hooks: list[dict[str, Any]]
+    requests: list[RequestRecord]
+    hooks: list[HookRecord]
     stderr: str = ""
-    events: list[dict[str, Any]] = field(default_factory=list)
+    events: list[EventRecord] = field(default_factory=list)
     # One record per AskUserQuestion question the harness answered:
     # ``{"t": ms, "agent_type", "question", "header", "answer"}``.
-    questions: list[dict[str, Any]] = field(default_factory=list)
+    questions: list[QuestionRecord] = field(default_factory=list)
 
-    def first_request(self, role: str = "main") -> dict[str, Any]:
+    def first_request(self, role: str = "main") -> RequestRecord:
         for request in self.requests:
             if request.get("role") == role:
                 return request
@@ -99,30 +188,28 @@ class RunResult:
         """Everything the model saw from the user in the role's first request."""
         return json.dumps(self.first_request(role).get("messages"))
 
-    def questions_before(self, role: str = "grind-prework") -> list[dict[str, Any]]:
+    def questions_before(self, role: str = "grind-prework") -> list[HookRecord]:
         """See :func:`questions_before`."""
         return questions_before(self, role)
 
-    def questions_after(self, role: str = "grind-prework") -> list[dict[str, Any]]:
+    def questions_after(self, role: str = "grind-prework") -> list[HookRecord]:
         """See :func:`questions_after`."""
         return questions_after(self, role)
 
 
-def _split_at_role(
-    result: RunResult, role: str
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _split_at_role(result: RunResult, role: str) -> QuestionSplit:
     """AskUserQuestion hook records before / from `role`'s first hook event."""
-    before: list[dict[str, Any]] = []
-    after: list[dict[str, Any]] = []
+    before: list[HookRecord] = []
+    after: list[HookRecord] = []
     seen = False
     for record in result.hooks:
         seen = seen or record.get("agent_type") == role
         if record.get("tool_name") == "AskUserQuestion":
             (after if seen else before).append(record)
-    return before, after
+    return QuestionSplit(before=before, after=after)
 
 
-def questions_before(result: RunResult, role: str = "grind-prework") -> list[dict[str, Any]]:
+def questions_before(result: RunResult, role: str = "grind-prework") -> list[HookRecord]:
     """The `AskUserQuestion` hook records made before `role` first acted.
 
     ``hooks.jsonl`` is appended in call order, so this walks it and stops at
@@ -131,13 +218,13 @@ def questions_before(result: RunResult, role: str = "grind-prework") -> list[dic
     is returned. Pair it with :func:`questions_after` to assert the whole
     question round happened before prework and none came after (#1392 U10).
     """
-    return _split_at_role(result, role)[0]
+    return _split_at_role(result, role).before
 
 
-def questions_after(result: RunResult, role: str = "grind-prework") -> list[dict[str, Any]]:
+def questions_after(result: RunResult, role: str = "grind-prework") -> list[HookRecord]:
     """The `AskUserQuestion` hook records from `role`'s first event on, made
     by any agent including the main session; empty if `role` never ran."""
-    return _split_at_role(result, role)[1]
+    return _split_at_role(result, role).after
 
 
 class Harness:
@@ -186,7 +273,7 @@ class Harness:
             shutil.copyfile(shim, self.bin / f"{name}{EXE}")
             (self.bin / f"{name}{EXE}").chmod(0o755)
 
-    def write_gh_state(self, state: dict[str, Any]) -> None:
+    def write_gh_state(self, state: GhState | JsonMapping) -> None:
         payload = json.dumps(state, indent=1)
         tmp = self.gh_state.with_name(f".{self.gh_state.name}.{os.getpid()}.tmp")
         try:
@@ -196,10 +283,10 @@ class Harness:
             tmp.unlink(missing_ok=True)
             raise
 
-    def read_gh_state(self) -> dict[str, Any]:
+    def read_gh_state(self) -> GhState:
         raw = self.gh_state.read_text(encoding="utf-8")
         try:
-            return json.loads(raw)
+            return cast(GhState, json.loads(raw))
         except json.JSONDecodeError as error:
             preview = "<empty>" if not raw else repr(raw[:200])
             raise ValueError(
@@ -257,7 +344,7 @@ class Harness:
         """The `/grind` run-facts file of the current session (#1337)."""
         return self.home / ".clud" / "tmp" / "grind" / f"{self.session_id}.json"
 
-    def write_run_facts(self, facts: dict[str, Any]) -> Path:
+    def write_run_facts(self, facts: JsonMapping) -> Path:
         """Record run facts the way the router does, for the current session."""
         path = self.run_facts_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -290,12 +377,14 @@ class Harness:
             keep = [d for d in keep if not (Path(d) / f"clud{EXE}").exists()]
         return os.pathsep.join(keep)
 
-    def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        env = {
-            name: os.environ[name]
-            for name in ("LANG", "LC_ALL", "TERM", "SYSTEMROOT", "TEMP", "TMP")
-            if name in os.environ
-        }
+    def env(self, extra: dict[str, str] | None = None) -> EnvDict:
+        env = EnvDict(
+            {
+                name: os.environ[name]
+                for name in ("LANG", "LC_ALL", "TERM", "SYSTEMROOT", "TEMP", "TMP")
+                if name in os.environ
+            }
+        )
         env.update(
             {
                 "PATH": self.path(),
@@ -322,7 +411,7 @@ class Harness:
         self,
         *,
         cmd_scan: bool = True,
-        answers: dict[str, Any] | None = None,
+        answers: AnswerTable | None = None,
         record_scheduler: bool = False,
     ) -> Path:
         """A `--settings` file: the recorder, then clud's real command guard.
@@ -335,12 +424,17 @@ class Harness:
         ``logs/questions.jsonl`` (#1402); see :meth:`answer_args`.
         """
         record = f'"{sys.executable}" "{HERE / "record_hook.py"}" "{self.logs / "hooks.jsonl"}"'
-        pre = [{"type": "command", "command": record}]
+        pre: list[_HookCommand] = [_HookCommand({"type": "command", "command": record})]
         if cmd_scan:
             pre.append(
-                {"type": "command", "command": f'"{self.clud.parent / ("clud-cmd-scan" + EXE)}"'}
+                _HookCommand(
+                    {
+                        "type": "command",
+                        "command": f'"{self.clud.parent / ("clud-cmd-scan" + EXE)}"',
+                    }
+                )
             )
-        pre_entries: list[dict[str, Any]] = []
+        pre_entries: list[_HookEntry] = []
         if answers is not None:
             answers_path = self.root / "answers.json"
             answers_path.write_text(json.dumps(answers, indent=1), encoding="utf-8")
@@ -349,9 +443,14 @@ class Harness:
                 f'"{answers_path}" "{self.logs / "questions.jsonl"}"'
             )
             pre_entries.append(
-                {"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": answer}]}
+                _HookEntry(
+                    {
+                        "matcher": "AskUserQuestion",
+                        "hooks": [{"type": "command", "command": answer}],
+                    }
+                )
             )
-        pre_entries.append({"matcher": "*", "hooks": pre})
+        pre_entries.append(_HookEntry({"matcher": "*", "hooks": pre}))
         settings = {
             "hooks": {
                 "PreToolUse": pre_entries,
@@ -403,7 +502,7 @@ class Harness:
     # ---- running ---------------------------------------------------------------
 
     @contextmanager
-    def backend(self, script: dict[str, Any]) -> Iterator[str]:
+    def backend(self, script: MockScript | JsonMapping) -> Iterator[str]:
         script_path = self.root / "script.json"
         script_path.write_text(json.dumps(script, indent=1), encoding="utf-8")
         port_file = self.root / "backend.port"
@@ -443,14 +542,14 @@ class Harness:
     def run(
         self,
         prompt: str,
-        script: dict[str, Any],
+        script: MockScript | JsonMapping,
         *,
         skip_permissions: bool = True,
         cmd_scan: bool = True,
         extra_args: list[str] | None = None,
         extra_env: dict[str, str] | None = None,
         timeout: float = 120,
-        answers: dict[str, Any] | None = None,
+        answers: AnswerTable | None = None,
         cwd: Path | None = None,
     ) -> RunResult:
         if self._session_used:
@@ -491,17 +590,22 @@ class Harness:
             returncode=result.returncode,
             stdout=result.stdout or "",
             stderr=result.stderr or "",
-            requests=_jsonl(self.logs / "requests.jsonl"),
-            hooks=_jsonl(self.logs / "hooks.jsonl"),
-            questions=_jsonl(self.logs / "questions.jsonl"),
-            events=[
-                e for e in (_json_or_none(line) for line in (result.stdout or "").splitlines()) if e
-            ],
+            requests=cast(list[RequestRecord], _jsonl(self.logs / "requests.jsonl")),
+            hooks=cast(list[HookRecord], _jsonl(self.logs / "hooks.jsonl")),
+            questions=cast(list[QuestionRecord], _jsonl(self.logs / "questions.jsonl")),
+            events=cast(
+                list[EventRecord],
+                [
+                    e
+                    for e in (_json_or_none(line) for line in (result.stdout or "").splitlines())
+                    if e
+                ],
+            ),
         )
 
     # ---- running through clud ----------------------------------------------------
 
-    def clud_env(self, base_url: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    def clud_env(self, base_url: str, extra: dict[str, str] | None = None) -> EnvDict:
         """Env for a real `clud --openrouter` launch against the mock (#1984).
 
         The OpenRouter key comes from a test vault, the direct route's
@@ -560,7 +664,7 @@ class Harness:
     def run_clud(
         self,
         prompt: str,
-        script: dict[str, Any],
+        script: MockScript | JsonMapping,
         *,
         provider: str = "--openrouter",
         model: str | None = None,
@@ -632,17 +736,22 @@ class Harness:
             returncode=result.returncode,
             stdout=result.stdout or "",
             stderr=result.stderr or "",
-            requests=_jsonl(self.logs / "requests.jsonl"),
-            hooks=_jsonl(self.logs / "hooks.jsonl"),
-            events=[
-                e for e in (_json_or_none(line) for line in (result.stdout or "").splitlines()) if e
-            ],
+            requests=cast(list[RequestRecord], _jsonl(self.logs / "requests.jsonl")),
+            hooks=cast(list[HookRecord], _jsonl(self.logs / "hooks.jsonl")),
+            events=cast(
+                list[EventRecord],
+                [
+                    e
+                    for e in (_json_or_none(line) for line in (result.stdout or "").splitlines())
+                    if e
+                ],
+            ),
         )
 
     def run_clud_interactive(
         self,
         prompt: str,
-        script: dict[str, Any],
+        script: MockScript | JsonMapping,
         *,
         model: str,
         finished: str,
@@ -746,29 +855,29 @@ class Harness:
             returncode=code,
             stdout=output,
             stderr="",
-            requests=_jsonl(self.logs / "requests.jsonl"),
-            hooks=_jsonl(self.logs / "hooks.jsonl"),
+            requests=cast(list[RequestRecord], _jsonl(self.logs / "requests.jsonl")),
+            hooks=cast(list[HookRecord], _jsonl(self.logs / "hooks.jsonl")),
             events=[],
         )
 
 
-def tool_results(result: RunResult) -> list[dict[str, Any]]:
+def tool_results(result: RunResult) -> list[ToolResultBlock]:
     """Every `tool_result` block the session's JSONL stream reported."""
-    found: list[dict[str, Any]] = []
+    found: list[ToolResultBlock] = []
     for event in result.events:
         if event.get("type") != "user":
             continue
         content = (event.get("message") or {}).get("content")
         if isinstance(content, list):
             found.extend(
-                block
+                cast(ToolResultBlock, block)
                 for block in content
                 if isinstance(block, dict) and block.get("type") == "tool_result"
             )
     return found
 
 
-def tool_result_text(block: dict[str, Any]) -> str:
+def tool_result_text(block: JsonMapping) -> str:
     content = block.get("content")
     if isinstance(content, str):
         return content
@@ -777,7 +886,7 @@ def tool_result_text(block: dict[str, Any]) -> str:
     return json.dumps(content)
 
 
-def _json_or_none(line: str) -> dict[str, Any] | None:
+def _json_or_none(line: str) -> dict[str, JsonValue] | None:
     try:
         value = json.loads(line)
     except ValueError:
@@ -785,7 +894,7 @@ def _json_or_none(line: str) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
-def _jsonl(path: Path) -> list[dict[str, Any]]:
+def _jsonl(path: Path) -> list[dict[str, JsonValue]]:
     if not path.is_file():
         return []
     return [

@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+
+from ci.ci_types import JsonValue
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "crates" / "clud-bin" / "assets" / "tools" / "github" / "pr_merge_watch.py"
@@ -95,7 +98,7 @@ def arg_value(args: tuple[str, ...], key: str) -> str | None:
     return None
 
 
-def fake_gh(pages: dict[str | None, object], calls: list[tuple[str, ...]]):
+def fake_gh(pages: Mapping[str | None, JsonValue], calls: list[tuple[str, ...]]):
     """Serve page by `after` cursor; the first query carries no cursor."""
 
     def gh_json(*args: str):
@@ -146,7 +149,7 @@ def test_failure_on_a_later_page_is_visible(watcher, monkeypatch):
     ids=["call-failed", "no-object", "third-page-failed"],
 )
 def test_pagination_failure_is_never_green(watcher, monkeypatch, second):
-    pages: dict[str | None, object] = {
+    pages: dict[str | None, JsonValue] = {
         None: first_page([check_run(i) for i in range(100)], "c1"),
         "c1": second,
     }

@@ -13,7 +13,7 @@ TOOL_DIR = Path(__file__).resolve().parents[1] / "crates" / "clud-bin" / "assets
 def _load():
     if str(TOOL_DIR) not in sys.path:
         sys.path.insert(0, str(TOOL_DIR))
-    import patch
+    import patch  # pyright: ignore[reportMissingImports]
 
     return patch
 

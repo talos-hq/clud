@@ -11,8 +11,10 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from textwrap import dedent
+from typing import Any
 
 import pytest
 import tomllib
@@ -23,6 +25,9 @@ from ci.ci_matrix import (
     SDIST_TARGET,
     SUITES,
     TARGETS,
+    Mode,
+    Strategy,
+    TargetTier,
     build_matrix,
     exec_matrix,
     release_matrix,
@@ -30,10 +35,17 @@ from ci.ci_matrix import (
     selected,
     static_musl_matrix,
 )
+from ci.ci_types import JsonValue, StrMap
 from ci.platforms import IS_LINUX
 
-CI_YML = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+CI_YML = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
 BUILD_YML = CI_YML.with_name("_build-target.yml")
+
+
+def _include_rows(matrix: Mapping[str, JsonValue]) -> list[Any]:
+    rows = matrix["include"]
+    assert isinstance(rows, list)
+    return rows
 
 
 def test_final_gate_uses_shared_source_and_independent_skip_proofs() -> None:
@@ -73,7 +85,7 @@ def test_every_target_is_unique():
 
 def test_core_tier_avoids_hosted_macos():
     """The ci-test tier may add Windows, but macOS is reserved for full CI."""
-    core = selected("core")
+    core = selected(TargetTier.CORE)
     families = {triple.split("-")[2] for triple in (target.triple for target in core)}
     assert families == {"linux", "windows"}
 
@@ -81,9 +93,9 @@ def test_core_tier_avoids_hosted_macos():
 def test_full_and_release_include_both_hosted_macos_architectures():
     from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
 
-    full = {target.triple for target in selected("full")}
+    full = {target.triple for target in selected(TargetTier.FULL)}
     assert {"aarch64-apple-darwin", "x86_64-apple-darwin"} <= full
-    release = {entry["target"] for entry in release_matrix()["include"]}
+    release = {entry["target"] for entry in _include_rows(release_matrix())}
     assert {"aarch64-apple-darwin", "x86_64-apple-darwin"} <= release
     workflow = CI_YML.read_text(encoding="utf-8")
     arm = _job_block(workflow, "build-macos-arm")
@@ -116,8 +128,8 @@ def test_full_and_release_include_both_hosted_macos_architectures():
 
 
 def test_release_keeps_six_wheels_and_builds_two_separate_static_linux_assets() -> None:
-    wheels = release_matrix()["include"]
-    musl = static_musl_matrix()["include"]
+    wheels = _include_rows(release_matrix())
+    musl = _include_rows(static_musl_matrix())
     assert len(wheels) == 6
     assert {row["target"] for row in musl} == {
         "x86_64-unknown-linux-musl",
@@ -130,16 +142,16 @@ def test_release_keeps_six_wheels_and_builds_two_separate_static_linux_assets() 
 
 
 def test_full_tier_is_a_superset_of_core():
-    core = {target.triple for target in selected("core")}
-    full = {target.triple for target in selected("full")}
+    core = {target.triple for target in selected(TargetTier.CORE)}
+    full = {target.triple for target in selected(TargetTier.FULL)}
     assert core < full
     assert full == {target.triple for target in TARGETS}
 
 
 def test_minimal_and_extended_modes_are_strict_subsets():
-    minimal = {target.triple for target in selected("minimal")}
-    extended = {target.triple for target in selected("extended")}
-    full = {target.triple for target in selected("full")}
+    minimal = {target.triple for target in selected(Mode.MINIMAL)}
+    extended = {target.triple for target in selected(Mode.EXTENDED)}
+    full = {target.triple for target in selected(Mode.FULL)}
     assert minimal == {"x86_64-unknown-linux-gnu"}
     assert minimal < extended < full
 
@@ -147,23 +159,23 @@ def test_minimal_and_extended_modes_are_strict_subsets():
 @pytest.mark.parametrize(
     ("event", "dispatch", "labels", "expected"),
     [
-        ("pull_request", "", "", "minimal"),
-        ("pull_request", "", "ci-test", "extended"),
-        ("pull_request", "", "ci-full", "full"),
-        ("pull_request", "", "ci-test,ci-full", "full"),
-        ("pull_request", "", "ci:full", "full"),
-        ("push", "", "", "minimal"),
-        ("merge_group", "", "", "minimal"),
-        ("schedule", "", "", "full"),
+        ("pull_request", "", "", Mode.MINIMAL),
+        ("pull_request", "", "ci-test", Mode.EXTENDED),
+        ("pull_request", "", "ci-full", Mode.FULL),
+        ("pull_request", "", "ci-test,ci-full", Mode.FULL),
+        ("pull_request", "", "ci:full", Mode.FULL),
+        ("push", "", "", Mode.MINIMAL),
+        ("merge_group", "", "", Mode.MINIMAL),
+        ("schedule", "", "", Mode.FULL),
     ],
 )
 def test_resolve_tier(event, dispatch, labels, expected):
-    assert resolve_tier(event, dispatch, labels) == expected
+    assert resolve_tier(event, dispatch, labels) is expected
 
 
 def test_full_dispatch_requires_exact_candidate_sha():
-    assert resolve_tier("workflow_dispatch", "full", "", "a" * 40, "a" * 40, True) == "full"
-    assert resolve_tier("workflow_dispatch", "full", "", "a" * 40, "b" * 40, True) == "full"
+    assert resolve_tier("workflow_dispatch", "full", "", "a" * 40, "a" * 40, True) is Mode.FULL
+    assert resolve_tier("workflow_dispatch", "full", "", "a" * 40, "b" * 40, True) is Mode.FULL
     with pytest.raises(ValueError, match="provenance"):
         resolve_tier("workflow_dispatch", "full", "", "a" * 40, "b" * 40, False)
     with pytest.raises(ValueError, match="candidate"):
@@ -377,7 +389,7 @@ def test_every_target_cross_compiles_on_linux():
     escaping to its own native runner reintroduces the cold C++ build the
     redesign exists to delete.
     """
-    include = build_matrix(selected("full"))["include"]
+    include = _include_rows(build_matrix(selected(Mode.FULL)))
     assert len(include) == len(TARGETS)
     assert all(entry["runs-on"] == "ubuntu-24.04" for entry in include)
 
@@ -387,7 +399,7 @@ def test_darwin_and_windows_use_the_soldr_blessed_cross_path():
     `cargo xwin` / `cargo zigbuild`; (cross-lint: allow — named on purpose)
     `soldr build` is the blessed surface. Pinning this here keeps a future
     edit from silently regressing to a hand-installed cross wrapper."""
-    include = build_matrix(selected("full"))["include"]
+    include = _include_rows(build_matrix(selected(Mode.FULL)))
     crossed = [
         entry for entry in include if "apple" in entry["target"] or "windows" in entry["target"]
     ]
@@ -398,7 +410,7 @@ def test_darwin_and_windows_use_the_soldr_blessed_cross_path():
 def test_no_target_uses_a_hand_installed_cross_wrapper_for_msvc_or_darwin():
     for target in TARGETS:
         if "windows" in target.triple or "apple" in target.triple:
-            assert target.strategy == "soldr", target.triple
+            assert target.strategy is Strategy.SOLDR, target.triple
 
 
 def test_cross_argv_never_routes_apple_or_msvc_through_a_banned_tool():
@@ -457,7 +469,7 @@ def test_gnu_linux_is_now_soldr_owned_and_refuses_zig():
 
 
 def test_test_matrix_always_uses_native_runners():
-    include = exec_matrix(selected("full"))["include"]
+    include = _include_rows(exec_matrix(selected(Mode.FULL)))
     assert len(include) == len(TARGETS) * len(SUITES)
     expected = {target.triple: target.exec_runs_on for target in TARGETS}
     for entry in include:
@@ -466,7 +478,7 @@ def test_test_matrix_always_uses_native_runners():
 
 
 def test_release_matrix_ships_exactly_one_sdist():
-    include = release_matrix()["include"]
+    include = _include_rows(release_matrix())
     sdists = [entry for entry in include if entry["include-sdist"]]
     assert len(sdists) == 1
     assert sdists[0]["target"] == SDIST_TARGET
@@ -512,7 +524,7 @@ def test_macos_three_tier_ci_and_timeout_floors() -> None:
 
 
 def test_release_matrix_artifact_names_are_unique_and_complete():
-    include = release_matrix()["include"]
+    include = _include_rows(release_matrix())
     artifacts = [entry["artifact"] for entry in include]
     assert len(artifacts) == len(TARGETS) == len(set(artifacts))
     assert all(name.startswith("wheels-") for name in artifacts)
@@ -528,7 +540,7 @@ def test_release_matrix_uses_the_same_strategies_as_ci():
     def strategies(matrix):
         return {entry["target"]: entry["strategy"] for entry in matrix["include"]}
 
-    assert strategies(build_matrix(selected("full"))) == strategies(release_matrix())
+    assert strategies(build_matrix(selected(Mode.FULL))) == strategies(release_matrix())
 
 
 def test_ci_never_runs_rust_doctests():
@@ -606,7 +618,8 @@ def test_ci_yml_job_configuration_matches_the_targets_table():
         declared_builds[triple.group(1)] = (runner.group(1), strategy.group(1))
 
     assert declared_builds == {
-        triple: (target.build_runs_on, target.strategy) for triple, target in expected.items()
+        triple: (target.build_runs_on, target.strategy.to_wire())
+        for triple, target in expected.items()
     }
 
     test_blocks = re.findall(
@@ -637,8 +650,8 @@ def test_ci_yml_never_requests_a_release_profile():
 def test_matrices_are_json_serializable_for_github_actions():
     """`fromJSON()` in the workflow needs valid, single-line JSON."""
     for matrix in (
-        build_matrix(selected("full")),
-        exec_matrix(selected("core")),
+        build_matrix(selected(Mode.FULL)),
+        exec_matrix(selected(TargetTier.CORE)),
         release_matrix(),
         static_musl_matrix(),
     ):
@@ -649,26 +662,26 @@ def test_matrices_are_json_serializable_for_github_actions():
 
 def test_ci_windows_label_selects_linux_x64_and_windows_x64():
     """#1310 fast Windows iteration; #1652 keeps the routine Linux x64 lanes."""
-    assert resolve_tier("pull_request", "", "ci-windows") == "windows"
-    assert [t.triple for t in selected("windows")] == [
+    assert resolve_tier("pull_request", "", "ci-windows") is Mode.WINDOWS
+    assert [t.triple for t in selected(Mode.WINDOWS)] == [
         "x86_64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
     ]
     # Merge-gating tiers win when both labels are present.
-    assert resolve_tier("pull_request", "", "ci-windows,ci-test") == "extended"
-    assert resolve_tier("pull_request", "", "ci-windows,ci-full") == "full"
+    assert resolve_tier("pull_request", "", "ci-windows,ci-test") is Mode.EXTENDED
+    assert resolve_tier("pull_request", "", "ci-windows,ci-full") is Mode.FULL
 
 
 def test_ci_macos_label_selects_linux_x64_and_both_darwin_triples():
     """Native macOS evidence without ci-full's Windows and Linux ARM lanes."""
-    assert resolve_tier("pull_request", "", "ci-macos") == "macos"
-    assert [t.triple for t in selected("macos")] == [
+    assert resolve_tier("pull_request", "", "ci-macos") is Mode.MACOS
+    assert [t.triple for t in selected(Mode.MACOS)] == [
         "x86_64-unknown-linux-gnu",
         "aarch64-apple-darwin",
         "x86_64-apple-darwin",
     ]
-    assert resolve_tier("pull_request", "", "ci-macos,ci-test") == "extended"
-    assert resolve_tier("pull_request", "", "ci-macos,ci-full") == "full"
+    assert resolve_tier("pull_request", "", "ci-macos,ci-test") is Mode.EXTENDED
+    assert resolve_tier("pull_request", "", "ci-macos,ci-full") is Mode.FULL
     from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
 
     with pytest.raises(ValueError, match="ci-full"):
@@ -779,7 +792,9 @@ _LINT_COMMANDS = re.compile(
 )
 
 #: The static half of `lint`, in order. Each command runs exactly once.
-STATIC_LINT_COMMANDS = (".venv/bin/python ci/lint.py --static-only --within-soldr-lint",)
+STATIC_LINT_COMMANDS = (
+    "PYTHONPATH=. .venv/bin/python ci/lint.py --static-only --within-soldr-lint",
+)
 
 
 def _ci_jobs() -> dict:
@@ -1746,7 +1761,7 @@ def _run_matrix_cli(
     event_name: str,
     changed: list[str],
     pr_labels: str = "",
-) -> dict[str, str]:
+) -> StrMap:
     from ci import ci_matrix
 
     listing = tmp_path / "changed-files.txt"
@@ -1758,7 +1773,7 @@ def _run_matrix_cli(
         argv.extend(["--pr-labels", pr_labels])
     assert ci_matrix.main(argv) == 0
     lines = capsys.readouterr().out.splitlines()
-    return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("::"))
+    return StrMap(line.split("=", 1) for line in lines if "=" in line and not line.startswith("::"))
 
 
 def test_test_004_integration_edit_selects_linux_integration_only(
@@ -1972,11 +1987,19 @@ def test_default_branch_reuse_uses_forge_pool_labels_not_retired_runner_var() ->
     assert hosted_reused.skip_unit_reuse is True
 
 
-def _callee_required_permissions(doc: dict[str, object]) -> dict[str, str]:
+class WorkflowDoc(dict[str, object]):
+    """Parsed YAML workflow document."""
+
+
+class WorkflowDocs(dict[str, WorkflowDoc]):
+    """Workflow filename to parsed YAML document mapping."""
+
+
+def _callee_required_permissions(doc: WorkflowDoc) -> StrMap:
     rank = {"none": 0, "read": 1, "write": 2}
     top = doc.get("permissions")
     top_perms = top if isinstance(top, dict) else {}
-    needed: dict[str, str] = {}
+    needed = StrMap()
     jobs = doc.get("jobs")
     if not isinstance(jobs, dict):
         return needed
@@ -1997,11 +2020,13 @@ def test_reusable_workflow_callers_grant_all_callee_permissions() -> None:
     import yaml
 
     wf_dir = CI_YML.parent
-    docs: dict[str, dict[str, object]] = {
-        path.name: loaded
-        for path in sorted(wf_dir.glob("*.yml"))
-        if isinstance((loaded := yaml.safe_load(path.read_text(encoding="utf-8"))), dict)
-    }
+    docs = WorkflowDocs(
+        {
+            path.name: WorkflowDoc(loaded)
+            for path in sorted(wf_dir.glob("*.yml"))
+            if isinstance((loaded := yaml.safe_load(path.read_text(encoding="utf-8"))), dict)
+        }
+    )
     rank = {"none": 0, "read": 1, "write": 2}
     errors: list[str] = []
     for caller_name, doc in docs.items():

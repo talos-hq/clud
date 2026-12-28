@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import json
 import threading
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import StrMap
 from tests import process
 from tests._timeouts import scaled_float, scaled_http_conn
 
@@ -37,11 +39,18 @@ _COMPACT_PAYLOAD = {
 }
 
 
+@dataclass(frozen=True)
+class _RecordedRequest:
+    path: str
+    headers: StrMap
+    body: bytes
+
+
 class _FakeCompactServer:
     """A Codex compaction endpoint that records every request it receives."""
 
     def __init__(self) -> None:
-        self.requests: list[tuple[str, dict[str, str], bytes]] = []
+        self.requests: list[_RecordedRequest] = []
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -51,7 +60,9 @@ class _FakeCompactServer:
             def do_POST(self) -> None:
                 size = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(size)
-                owner.requests.append((self.path, dict(self.headers), body))
+                owner.requests.append(
+                    _RecordedRequest(path=self.path, headers=StrMap(self.headers), body=body)
+                )
                 payload = json.dumps(_COMPACT_PAYLOAD).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -139,7 +150,8 @@ def test_serve_codex_answers_responses_compact(
         # fields clud's own typed compaction view does not model.
         assert json.loads(body) == _COMPACT_PAYLOAD
         assert len(upstream.requests) == 1
-        path, headers, raw = upstream.requests[0]
+        req = upstream.requests[0]
+        path, headers, raw = req.path, req.headers, req.body
         assert path.endswith("/responses/compact"), path
         forwarded = json.loads(raw)
         assert forwarded["model"] == "gpt-5.1-codex"

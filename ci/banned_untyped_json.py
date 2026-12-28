@@ -21,6 +21,7 @@ def _text(node: Node) -> bytes:
     return b"".join((node.text or b"").split())
 
 
+# stringly: edge
 def _owner(node: Node, explicit: bytes | None) -> str | None:
     parent = node.parent
     while parent is not None:
@@ -49,11 +50,14 @@ def violations(source: bytes) -> Counter[str]:
     return counts
 
 
-def inventory() -> dict[str, int]:
-    result: dict[str, int] = {}
+TARGET_DIR = "target"
+
+
+def inventory() -> Counter[str]:
+    result: Counter[str] = Counter()
     for directory in ("crates", "testbins", "dylints"):
         for file in (ROOT / directory).rglob("*.rs"):
-            if "target" in file.parts:
+            if TARGET_DIR in file.parts:
                 continue
             for name, count in violations(file.read_bytes()).items():
                 result[f"{file.relative_to(ROOT).as_posix()}::{name}"] = count
@@ -62,7 +66,7 @@ def inventory() -> dict[str, int]:
 
 def main() -> int:
     budget: dict[str, int] = json.loads(BASELINE.read_text(encoding="utf-8"))
-    failures = Counter(inventory()) - Counter(budget)
+    failures = inventory() - Counter(budget)
     for location, count in sorted(failures.items()):
         print(
             f"{location}: {count} new untyped JSON decode(s); "

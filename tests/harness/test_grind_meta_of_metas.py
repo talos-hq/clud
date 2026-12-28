@@ -30,13 +30,26 @@ from __future__ import annotations
 import json
 import re
 import shlex
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tests.harness.harness import Harness, RunResult
+from ci.ci_types import StrIntMap
+from tests.harness.harness import (
+    Harness,
+    JsonMapping,
+    MockRole,
+    MockScript,
+    MockStep,
+    RunResult,
+    WireObject,
+)
 from tests.harness.worlds import (
     GRIND_MARKER,
     STAGED,
+    GhState,
+    IssueRecord,
     _issue,
     _world,
     regroupable,
@@ -61,27 +74,56 @@ PREVIOUS = "<details><summary>Previous content</summary>"
 EMPTY = "no children after regrouping"
 
 
-def _structured(value: dict[str, Any]) -> dict[str, Any]:
-    return {"tool_use": {"name": "StructuredOutput", "input": value}}
+@dataclass(frozen=True)
+class IssueGroup:
+    """One named feature group and its member issue numbers."""
+
+    name: str
+    children: list[int]
 
 
-def _bash(command: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+@dataclass(frozen=True)
+class RegroupPlan:
+    """Commands, undo log, and group-to-sub-meta map for a regroup pass."""
+
+    commands: list[str]
+    undo: list[WireObject]
+    where: StrIntMap
 
 
-def _write(path: Path, content: str) -> dict[str, Any]:
-    return {"tool_use": {"name": "Write", "input": {"file_path": str(path), "content": content}}}
+@dataclass(frozen=True)
+class _RegroupRun:
+    before: GhState
+    after: GhState
+    undo: list[WireObject]
+    plan: WireObject
 
 
-def _after(expect: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+def _structured(value: JsonMapping) -> MockStep:
+    return MockStep({"tool_use": {"name": "StructuredOutput", "input": value}})
+
+
+def _bash(command: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Bash", "input": {"command": command, "description": "grind"}}}
+    )
+
+
+def _write(path: Path, content: str) -> MockStep:
+    return MockStep(
+        {"tool_use": {"name": "Write", "input": {"file_path": str(path), "content": content}}}
+    )
+
+
+def _after(expect: JsonMapping, step: JsonMapping) -> MockStep:
     """`step`, first checking the previous step's tool results."""
-    return {**step, "expect": expect}
+    return MockStep({**step, "expect": expect})
 
 
-def _role(
-    name: str, role: str, prompt: str | list[str], steps: list[dict[str, Any]]
-) -> dict[str, Any]:
-    return {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": steps}
+def _role(name: str, role: str, prompt: str | list[str], steps: Sequence[JsonMapping]) -> MockRole:
+    return MockRole(
+        {"name": name, "match": MARK[role], "match_prompt": prompt, "steps": list(steps)}
+    )
 
 
 def _text(value: Any) -> str:
@@ -113,36 +155,38 @@ def _plan_path(h: Harness) -> Path:
     return Path(h.repo) / ".clud" / "grind" / "plan.json"
 
 
-def _chain(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _chain(steps: Sequence[JsonMapping]) -> list[MockStep]:
     """Each step after the first expects the previous one to have succeeded."""
-    return [s if i == 0 else _after(OK, s) for i, s in enumerate(steps)]
+    return [MockStep(s) if i == 0 else _after(OK, s) for i, s in enumerate(steps)]
 
 
-def _main_only(steps: list[dict[str, Any]]) -> dict[str, Any]:
-    tail = _after(OK, {"text": "GRIND_DONE"}) if steps else {"text": "GRIND_DONE"}
-    return {"default_text": "OK", "roles": [{"name": "main", "steps": [*_chain(steps), tail]}]}
+def _main_only(steps: Sequence[JsonMapping]) -> MockScript:
+    tail = _after(OK, {"text": "GRIND_DONE"}) if steps else MockStep({"text": "GRIND_DONE"})
+    return MockScript(
+        {"default_text": "OK", "roles": [{"name": "main", "steps": [*_chain(steps), tail]}]}
+    )
 
 
 # ---- fake GitHub views ---------------------------------------------------------
 
 
-def _iss(state: dict[str, Any], n: int) -> dict[str, Any]:
-    return state["issues"][str(n)]
+def _iss(state: JsonMapping, n: int) -> IssueRecord:
+    return IssueRecord(state["issues"][str(n)])
 
 
-def _parent(state: dict[str, Any], n: int) -> int | None:
+def _parent(state: JsonMapping, n: int) -> int | None:
     return _iss(state, n).get("parent")
 
 
-def _subs(state: dict[str, Any], n: int) -> set[int]:
+def _subs(state: JsonMapping, n: int) -> set[int]:
     return {int(s["number"]) for s in _iss(state, n).get("sub_issues", [])}
 
 
-def _calls(state: dict[str, Any], *head: str) -> list[list[str]]:
+def _calls(state: JsonMapping, *head: str) -> list[list[str]]:
     return [c for c in state.get("calls", []) if c[: len(head)] == list(head)]
 
 
-def _marked(issue: dict[str, Any]) -> bool:
+def _marked(issue: JsonMapping) -> bool:
     body = issue.get("body", "")
     return V1 in body or GRIND_MARKER in body or "grind:meta" in issue.get("labels", [])
 
@@ -174,13 +218,11 @@ def _attach(parent: int, child: int, *, replace: bool) -> str:
     return cmd + (" -F replace_parent=true" if replace else "")
 
 
-def _rewrite(n: int, old: dict[str, Any]) -> dict[str, Any]:
-    return {"op": "rewrite", "issue": n, "title": old["title"], "body": old["body"]}
+def _rewrite(n: int, old: JsonMapping) -> WireObject:
+    return WireObject({"op": "rewrite", "issue": n, "title": old["title"], "body": old["body"]})
 
 
-def _regroup(
-    state: dict[str, Any], groups: list[tuple[str, list[int]]]
-) -> tuple[list[str], list[dict[str, Any]], dict[str, int]]:
+def _regroup(state: JsonMapping, groups: Sequence[IssueGroup]) -> RegroupPlan:
     """Section 2b against `state`: (commands, undo entries, group -> sub-meta)."""
     issues = state["issues"]
     subs = [n for n in sorted(_subs(state, TOP)) if _subs(state, n)]
@@ -190,14 +232,17 @@ def _regroup(
     # fake_gh numbers a new issue after every issue *and* PR number.
     next_id = max([int(k) for k in issues] + [int(p["number"]) for p in state.get("prs", [])]) + 1
     cmds: list[str] = []
-    undo: list[dict[str, Any]] = []
-    where: dict[str, int] = {}
+    undo: list[WireObject] = []
+    where = StrIntMap()
     if len(groups) == 1:
-        where[groups[0][0]] = TOP
+        where[groups[0].name] = TOP
     else:
-        for name, kids in groups:
+        for group in groups:
+            name, kids = group.name, group.children
             if kids and all(k in protected for k in kids):
-                where[name] = _parent(state, kids[0])
+                parent = _parent(state, kids[0])
+                assert parent is not None
+                where[name] = parent
                 continue
             title = f"grind: {name}"
             if user:
@@ -208,84 +253,91 @@ def _regroup(
             else:
                 n = next_id
                 next_id += 1
-                undo.append({"op": "create", "issue": n})
+                undo.append(WireObject({"op": "create", "issue": n}))
                 cmds.append(_create(title, _group_body(name, kids)))
-                undo.append({"op": "reparent", "issue": n, "from": None, "to": TOP})
+                undo.append(WireObject({"op": "reparent", "issue": n, "from": None, "to": TOP}))
                 cmds.append(_attach(TOP, n, replace=False))
             where[name] = n
         for n in user:
             old = _iss(state, n)
             undo.append(_rewrite(n, old))
             cmds.append(_edit(n, old["title"], f"{V1}\n{EMPTY}" + _previous(old["body"])))
-    for name, kids in groups:
+    for group in groups:
+        name, kids = group.name, group.children
         for k in kids:
             if k in protected:
                 continue
             old_parent = _parent(state, k)
             if old_parent != where[name]:
-                undo.append({"op": "reparent", "issue": k, "from": old_parent, "to": where[name]})
+                undo.append(
+                    WireObject(
+                        {"op": "reparent", "issue": k, "from": old_parent, "to": where[name]}
+                    )
+                )
                 cmds.append(_attach(where[name], k, replace=True))
-    return cmds, undo, where
+    return RegroupPlan(commands=cmds, undo=undo, where=where)
 
 
-def _plan_doc(
-    groups: list[tuple[str, list[int]]], where: dict[str, int], bugs: list[int]
-) -> dict[str, Any]:
+def _plan_doc(groups: Sequence[IssueGroup], where: dict[str, int], bugs: list[int]) -> WireObject:
     feature = [
         {
             "stage": "feature",
-            "group": name,
-            "sub_meta": None if where[name] == TOP else where[name],
-            "children": [str(k) for k in kids],
+            "group": group.name,
+            "sub_meta": None if where[group.name] == TOP else where[group.name],
+            "children": [str(k) for k in group.children],
         }
-        for name, kids in groups
+        for group in groups
     ]
-    return {
-        "schema": "grind-plan/v1",
-        "run_id": RUN_ID,
-        "meta": str(TOP),
-        "structure": "meta_of_metas",
-        "stages": [
-            {"stage": "bugs", "base": "main", "children": [str(b) for b in bugs]},
-            feature[0],
-        ],
-        "deferred_groups": [
-            {"group": f["group"], "sub_meta": f["sub_meta"], "children": f["children"]}
-            for f in feature[1:]
-        ],
-    }
+    return WireObject(
+        {
+            "schema": "grind-plan/v1",
+            "run_id": RUN_ID,
+            "meta": str(TOP),
+            "structure": "meta_of_metas",
+            "stages": [
+                {"stage": "bugs", "base": "main", "children": [str(b) for b in bugs]},
+                feature[0],
+            ],
+            "deferred_groups": [
+                {"group": f["group"], "sub_meta": f["sub_meta"], "children": f["children"]}
+                for f in feature[1:]
+            ],
+        }
+    )
 
 
 def _regroup_run(
     h: Harness,
-    world: dict[str, Any],
-    groups: list[tuple[str, list[int]]],
+    world: GhState | JsonMapping,
+    groups: Sequence[IssueGroup],
     bugs: list[int],
-) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
-    """Seed `world`, run the scripted regroup; (before, after, undo, plan)."""
+) -> _RegroupRun:
+    """Seed `world`, run the scripted regroup; returns before, after, undo, plan."""
     h.write_gh_state(world)
     before = h.read_gh_state()
-    cmds, undo, where = _regroup(before, groups)
-    plan = _plan_doc(groups, where, bugs)
-    run = {"mode": "sequential", "meta": str(TOP), "undo": undo, "waiting_on_pr": None}
+    regroup = _regroup(before, groups)
+    plan = _plan_doc(groups, regroup.where, bugs)
+    run = {"mode": "sequential", "meta": str(TOP), "undo": regroup.undo, "waiting_on_pr": None}
     steps = [
         _write(_run_path(h), json.dumps(run, indent=1)),
-        *[_bash(c) for c in cmds],
+        *[_bash(c) for c in regroup.commands],
         _write(_plan_path(h), json.dumps(plan, indent=1)),
     ]
     result = h.run("start grind", _main_only(steps), timeout=300)
     assert result.returncode == 0, result.stdout[-3000:]
     _no_notes(result)
     after = h.read_gh_state()
-    saved_undo = json.loads(_run_path(h).read_text(encoding="utf-8"))["undo"]
-    saved_plan = json.loads(_plan_path(h).read_text(encoding="utf-8"))
-    return before, after, saved_undo, saved_plan
+    saved_undo = [
+        WireObject(entry) for entry in json.loads(_run_path(h).read_text(encoding="utf-8"))["undo"]
+    ]
+    saved_plan = WireObject(json.loads(_plan_path(h).read_text(encoding="utf-8")))
+    return _RegroupRun(before=before, after=after, undo=saved_undo, plan=saved_plan)
 
 
 # ---- worlds built here ---------------------------------------------------------
 
 
-def _backlog_with_bugs() -> dict[str, Any]:
+def _backlog_with_bugs() -> GhState:
     """`regroupable` (docs 2-5, cli 6-9 under #1) plus bugs #10 and #11."""
     state = regroupable()
     for n in (10, 11):
@@ -294,7 +346,7 @@ def _backlog_with_bugs() -> dict[str, Any]:
     return state
 
 
-def _two_user_metas() -> dict[str, Any]:
+def _two_user_metas() -> GhState:
     return _world(
         {
             1: _issue("meta: top", "Top-level meta."),
@@ -311,7 +363,7 @@ def _two_user_metas() -> dict[str, Any]:
     )
 
 
-def _one_user_meta() -> dict[str, Any]:
+def _one_user_meta() -> GhState:
     return _world(
         {
             1: _issue("meta: top", "Top-level meta."),
@@ -327,7 +379,7 @@ def _one_user_meta() -> dict[str, Any]:
     )
 
 
-def _three_user_metas() -> dict[str, Any]:
+def _three_user_metas() -> GhState:
     return _world(
         {
             1: _issue("meta: top", "Top-level meta."),
@@ -345,7 +397,7 @@ def _three_user_metas() -> dict[str, Any]:
     )
 
 
-def _grind_meta_plus_flat() -> dict[str, Any]:
+def _grind_meta_plus_flat() -> GhState:
     """`with_grind_sub_meta` (#3 marked, children 4 and 5) plus flat #6-#8."""
     state = with_grind_sub_meta()
     for n in (6, 7, 8):
@@ -354,7 +406,7 @@ def _grind_meta_plus_flat() -> dict[str, Any]:
     return state
 
 
-def _too_deep() -> dict[str, Any]:
+def _too_deep() -> GhState:
     """A user sub-meta chain #2 -> #8 under #1, so #8 sits at level 8."""
     issues = {1: _issue("meta: top", "Top-level meta.")}
     for n in range(2, 9):
@@ -368,8 +420,9 @@ def _too_deep() -> dict[str, Any]:
 
 
 def test_m1_regroup_creates_one_sub_meta_per_group_and_leaves_bugs(harness: Harness) -> None:
-    groups = [("docs", [2, 3, 4, 5]), ("cli", [6, 7, 8, 9])]
-    _, after, _, plan = _regroup_run(harness, _backlog_with_bugs(), groups, [10, 11])
+    groups = [IssueGroup("docs", [2, 3, 4, 5]), IssueGroup("cli", [6, 7, 8, 9])]
+    run = _regroup_run(harness, _backlog_with_bugs(), groups, [10, 11])
+    after, plan = run.after, run.plan
     docs, cli = 12, 13
     for n, name in ((docs, "docs"), (cli, "cli")):
         issue = _iss(after, n)
@@ -391,8 +444,9 @@ def test_m1_regroup_creates_one_sub_meta_per_group_and_leaves_bugs(harness: Harn
 
 
 def test_m2_user_sub_metas_are_reused_in_place(harness: Harness) -> None:
-    groups = [("docs", [4, 5, 6]), ("cli", [7, 8, 9])]
-    before, after, _, _ = _regroup_run(harness, _two_user_metas(), groups, [10])
+    groups = [IssueGroup("docs", [4, 5, 6]), IssueGroup("cli", [7, 8, 9])]
+    run = _regroup_run(harness, _two_user_metas(), groups, [10])
+    before, after = run.before, run.after
     assert not _calls(after, "issue", "create")
     assert set(after["issues"]) == set(before["issues"])
     for n, name in ((2, "docs"), (3, "cli")):
@@ -407,8 +461,9 @@ def test_m2_user_sub_metas_are_reused_in_place(harness: Harness) -> None:
 
 
 def test_m3_existing_sub_metas_are_reused_first_then_surplus_created(harness: Harness) -> None:
-    groups = [("docs", [4, 5, 6]), ("cli", [7, 8, 9])]
-    before, after, _, _ = _regroup_run(harness, _one_user_meta(), groups, [10])
+    groups = [IssueGroup("docs", [4, 5, 6]), IssueGroup("cli", [7, 8, 9])]
+    run = _regroup_run(harness, _one_user_meta(), groups, [10])
+    before, after = run.before, run.after
     creates = _calls(after, "issue", "create")
     assert len(creates) == 1, creates
     assert _iss(after, 2)["title"] == "grind: docs"
@@ -421,8 +476,9 @@ def test_m3_existing_sub_metas_are_reused_first_then_surplus_created(harness: Ha
 
 
 def test_m4_leftover_user_sub_meta_says_it_has_no_children(harness: Harness) -> None:
-    groups = [("docs", [5, 6, 9]), ("cli", [7, 8, 10])]
-    before, after, _, _ = _regroup_run(harness, _three_user_metas(), groups, [11])
+    groups = [IssueGroup("docs", [5, 6, 9]), IssueGroup("cli", [7, 8, 10])]
+    run = _regroup_run(harness, _three_user_metas(), groups, [11])
+    before, after = run.before, run.after
     assert not _calls(after, "issue", "create")
     left = _iss(after, 4)
     assert EMPTY in left["body"], left
@@ -434,8 +490,9 @@ def test_m4_leftover_user_sub_meta_says_it_has_no_children(harness: Harness) -> 
 
 
 def test_m5_grind_made_sub_meta_and_its_children_are_untouched(harness: Harness) -> None:
-    groups = [("group", [4, 5]), ("cli", [6, 7, 8])]
-    before, after, undo, _ = _regroup_run(harness, _grind_meta_plus_flat(), groups, [2])
+    groups = [IssueGroup("group", [4, 5]), IssueGroup("cli", [6, 7, 8])]
+    run = _regroup_run(harness, _grind_meta_plus_flat(), groups, [2])
+    before, after, undo = run.before, run.after, run.undo
     kept = _iss(after, 3)
     old = _iss(before, 3)
     assert (kept["title"], kept["body"], kept["labels"]) == (
@@ -457,15 +514,16 @@ def test_m5_grind_made_sub_meta_and_its_children_are_untouched(harness: Harness)
 def test_m5_sub_metas_rewritten_by_an_earlier_run_are_kept(harness: Harness) -> None:
     """Scenario 3, run 2: the user's sub-metas rewritten in run 1 now carry
     the marker, so the next run keeps them and changes nothing."""
-    groups = [("docs", [4, 5, 6]), ("cli", [7, 8, 9])]
-    _, first, _, _ = _regroup_run(harness, _two_user_metas(), groups, [10])
+    groups = [IssueGroup("docs", [4, 5, 6]), IssueGroup("cli", [7, 8, 9])]
+    first = _regroup_run(harness, _two_user_metas(), groups, [10]).after
     assert _iss(first, 2)["body"].startswith(V1)
     # Claude Code's Write refuses to overwrite a file this session never read.
     _run_path(harness).unlink()
     _plan_path(harness).unlink()
     # The next `/grind` is a new session, with its own run facts (#1337).
     harness.new_session()
-    before, after, undo, plan = _regroup_run(harness, {**first, "calls": []}, groups, [10])
+    run = _regroup_run(harness, {**first, "calls": []}, groups, [10])
+    before, after, undo, plan = run.before, run.after, run.undo, run.plan
     assert undo == []
     assert not _calls(after, "issue")
     assert not _calls(after, "api")
@@ -476,8 +534,9 @@ def test_m5_sub_metas_rewritten_by_an_earlier_run_are_kept(harness: Harness) -> 
 
 def test_m7_one_feature_group_creates_no_sub_meta(harness: Harness) -> None:
     state = _backlog_with_bugs()
-    groups = [("docs", [2, 3, 4, 5, 6, 7, 8, 9])]
-    before, after, undo, plan = _regroup_run(harness, state, groups, [10, 11])
+    groups = [IssueGroup("docs", [2, 3, 4, 5, 6, 7, 8, 9])]
+    run = _regroup_run(harness, state, groups, [10, 11])
+    before, after, undo, plan = run.before, run.after, run.undo, run.plan
     assert not _calls(after, "issue", "create")
     assert not _calls(after, "issue", "edit")
     assert not _calls(after, "api")
@@ -489,8 +548,9 @@ def test_m7_one_feature_group_creates_no_sub_meta(harness: Harness) -> None:
 
 
 def test_m8_undo_records_every_create_reparent_and_rewrite(harness: Harness) -> None:
-    groups = [("docs", [4, 5, 6]), ("cli", [7, 8, 9])]
-    before, after, undo, _ = _regroup_run(harness, _one_user_meta(), groups, [10])
+    groups = [IssueGroup("docs", [4, 5, 6]), IssueGroup("cli", [7, 8, 9])]
+    run = _regroup_run(harness, _one_user_meta(), groups, [10])
+    before, after, undo = run.before, run.after, run.undo
     ops = {u["op"] for u in undo}
     assert ops == {"create", "reparent", "rewrite"}, undo
     creates = [u["issue"] for u in undo if u["op"] == "create"]
@@ -529,7 +589,7 @@ def test_m8_undo_records_every_create_reparent_and_rewrite(harness: Harness) -> 
 # ---- M9: nesting guard ---------------------------------------------------------
 
 
-def _too_full() -> dict[str, Any]:
+def _too_full() -> GhState:
     """A user sub-meta #2 already holding 100 sub-issues (#3-#102), plus a
     loose feature child #103 and a bug #104 under #1."""
     issues = {
@@ -544,7 +604,7 @@ def _too_full() -> dict[str, Any]:
 
 
 def _guarded_move_fails(
-    harness: Harness, world: dict[str, Any], parent: int, child: int, reason: str
+    harness: Harness, world: GhState | JsonMapping, parent: int, child: int, reason: str
 ) -> None:
     """Move `child` under `parent`; GitHub refuses with `reason`, and the
     router reports it and stops before prework."""
@@ -588,7 +648,7 @@ def test_m9_full_parent_regroup_fails_before_prework(harness: Harness) -> None:
 # ---- M6: feature pick, one feature per run -------------------------------------
 
 
-def _goal_roles(h: Harness, goal: str) -> list[dict[str, Any]]:
+def _goal_roles(h: Harness, goal: str) -> list[MockRole]:
     """One goal's planner, worker, reviewer, integrator and lander.
 
     The branch is `grind/goal-<id>`, not `grind/<id>`: fake_gh reads a
@@ -643,7 +703,7 @@ def _goal_roles(h: Harness, goal: str) -> list[dict[str, Any]]:
     ]
 
 
-def _picked_world() -> dict[str, Any]:
+def _picked_world() -> GhState:
     """Top #1 with sub-metas #10 (docs: 2, 3) and #11 (cli: 4, 5)."""
     return _world(
         {

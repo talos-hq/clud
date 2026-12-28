@@ -79,6 +79,7 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -127,9 +128,33 @@ class _RepositoryState(dict):
         root["repositories"][name] = self
 
 
-def _load() -> tuple[Path, dict]:
+@dataclass(frozen=True)
+class _LoadedState:
+    path: Path
+    state: dict
+
+
+@dataclass(frozen=True)
+class _SearchTerms:
+    words: tuple[str, ...]
+    no_words: tuple[str, ...]
+    in_fields: frozenset[str]
+    labels: tuple[str, ...]
+    no_labels: tuple[str, ...]
+    state: str | None
+    head: str | None
+    base: str | None
+
+
+@dataclass(frozen=True)
+class _FoundComment:
+    issue_number: str
+    comment: dict
+
+
+def _load() -> _LoadedState:
     path = Path(os.environ["FAKE_GH_STATE"])
-    return path, json.loads(path.read_text(encoding="utf-8"))
+    return _LoadedState(path=path, state=json.loads(path.read_text(encoding="utf-8")))
 
 
 def _save(path: Path, state: dict) -> None:
@@ -243,7 +268,7 @@ def _too_long(body: str | None) -> bool:
 def _jq(expr: str, data: Any) -> list[Any]:  # noqa: C901
     """A tiny jq: ``.a.b``, ``.[]``, ``.[N]``, ``.["k"]``, ``|`` and ``length``."""
     step = re.compile(r'\.([A-Za-z_][\w-]*)|\.?\[(-?\d*)\]|\.?\["([^"]+)"\]')
-    values = [data]
+    values: list[Any] = [data]
     for segment in expr.split("|"):
         seg = segment.strip()
         if seg in ("", "."):
@@ -269,8 +294,7 @@ def _jq(expr: str, data: Any) -> list[Any]:  # noqa: C901
                         nxt.extend(v)
                 else:
                     i = int(index)
-                    ok = isinstance(v, list) and -len(v) <= i < len(v)
-                    nxt.append(v[i] if ok else None)
+                    nxt.append(v[i] if isinstance(v, list) and -len(v) <= i < len(v) else None)
             values = nxt
             pos = m.end()
     return values
@@ -319,60 +343,66 @@ def _current_branch() -> str | None:
     return None
 
 
-def _search_terms(query: str | None) -> dict[str, Any]:  # noqa: C901
+def _search_terms(query: str | None) -> _SearchTerms:  # noqa: C901
     """Split a GitHub search string into filters the fake understands."""
-    out: dict[str, Any] = {
-        "words": [],
-        "no_words": [],
-        "in": set(),
-        "labels": [],
-        "no_labels": [],
-        "state": None,
-        "head": None,
-        "base": None,
-    }
-    if not query:
-        return out
-    try:
-        tokens = shlex.split(query)
-    except ValueError:
-        tokens = query.split()
-    for token in tokens:
-        key, sep, value = token.partition(":")
-        low = key.lower()
-        if not sep or not value:
-            if token.startswith("-") and len(token) > 1:
-                out["no_words"].append(token[1:].lower())
-            else:
-                out["words"].append(token.lower())
-        elif low == "in":
-            out["in"].update(v.strip().lower() for v in value.split(","))
-        elif low == "label":
-            out["labels"].append(value)
-        elif low == "-label":
-            out["no_labels"].append(value)
-        elif low in ("is", "state") and value.lower() in ("open", "closed", "merged"):
-            out["state"] = value.lower()
-        elif low == "head":
-            out["head"] = value
-        elif low == "base":
-            out["base"] = value
-        # Other qualifiers (author:, sort:, is:issue, ...) are ignored.
-    return out
+    words: list[str] = []
+    no_words: list[str] = []
+    in_fields: set[str] = set()
+    labels: list[str] = []
+    no_labels: list[str] = []
+    state: str | None = None
+    head: str | None = None
+    base: str | None = None
+    if query:
+        try:
+            tokens = shlex.split(query)
+        except ValueError:
+            tokens = query.split()
+        for token in tokens:
+            key, sep, value = token.partition(":")
+            low = key.lower()
+            if not sep or not value:
+                if token.startswith("-") and len(token) > 1:
+                    no_words.append(token[1:].lower())
+                else:
+                    words.append(token.lower())
+            elif low == "in":
+                in_fields.update(v.strip().lower() for v in value.split(","))
+            elif low == "label":
+                labels.append(value)
+            elif low == "-label":
+                no_labels.append(value)
+            elif low in ("is", "state") and value.lower() in ("open", "closed", "merged"):
+                state = value.lower()
+            elif low == "head":
+                head = value
+            elif low == "base":
+                base = value
+            # Other qualifiers (author:, sort:, is:issue, ...) are ignored.
+    return _SearchTerms(
+        words=tuple(words),
+        no_words=tuple(no_words),
+        in_fields=frozenset(in_fields),
+        labels=tuple(labels),
+        no_labels=tuple(no_labels),
+        state=state,
+        head=head,
+        base=base,
+    )
 
 
-def _matches_search(terms: dict[str, Any], title: str, body: str, labels: list[str]) -> bool:
-    if any(lbl not in labels for lbl in terms["labels"]):
+def _matches_search(terms: _SearchTerms, title: str, body: str, labels: list[str]) -> bool:
+    if any(lbl not in labels for lbl in terms.labels):
         return False
-    if any(lbl in labels for lbl in terms["no_labels"]):
+    if any(lbl in labels for lbl in terms.no_labels):
         return False
-    scope = terms["in"] or {"title", "body"}
+    scope = terms.in_fields or {"title", "body"}
     haystack = " ".join(
         text for name, text in (("title", title), ("body", body)) if name in scope
     ).lower()
-    if any(word in haystack for word in terms["no_words"]):
+    if any(word in haystack for word in terms.no_words):
         return False
-    return all(word in haystack for word in terms["words"])
+    return all(word in haystack for word in terms.words)
 
 
 def _limit(argv: list[str]) -> int | None:
@@ -440,11 +470,11 @@ def _next_comment_id(state: dict) -> int:
     return cid
 
 
-def _find_comment(state: dict, cid: int) -> tuple[str, dict] | None:
+def _find_comment(state: dict, cid: int) -> _FoundComment | None:
     for number, issue in state.get("issues", {}).items():
         for c in issue.get("comments", []):
             if c.get("id") == cid:
-                return number, c
+                return _FoundComment(issue_number=number, comment=c)
     return None
 
 
@@ -731,7 +761,7 @@ def _api(path: Path, state: dict, argv: list[str]) -> int:  # noqa: C901
         found = _find_comment(state, int(parts[5])) if parts[5].isdigit() else None
         if found is None:
             return _not_found()
-        number, comment = found
+        number, comment = found.issue_number, found.comment
         if method == "DELETE":
             issue = issues[number]
             issue["comments"] = [c for c in issue["comments"] if c is not comment]
@@ -881,7 +911,7 @@ def _issue(path: Path, state: dict, argv: list[str]) -> int:  # noqa: C901
     if sub == "list":
         labels = _split_labels(_flags(argv, "--label", "-l"))
         terms = _search_terms(_flag(argv, "--search") or _flag(argv, "-S"))
-        wanted = (_flag(argv, "--state") or _flag(argv, "-s") or terms["state"] or "open").lower()
+        wanted = (_flag(argv, "--state") or _flag(argv, "-s") or terms.state or "open").lower()
         out = []
         for key in sorted(issues, key=lambda k: int(k) if k.isdigit() else 0):
             issue = issues[key]
@@ -916,6 +946,7 @@ def _issue(path: Path, state: dict, argv: list[str]) -> int:  # noqa: C901
 
     if sub == "view":
         data = _issue_json(state, number)
+        assert data is not None
         if "--json" in argv or any(a.startswith("--json=") for a in argv):
             return _emit(argv, data)
         print(f"title:\t{data['title']}\nstate:\t{data['state']}\n--\n{data['body']}")
@@ -1045,15 +1076,15 @@ def _pr(path: Path, state: dict, argv: list[str]) -> int:  # noqa: C901
         head = _flag(argv, "--head") or _flag(argv, "-H")
         base = _flag(argv, "--base") or _flag(argv, "-B")
         terms = _search_terms(_flag(argv, "--search") or _flag(argv, "-S"))
-        wanted = (_flag(argv, "--state") or _flag(argv, "-s") or terms["state"] or "open").lower()
+        wanted = (_flag(argv, "--state") or _flag(argv, "-s") or terms.state or "open").lower()
         prs = [
             p
             for p in state.get("prs", [])
             if (head is None or p.get("head") == head)
             and (base is None or p.get("base", default_branch) == base)
             and (wanted == "all" or p.get("state", "OPEN").lower() == wanted)
-            and (terms["head"] is None or str(p.get("head", "")).startswith(terms["head"]))
-            and (terms["base"] is None or p.get("base", default_branch) == terms["base"])
+            and (terms.head is None or str(p.get("head", "")).startswith(terms.head))
+            and (terms.base is None or p.get("base", default_branch) == terms.base)
             and _matches_search(terms, p.get("title", ""), p.get("body", ""), [])
         ]
         limit = _limit(argv)
@@ -1372,7 +1403,7 @@ def _repository_state(state: dict, argv: list[str]) -> _RepositoryState:
 def main(argv: list[str]) -> int:
     path = Path(os.environ["FAKE_GH_STATE"])
     with _locked(path):
-        _, state = _load()
+        state = _load().state
         if isinstance(state.get("repositories"), dict):
             state.setdefault("calls", []).append(argv)
             try:

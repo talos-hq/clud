@@ -16,9 +16,12 @@ import re
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+
+from ci.ci_types import EnvDict
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "crates" / "clud-bin" / "assets" / "tools" / "github" / "pr_merge_watch.py"
@@ -86,15 +89,17 @@ class FakeDaemon:
         self.server.shutdown()
 
 
-def session_env(state: Path) -> dict[str, str]:
-    return {
-        "CLUD_GH_READ_BROKER": "1",
-        "CLUD_GH_SHIM_TARGET": "/usr/bin/gh",
-        "CLUD_DAEMON_STATE_DIR": str(state),
-        "CLUD_SESSION_ID": "s1",
-        "GH_TOKEN": "t0ken",
-        "UNRELATED": "x",
-    }
+def session_env(state: Path) -> EnvDict:
+    return EnvDict(
+        {
+            "CLUD_GH_READ_BROKER": "1",
+            "CLUD_GH_SHIM_TARGET": "/usr/bin/gh",
+            "CLUD_DAEMON_STATE_DIR": str(state),
+            "CLUD_SESSION_ID": "s1",
+            "GH_TOKEN": "t0ken",
+            "UNRELATED": "x",
+        }
+    )
 
 
 def test_no_subscription_outside_a_broker_session(watcher, tmp_path: Path) -> None:
@@ -150,15 +155,21 @@ def test_a_dead_daemon_falls_back_to_polling(watcher, tmp_path: Path, monkeypatc
     assert slept, "unavailable means the ordinary interval sleep"
 
 
+@dataclass(frozen=True)
+class _WaitCall:
+    keys: list[str]
+    wait_sec: float
+
+
 class FakeSubscription:
     """Stands in for the broker: every wait reports a change at once."""
 
     def __init__(self) -> None:
-        self.waits: list[tuple[list[str], float]] = []
+        self.waits: list[_WaitCall] = []
         self.deferred_until = None
 
     def wait(self, keys: list[str], wait_sec: float) -> str:
-        self.waits.append((keys, wait_sec))
+        self.waits.append(_WaitCall(keys, wait_sec))
         return "changed"
 
 
@@ -189,16 +200,18 @@ def gate(watcher, rows: list, *, mergeable: str = "MERGEABLE"):
     }
     rollup = [
         watcher.CheckRow(
-            name, "pending" if status != "completed" else "pass", (conclusion or "").upper()
+            name,
+            "pending" if status != "completed" else "pass",
+            watcher.CheckRowState.from_wire(conclusion or ""),
         )
         for name, status, conclusion in rows
     ]
     return watcher.GateSnapshot(
-        pr=watcher.PRSnapshot(527, "OPEN", mergeable, "abc123", "main"),
+        pr=watcher.PRSnapshot(527, watcher.PRState.OPEN, mergeable, "abc123", "main"),
         checks=rollup,
         human_review_ids=frozenset(),
-        coderabbit_probe=watcher.CodeRabbitProbe("not_detected", 0),
-        coderabbit=watcher.CodeRabbitObservation("quiet"),
+        coderabbit_probe=watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.NOT_DETECTED, 0),
+        coderabbit=watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET),
         head_checks=watcher.HeadChecks(check_runs, [run]),
     )
 
@@ -209,7 +222,7 @@ def drive(watcher, tmp_path, monkeypatch, polls: list, sub, *, max_queued=None, 
     monkeypatch.setattr(
         watcher.PRSnapshot,
         "fetch",
-        lambda *_args: watcher.PRSnapshot(527, "OPEN", "MERGEABLE", "abc123", "main"),
+        lambda *_args: watcher.PRSnapshot(527, watcher.PRState.OPEN, "MERGEABLE", "abc123", "main"),
     )
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *args: {"unit"})
     monkeypatch.setattr(watcher, "emit_progress_report", lambda *args: None)
@@ -233,7 +246,7 @@ def drive(watcher, tmp_path, monkeypatch, polls: list, sub, *, max_queued=None, 
         return polls[index](watcher)
 
     monkeypatch.setattr(watcher, "fetch_gate_snapshot", gates)
-    opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
+    opts = watcher.CancelOptions({"fail"}, watcher.CancelMode.RUNS, 30, False, False, True, False)
     with pytest.raises(SystemExit) as exc:
         watcher.watch(
             watcher.WatchConfig(
@@ -272,10 +285,10 @@ def test_a_required_failure_still_exits_1_on_the_poll_after_the_wake(
     # Between polls the watch waited on the broker, never on the clock.
     assert len(sub.waits) == 2
     assert not sleeps
-    keys, wait_sec = sub.waits[0]
-    assert keys == watcher.broker_watch_keys("o/r", 527, "abc123")
-    assert wait_sec == 20 * watcher.SUBSCRIPTION_HEARTBEAT_POLLS
-    assert any("check-runs?filter=all&per_page=100&page=1" in key for key in keys)
+    wait_call = sub.waits[0]
+    assert wait_call.keys == watcher.broker_watch_keys("o/r", 527, "abc123")
+    assert wait_call.wait_sec == 20 * watcher.SUBSCRIPTION_HEARTBEAT_POLLS
+    assert any("check-runs?filter=all&per_page=100&page=1" in key for key in wait_call.keys)
 
 
 def test_green_exits_0_and_mergeable_unknown_polls_at_the_interval(

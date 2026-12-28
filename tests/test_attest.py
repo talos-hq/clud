@@ -29,7 +29,13 @@ from prooft.policy import Policy
 from prooft.repo import LaneFailed
 
 from ci import attest
+from ci.ci_types import StrMap
 from tests import process
+
+
+class _SkipMap(dict[str, bool]):
+    """Job name -> skip flag mapping."""
+
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -150,7 +156,7 @@ def test_a_paired_remote_lint_still_checks_dylint_formatting(
 def test_py_static_lane_runs_every_static_check_the_hosted_lint_job_runs() -> None:
     """An attested skip is honest only if the lane covers the whole static half."""
     (step,) = attest.lanes("python")["py-static"]
-    assert step.argv == ("python", "ci/lint.py", "--static-only", "--attested-rustfmt")
+    assert step.argv == ("python", "-m", "ci.lint", "--static-only", "--attested-rustfmt")
     # The hosted job leaves Ruff and shellcheck to its `soldr lint` step; this
     # lane has no such step, so it must run them itself.
     assert "--within-soldr-lint" not in step.argv
@@ -362,9 +368,9 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 PASS = (sys.executable, "-c", "pass")
 
 
-def _plan(root: Path, **kwargs: object) -> dict[str, bool]:
+def _plan(root: Path, **kwargs: object) -> _SkipMap:
     plan = Repo(root).plan("base", "HEAD", **kwargs)  # type: ignore[arg-type]
-    return {job.job: job.skip for job in plan.jobs}
+    return _SkipMap({job.job: job.skip for job in plan.jobs})
 
 
 @pytestmark_git
@@ -389,9 +395,9 @@ def test_gen_036_fail_fast_stops_before_rust_when_py_static_fails(repo: Path) ->
     rc = attest.attest(["py-static", "rust"], root=repo, run=runner, ledger_root=repo / "ledger")
     assert rc == 1
     assert ran == ["py-static"]
-    assert attest.classify_outcome(0) == "ok"
-    assert attest.classify_outcome(1) == "command_failed"
-    assert attest.classify_outcome(1, worker_fault=True) == "worker_fault"
+    assert attest.classify_outcome(0) is attest.OutcomeKind.OK
+    assert attest.classify_outcome(1) is attest.OutcomeKind.COMMAND_FAILED
+    assert attest.classify_outcome(1, worker_fault=True) is attest.OutcomeKind.WORKER_FAULT
 
 
 @pytestmark_git
@@ -479,9 +485,9 @@ class _Counting:
         return attest.LaneResult(name, 0, 3)
 
 
-def _stamps(repo: Path) -> dict[str, str]:
+def _stamps(repo: Path) -> StrMap:
     trailers = Trailers.parse(_git(repo, "log", "-1", "--format=%B")).attestations
-    return {a.gate: a.via for a in trailers}
+    return StrMap({a.gate: a.via for a in trailers})
 
 
 @pytestmark_git
@@ -638,7 +644,7 @@ def test_stale_evidence_runs_hosted(repo: Path) -> None:
     ],
 )
 def test_untrusted_heads_skip_nothing(
-    repo: Path, kwargs: dict[str, object], surface: str | None
+    repo: Path, kwargs: dict[str, bool | str], surface: str | None
 ) -> None:
     if surface is not None:
         _commit(

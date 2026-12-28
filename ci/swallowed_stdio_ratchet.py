@@ -27,7 +27,9 @@ import re
 import sys
 from collections import Counter
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 from ci import process
 
@@ -74,11 +76,27 @@ WORKFLOW_DEVNULL_BASELINE: dict[str, int] = {
 }
 
 
+class HitLang(Enum):
+    PYTHON = "python"
+    SHELL = "shell"
+    WORKFLOW = "workflow"
+    RUST = "rust"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+class _YamlLine(NamedTuple):
+    lineno: int
+    text: str
+
+
 @dataclass(frozen=True)
 class Hit:
     path: str
     line: int
-    lang: str
+    lang: HitLang
     text: str
 
 
@@ -96,6 +114,7 @@ def is_workflow_path(path: str) -> bool:
     return False
 
 
+# stringly: edge
 def is_python_production_path(path: str) -> bool:
     posix = PurePosixPath(path)
     if posix.suffix != ".py":
@@ -105,23 +124,24 @@ def is_python_production_path(path: str) -> bool:
     return not (posix.name.startswith("test_") or posix.name.endswith("_test.py"))
 
 
-def classify(path: str, source: str) -> str | None:
+def classify(path: str, source: str) -> HitLang | None:
     posix = PurePosixPath(path)
     if posix.suffix == ".py":
-        return "python" if is_python_production_path(path) else None
+        return HitLang.PYTHON if is_python_production_path(path) else None
     if posix.suffix == ".rs":
-        return "rust" if not path.startswith("dylints/") else None
+        return HitLang.RUST if not path.startswith("dylints/") else None
     if is_workflow_path(path):
-        return "workflow"
+        return HitLang.WORKFLOW
     if posix.suffix == ".sh":
-        return "shell"
+        return HitLang.SHELL
     if posix.suffix == "" and (posix.name in SHELL_ROOT_NAMES or SHEBANG_RE.match(source)):
         first_line = source.split("\n", 1)[0]
         if SHEBANG_RE.match(first_line):
-            return "shell"
+            return HitLang.SHELL
     return None
 
 
+# stringly: edge
 def _is_devnull_value(node: ast.AST) -> bool:
     if isinstance(node, ast.Attribute) and node.attr == "DEVNULL":
         return True
@@ -151,6 +171,7 @@ def _has_stdio_ok(lines: list[str], start: int, end: int) -> bool:
     return False
 
 
+# stringly: edge
 def python_hits(path: str, source: str) -> list[Hit]:
     try:
         tree = ast.parse(source, filename=path)
@@ -169,7 +190,7 @@ def python_hits(path: str, source: str) -> list[Hit]:
             if _has_stdio_ok(lines, start, end):
                 continue
             segment = ast.get_source_segment(source, kw) or f"{kw.arg}=DEVNULL"
-            hits.append(Hit(path, kw.lineno, "python", segment.strip()))
+            hits.append(Hit(path, kw.lineno, HitLang.PYTHON, segment.strip()))
     hits.sort(key=lambda item: (item.line, item.text))
     return hits
 
@@ -192,12 +213,12 @@ def shell_hits(path: str, source: str) -> list[Hit]:
     for lineno, line in enumerate(source.splitlines(), start=1):
         text = _shell_line_hit(line)
         if text:
-            hits.append(Hit(path, lineno, "shell", text))
+            hits.append(Hit(path, lineno, HitLang.SHELL, text))
     return hits
 
 
-def yaml_shell_lines(lines: list[str]) -> list[tuple[int, str]]:
-    result: list[tuple[int, str]] = []
+def yaml_shell_lines(lines: list[str]) -> list[_YamlLine]:
+    result: list[_YamlLine] = []
     index = 0
     total = len(lines)
     while index < total:
@@ -208,7 +229,7 @@ def yaml_shell_lines(lines: list[str]) -> list[tuple[int, str]]:
         indent = len(match.group("indent"))
         rest = match.group("rest").strip()
         if rest and not BLOCK_SCALAR_RE.match(rest):
-            result.append((index + 1, rest))
+            result.append(_YamlLine(index + 1, rest))
             index += 1
             continue
         index += 1
@@ -220,7 +241,7 @@ def yaml_shell_lines(lines: list[str]) -> list[tuple[int, str]]:
             candidate_indent = len(candidate) - len(candidate.lstrip(" \t"))
             if candidate_indent <= indent:
                 break
-            result.append((index + 1, candidate))
+            result.append(_YamlLine(index + 1, candidate))
             index += 1
     return result
 
@@ -230,7 +251,7 @@ def workflow_hits(path: str, source: str) -> list[Hit]:
     for lineno, text in yaml_shell_lines(source.splitlines()):
         offending = _shell_line_hit(text)
         if offending:
-            hits.append(Hit(path, lineno, "workflow", offending))
+            hits.append(Hit(path, lineno, HitLang.WORKFLOW, offending))
     return hits
 
 
@@ -252,6 +273,7 @@ def _rust_has_reason(lines: list[str], attr_line: int, match_line: int) -> bool:
     return False
 
 
+# stringly: edge
 def rust_hits(path: str, source: str) -> list[Hit]:
     if "ban_swallowed_child_stdio" not in source:
         return []
@@ -268,19 +290,19 @@ def rust_hits(path: str, source: str) -> list[Hit]:
             attr_pos = candidate.start()
         attr_line = source[:attr_pos].count("\n")
         if not _rust_has_reason(lines, attr_line, match_line):
-            hits.append(Hit(path, match_line + 1, "rust", lines[match_line].strip()))
+            hits.append(Hit(path, match_line + 1, HitLang.RUST, lines[match_line].strip()))
     return hits
 
 
 def scan_source(path: str, source: str) -> list[Hit]:
     lang = classify(path, source)
-    if lang == "python":
+    if lang is HitLang.PYTHON:
         return python_hits(path, source)
-    if lang == "shell":
+    if lang is HitLang.SHELL:
         return shell_hits(path, source)
-    if lang == "workflow":
+    if lang is HitLang.WORKFLOW:
         return workflow_hits(path, source)
-    if lang == "rust":
+    if lang is HitLang.RUST:
         return rust_hits(path, source)
     return []
 
@@ -298,7 +320,7 @@ def collect_inventory(root: Path = ROOT) -> list[Hit]:
         except OSError:
             continue
         hits.extend(scan_source(rel, source))
-    hits.sort(key=lambda item: (item.lang, item.path, item.line))
+    hits.sort(key=lambda item: (item.lang.to_wire(), item.path, item.line))
     return hits
 
 
@@ -327,19 +349,19 @@ def check_inventory(hits: list[Hit]) -> list[str]:
     shell_counts: Counter[str] = Counter()
     workflow_counts: Counter[str] = Counter()
     for hit in hits:
-        if hit.lang == "python":
+        if hit.lang is HitLang.PYTHON:
             failures.append(
                 f"Forbidden Python stdout/stderr DEVNULL (zero tolerance, #3554): "
                 f"{hit.path}:{hit.line}: {hit.text}"
             )
-        elif hit.lang == "rust":
+        elif hit.lang is HitLang.RUST:
             failures.append(
                 f"Rust allow/expect(ban_swallowed_child_stdio) missing `// reason:` (#3554): "
                 f"{hit.path}:{hit.line}: {hit.text}"
             )
-        elif hit.lang == "shell":
+        elif hit.lang is HitLang.SHELL:
             shell_counts[hit.path] += 1
-        elif hit.lang == "workflow":
+        elif hit.lang is HitLang.WORKFLOW:
             workflow_counts[hit.path] += 1
 
     shell_err = evaluate_ratchet(dict(shell_counts), SHELL_DEVNULL_BASELINE, "shell /dev/null")
@@ -354,12 +376,12 @@ def check_inventory(hits: list[Hit]) -> list[str]:
 
 
 def _print_inventory(hits: list[Hit]) -> None:
-    by_lang: Counter[str] = Counter(h.lang for h in hits)
+    by_lang: Counter[str] = Counter(h.lang.to_wire() for h in hits)
     print(f"swallowed_stdio_ratchet: {len(hits)} total, by language:")
     for lang in sorted(by_lang):
         print(f"  {lang}: {by_lang[lang]}")
     for hit in hits:
-        print(f"  - [{hit.lang}] {hit.path}:{hit.line}: {hit.text}")
+        print(f"  - [{hit.lang.to_wire()}] {hit.path}:{hit.line}: {hit.text}")
 
 
 def main(argv: list[str] | None = None) -> int:

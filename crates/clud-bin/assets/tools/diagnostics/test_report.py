@@ -365,12 +365,12 @@ def compact_capture(state, exit_code):
     }
 
 
-def capture_status(state, exit_code):
+def capture_status(state, exit_code) -> int:
     if state == "timeout":
         return 124
     if type(exit_code) is int and exit_code != 0:
         return exit_code
-    return exit_code if state == "complete" else 1
+    return exit_code if state == "complete" and type(exit_code) is int else 1
 
 
 def valid_exit_code(exit_code):
@@ -460,13 +460,16 @@ def render_capture(result, limit):
         suffix = f"\nartifact unavailable: {quote_path(path)}"
         state = "artifact_read_error" if state == "complete" else state
     if state != "complete":
-        summary["verdict"] = "incomplete"
-        summary["exit_code"] = exit_code
-        summary["input_truncated"] = True
-        summary["evidence_state"] = result.get("evidence_state") or state
-        summary["capture_state"] = state
-        summary["tree_cleanup"] = "unverified"
-        summary["termination_requested"] = result.get("termination_requested") is True
+        summary = {
+            **summary,
+            "verdict": "incomplete",
+            "exit_code": exit_code,
+            "input_truncated": True,
+            "evidence_state": result.get("evidence_state") or state,
+            "capture_state": state,
+            "tree_cleanup": "unverified",
+            "termination_requested": result.get("termination_requested") is True,
+        }
     return encode_capture(summary, suffix, limit), capture_status(state, exit_code)
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,10 @@ TOOL = (
 
 def _load():
     spec = importlib.util.spec_from_file_location("notify_watch", TOOL)
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -71,7 +75,7 @@ def test_session_verdict_reads_latest_sealed_turn() -> None:
         "turns": [{"id": "t1", "state": "completed", "disposition": "exit_0"}],
         "events": [{"turn_id": "t1", "data": {"result": "all done"}}],
     }
-    assert watch.session_verdict(record) == ("t1", "exit_0", "all done")
+    assert watch.session_verdict(record) == watch.SessionTurn("t1", "exit_0", "all done")
     record["turns"][0]["state"] = "running"
     assert watch.session_verdict(record) is None
 
@@ -89,7 +93,7 @@ def _pr(**kw):
 
 
 def kinds(evs):
-    return [e[0] for e in evs]
+    return [e.event_type for e in evs]
 
 
 def test_pr_transitions_queue_eject_merge_and_timeout() -> None:
@@ -108,14 +112,14 @@ def test_pr_transitions_queue_eject_merge_and_timeout() -> None:
     merged = watch.pr_transitions(
         "o/r#1", _pr(merged=True, mergeCommit={"oid": "abc"}), {}, now, 3600
     )
-    assert merged[0][2] == "pr-merged:o/r#1:abc"
+    assert merged[0].key == "pr-merged:o/r#1:abc"
 
 
 def test_pr_failed_keyed_by_head_sha() -> None:
     pr = _pr(commits={"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]})
     (event,) = watch.pr_transitions("o/r#2", pr, {}, 0, 3600)
-    assert event[0] == "pr-failed"
-    assert event[2].endswith("h" * 40)
+    assert event.event_type == "pr-failed"
+    assert event.key.endswith("h" * 40)
 
 
 def test_unknown_session_and_dead_daemon_are_error_events(base, monkeypatch) -> None:
@@ -125,8 +129,7 @@ def test_unknown_session_and_dead_daemon_are_error_events(base, monkeypatch) -> 
     monkeypatch.setattr(watch, "daemon_info", down)
     data = watch.load_state(base)
     data["sessions"]["sess-x"] = {}
-    _, errored = watch.poll_sessions(base, data)
-    assert errored
+    assert watch.poll_sessions(base, data).errored
     (event,) = watch.read_events(base)
     assert event["kind"] == "error"
     assert "connection refused" in event["detail"]
@@ -139,12 +142,12 @@ def test_bad_pr_subject_is_rejected() -> None:
 
 def test_missing_telegram_credentials_is_a_loud_error(base) -> None:
     data = watch.load_state(base)
-    assert watch.deliver(base, data, ("", "")) is True
+    assert watch.deliver(base, data, watch.TelegramCreds("", "")) is True
     assert watch.read_events(base)[0]["subject"] == "config"
 
 
 def _session_daemon(monkeypatch, record):
-    monkeypatch.setattr(watch, "daemon_info", lambda: ("http://x", "t"))
+    monkeypatch.setattr(watch, "daemon_info", lambda: watch.DaemonApi("http://x", "t"))
     monkeypatch.setattr(watch, "pty_running_ids", set)
     monkeypatch.setattr(watch, "fetch_session", lambda *_: record)
 

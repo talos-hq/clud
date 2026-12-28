@@ -17,6 +17,7 @@ import pytest
 from prooft import Repo
 
 from ci import attest, attest_queue
+from ci.ci_types import JsonValue
 from tests import process
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
@@ -26,7 +27,7 @@ LINT = "skip_lint"
 PASS = [sys.executable, "-c", "pass"]
 REPOSITORY = "talos-hq/clud"
 NUMBER = 4242
-SIGNERS = attest_queue.QueuePolicy("on", frozenset({"maintainer"}))
+SIGNERS = attest_queue.QueuePolicy(attest_queue.QueueMode.ON, frozenset({"maintainer"}))
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -74,7 +75,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _graphql(
     head: str, *, login: str = "maintainer", valid: bool = True, fork: bool = False
 ) -> attest_queue.GraphQL:
-    def answer(_query: str, variables: Any) -> dict[str, Any]:
+    def answer(_query: str, variables: Any) -> dict[str, JsonValue]:
         assert variables["number"] == NUMBER
         return {
             "data": {
@@ -177,7 +178,7 @@ def test_a_batched_entry_runs_hosted(repo: Path) -> None:
 
 def test_shadow_reports_the_decision_but_reduces_nothing(repo: Path) -> None:
     queued = _squash(repo, "HEAD", _git(repo, "rev-parse", "base"))
-    shadow = attest_queue.QueuePolicy("shadow", SIGNERS.signers)
+    shadow = attest_queue.QueuePolicy(attest_queue.QueueMode.SHADOW, SIGNERS.signers)
     decision = _judge(repo, queue_head=queued, policy=shadow)
     assert "proves ci.yml:lint" in decision.reason
     assert set(decision.outputs().values()) == {"false"}
@@ -201,8 +202,8 @@ def test_the_switch_file_enables_signed_forwarding() -> None:
     shipped = attest_queue.QueuePolicy.parse(
         (attest.ROOT / attest_queue.QUEUE_POLICY).read_text(encoding="utf-8")
     )
-    assert shipped.mode == "on"
+    assert shipped.mode is attest_queue.QueueMode.ON
     assert shipped.signers
-    assert attest_queue.QueuePolicy.parse(None).mode == "off"
+    assert attest_queue.QueuePolicy.parse(None).mode is attest_queue.QueueMode.OFF
     with pytest.raises(ValueError, match="forward must be"):
         attest_queue.QueuePolicy.parse('forward = "yes"\n')

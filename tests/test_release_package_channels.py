@@ -14,6 +14,7 @@ clud and is not matched: the patterns name distribution channels only.
 """
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -42,11 +43,19 @@ EXTERNAL_CHANNELS = {
     "container-registry": r"\bdocker\s+push\b|docker/build-push-action",
 }
 
+
+@dataclass(frozen=True)
+class _ChannelAllowlistKey:
+    workflow: str
+    job_id: str
+    channel: str
+
+
 # The only way a channel may appear in a release workflow: a package manager
 # the organization operates itself, admitted by an explicit policy decision.
 # Key: (workflow file, job id, channel). Value: the reason, citing the DD that
 # admits it. External package managers are never eligible. Empty today.
-OWNED_CHANNEL_ALLOWLIST: dict[tuple[str, str, str], str] = {}
+OWNED_CHANNEL_ALLOWLIST: dict[_ChannelAllowlistKey, str] = {}
 
 
 def load(path):
@@ -121,7 +130,10 @@ def test_no_release_job_references_an_external_package_channel():
     for rel in sorted(release_files()):
         for job_id, body in units(rel):
             for channel in sorted(channel_hits(body)):
-                if (Path(rel).name, job_id, channel) not in OWNED_CHANNEL_ALLOWLIST:
+                if (
+                    _ChannelAllowlistKey(Path(rel).name, job_id, channel)
+                    not in OWNED_CHANNEL_ALLOWLIST
+                ):
                     found.append(f"{rel}:{job_id} -> {channel}")
     assert not found, (
         "release workflows must not depend on an external package manager (DD-223); "
@@ -130,11 +142,13 @@ def test_no_release_job_references_an_external_package_channel():
 
 
 def test_allowlist_entries_are_explicit_and_still_needed():
-    for (workflow, job_id, channel), reason in OWNED_CHANNEL_ALLOWLIST.items():
-        assert channel in EXTERNAL_CHANNELS
+    for entry, reason in OWNED_CHANNEL_ALLOWLIST.items():
+        assert entry.channel in EXTERNAL_CHANNELS
         assert re.search(r"\bDD-\d+\b", reason), "an owned-channel exception must cite its decision"
-        rel = next(r for r in release_files() if Path(r).name == workflow)
-        assert channel in channel_hits(dict(units(rel))[job_id]), "stale allowlist entry"
+        rel = next(r for r in release_files() if Path(r).name == entry.workflow)
+        assert entry.channel in channel_hits(dict(units(rel))[entry.job_id]), (
+            "stale allowlist entry"
+        )
 
 
 @pytest.mark.parametrize(

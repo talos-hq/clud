@@ -37,5 +37,8 @@ fi
 
 # Dylint rides `soldr lint rust` (ci/lint.py's Clippy step): Cargo.toml's
 # `[workspace.metadata.soldr.lint] steps` includes "dylint", so the custom
-# late lints run on this host in the same pass.
+# late lints run on this host in the same pass. `ci.lint` also enforces
+# `basedpyright --threads`, `.github/scripts/lint_stringly.py`
+# (`ci/python-stringly-baseline.json`), and
+# `ci-lint py lint --root . --rules PY-002,PY-003,PY-004,PY-005` (GATE-020).
 "$VENV_PY" -m ci.lint "$@"

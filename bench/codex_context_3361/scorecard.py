@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+from collections.abc import Iterator
 from dataclasses import replace
 from statistics import mean
 
@@ -13,14 +14,25 @@ from bench.codex_context_3361.policy_sim import (
     aggregate_policy,
     simulate_session,
 )
+from ci.ci_types import JsonValue
 
 
-def quantiles(values):
+def _as_int(value: JsonValue) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _as_int_list(value: JsonValue) -> list[int]:
+    if not isinstance(value, list):
+        return []
+    return [v for v in value if isinstance(v, int) and not isinstance(v, bool)]
+
+
+def quantiles(values: list[int]) -> list[JsonValue]:
     ordered = sorted(values)
     return [ordered[math.ceil(q * len(values)) - 1] for q in (0.5, 0.95, 0.99, 1)]
 
 
-def simulation_rows(policies, sessions):
+def simulation_rows(policies, sessions) -> Iterator[dict[str, JsonValue]]:
     for workload in sorted({s.workload for s in sessions}):
         subset = [s for s in sessions if s.workload == workload]
         for model in MODEL_EFFECTIVE_LIMITS:
@@ -30,9 +42,9 @@ def simulation_rows(policies, sessions):
             for policy in policies:
                 rows = [simulate_session(s, policy) for s in group]
                 stats = aggregate_policy(policy, group)
-                cycles = stats["total_compact_cycles"]
-                intervals = [i for r in rows for i in r["intervals"]]
-                growth = [v for r in rows for v in r["growth"] if v > 0]
+                cycles = _as_int(stats["total_compact_cycles"])
+                intervals = [i for r in rows for i in _as_int_list(r["intervals"])]
+                growth = [v for r in rows for v in _as_int_list(r["growth"]) if v > 0]
                 yield dict(
                     harness="2.1.355 formula",
                     route="simulation",
@@ -40,18 +52,20 @@ def simulation_rows(policies, sessions):
                     workload=workload,
                     **stats,
                     growth_quantiles=quantiles(growth),
-                    absolute_error_quantiles=quantiles([v for r in rows for v in r["errors"]]),
+                    absolute_error_quantiles=quantiles(
+                        [v for r in rows for v in _as_int_list(r["errors"])]
+                    ),
                     cycles_per_100k=round(cycles * 100000 / sum(growth), 3),
-                    max_idle_streak=max(r["max_idle_streak"] for r in rows),
+                    max_idle_streak=max(_as_int(r["max_idle_streak"]) for r in rows),
                     next_cycle_turns=round(mean(intervals), 2) if intervals else None,
                     **{
-                        k: sum(r[k] for r in rows)
+                        k: sum(_as_int(r[k]) for r in rows)
                         for k in ("cached", "uncached", "output", "rewarm_turns", "freed")
                     },
                 )
 
 
-def observed_rows(folder):
+def observed_rows(folder) -> Iterator[dict[str, JsonValue]]:
     for name in ("phase2_sweep", "phase2_c1_bracket"):
         for r in json.loads((folder / f"{name}.json").read_text())["results"]:
             case = r["case"]
@@ -91,7 +105,7 @@ def observed_rows(folder):
             )
 
 
-def bridge_rows(folder):
+def bridge_rows(folder) -> Iterator[dict[str, JsonValue]]:
     data = json.loads((folder / "phase3_lifecycle.json").read_text())
     for workload, run in data.items():
         if not isinstance(run, dict):

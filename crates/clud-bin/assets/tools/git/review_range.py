@@ -50,8 +50,11 @@ import argparse
 import json
 import sys
 from dataclasses import dataclass
+from typing import TypeAlias
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
+
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 EXIT_OK = 0
 EXIT_USAGE = 1
@@ -115,8 +118,15 @@ def default_base() -> str:
     raise ToolError("cannot find the default branch (no origin/HEAD, origin/main or origin/master)")
 
 
-def diffstat(merge_base: str, head: str) -> tuple[int, int, int]:
-    """(files, insertions, deletions) of `merge_base..head`; binary files count 0 lines."""
+@dataclass(frozen=True)
+class DiffStat:
+    files: int
+    insertions: int
+    deletions: int
+
+
+def diffstat(merge_base: str, head: str) -> DiffStat:
+    """Diffstat of `merge_base..head`; binary files count 0 lines."""
     text = _checked(git("diff", "--numstat", merge_base, head), "git diff --numstat")
     files = insertions = deletions = 0
     for line in text.splitlines():
@@ -126,7 +136,7 @@ def diffstat(merge_base: str, head: str) -> tuple[int, int, int]:
         files += 1
         insertions += int(parts[0]) if parts[0].isdigit() else 0
         deletions += int(parts[1]) if parts[1].isdigit() else 0
-    return files, insertions, deletions
+    return DiffStat(files, insertions, deletions)
 
 
 def resolve(
@@ -137,8 +147,8 @@ def resolve(
     max_files: int = DEFAULT_MAX_FILES,
     max_lines: int = DEFAULT_MAX_LINES,
     fetch: bool = True,
-) -> dict[str, object]:
-    pr_stat: tuple[int, int, int] | None = None
+) -> dict[str, JsonValue]:
+    pr_stat: DiffStat | None = None
     if pr:
         args = ["pr", "view", pr, "--json", "baseRefOid,headRefOid,changedFiles,additions,deletions"]
         if repo:
@@ -148,7 +158,7 @@ def resolve(
         if fetch:
             # Best effort: the objects may already be local.
             git("fetch", "--quiet", "origin", base_sha, head_sha)
-        pr_stat = (info["changedFiles"], info["additions"], info["deletions"])
+        pr_stat = DiffStat(info["changedFiles"], info["additions"], info["deletions"])
         source = "pr"
     else:
         base_ref = base or default_base()
@@ -158,27 +168,27 @@ def resolve(
         head_sha = _checked(git("rev-parse", "--verify", "HEAD"), "git rev-parse HEAD")
         source = "local"
     merge_base = _checked(git("merge-base", base_sha, head_sha), "git merge-base")
-    files, insertions, deletions = diffstat(merge_base, head_sha)
-    matches_pr = pr_stat is not None and pr_stat == (files, insertions, deletions)
-    big = files > max_files or (insertions + deletions) > max_lines
+    local_stat = diffstat(merge_base, head_sha)
+    matches_pr = pr_stat is not None and pr_stat == local_stat
+    big = local_stat.files > max_files or (local_stat.insertions + local_stat.deletions) > max_lines
     return {
         "source": source,
         "base": base_sha,
         "head": head_sha,
         "merge_base": merge_base,
         "range": f"{merge_base}...{head_sha}",
-        "files": files,
-        "insertions": insertions,
-        "deletions": deletions,
-        "pr_files": pr_stat[0] if pr_stat else None,
-        "pr_insertions": pr_stat[1] if pr_stat else None,
-        "pr_deletions": pr_stat[2] if pr_stat else None,
+        "files": local_stat.files,
+        "insertions": local_stat.insertions,
+        "deletions": local_stat.deletions,
+        "pr_files": pr_stat.files if pr_stat else None,
+        "pr_insertions": pr_stat.insertions if pr_stat else None,
+        "pr_deletions": pr_stat.deletions if pr_stat else None,
         "oversize": big and not matches_pr,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="review_range", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(prog="review_range", description=(__doc__ or "").split("\n")[0])
     parser.add_argument("--pr", help="PR number or URL; pins the PR's own base/head SHAs")
     parser.add_argument("--repo", help="OWNER/REPO for --pr")
     parser.add_argument("--base", help="base ref for a local range (default: the default branch)")

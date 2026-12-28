@@ -34,7 +34,7 @@ def gate_snapshot(
     watcher,
     checks: list,
     *,
-    state: str = "OPEN",
+    state=None,
     mergeable: str = "MERGEABLE",
     probe=None,
     coderabbit=None,
@@ -42,11 +42,14 @@ def gate_snapshot(
     rest: bool = False,
 ):
     return watcher.GateSnapshot(
-        pr=watcher.PRSnapshot(527, state, mergeable, "abc123", "main"),
+        pr=watcher.PRSnapshot(
+            527, watcher.PRState.OPEN if state is None else state, mergeable, "abc123", "main"
+        ),
         checks=checks,
         human_review_ids=human_review_ids,
-        coderabbit_probe=probe or watcher.CodeRabbitProbe("not_detected", 0),
-        coderabbit=coderabbit or watcher.CodeRabbitObservation("quiet"),
+        coderabbit_probe=probe
+        or watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.NOT_DETECTED, 0),
+        coderabbit=coderabbit or watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET),
         head_checks=head_checks_for(watcher, checks) if rest else None,
     )
 
@@ -66,7 +69,7 @@ def head_checks_for(watcher, rows: list):
                 "name": row.name,
                 "head_sha": "abc123",
                 "status": "completed" if done else "in_progress",
-                "conclusion": row.state.lower() if done else None,
+                "conclusion": row.state.to_wire().lower() if done else None,
                 "details_url": f"https://github.com/zackees/clud/actions/runs/900/job/{number}",
             }
         )
@@ -170,11 +173,11 @@ def test_2042_watch_log_never_lands_in_the_watched_repo(
 
 def test_check_counts_reconcile_all_buckets(watcher) -> None:
     checks = [
-        watcher.CheckRow("linux", "pass", "SUCCESS"),
-        watcher.CheckRow("windows", "fail", "FAILURE"),
-        watcher.CheckRow("mac", "pending", "IN_PROGRESS"),
-        watcher.CheckRow("docs", "skipping", "SKIPPED"),
-        watcher.CheckRow("cancelled", "cancel", "CANCELLED"),
+        watcher.CheckRow("linux", "pass", watcher.CheckRowState.SUCCESS),
+        watcher.CheckRow("windows", "fail", watcher.CheckRowState.FAILURE),
+        watcher.CheckRow("mac", "pending", watcher.CheckRowState.IN_PROGRESS),
+        watcher.CheckRow("docs", "skipping", watcher.CheckRowState.SKIPPED),
+        watcher.CheckRow("cancelled", "cancel", watcher.CheckRowState.CANCELLED),
     ]
 
     assert watcher.check_counts(checks) == {
@@ -251,7 +254,7 @@ def test_coderabbit_status_comments_are_advisory(
     watcher, comments: list[dict], expected_state: str, expected_reason: str | None
 ) -> None:
     observation = watcher.classify_coderabbit([], comments)
-    assert observation.state == expected_state
+    assert observation.state is watcher.CodeRabbitState(expected_state)
     assert observation.reason == expected_reason
     assert not observation.actionable
 
@@ -273,7 +276,7 @@ def test_coderabbit_unresolved_thread_is_actionable(watcher) -> None:
     ]
 
     observation = watcher.classify_coderabbit(threads, [])
-    assert observation.state == "actionable"
+    assert observation.state is watcher.CodeRabbitState.ACTIONABLE
     assert observation.actionable
     assert observation.unresolved_threads == 1
 
@@ -301,7 +304,7 @@ def test_coderabbit_unresolved_thread_wins_over_skipped_status(watcher) -> None:
     ]
 
     observation = watcher.classify_coderabbit(threads, comments)
-    assert observation.state == "actionable"
+    assert observation.state is watcher.CodeRabbitState.ACTIONABLE
     assert observation.actionable
 
 
@@ -315,7 +318,7 @@ def test_coderabbit_credit_status_without_review_skipped_is_neutral(watcher) -> 
             }
         ],
     )
-    assert observation.state == "skipped"
+    assert observation.state is watcher.CodeRabbitState.SKIPPED
     assert observation.reason == "credits_exhausted"
     assert not observation.actionable
 
@@ -324,7 +327,7 @@ def test_existing_coderabbit_thread_interrupts_first_review_poll(
     watcher, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     observation = watcher.CodeRabbitObservation(
-        "actionable",
+        watcher.CodeRabbitState.ACTIONABLE,
         actionable=True,
         unresolved_threads=1,
         ids=frozenset({91}),
@@ -341,7 +344,7 @@ def test_coderabbit_api_failure_is_degraded_and_non_actionable(
 ) -> None:
     monkeypatch.setattr(watcher, "gh_json", lambda *args: None)
     observation = watcher.fetch_coderabbit("zackees/clud", 527)
-    assert observation.state == "degraded"
+    assert observation.state is watcher.CodeRabbitState.DEGRADED
     assert not observation.actionable
 
 
@@ -350,9 +353,12 @@ def test_coderabbit_transient_api_failure_does_not_disable_later_observation(
 ) -> None:
     observations = iter(
         [
-            watcher.CodeRabbitObservation("degraded", reason="api_error"),
+            watcher.CodeRabbitObservation(watcher.CodeRabbitState.DEGRADED, detail="api_error"),
             watcher.CodeRabbitObservation(
-                "actionable", actionable=True, unresolved_threads=1, ids=frozenset({91})
+                watcher.CodeRabbitState.ACTIONABLE,
+                actionable=True,
+                unresolved_threads=1,
+                ids=frozenset({91}),
             ),
         ]
     )
@@ -377,12 +383,12 @@ def test_coderabbit_presence_probe_handles_absence_and_api_degradation(
     )
     monkeypatch.setattr(watcher, "gh_json", lambda *args: next(responses))
     probe = watcher.probe_coderabbit("zackees/clud")
-    assert probe.state == "not_detected"
+    assert probe.state is watcher.CodeRabbitProbeState.NOT_DETECTED
     assert probe.sampled_merged_prs == 2
 
     monkeypatch.setattr(watcher, "gh_json", lambda *args: None)
     degraded = watcher.probe_coderabbit("zackees/clud")
-    assert degraded.state == "degraded"
+    assert degraded.state is watcher.CodeRabbitProbeState.DEGRADED
     assert degraded.sampled_merged_prs == 0
 
 
@@ -391,7 +397,7 @@ def test_coderabbit_presence_probe_handles_zero_and_detects_on_fifth_pr(
 ) -> None:
     monkeypatch.setattr(watcher, "gh_json", lambda *args: [])
     absent = watcher.probe_coderabbit("zackees/clud")
-    assert absent == watcher.CodeRabbitProbe("not_detected", 0)
+    assert absent == watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.NOT_DETECTED, 0)
 
     responses = iter(
         [
@@ -405,7 +411,7 @@ def test_coderabbit_presence_probe_handles_zero_and_detects_on_fifth_pr(
     )
     monkeypatch.setattr(watcher, "gh_json", lambda *args: next(responses))
     detected = watcher.probe_coderabbit("zackees/clud")
-    assert detected == watcher.CodeRabbitProbe("detected", 5)
+    assert detected == watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.DETECTED, 5)
 
 
 def test_coderabbit_not_detected_state_makes_no_bot_api_call(
@@ -428,7 +434,7 @@ def test_required_red_logs_then_cancels_without_another_poll(
     monkeypatch.setattr(
         watcher.PRSnapshot,
         "fetch",
-        lambda *args: watcher.PRSnapshot(527, "OPEN", "UNKNOWN", "abc123", "main"),
+        lambda *args: watcher.PRSnapshot(527, watcher.PRState.OPEN, "UNKNOWN", "abc123", "main"),
     )
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *args: {"linux"})
     polls = 0
@@ -439,8 +445,8 @@ def test_required_red_logs_then_cancels_without_another_poll(
         return gate_snapshot(
             watcher,
             [
-                watcher.CheckRow("linux", "fail", "FAILURE"),
-                watcher.CheckRow("windows", "pending", "IN_PROGRESS"),
+                watcher.CheckRow("linux", "fail", watcher.CheckRowState.FAILURE),
+                watcher.CheckRow("windows", "pending", watcher.CheckRowState.IN_PROGRESS),
             ],
             mergeable="UNKNOWN",
             rest=True,
@@ -462,7 +468,7 @@ def test_required_red_logs_then_cancels_without_another_poll(
     )
     opts = watcher.CancelOptions(
         on={"fail"},
-        mode="runs",
+        mode=watcher.CancelMode.RUNS,
         timeout=30,
         require=False,
         dry_run=False,
@@ -495,7 +501,7 @@ def test_empty_required_set_fails_fast_instead_of_waiting_for_the_matrix(
     monkeypatch.setattr(
         watcher.PRSnapshot,
         "fetch",
-        lambda *args: watcher.PRSnapshot(527, "OPEN", "UNKNOWN", "abc123", "main"),
+        lambda *args: watcher.PRSnapshot(527, watcher.PRState.OPEN, "UNKNOWN", "abc123", "main"),
     )
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *args: set())
     polls = 0
@@ -506,8 +512,8 @@ def test_empty_required_set_fails_fast_instead_of_waiting_for_the_matrix(
         return gate_snapshot(
             watcher,
             [
-                watcher.CheckRow("linux lint", "fail", "FAILURE"),
-                watcher.CheckRow("macos arm64", "pending", "IN_PROGRESS"),
+                watcher.CheckRow("linux lint", "fail", watcher.CheckRowState.FAILURE),
+                watcher.CheckRow("macos arm64", "pending", watcher.CheckRowState.IN_PROGRESS),
             ],
             mergeable="UNKNOWN",
             rest=True,
@@ -528,7 +534,7 @@ def test_empty_required_set_fails_fast_instead_of_waiting_for_the_matrix(
     )
     opts = watcher.CancelOptions(
         on={"fail"},
-        mode="runs",
+        mode=watcher.CancelMode.RUNS,
         timeout=30,
         require=False,
         dry_run=False,
@@ -553,7 +559,7 @@ def test_empty_rollup_on_a_fresh_push_is_not_green(
     monkeypatch.setattr(
         watcher.PRSnapshot,
         "fetch",
-        lambda *args: watcher.PRSnapshot(527, "OPEN", "UNKNOWN", "abc123", "main"),
+        lambda *args: watcher.PRSnapshot(527, watcher.PRState.OPEN, "UNKNOWN", "abc123", "main"),
     )
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *args: None)
     # Hermetic: the empty first poll asks GitHub whether workflows exist. That
@@ -573,13 +579,15 @@ def test_empty_rollup_on_a_fresh_push_is_not_green(
                 gate.head_checks.workflow_runs[0]["conclusion"] = "success"
             return gate
         return gate_snapshot(
-            watcher, [watcher.CheckRow("linux", "pass", "SUCCESS")], mergeable="MERGEABLE"
+            watcher,
+            [watcher.CheckRow("linux", "pass", watcher.CheckRowState.SUCCESS)],
+            mergeable="MERGEABLE",
         )
 
     monkeypatch.setattr(watcher, "fetch_gate_snapshot", gates)
     opts = watcher.CancelOptions(
         on={"fail"},
-        mode="runs",
+        mode=watcher.CancelMode.RUNS,
         timeout=30,
         require=False,
         dry_run=False,
@@ -604,7 +612,7 @@ def test_2677_completed_workflow_without_registered_checks_is_pending(watcher, r
         "conclusion": "success",
     }
     verdict = watcher.judge_check_runs([], [run], "abc123", required)
-    assert verdict.state == "pending"
+    assert verdict.state is watcher.VerdictState.PENDING
 
 
 def test_default_poll_interval_is_quick(watcher) -> None:
@@ -619,7 +627,7 @@ def test_required_red_diagnoses_before_cancelling(
     monkeypatch.setattr(
         watcher.PRSnapshot,
         "fetch",
-        lambda *args: watcher.PRSnapshot(527, "OPEN", "UNKNOWN", "abc123", "main"),
+        lambda *args: watcher.PRSnapshot(527, watcher.PRState.OPEN, "UNKNOWN", "abc123", "main"),
     )
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *args: {"linux"})
     monkeypatch.setattr(
@@ -627,7 +635,7 @@ def test_required_red_diagnoses_before_cancelling(
         "fetch_gate_snapshot",
         lambda *args, **kwargs: gate_snapshot(
             watcher,
-            [watcher.CheckRow("linux", "fail", "FAILURE")],
+            [watcher.CheckRow("linux", "fail", watcher.CheckRowState.FAILURE)],
             mergeable="UNKNOWN",
             rest=True,
         ),
@@ -647,7 +655,7 @@ def test_required_red_diagnoses_before_cancelling(
             order.append("diagnose") or watcher.FailureReport(check, None, "boom", "test failure")
         ),
     )
-    opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
+    opts = watcher.CancelOptions({"fail"}, watcher.CancelMode.RUNS, 30, False, False, True, False)
 
     with pytest.raises(SystemExit) as exc:
         watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts, log))
@@ -667,20 +675,22 @@ def test_check_api_failure_cannot_synthesize_green(
     monkeypatch.setattr(
         watcher.PRSnapshot,
         "fetch",
-        lambda *args: watcher.PRSnapshot(527, "OPEN", "MERGEABLE", "abc123", "main"),
+        lambda *args: watcher.PRSnapshot(527, watcher.PRState.OPEN, "MERGEABLE", "abc123", "main"),
     )
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *args: {"linux"})
     gates = iter(
         [
             None,
-            gate_snapshot(watcher, [watcher.CheckRow("linux", "pass", "SUCCESS")]),
+            gate_snapshot(
+                watcher, [watcher.CheckRow("linux", "pass", watcher.CheckRowState.SUCCESS)]
+            ),
         ]
     )
     monkeypatch.setattr(watcher, "fetch_gate_snapshot", lambda *args, **kwargs: next(gates))
     monkeypatch.setattr(watcher, "emit_progress_report", lambda *args: None)
     sleeps: list[int] = []
     monkeypatch.setattr(watcher.time, "sleep", lambda seconds: sleeps.append(seconds))
-    opts = watcher.CancelOptions(set(), "runs", 30, False, False, True, False)
+    opts = watcher.CancelOptions(set(), watcher.CancelMode.RUNS, 30, False, False, True, False)
 
     with pytest.raises(SystemExit) as exc:
         watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts, log))
@@ -709,13 +719,19 @@ def test_slow_advisory_work_is_bounded_by_poll_interval(
     monkeypatch.setattr(
         watcher.PRSnapshot,
         "fetch",
-        lambda *args: watcher.PRSnapshot(527, "OPEN", "MERGEABLE", "abc123", "main"),
+        lambda *args: watcher.PRSnapshot(527, watcher.PRState.OPEN, "MERGEABLE", "abc123", "main"),
     )
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *args: {"linux"})
     gates = iter(
         [
-            gate_snapshot(watcher, [watcher.CheckRow("linux", "pending", "IN_PROGRESS")]),
-            gate_snapshot(watcher, [watcher.CheckRow("linux", "pass", "SUCCESS")], probe=None),
+            gate_snapshot(
+                watcher, [watcher.CheckRow("linux", "pending", watcher.CheckRowState.IN_PROGRESS)]
+            ),
+            gate_snapshot(
+                watcher,
+                [watcher.CheckRow("linux", "pass", watcher.CheckRowState.SUCCESS)],
+                probe=None,
+            ),
         ]
     )
     monkeypatch.setattr(watcher, "emit_progress_report", lambda *args: None)
@@ -728,7 +744,7 @@ def test_slow_advisory_work_is_bounded_by_poll_interval(
         return next(gates)
 
     monkeypatch.setattr(watcher, "fetch_gate_snapshot", slow_gate)
-    opts = watcher.CancelOptions(set(), "runs", 30, False, False, True, False)
+    opts = watcher.CancelOptions(set(), watcher.CancelMode.RUNS, 30, False, False, True, False)
 
     with pytest.raises(SystemExit) as exc:
         watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts))
@@ -745,7 +761,7 @@ def test_advisory_failure_does_not_terminate_viable_required_checks(
     monkeypatch.setattr(
         watcher.PRSnapshot,
         "fetch",
-        lambda *args: watcher.PRSnapshot(527, "OPEN", "MERGEABLE", "abc123", "main"),
+        lambda *args: watcher.PRSnapshot(527, watcher.PRState.OPEN, "MERGEABLE", "abc123", "main"),
     )
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *args: {"linux"})
     monkeypatch.setattr(
@@ -754,8 +770,8 @@ def test_advisory_failure_does_not_terminate_viable_required_checks(
         lambda *args, **kwargs: gate_snapshot(
             watcher,
             [
-                watcher.CheckRow("linux", "pass", "SUCCESS"),
-                watcher.CheckRow("optional", "fail", "FAILURE"),
+                watcher.CheckRow("linux", "pass", watcher.CheckRowState.SUCCESS),
+                watcher.CheckRow("optional", "fail", watcher.CheckRowState.FAILURE),
             ],
         ),
     )
@@ -765,7 +781,7 @@ def test_advisory_failure_does_not_terminate_viable_required_checks(
         "cancel_pr_runs",
         lambda *args: pytest.fail("advisory failure must not cancel runs"),
     )
-    opts = watcher.CancelOptions(set(), "runs", 30, False, False, True, False)
+    opts = watcher.CancelOptions(set(), watcher.CancelMode.RUNS, 30, False, False, True, False)
 
     with pytest.raises(SystemExit) as exc:
         watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts, log))
@@ -781,7 +797,7 @@ def test_green_ci_with_actionable_coderabbit_feedback_exits_two(
     monkeypatch.setattr(
         watcher.PRSnapshot,
         "fetch",
-        lambda *args: watcher.PRSnapshot(527, "OPEN", "MERGEABLE", "abc123", "main"),
+        lambda *args: watcher.PRSnapshot(527, watcher.PRState.OPEN, "MERGEABLE", "abc123", "main"),
     )
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *args: {"linux"})
     monkeypatch.setattr(
@@ -789,14 +805,17 @@ def test_green_ci_with_actionable_coderabbit_feedback_exits_two(
         "fetch_gate_snapshot",
         lambda *args, **kwargs: gate_snapshot(
             watcher,
-            [watcher.CheckRow("linux", "pass", "SUCCESS")],
-            probe=watcher.CodeRabbitProbe(probe_state, 0),
+            [watcher.CheckRow("linux", "pass", watcher.CheckRowState.SUCCESS)],
+            probe=watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState(probe_state), 0),
             coderabbit=watcher.CodeRabbitObservation(
-                "actionable", actionable=True, unresolved_threads=1, ids=frozenset({91})
+                watcher.CodeRabbitState.ACTIONABLE,
+                actionable=True,
+                unresolved_threads=1,
+                ids=frozenset({91}),
             ),
         ),
     )
-    opts = watcher.CancelOptions(set(), "runs", 30, False, False, True, False)
+    opts = watcher.CancelOptions(set(), watcher.CancelMode.RUNS, 30, False, False, True, False)
 
     with pytest.raises(SystemExit) as exc:
         watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts, log))
@@ -901,7 +920,9 @@ def test_combined_gate_snapshot_parses_checks_reviews_and_coderabbit(
         ("legacy", "pending"),
     ]
     assert gate.human_review_ids == frozenset({7})
-    assert gate.coderabbit_probe == watcher.CodeRabbitProbe("detected", 1)
+    assert gate.coderabbit_probe == watcher.CodeRabbitProbe(
+        watcher.CodeRabbitProbeState.DETECTED, 1
+    )
     assert gate.coderabbit is not None
     assert gate.coderabbit.actionable
 
@@ -923,9 +944,9 @@ def test_initially_merged_pr_is_success(
     monkeypatch.setattr(
         watcher.PRSnapshot,
         "fetch",
-        lambda *args: watcher.PRSnapshot(527, "MERGED", "UNKNOWN", "abc123", "main"),
+        lambda *args: watcher.PRSnapshot(527, watcher.PRState.MERGED, "UNKNOWN", "abc123", "main"),
     )
-    opts = watcher.CancelOptions(set(), "runs", 30, False, False, True, False)
+    opts = watcher.CancelOptions(set(), watcher.CancelMode.RUNS, 30, False, False, True, False)
 
     with pytest.raises(SystemExit) as exc:
         watcher.watch(watcher.WatchConfig(527, "zackees/clud", 60, 3600, None, opts, log))
@@ -958,7 +979,7 @@ def test_cancellation_never_targets_a_different_head_sha(
         return watcher.GhResult(0, "", "")
 
     monkeypatch.setattr(watcher, "gh", fake_gh)
-    opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
+    opts = watcher.CancelOptions({"fail"}, watcher.CancelMode.RUNS, 30, False, False, True, False)
 
     assert watcher.cancel_pr_runs(527, "zackees/clud", "abc123", opts, log) == 1
     assert cancelled == [101]
@@ -982,7 +1003,7 @@ def test_cancellation_permission_error_does_not_replace_original_exit(
     )
     opts = watcher.CancelOptions(
         on={"review"},
-        mode="runs",
+        mode=watcher.CancelMode.RUNS,
         timeout=30,
         require=True,
         dry_run=False,
@@ -1046,14 +1067,15 @@ def test_a_pytest_failure_is_classified_as_a_test_failure_not_a_network_blip(
 
 
 def test_the_first_error_names_the_failing_test(watcher) -> None:
-    captured: dict[str, object] = {}
+    captured_args: list[tuple[object, ...]] = []
 
     def fake_gh(*args, **kwargs):
-        captured["args"] = args
+        captured_args.append(args)
         return watcher.GhResult(0, REAL_PYTEST_LOG, "")
 
     watcher.gh = fake_gh
     first_err, label = watcher.classify_failure("zackees/clud", "999", "12345")
+    assert captured_args
     assert "test_codex_loop_iterations" in first_err
     assert label == "test failure"
 
@@ -1168,10 +1190,10 @@ def test_a_run_with_no_error_line_yields_empty_not_a_false_positive(watcher) -> 
 # -- #1175: gh() streams are never None, and a failed cancel is reported -----
 
 
-def _opts(**overrides):
+def _opts(watcher, **overrides):
     base = dict(
         on={"fail"},
-        mode="runs",
+        mode=watcher.CancelMode.RUNS,
         timeout=30,
         require=False,
         dry_run=False,
@@ -1186,7 +1208,8 @@ def test_gh_asks_for_stderr_separately_and_never_returns_none_streams(watcher, m
     """running-process merges stderr into stdout unless `stderr=PIPE` is
     passed; without it every `GhResult.stderr` was None and the first failed
     cancel crashed on `"HTTP 403" in None` (#1175)."""
-    seen: dict[str, object] = {}
+    seen_argv: list[str] = []
+    seen_stderr: object = None
 
     class Done:
         returncode = 1
@@ -1194,14 +1217,15 @@ def test_gh_asks_for_stderr_separately_and_never_returns_none_streams(watcher, m
         stderr = None
 
     def fake_run(argv, **kwargs):
-        seen["argv"] = argv
-        seen["kwargs"] = kwargs
+        nonlocal seen_stderr
+        seen_argv[:] = argv
+        seen_stderr = kwargs.get("stderr")
         return Done()
 
     monkeypatch.setattr(watcher.RunningProcess, "run", fake_run)
     res = watcher.gh("api", "-X", "POST", "repos/o/r/actions/runs/1/cancel")
-    assert seen["argv"][0] == "gh"
-    assert seen["kwargs"]["stderr"] is watcher.PIPE
+    assert seen_argv[0] == "gh"
+    assert seen_stderr is watcher.PIPE
     assert res.stdout == ""
     assert res.stderr == ""
     assert not res.ok
@@ -1223,7 +1247,7 @@ def test_a_failed_cancel_is_classified_and_never_raises(
     watcher._report_cancel(
         123,
         watcher.GhResult(1, "", stderr),
-        watcher.CancelOptions(**_opts()),
+        watcher.CancelOptions(**_opts(watcher)),
         None,
         "runs",
     )
@@ -1263,11 +1287,11 @@ def by_name(verdict, name: str) -> list:
 
 def head_gate(watcher, poll: dict, statuses: list | None = None):
     return watcher.GateSnapshot(
-        pr=watcher.PRSnapshot(527, "OPEN", "MERGEABLE", poll["head_sha"], "main"),
-        checks=[watcher.CheckRow("rollup", "pending", "IN_PROGRESS")],
+        pr=watcher.PRSnapshot(527, watcher.PRState.OPEN, "MERGEABLE", poll["head_sha"], "main"),
+        checks=[watcher.CheckRow("rollup", "pending", watcher.CheckRowState.IN_PROGRESS)],
         human_review_ids=frozenset(),
-        coderabbit_probe=watcher.CodeRabbitProbe("not_detected", 0),
-        coderabbit=watcher.CodeRabbitObservation("quiet"),
+        coderabbit_probe=watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.NOT_DETECTED, 0),
+        coderabbit=watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET),
         head_checks=watcher.HeadChecks(
             poll["check_runs"], poll["workflow_runs"], list(statuses or poll.get("statuses") or [])
         ),
@@ -1288,7 +1312,7 @@ def run_watch(
         # head re-reads before acting on a cancellation-derived verdict.
         fetches["n"] += 1
         head = first if fetches["n"] == 1 else (next(rereads, None) or first)
-        return watcher.PRSnapshot(527, "OPEN", "MERGEABLE", head, "main")
+        return watcher.PRSnapshot(527, watcher.PRState.OPEN, "MERGEABLE", head, "main")
 
     monkeypatch.setattr(watcher.PRSnapshot, "fetch", fetch)
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *args: set(required))
@@ -1324,7 +1348,7 @@ def run_watch(
         "cancel_pr_runs",
         lambda *args, **kwargs: cancels.append({"args": args, "kwargs": kwargs}) or 1,
     )
-    opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
+    opts = watcher.CancelOptions({"fail"}, watcher.CancelMode.RUNS, 30, False, False, True, False)
     with pytest.raises(SystemExit) as exc:
         watcher.watch(watcher.WatchConfig(527, "zackees/clud", 20, 3600, None, opts, log))
     return exc.value.code, seen["polls"], cancels
@@ -1348,7 +1372,7 @@ def scoped_cancel(watcher, monkeypatch, case: dict, scope: dict[str, int]) -> li
         return watcher.GhResult(0, "", "")
 
     monkeypatch.setattr(watcher, "gh", fake_gh)
-    opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
+    opts = watcher.CancelOptions({"fail"}, watcher.CancelMode.RUNS, 30, False, False, True, False)
     watcher.cancel_pr_runs(527, "zackees/clud", case["head_sha"], opts, None, scope=scope)
     return cancelled
 
@@ -1393,7 +1417,7 @@ def test_regression_1329_cancelled_then_superseded_static_checks_pass(
 ) -> None:
     case = json.loads((FIXTURES / "regression_1329.json").read_text(encoding="utf-8"))
     verdict = judge(watcher, case)
-    assert verdict.state == "pass"
+    assert verdict.state is watcher.VerdictState.PASS
     assert verdict.failing == []
 
     code, _polls, cancels = run_watch(watcher, tmp_path, monkeypatch, [case], case["required"])
@@ -1406,14 +1430,14 @@ def test_regression_1329_cancelled_then_superseded_static_checks_pass(
 
 def test_c1_cancelled_run_waits_on_its_in_progress_replacement(watcher) -> None:
     verdict = judge(watcher, load_case("concurrency", "C1"))
-    assert verdict.state == "pending"
+    assert verdict.state is watcher.VerdictState.PENDING
     assert verdict.failing == []
     assert verdict.failing_run_ids == {}
 
 
 def test_c2_replacement_green_passes(watcher, tmp_path, monkeypatch) -> None:
     case = load_case("concurrency", "C2")
-    assert judge(watcher, case).state == "pass"
+    assert judge(watcher, case).state is watcher.VerdictState.PASS
     code, _polls, cancels = run_watch(watcher, tmp_path, monkeypatch, [case], case["required"])
     assert code == watcher.EXIT_GREEN
     assert cancels == []
@@ -1422,7 +1446,7 @@ def test_c2_replacement_green_passes(watcher, tmp_path, monkeypatch) -> None:
 def test_c3_replacement_fails_and_cancels_only_it(watcher, tmp_path, monkeypatch) -> None:
     case = load_case("concurrency", "C3")
     verdict = judge(watcher, case)
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     assert [j.name for j in verdict.failing] == ["Static checks"]
     assert verdict.failing_run_ids == {CI_YML: 101}
     # Run 100 is completed and run 102 is newer than the failing run.
@@ -1444,13 +1468,13 @@ def test_c3_watch_exits_one_with_the_scoped_cancel(watcher, tmp_path, monkeypatc
 
 
 def test_c4_cancelled_with_queued_replacement_is_pending(watcher) -> None:
-    assert judge(watcher, load_case("concurrency", "C4")).state == "pending"
+    assert judge(watcher, load_case("concurrency", "C4")).state is watcher.VerdictState.PENDING
 
 
 def test_c5_cancelled_with_no_newer_run_fails(watcher, tmp_path, monkeypatch) -> None:
     case = load_case("concurrency", "C5")
     verdict = judge(watcher, case)
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     assert verdict.cancellation_derived
     code, _polls, _cancels = run_watch(watcher, tmp_path, monkeypatch, [case], case["required"])
     assert code == watcher.EXIT_REQUIRED_FAIL
@@ -1460,25 +1484,25 @@ def test_c6_cancelled_pending_run_is_ignored(watcher) -> None:
     verdict = judge(watcher, load_case("concurrency", "C6"))
     (refresh,) = by_name(verdict, "refresh")
     assert refresh.check_run_id == 9101  # A, still running, is what is judged
-    assert refresh.state == "pending"
+    assert refresh.state is watcher.JudgmentState.PENDING
     assert verdict.failing == []
 
 
 def test_c7_job_level_cancel_replaced_by_newer_green_job(watcher) -> None:
     verdict = judge(watcher, load_case("concurrency", "C7"))
-    assert verdict.state == "pass"
+    assert verdict.state is watcher.VerdictState.PASS
     assert by_name(verdict, "J")[0].check_run_id == 9003
 
 
 def test_c8_job_level_cancel_without_newer_job_fails(watcher) -> None:
     verdict = judge(watcher, load_case("concurrency", "C8"))
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     assert [j.name for j in verdict.failing] == ["J"]
 
 
 def test_c9_no_concurrency_newest_run_per_check_counts(watcher) -> None:
     verdict = judge(watcher, load_case("concurrency", "C9"))
-    assert verdict.state == "pass"
+    assert verdict.state is watcher.VerdictState.PASS
     assert by_name(verdict, "test")[0].check_run_id == 9002
 
 
@@ -1486,13 +1510,13 @@ def test_c10_same_job_name_in_two_workflows_is_judged_separately(watcher) -> Non
     verdict = judge(watcher, load_case("concurrency", "C10"))
     tests = by_name(verdict, "test")
     assert sorted(j.workflow for j in tests) == [CI_YML, ".github/workflows/lint.yml"]
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     assert [j.workflow for j in verdict.failing] == [CI_YML]
 
 
 def test_c11_dispatch_and_pr_runs_newest_counts_and_mismatch_logged(watcher) -> None:
     verdict = judge(watcher, load_case("concurrency", "C11"))
-    assert verdict.state == "pass"
+    assert verdict.state is watcher.VerdictState.PASS
     assert any("workflow_dispatch" in note and "pull_request" in note for note in verdict.notes)
 
 
@@ -1500,21 +1524,21 @@ def test_c11_dispatch_and_pr_runs_newest_counts_and_mismatch_logged(watcher) -> 
 
 
 def test_r1_rerun_all_green_passes(watcher) -> None:
-    assert judge(watcher, load_case("reruns", "R1")).state == "pass"
+    assert judge(watcher, load_case("reruns", "R1")).state is watcher.VerdictState.PASS
 
 
 def test_r2_rerun_failed_jobs_green_passes(watcher) -> None:
-    assert judge(watcher, load_case("reruns", "R2")).state == "pass"
+    assert judge(watcher, load_case("reruns", "R2")).state is watcher.VerdictState.PASS
 
 
 def test_r3_rerun_in_progress_is_pending(watcher) -> None:
     verdict = judge(watcher, load_case("reruns", "R3"))
-    assert verdict.state == "pending"
+    assert verdict.state is watcher.VerdictState.PENDING
     assert verdict.failing == []
 
 
 def test_r4_cancelled_attempt_then_green_attempt_passes(watcher) -> None:
-    assert judge(watcher, load_case("reruns", "R4")).state == "pass"
+    assert judge(watcher, load_case("reruns", "R4")).state is watcher.VerdictState.PASS
 
 
 # ---- H: head commit changes ----
@@ -1522,7 +1546,7 @@ def test_r4_cancelled_attempt_then_green_attempt_passes(watcher) -> None:
 
 def test_h1_old_commits_cancelled_checks_are_ignored(watcher) -> None:
     verdict = judge(watcher, load_case("head", "H1"))
-    assert verdict.state == "pass"
+    assert verdict.state is watcher.VerdictState.PASS
     assert [j.check_run_id for j in verdict.judgments] == [9002]
 
 
@@ -1549,45 +1573,47 @@ def test_t1_failure_or_timed_out_fails(watcher, conclusion: str) -> None:
     case = load_case("terminal", "T1")
     case["check_runs"][0]["conclusion"] = conclusion
     verdict = judge(watcher, case)
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     assert not verdict.cancellation_derived
 
 
 def test_t2_startup_failure_fails_as_a_broken_workflow(watcher) -> None:
     verdict = judge(watcher, load_case("terminal", "T2"))
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     assert [j.workflow_broken for j in verdict.failing] == [True]
 
 
 def test_t3_action_required_is_approval_required(watcher) -> None:
-    assert judge(watcher, load_case("terminal", "T3")).state == "approval_required"
+    assert (
+        judge(watcher, load_case("terminal", "T3")).state is watcher.VerdictState.APPROVAL_REQUIRED
+    )
 
 
 def test_t4_skipped_not_required_is_ignored(watcher) -> None:
     verdict = judge(watcher, load_case("terminal", "T4"))
-    assert verdict.state == "pass"
+    assert verdict.state is watcher.VerdictState.PASS
     (docs,) = by_name(verdict, "docs")
     assert not docs.required
 
 
 def test_t5_skipped_required_is_pending(watcher) -> None:
     # #1639: a skip proves nothing ran on the head; it never reads as green.
-    assert judge(watcher, load_case("terminal", "T5")).state == "pending"
+    assert judge(watcher, load_case("terminal", "T5")).state is watcher.VerdictState.PENDING
 
 
 def test_t6_neutral_passes(watcher) -> None:
-    assert judge(watcher, load_case("terminal", "T6")).state == "pass"
+    assert judge(watcher, load_case("terminal", "T6")).state is watcher.VerdictState.PASS
 
 
 def test_t7_stale_is_stale_not_pending(watcher) -> None:
-    assert judge(watcher, load_case("terminal", "T7")).state == "stale"
+    assert judge(watcher, load_case("terminal", "T7")).state is watcher.VerdictState.STALE
 
 
 def test_t8_always_gate_failure_from_a_superseded_run_is_ignored(watcher) -> None:
     verdict = judge(watcher, load_case("terminal", "T8"))
-    assert verdict.state == "pending"
+    assert verdict.state is watcher.VerdictState.PENDING
     assert verdict.failing == []
-    assert by_name(verdict, "CI OK")[0].state == "pending"
+    assert by_name(verdict, "CI OK")[0].state is watcher.JudgmentState.PENDING
 
 
 # ---- S: non-Actions sources ----
@@ -1595,14 +1621,14 @@ def test_t8_always_gate_failure_from_a_superseded_run_is_ignored(watcher) -> Non
 
 def test_s1_commit_status_newest_per_context_counts(watcher) -> None:
     verdict = judge(watcher, load_case("sources", "S1"))
-    assert verdict.state == "pass"
+    assert verdict.state is watcher.VerdictState.PASS
     (rabbit,) = by_name(verdict, "CodeRabbit")
-    assert rabbit.state == "pass"
+    assert rabbit.state is watcher.JudgmentState.PASS
 
 
 def test_s2_merge_group_run_is_not_part_of_the_verdict(watcher) -> None:
     verdict = judge(watcher, load_case("sources", "S2"))
-    assert verdict.state == "pass"
+    assert verdict.state is watcher.VerdictState.PASS
     assert [j.check_run_id for j in verdict.judgments] == [9001]
 
 
@@ -1611,17 +1637,17 @@ def test_s2_merge_group_run_is_not_part_of_the_verdict(watcher) -> None:
 
 def test_a1_rerun_of_older_run_failing_again_fails(watcher) -> None:
     verdict = judge(watcher, load_case("review", "A1"))
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     assert verdict.failing[0].check_run_id == 9003
 
 
 def test_a2_rerun_of_older_run_green_passes(watcher) -> None:
-    assert judge(watcher, load_case("review", "A2")).state == "pass"
+    assert judge(watcher, load_case("review", "A2")).state is watcher.VerdictState.PASS
 
 
 def test_a3_newer_skip_does_not_hide_older_failure(watcher) -> None:
     verdict = judge(watcher, load_case("review", "A3"))
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     assert verdict.failing[0].check_run_id == 9001
 
 
@@ -1630,7 +1656,7 @@ def test_a4_newer_skip_replaces_older_cancellation(watcher) -> None:
     # The skip still replaces the cancellation (no failure), but a skip alone
     # is no green verdict (#1639).
     assert verdict.failing == []
-    assert verdict.state == "pending"
+    assert verdict.state is watcher.VerdictState.PENDING
 
 
 def test_a5_cancelled_run_on_old_head_restarts_on_new_head(watcher, tmp_path, monkeypatch) -> None:
@@ -1651,7 +1677,7 @@ def test_a5_cancelled_run_on_old_head_restarts_on_new_head(watcher, tmp_path, mo
 def test_a6_required_check_never_reported_exits_six(watcher, tmp_path, monkeypatch) -> None:
     case = load_case("review", "A6")
     verdict = judge(watcher, case)
-    assert verdict.state == "never_reported"
+    assert verdict.state is watcher.VerdictState.NEVER_REPORTED
     assert verdict.missing == ["docs"]
     code, _polls, _cancels = run_watch(watcher, tmp_path, monkeypatch, [case], case["required"])
     assert code == watcher.EXIT_NEVER_REPORTED
@@ -1663,7 +1689,7 @@ def test_a7_two_files_with_the_same_display_name_are_judged_separately(watcher) 
         ".github/workflows/ci-nightly.yml",
         CI_YML,
     ]
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
 
 
 def test_a8_every_page_is_read_and_the_newest_wins(watcher, monkeypatch) -> None:
@@ -1691,13 +1717,13 @@ def test_a8_every_page_is_read_and_the_newest_wins(watcher, monkeypatch) -> None
     verdict = watcher.judge_check_runs(
         head.check_runs, head.workflow_runs, case["head_sha"], set(case["required"])
     )
-    assert verdict.state == "pass"
+    assert verdict.state is watcher.VerdictState.PASS
     assert by_name(verdict, "linux")[0].check_run_id == 9500
 
 
 def test_a9_action_required_exits_five_immediately(watcher, tmp_path, monkeypatch) -> None:
     case = load_case("review", "A9")
-    assert judge(watcher, case).state == "approval_required"
+    assert judge(watcher, case).state is watcher.VerdictState.APPROVAL_REQUIRED
     code, polls, _cancels = run_watch(watcher, tmp_path, monkeypatch, [case], case["required"])
     assert code == watcher.EXIT_APPROVAL_REQUIRED
     assert polls == 1
@@ -1712,26 +1738,26 @@ def test_a10_stale_exits_seven_with_rerun_needed(watcher, tmp_path, monkeypatch,
 
 def test_a11_required_skipped_is_pending(watcher) -> None:
     # #1639: a skipped required check is no verdict.
-    assert judge(watcher, load_case("review", "A11")).state == "pending"
+    assert judge(watcher, load_case("review", "A11")).state is watcher.VerdictState.PENDING
 
 
 def test_a12_fail_fast_siblings_are_not_reported(watcher) -> None:
     verdict = judge(watcher, load_case("review", "A12"))
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     assert [j.name for j in verdict.failing] == ["L1"]
 
 
 def test_a13_other_prs_run_on_the_shared_commit_is_ignored(watcher) -> None:
     case = load_case("review", "A13")
     verdict = judge(watcher, case)
-    assert verdict.state == "pass"
+    assert verdict.state is watcher.VerdictState.PASS
     assert [j.check_run_id for j in verdict.judgments] == [9001]
 
 
 def test_a14_cancel_scope_is_the_failing_workflow_at_or_below_the_run(watcher, monkeypatch) -> None:
     case = load_case("review", "A14")
     verdict = judge(watcher, case)
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     assert verdict.failing_run_ids == {CI_YML: 200}
     # 201 is newer than the failing run; 300 is another workflow.
     assert scoped_cancel(watcher, monkeypatch, case, verdict.failing_run_ids) == [198, 200]
@@ -1745,7 +1771,7 @@ def test_a14_cancel_scope_is_the_failing_workflow_at_or_below_the_run(watcher, m
 
 def test_1710_superseded_run_failures_wait_on_the_live_lower_id_run(watcher) -> None:
     verdict = judge(watcher, load_case("superseded", "P1"))
-    assert verdict.state == "pending"
+    assert verdict.state is watcher.VerdictState.PENDING
     assert verdict.failing == []
     assert verdict.failing_run_ids == {}
 
@@ -1754,7 +1780,7 @@ def test_1710_live_lower_id_run_green_is_green_and_cancels_nothing(
     watcher, tmp_path, monkeypatch
 ) -> None:
     case = load_case("superseded", "P2")
-    assert judge(watcher, case).state == "pass"
+    assert judge(watcher, case).state is watcher.VerdictState.PASS
     polls = [load_case("superseded", "P1"), case]
     code, _polls, cancels = run_watch(watcher, tmp_path, monkeypatch, polls, case["required"])
     assert code == watcher.EXIT_GREEN
@@ -1763,7 +1789,7 @@ def test_1710_live_lower_id_run_green_is_green_and_cancels_nothing(
 
 def test_1710_failures_while_the_concurrency_cancel_is_in_flight_are_pending(watcher) -> None:
     verdict = judge(watcher, load_case("superseded", "P3"))
-    assert verdict.state == "pending"
+    assert verdict.state is watcher.VerdictState.PENDING
     assert verdict.failing == []
 
 
@@ -1772,7 +1798,7 @@ def test_1710_cancel_never_takes_a_same_second_sibling_of_the_failing_run(
 ) -> None:
     case = load_case("superseded", "P4")
     verdict = judge(watcher, case)
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     assert verdict.failing_run_ids == {CI_YML: 36970308306}
     # 36970308260 has a lower id but the same created_at: not provably older.
     assert scoped_cancel(watcher, monkeypatch, case, verdict.failing_run_ids) == [36970308306]
@@ -1788,13 +1814,13 @@ def test_2059_superseded_run_read_as_failure_waits_on_the_live_sibling(
 ) -> None:
     case = load_case("superseded", "P5")
     verdict = judge(watcher, case)
-    assert verdict.state == "pending"
+    assert verdict.state is watcher.VerdictState.PENDING
     assert verdict.failing_run_ids == {}
 
 
 def test_2059_failure_with_a_cancelled_job_and_no_sibling_still_fails(watcher) -> None:
     verdict = judge(watcher, load_case("superseded", "P6"))
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     assert verdict.failing_run_ids == {CI_YML: 36970308306}
 
 
@@ -1820,7 +1846,7 @@ def _b360_with_live_run(**fields) -> dict:
 def test_required_check_skipped_by_a_run_that_succeeded_is_green(watcher) -> None:
     case = load_case("skipped_tier", "B360")
     verdict = judge(watcher, case)
-    assert verdict.state == "pass"
+    assert verdict.state is watcher.VerdictState.PASS
     (full,) = by_name(verdict, FULL_CI)
     assert full.required
     assert full.conclusion == "skipped"
@@ -1829,12 +1855,12 @@ def test_required_check_skipped_by_a_run_that_succeeded_is_green(watcher) -> Non
 
 def test_required_check_skipped_by_a_run_still_in_progress_is_pending(watcher) -> None:
     case = _b360_with_live_run(status="in_progress", conclusion=None)
-    assert judge(watcher, case).state == "pending"
+    assert judge(watcher, case).state is watcher.VerdictState.PENDING
 
 
 def test_required_check_skipped_by_a_run_that_did_not_succeed_is_pending(watcher) -> None:
     case = _b360_with_live_run(conclusion="failure")
-    assert judge(watcher, case).state == "pending"
+    assert judge(watcher, case).state is watcher.VerdictState.PENDING
 
 
 # ---- #1449 regression ----
@@ -1882,7 +1908,7 @@ def test_1449_stale_failed_check_during_rerun_is_pending_not_cancelled(
     verdict = watcher.judge_check_runs(
         stale["check_runs"], stale["workflow_runs"], "48e7b20", {"CI OK"}
     )
-    assert verdict.state == "pending"
+    assert verdict.state is watcher.VerdictState.PENDING
     assert verdict.failing == []
     green = _rerun_poll(
         attempt=2,
@@ -1904,7 +1930,7 @@ def test_1449_failure_in_the_current_attempt_still_fails(watcher) -> None:
     verdict = watcher.judge_check_runs(
         poll["check_runs"], poll["workflow_runs"], "48e7b20", {"CI OK"}
     )
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
 
 
 def test_1449_no_cancel_when_the_run_was_rerun_after_the_verdict(
@@ -1919,14 +1945,14 @@ def test_1449_no_cancel_when_the_run_was_rerun_after_the_verdict(
     verdict = watcher.judge_check_runs(
         failed["check_runs"], failed["workflow_runs"], "48e7b20", {"CI OK"}
     )
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     rerun = {**failed["workflow_runs"][0], "run_attempt": 2, "status": "queued"}
     monkeypatch.setattr(watcher, "gh_json", lambda *args: rerun)
     cancels: list = []
     monkeypatch.setattr(watcher, "cancel_pr_runs", lambda *a, **k: cancels.append(a) or 1)
     log = watcher.WatchLog.create(1447, "zackees/clud", root=tmp_path)
-    snapshot = watcher.PRSnapshot(1447, "OPEN", "MERGEABLE", "48e7b20", "main")
-    opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
+    snapshot = watcher.PRSnapshot(1447, watcher.PRState.OPEN, "MERGEABLE", "48e7b20", "main")
+    opts = watcher.CancelOptions({"fail"}, watcher.CancelMode.RUNS, 30, False, False, True, False)
     acted = watcher._act_on_verdict(
         verdict, 1447, "zackees/clud", "zackees/clud", snapshot, opts, log
     )
@@ -1955,7 +1981,7 @@ def test_2512_fresh_run_and_latest_jobs_before_cancel(
     verdict = watcher.judge_check_runs(
         failed["check_runs"], failed["workflow_runs"], "48e7b20", {"CI OK"}
     )
-    assert verdict.state == "fail"
+    assert verdict.state is watcher.VerdictState.FAIL
     run_id = failed["workflow_runs"][0]["id"]
     reads = []
 
@@ -2017,8 +2043,8 @@ def test_2512_rerun_during_diagnosis_is_rechecked(watcher, tmp_path, monkeypatch
     monkeypatch.setattr(watcher, "_build_failure_report", diagnose)
     cancels = []
     monkeypatch.setattr(watcher, "cancel_pr_runs", lambda *a, **k: cancels.append(a))
-    snapshot = watcher.PRSnapshot(2512, "OPEN", "MERGEABLE", "48e7b20", "main")
-    opts = watcher.CancelOptions({"fail"}, "runs", 30, False, False, True, False)
+    snapshot = watcher.PRSnapshot(2512, watcher.PRState.OPEN, "MERGEABLE", "48e7b20", "main")
+    opts = watcher.CancelOptions({"fail"}, watcher.CancelMode.RUNS, 30, False, False, True, False)
     assert (
         watcher._act_on_verdict(verdict, 2512, "talos-hq/clud", "talos-hq/clud", snapshot, opts)
         is False
@@ -2081,10 +2107,10 @@ def coderabbit_watch(
     statuses,
     *,
     observations=None,
-    probe: str = "detected",
-    coderabbit_wait: int = 600,
+    probe=None,
+    coderabbit_wait: int | None = 600,
     timeout: int = 3600,
-    required=frozenset({"linux"}),
+    required: frozenset[str] | None = frozenset({"linux"}),
     extra_rows=(),
     suppressed: bool = False,
     age: float = 0.0,
@@ -2105,7 +2131,7 @@ def coderabbit_watch(
     monkeypatch.setattr(
         watcher.PRSnapshot,
         "fetch",
-        lambda *args: watcher.PRSnapshot(527, "OPEN", "MERGEABLE", "abc123", "main"),
+        lambda *args: watcher.PRSnapshot(527, watcher.PRState.OPEN, "MERGEABLE", "abc123", "main"),
     )
     monkeypatch.setattr(
         watcher,
@@ -2114,14 +2140,15 @@ def coderabbit_watch(
     )
     monkeypatch.setattr(watcher, "emit_progress_report", lambda *args: None)
     state = {"polls": 0, "status_reads": []}
+    probe_state = watcher.CodeRabbitProbeState.DETECTED if probe is None else probe
 
     def gates(*_args, **_kwargs):
         state["polls"] += 1
         observation = observations(state["polls"]) if observations else None
         return gate_snapshot(
             watcher,
-            [watcher.CheckRow("linux", "pass", "SUCCESS"), *extra_rows],
-            probe=watcher.CodeRabbitProbe(probe, 1),
+            [watcher.CheckRow("linux", "pass", watcher.CheckRowState.SUCCESS), *extra_rows],
+            probe=watcher.CodeRabbitProbe(probe_state, 1),
             coderabbit=observation,
         )
 
@@ -2149,7 +2176,7 @@ def coderabbit_watch(
     )
     log = watcher.WatchLog.create(527, "zackees/clud", root=tmp_path)
     opts = watcher.CancelOptions(
-        {"fail", "review", "closed"}, "runs", 30, False, False, True, False
+        {"fail", "review", "closed"}, watcher.CancelMode.RUNS, 30, False, False, True, False
     )
     wait = {} if coderabbit_wait is None else {"coderabbit_wait": coderabbit_wait}
     with pytest.raises(SystemExit) as exc:
@@ -2215,14 +2242,19 @@ def test_green_waits_while_coderabbit_is_pending_then_goes_green(
 
 def test_new_coderabbit_thread_during_the_wait_exits_two(watcher, tmp_path, monkeypatch) -> None:
     thread = watcher.CodeRabbitObservation(
-        "actionable", actionable=True, unresolved_threads=1, ids=frozenset({4242})
+        watcher.CodeRabbitState.ACTIONABLE,
+        actionable=True,
+        unresolved_threads=1,
+        ids=frozenset({4242}),
     )
     state = coderabbit_watch(
         watcher,
         tmp_path,
         monkeypatch,
         lambda poll: "pending",
-        observations=lambda poll: thread if poll >= 2 else watcher.CodeRabbitObservation("quiet"),
+        observations=lambda poll: (
+            thread if poll >= 2 else watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET)
+        ),
     )
     assert state["code"] == watcher.EXIT_REVIEW_ACTIVITY
     assert state["polls"] == 2
@@ -2233,14 +2265,19 @@ def test_thread_posted_as_the_review_completes_exits_two_not_green(
     watcher, tmp_path, monkeypatch
 ) -> None:
     thread = watcher.CodeRabbitObservation(
-        "actionable", actionable=True, unresolved_threads=1, ids=frozenset({77})
+        watcher.CodeRabbitState.ACTIONABLE,
+        actionable=True,
+        unresolved_threads=1,
+        ids=frozenset({77}),
     )
     state = coderabbit_watch(
         watcher,
         tmp_path,
         monkeypatch,
         lambda poll: "pending" if poll < 3 else "completed",
-        observations=lambda poll: thread if poll >= 4 else watcher.CodeRabbitObservation("quiet"),
+        observations=lambda poll: (
+            thread if poll >= 4 else watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET)
+        ),
     )
     assert state["code"] == watcher.EXIT_REVIEW_ACTIVITY
     assert not [e for e in state["events"] if e["event"] == "green"]
@@ -2325,7 +2362,11 @@ def test_coderabbit_not_detected_reads_no_status_and_goes_green_at_once(
     watcher, tmp_path, monkeypatch
 ) -> None:
     state = coderabbit_watch(
-        watcher, tmp_path, monkeypatch, lambda poll: "pending", probe="not_detected"
+        watcher,
+        tmp_path,
+        monkeypatch,
+        lambda poll: "pending",
+        probe=watcher.CodeRabbitProbeState.NOT_DETECTED,
     )
     assert state["code"] == watcher.EXIT_GREEN
     assert state["polls"] == 1
@@ -2459,9 +2500,9 @@ def test_a_pending_coderabbit_status_is_the_review_gate_not_a_ci_check(
         tmp_path,
         monkeypatch,
         lambda poll: "pending",
-        probe="not_detected",
+        probe=watcher.CodeRabbitProbeState.NOT_DETECTED,
         required=None,
-        extra_rows=(watcher.CheckRow("CodeRabbit", "pending", "PENDING"),),
+        extra_rows=(watcher.CheckRow("CodeRabbit", "pending", watcher.CheckRowState.PENDING),),
         coderabbit_wait=60,
     )
     assert state["code"] == watcher.EXIT_GREEN

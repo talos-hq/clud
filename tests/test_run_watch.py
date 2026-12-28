@@ -14,7 +14,7 @@ TOOL_DIR = (
 def _load():
     if str(TOOL_DIR) not in sys.path:
         sys.path.insert(0, str(TOOL_DIR))
-    import run_watch
+    import run_watch  # pyright: ignore[reportMissingImports]
 
     return run_watch
 
@@ -307,7 +307,7 @@ def test_stale_job_does_not_produce_green() -> None:
 def test_confirmed_failure_does_not_wait_for_later_unavailable_pages(monkeypatch) -> None:
     run = {"status": "in_progress", "conclusion": "", "attempt": 2}
     pages = []
-    jobs = [dict(_job(f"job-{i}", "completed", "success"), id=i + 1) for i in range(30)]
+    jobs = [{**_job(f"job-{i}", "completed", "success"), "id": i + 1} for i in range(30)]
     jobs[0]["conclusion"] = "failure"
 
     def page(path):
@@ -546,10 +546,11 @@ def test_wait_complete_keeps_waiting_past_cancelled_and_failed_jobs_until_comple
 
     for flag in ("--wait-complete", "--until-completed"):
         samples = iter([in_progress_cancelled, in_progress_cancelled, completed_cancelled])
-        seen_polls: list[tuple[tuple, dict]] = []
+        seen_wait_complete: list[object] = []
 
-        def fake_fetch(*args, _samples=samples, _seen=seen_polls, **kwargs):
-            _seen.append((args, kwargs))
+        def fake_fetch(*args, _samples=samples, _seen=seen_wait_complete, **kwargs):
+            del args
+            _seen.append(kwargs.get("wait_complete"))
             return next(_samples)
 
         gh_calls: list[tuple] = []
@@ -559,8 +560,8 @@ def test_wait_complete_keeps_waiting_past_cancelled_and_failed_jobs_until_comple
         )
         monkeypatch.setattr(run_watch.time, "sleep", lambda _: None)
         assert run_watch.main(["123", "--repo", "o/r", flag]) == run_watch.EXIT_FAILED
-        assert len(seen_polls) == 3
-        assert all(kwargs.get("wait_complete") is True for _, kwargs in seen_polls)
+        assert len(seen_wait_complete) == 3
+        assert all(flag is True for flag in seen_wait_complete)
         assert not any(call[:2] == ("run", "cancel") for call in gh_calls)
         capsys.readouterr()
 

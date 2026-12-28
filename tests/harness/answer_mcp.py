@@ -20,18 +20,31 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import Any
+from collections.abc import Iterator, Mapping
+from typing import Any, Protocol, TypeAlias
 
 try:
     from tests.harness.answer_hook import answer
 except ImportError:  # run as a script: tests/harness is sys.path[0]
     from answer_hook import answer  # type: ignore[no-redef]
 
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+AnswerTable: TypeAlias = Mapping[str, str | list[str]]
+
+
+class _JsonMapping(Protocol):
+    def get(self, key: str, default: Any = None, /) -> Any: ...
+    def __getitem__(self, key: str, /) -> Any: ...
+    def __contains__(self, key: object, /) -> bool: ...
+    def __iter__(self) -> Iterator[str]: ...
+    def __len__(self) -> int: ...
+
+
 SERVER = "clud_harness"
 TOOL = "answer"
 TOOL_NAME = f"mcp__{SERVER}__{TOOL}"
 
-_SCHEMA = {
+_SCHEMA: dict[str, JsonValue] = {
     "type": "object",
     "properties": {
         "tool_name": {"type": "string"},
@@ -42,7 +55,7 @@ _SCHEMA = {
 }
 
 
-def decide(arguments: dict[str, Any], table: dict[str, Any], log_path: str | None) -> dict:
+def decide(arguments: _JsonMapping, table: AnswerTable, log_path: str | None) -> dict:
     """The permission decision for one prompt-tool call."""
     tool_input = arguments.get("input") or {}
     if arguments.get("tool_name") == "AskUserQuestion":
@@ -53,14 +66,14 @@ def decide(arguments: dict[str, Any], table: dict[str, Any], log_path: str | Non
     }
 
 
-def handle(message: dict[str, Any], table: dict[str, Any], log_path: str | None) -> dict | None:
+def handle(message: _JsonMapping, table: AnswerTable, log_path: str | None) -> dict | None:
     """The JSON-RPC response to `message`, or None for a notification."""
     if "id" not in message:
         return None
     method = message.get("method")
     params = message.get("params") or {}
     if method == "initialize":
-        result: dict[str, Any] = {
+        result: dict[str, JsonValue] = {
             "protocolVersion": params.get("protocolVersion", "2025-06-18"),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": SERVER, "version": "1"},

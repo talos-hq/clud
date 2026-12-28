@@ -1,0 +1,218 @@
+{
+  "_comment": "Python stringly-typed closed-set ratchet (#3550, ported from forge-ci/soldr#5131). Counts may only go down; new files start at 0. Regenerate with `python .github/scripts/lint_stringly.py --update-baseline`.",
+  "files": {
+    ".github/scripts/forge_artifact_transfer.py": {
+      "STR001": 11
+    },
+    ".github/scripts/lint_stringly.py": {
+      "OK": 1
+    },
+    "ci/attest.py": {
+      "STR001": 3
+    },
+    "ci/attest_queue.py": {
+      "STR001": 1
+    },
+    "ci/auto_tag.py": {
+      "STR001": 6
+    },
+    "ci/banned_cross_tools.py": {
+      "STR001": 1
+    },
+    "ci/banned_empty_harnesses.py": {
+      "STR001": 1
+    },
+    "ci/banned_imports.py": {
+      "STR001": 4
+    },
+    "ci/banned_skill_sources.py": {
+      "STR001": 1
+    },
+    "ci/build_wheel.py": {
+      "STR001": 5
+    },
+    "ci/bundle.py": {
+      "STR001": 4
+    },
+    "ci/cancel_superseded.py": {
+      "STR001": 1
+    },
+    "ci/cargo_messages.py": {
+      "STR001": 2
+    },
+    "ci/check_wheel_modes.py": {
+      "STR001": 1
+    },
+    "ci/ci_matrix.py": {
+      "STR001": 15
+    },
+    "ci/docker/l4_sudo_matrix/guest_suite.py": {
+      "STR001": 24
+    },
+    "ci/env.py": {
+      "STR001": 3
+    },
+    "ci/forge_env.py": {
+      "STR001": 20
+    },
+    "ci/grind_tool_stats.py": {
+      "STR001": 3
+    },
+    "ci/installer_candidate.py": {
+      "STR001": 4
+    },
+    "ci/installer_public_catalog.py": {
+      "STR001": 8
+    },
+    "ci/macos_package.py": {
+      "STR001": 2
+    },
+    "ci/macos_provisioning_retry.py": {
+      "STR001": 5
+    },
+    "ci/macos_test_tiers.py": {
+      "STR001": 5
+    },
+    "ci/platforms/__init__.py": {
+      "STR001": 8
+    },
+    "ci/public_release.py": {
+      "STR001": 3
+    },
+    "ci/publish.py": {
+      "STR001": 2
+    },
+    "ci/push.py": {
+      "STR001": 3
+    },
+    "ci/pytest_tmp_retention.py": {
+      "STR001": 1
+    },
+    "ci/refresh_openrouter_catalog.py": {
+      "STR001": 13
+    },
+    "ci/refresh_shell_ast_oracle.py": {
+      "STR001": 4
+    },
+    "ci/release_drift.py": {
+      "STR001": 1
+    },
+    "ci/release_preflight.py": {
+      "STR001": 4
+    },
+    "ci/release_resume.py": {
+      "STR001": 6
+    },
+    "ci/run_bundle.py": {
+      "STR001": 3
+    },
+    "ci/sign_macos_release.py": {
+      "STR001": 6
+    },
+    "ci/sign_windows_release.py": {
+      "STR001": 1
+    },
+    "ci/suite_check.py": {
+      "STR001": 2
+    },
+    "ci/webterm_wheel.py": {
+      "STR001": 5
+    },
+    "ci/wheel_repair.py": {
+      "STR001": 1
+    },
+    "ci/xbuild.py": {
+      "STR001": 28
+    },
+    "crates/clud-bin/assets/tools/code/ast_grep.py": {
+      "STR001": 1
+    },
+    "crates/clud-bin/assets/tools/code/outline.py": {
+      "STR001": 20
+    },
+    "crates/clud-bin/assets/tools/computer_use/ensure.py": {
+      "STR001": 11
+    },
+    "crates/clud-bin/assets/tools/diagnostics/codex_audit.py": {
+      "STR001": 27
+    },
+    "crates/clud-bin/assets/tools/diagnostics/transcript_report.py": {
+      "STR001": 7
+    },
+    "crates/clud-bin/assets/tools/docker/docker_build_soldr.py": {
+      "STR001": 2
+    },
+    "crates/clud-bin/assets/tools/docker/docker_recover.py": {
+      "STR001": 13
+    },
+    "crates/clud-bin/assets/tools/edit/edit.py": {
+      "STR001": 18
+    },
+    "crates/clud-bin/assets/tools/git/ci_targets.py": {
+      "STR001": 2
+    },
+    "crates/clud-bin/assets/tools/github/ci_failure_report.py": {
+      "STR001": 5
+    },
+    "crates/clud-bin/assets/tools/github/ci_flake_scan.py": {
+      "STR001": 5
+    },
+    "crates/clud-bin/assets/tools/github/issue_context.py": {
+      "STR001": 13
+    },
+    "crates/clud-bin/assets/tools/github/pr_context.py": {
+      "STR001": 16
+    },
+    "crates/clud-bin/assets/tools/github/pr_merge_watch.py": {
+      "STR001": 89
+    },
+    "crates/clud-bin/assets/tools/github/pr_status.py": {
+      "STR001": 1
+    },
+    "crates/clud-bin/assets/tools/github/run_watch.py": {
+      "STR001": 19
+    },
+    "crates/clud-bin/assets/tools/grind/detect_gate.py": {
+      "STR001": 9
+    },
+    "crates/clud-bin/assets/tools/grind/lint_workflow.py": {
+      "STR001": 32
+    },
+    "crates/clud-bin/assets/tools/hooks/uv_run_hook_guard.py": {
+      "STR001": 1
+    },
+    "crates/clud-bin/assets/tools/notify/bus.py": {
+      "STR001": 7
+    },
+    "crates/clud-bin/assets/tools/notify/watch.py": {
+      "STR001": 6
+    },
+    "crates/clud-bin/assets/tools/python/lint_deadcode.py": {
+      "STR001": 1
+    },
+    "installer/catalog.py": {
+      "STR001": 9
+    },
+    "installer/homebrew_formula.py": {
+      "STR001": 1
+    },
+    "installer/release_assets.py": {
+      "STR001": 2
+    },
+    "installer/releases_manifest.py": {
+      "STR001": 5
+    },
+    "installer/site.py": {
+      "STR001": 7
+    },
+    "installer/verify_native_assets.py": {
+      "STR001": 4
+    },
+    "installer/verify_site.py": {
+      "STR001": 8
+    },
+    "models/manifest.py": {
+      "STR001": 4
+    }
+  }
+}

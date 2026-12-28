@@ -10,13 +10,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from ci.ci_types import EnvDict
+
 METERED = ("openrouter", "deepseek", "kimi")
 _FLAGS = {"--openrouter": "openrouter", "--deepseek": "deepseek", "--kimi": "kimi"}
 
 
-def consent(env: dict[str, str], provider: str) -> dict[str, str]:
+def consent(env: dict[str, str], provider: str) -> EnvDict:
     """Return a copy of ``env`` consenting to ``provider``'s metered billing."""
-    out = dict(env)
+    out = EnvDict(env)
     out["CLUD_ALLOW_METERED"] = "1"
     out["CLUD_METERED_PROVIDER"] = provider
     out.pop("CLUD_PROVIDER", None)
@@ -53,20 +55,20 @@ def provider_in(argv: Sequence[str]) -> str | None:
     return None
 
 
-def consent_for(env: dict[str, str], argv: Sequence[str]) -> dict[str, str]:
+def consent_for(env: dict[str, str], argv: Sequence[str]) -> EnvDict:
     """Consent to the metered provider ``argv`` selects; else return ``env``."""
     provider = provider_in(argv)
     if provider is None:
-        return env
+        return EnvDict(env)
     listed = [name.strip() for name in env.get("CLUD_METERED_PROVIDER", "").split(",")]
     if env.get("CLUD_ALLOW_METERED") == "1" and provider in listed and "CLUD_PROVIDER" not in env:
-        return env
+        return EnvDict(env)
     return consent(env, provider)
 
 
 UNIFIED = "codex,openrouter,deepseek,kimi"
 
 
-def consent_unified(env: dict[str, str]) -> dict[str, str]:
+def consent_unified(env: dict[str, str]) -> EnvDict:
     """Consent to every metered route a unified gateway session may take."""
     return consent(env, UNIFIED)

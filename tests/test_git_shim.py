@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests.shim_env import session_env, session_key_names
@@ -61,8 +62,8 @@ def _log(tmp_path: Path) -> Path:
     return _state(tmp_path) / "logs" / "shim" / "git-gh.jsonl"
 
 
-def _env(tmp_path: Path, alias: Path, **targets: Path) -> dict[str, str]:
-    env = os.environ.copy() | session_env(_binary("clud-shim"), alias.parent)
+def _env(tmp_path: Path, alias: Path, **targets: Path) -> EnvDict:
+    env = EnvDict(os.environ.copy() | session_env(_binary("clud-shim"), alias.parent))
     env.update(
         CLUD_DAEMON_STATE_DIR=str(_state(tmp_path)),
         CLUD_SESSION_ID="session-1486",

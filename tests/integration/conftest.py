@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -44,23 +45,23 @@ def _cargo_argv(subcommand: list[str]) -> list[str]:
     return ["cargo", *subcommand]
 
 
-def _cargo_build_env() -> dict[str, str]:
+def _cargo_build_env() -> EnvDict:
     """Return the env used for building clud/mock-agent in tests.
 
     On Windows, reuse ci.env.build_env() which pins RUSTUP_TOOLCHAIN and
     CARGO_BUILD_TARGET to the MSVC variants, matching the wheel build.
     """
     if not IS_WINDOWS:
-        return os.environ.copy()
+        return EnvDict(os.environ)
     try:
         from ci.env import build_env  # type: ignore[import-not-found]
 
-        return build_env()
+        return EnvDict(build_env())
     except Exception:
-        return os.environ.copy()
+        return EnvDict(os.environ)
 
 
-def _build_env_without_rustc_wrapper() -> dict[str, str]:
+def _build_env_without_rustc_wrapper() -> EnvDict:
     """Cargo build env with an inherited compiler wrapper disabled.
 
     A persistent wrapper daemon can inherit subprocess stdio pipe handles and
@@ -219,7 +220,7 @@ def mock_agent_binary() -> Path:
 
 
 @pytest.fixture
-def mock_env(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str]:
+def mock_env(mock_agent_binary: Path, tmp_path: Path) -> EnvDict:
     """Create a temp directory with mock claude/codex binaries on PATH.
 
     Returns an environment dict with PATH set so that `claude` and `codex`
@@ -238,7 +239,7 @@ def mock_env(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str]:
         codex_path.chmod(0o755)
 
     # Build env with mock dir first on PATH
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     env["PATH"] = str(tmp_path) + os.pathsep + env.get("PATH", "")
     # Isolate persisted preferences and credentials. The integration contract
     # assumes Claude is the default provider; inheriting a developer's
@@ -306,7 +307,7 @@ def mock_env(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str]:
 
 
 @pytest.fixture
-def mock_env_codex_cmd(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str]:
+def mock_env_codex_cmd(mock_agent_binary: Path, tmp_path: Path) -> EnvDict:
     """Windows-only env where `codex` resolves to a `.cmd` wrapper.
 
     Reproduces the npm-installed Codex layout: a `codex.cmd` launcher that
@@ -325,7 +326,7 @@ def mock_env_codex_cmd(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str
         encoding="utf-8",
     )
 
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     env["PATH"] = str(tmp_path) + os.pathsep + env.get("PATH", "")
     env.pop("VIRTUAL_ENV", None)
     env["RUNNING_PROCESS_CHILD_PID_LOG_PATH"] = str(tmp_path / "child_pids.log")
@@ -337,7 +338,7 @@ def mock_env_codex_cmd(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str
 
 
 @pytest.fixture
-def mock_env_cmd_wrappers(mock_agent_binary: Path, tmp_path: Path) -> dict[str, str]:
+def mock_env_cmd_wrappers(mock_agent_binary: Path, tmp_path: Path) -> EnvDict:
     """Windows-only env where both backends resolve to `.cmd` wrappers."""
     if not IS_WINDOWS:
         pytest.skip("Windows-only .cmd wrapper fixture")
@@ -352,7 +353,7 @@ def mock_env_cmd_wrappers(mock_agent_binary: Path, tmp_path: Path) -> dict[str, 
             encoding="utf-8",
         )
 
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     env["PATH"] = str(tmp_path) + os.pathsep + env.get("PATH", "")
     env.pop("VIRTUAL_ENV", None)
     env["RUNNING_PROCESS_CHILD_PID_LOG_PATH"] = str(tmp_path / "child_pids.log")

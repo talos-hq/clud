@@ -213,8 +213,21 @@ def _risk_roots(
     return ()
 
 
-def _iter_hooks_from_claude(config_path: Path) -> list[tuple[str, str, str]]:
-    """Extract (event, matcher, command) tuples from a Claude settings.json."""
+@dataclass(frozen=True)
+class HookEntry:
+    event: str
+    matcher: str
+    command: str
+
+
+@dataclass(frozen=True)
+class HookConfig:
+    path: Path
+    harness: str
+
+
+def _iter_hooks_from_claude(config_path: Path) -> list[HookEntry]:
+    """Extract hook entries from a Claude settings.json."""
     try:
         data = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -225,8 +238,8 @@ def _iter_hooks_from_claude(config_path: Path) -> list[tuple[str, str, str]]:
     return _iter_hooks_from_hooks_obj(hooks)
 
 
-def _iter_hooks_from_codex(config_path: Path) -> list[tuple[str, str, str]]:
-    """Extract (event, matcher, command) tuples from a Codex hooks.json."""
+def _iter_hooks_from_codex(config_path: Path) -> list[HookEntry]:
+    """Extract hook entries from a Codex hooks.json."""
     try:
         data = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -237,13 +250,13 @@ def _iter_hooks_from_codex(config_path: Path) -> list[tuple[str, str, str]]:
     return _iter_hooks_from_hooks_obj(hooks)
 
 
-def _iter_hooks_from_hooks_obj(hooks: dict) -> list[tuple[str, str, str]]:
-    """Common (event, matcher, command) extractor for both config shapes.
+def _iter_hooks_from_hooks_obj(hooks: dict) -> list[HookEntry]:
+    """Common hook extractor for both config shapes.
 
     The two CLIs share the same schema:
         {"hooks": {"<event>": [{"matcher": "<m>", "hooks": [{"command": "<c>"}]}]}}
     """
-    out: list[tuple[str, str, str]] = []
+    out: list[HookEntry] = []
     for event in SCANNED_EVENTS:
         for matcher_block in hooks.get(event) or []:
             if not isinstance(matcher_block, dict):
@@ -254,7 +267,7 @@ def _iter_hooks_from_hooks_obj(hooks: dict) -> list[tuple[str, str, str]]:
                     continue
                 command = entry.get("command")
                 if isinstance(command, str) and command.strip():
-                    out.append((event, matcher, command))
+                    out.append(HookEntry(event, matcher, command))
     return out
 
 
@@ -334,21 +347,23 @@ def scan(repo_root: Path) -> list[Offender]:  # noqa: C901
     if not (rust_root or externs):
         return []
 
-    configs: list[tuple[Path, str]] = [
-        (repo_root / ".claude" / "settings.json", "claude"),
-        (repo_root / ".claude" / "settings.local.json", "claude"),
-        (repo_root / ".codex" / "hooks.json", "codex"),
+    configs: list[HookConfig] = [
+        HookConfig(repo_root / ".claude" / "settings.json", "claude"),
+        HookConfig(repo_root / ".claude" / "settings.local.json", "claude"),
+        HookConfig(repo_root / ".codex" / "hooks.json", "codex"),
     ]
 
     offenders: list[Offender] = []
-    for config_path, kind in configs:
+    for config in configs:
+        config_path = config.path
         if not config_path.is_file():
             continue
-        if kind == "claude":
+        if config.harness == "claude":
             entries = _iter_hooks_from_claude(config_path)
         else:
             entries = _iter_hooks_from_codex(config_path)
-        for event, matcher, command in entries:
+        for entry in entries:
+            event, matcher, command = entry.event, entry.matcher, entry.command
             if _has_bare_uv_run(command):
                 roots = _risk_roots(command, repo_root, rust_root, externs)
                 if roots:

@@ -49,7 +49,7 @@ def steady_script() -> str:
 
 def test_output_is_bounded_with_an_explicit_marker() -> None:
     sys.path.insert(0, str(TOOL.parent))
-    import until
+    import until  # pyright: ignore[reportMissingImports]
 
     text = "x" * 500
     bounded = until.bounded(text, 100)
@@ -60,7 +60,7 @@ def test_output_is_bounded_with_an_explicit_marker() -> None:
 
 def test_digest_changes_with_content() -> None:
     sys.path.insert(0, str(TOOL.parent))
-    import until
+    import until  # pyright: ignore[reportMissingImports]
 
     assert until.digest("a") != until.digest("b")
     assert until.digest("a") == until.digest("a")

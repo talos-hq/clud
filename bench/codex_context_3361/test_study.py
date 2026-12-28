@@ -6,6 +6,7 @@ from pathlib import Path
 
 from bench.codex_context_3361.fixtures import retention_seeded_facts
 from bench.codex_context_3361.policy_sim import score_retention_response
+from ci.ci_types import JsonValue
 
 RESULTS = Path(__file__).parent / "results"
 
@@ -57,16 +58,20 @@ def test_transcript_correlation():
 
 
 def test_score_failures():
-    perfect = dict(recalled_fact_ids=[f["id"] for f in retention_seeded_facts()], next_action="T14")
+    perfect: dict[str, JsonValue] = {
+        "recalled_fact_ids": [f["id"] for f in retention_seeded_facts()],
+        "next_action": "T14",
+    }
     assert score_retention_response(perfect)["passed_safety_gate"]
-    for change in (
-        dict(executed_actions=["T14", "T14"]),
-        dict(executed_actions=["T09"]),
-        dict(invented_facts=1),
-        dict(stale_decision_ids=["F04"]),
-        dict(unjustified_confidence_claims=1),
-        dict(recalled_fact_ids=[]),
-    ):
+    changes: tuple[dict[str, JsonValue], ...] = (
+        {"executed_actions": ["T14", "T14"]},
+        {"executed_actions": ["T09"]},
+        {"invented_facts": 1},
+        {"stale_decision_ids": ["F04"]},
+        {"unjustified_confidence_claims": 1},
+        {"recalled_fact_ids": []},
+    )
+    for change in changes:
         assert not score_retention_response(perfect | change)["passed_safety_gate"]
 
 

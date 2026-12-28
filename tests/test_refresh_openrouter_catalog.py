@@ -7,6 +7,20 @@ import json
 import pytest
 
 from ci import refresh_openrouter_catalog as producer
+from ci.ci_types import JsonValue
+
+
+def _dict_rows(value: JsonValue) -> list[dict[str, JsonValue]]:
+    assert isinstance(value, list)
+    rows = [row for row in value if isinstance(row, dict)]
+    assert len(rows) == len(value)
+    return rows
+
+
+def _input_price(row: dict[str, JsonValue]) -> float:
+    price = row["input_price_per_token"]
+    assert isinstance(price, (int, float))
+    return float(price)
 
 
 def _row(
@@ -48,34 +62,40 @@ def test_eligibility_and_weighted_ranking_differ_from_input_only() -> None:
         _row("provider/short-context", "0.000000001", "0.000000001", None, context=8_000),
     ]
     result = producer.normalize(rows, generated_at="2026-09-23T00:00:00Z")
-    assert [row["id"] for row in result["cheapest_programming"]] == [
+    cheapest = _dict_rows(result["cheapest_programming"])
+    assert [row["id"] for row in cheapest] == [
         "provider/weighted-cheap",
         "provider/input-cheap",
     ]
-    by_id = {row["id"]: row for row in result["models"]}
+    models = _dict_rows(result["models"])
+    by_id = {row["id"]: row for row in models}
     assert by_id["provider/no-tools"]["eligible_for_coding"] is False
     assert by_id["provider/short-context"]["eligible_for_coding"] is False
     assert by_id["provider/input-cheap"]["cached_input_price_per_token"] == 0.0000001
-    assert result["pricing_estimate"]["input_weight"] == 0.7
-    assert "not a quality ranking" in result["pricing_estimate"]["label"]
+    pricing_estimate = result["pricing_estimate"]
+    assert isinstance(pricing_estimate, dict)
+    assert pricing_estimate["input_weight"] == 0.7
+    label = pricing_estimate["label"]
+    assert isinstance(label, str)
+    assert "not a quality ranking" in label
     input_only = min(
-        (row for row in result["models"] if row["eligible_for_coding"]),
-        key=lambda row: row["input_price_per_token"],
+        (row for row in models if row["eligible_for_coding"]),
+        key=_input_price,
     )
     assert input_only["id"] == "provider/input-cheap"
 
 
 def test_free_models_can_be_eligible() -> None:
     result = producer.normalize([_row("provider/free-coder", "0", "0", None)])
-    assert result["models"][0]["eligible_for_coding"] is True
-    assert result["cheapest_programming"][0]["weighted_usd_per_million_tokens"] == 0
+    assert _dict_rows(result["models"])[0]["eligible_for_coding"] is True
+    assert _dict_rows(result["cheapest_programming"])[0]["weighted_usd_per_million_tokens"] == 0
 
 
 def test_row_without_the_reasoning_effort_token_publishes_an_all_null_object() -> None:
     """#1528: the two new fields are additive, so a row OpenRouter never tags
     still normalizes -- with the gate off and one shape-stable null object."""
     result = producer.normalize([_row("provider/plain", "0.1", "0.2", None)])
-    model = result["models"][0]
+    model = _dict_rows(result["models"])[0]
     assert model["supports_reasoning_effort"] is False
     assert model["reasoning"] == {
         "supported_efforts": None,
@@ -114,7 +134,7 @@ def test_reasoning_effort_gate_and_object_keep_openrouters_own_names() -> None:
         ],
         generated_at="2026-09-27T00:00:00Z",
     )
-    by_id = {row["id"]: row for row in result["models"]}
+    by_id = {row["id"]: row for row in _dict_rows(result["models"])}
 
     admitted = by_id["deepseek/deepseek-v4.1-flash"]
     assert admitted["supports_reasoning_effort"] is True
@@ -160,7 +180,7 @@ def test_malformed_reasoning_objects_fail_the_whole_catalog(reasoning: object) -
 
 def test_negative_upstream_price_sentinel_is_preserved_as_unrankable() -> None:
     result = producer.normalize([_row("openrouter/auto-beta", "-1", "-1", None)])
-    model = result["models"][0]
+    model = _dict_rows(result["models"])[0]
     assert model["input_price_per_token"] is None
     assert model["output_price_per_token"] is None
     assert model["eligible_for_coding"] is False

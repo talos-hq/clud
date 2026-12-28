@@ -47,9 +47,63 @@ import json
 import os
 import sys
 import time
+from dataclasses import dataclass
+from typing import NamedTuple, TypeAlias
 from urllib.parse import urlparse
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
+
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+
+
+@dataclass(frozen=True)
+class EtagEntry:
+    etag: str
+    data: object
+
+
+class GhOutput(NamedTuple):
+    code: int
+    stdout: str
+    stderr: str
+
+
+class RunEvaluation(NamedTuple):
+    label: str
+    failed: list[dict]
+
+
+@dataclass(frozen=True)
+class ValidatedPage:
+    total_count: int
+    jobs: list[dict[str, JsonValue]]
+
+
+@dataclass(frozen=True)
+class JobPagesResult:
+    jobs: list[dict[str, JsonValue]] | None
+    detail: str
+
+
+class _RepoTarget(NamedTuple):
+    hostname: str | None
+    owner_repo: str
+
+
+class _ParsedHttp(NamedTuple):
+    body: str | None
+    etag: str | None
+    replay: object | None
+    failed: bool
+
+
+class _HeaderMap(dict[str, str]):
+    """HTTP response header mapping."""
+
+
+class _TerminalRunMap(dict[str, dict[str, object]]):
+    """Cache of completed workflow run metadata keyed by `repo:run_id`."""
+
 
 GH_TIMEOUT = 60.0
 FAILED = {"failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale"}
@@ -62,8 +116,8 @@ PAGE_SIZE = 30
 MAX_PAGES = 200
 MAX_TERMINAL_CACHE = 64
 MAX_RATE_LIMIT_BACKOFF = 300.0
-_ETAGS: dict[str, tuple[str, object]] = {}
-_TERMINAL_RUNS: dict[str, dict] = {}
+_ETAGS: dict[str, EtagEntry] = {}
+_TERMINAL_RUNS: _TerminalRunMap = _TerminalRunMap()
 _RATE_LIMIT_UNTIL: float = 0.0
 _RATE_LIMIT_STREAK: int = 0
 _WATCH_DEADLINE: float | None = None
@@ -73,23 +127,23 @@ LOG_LINE_CHARS = 300
 MAX_FAILED_REPORTS = 3
 
 
-def gh(*args: str) -> tuple[int, str, str]:
+def gh(*args: str) -> GhOutput:
     """Run gh; return (exit code, stdout, stderr)."""
     timeout = GH_TIMEOUT
     if _WATCH_DEADLINE is not None and args[:2] != ("run", "cancel"):
         timeout = min(timeout, _WATCH_DEADLINE - time.monotonic())
         if timeout <= 0:
-            return 124, "", "watch deadline expired"
+            return GhOutput(124, "", "watch deadline expired")
     try:
         # stderr=PIPE: running-process merges stderr into stdout otherwise (#1175).
         res = RunningProcess.run(
             ["gh", *args], capture_output=True, stderr=PIPE, text=True, timeout=timeout
         )
     except (TimeoutError, TimeoutExpired):
-        return 124, "", f"gh {' '.join(args)} timed out after {timeout:g}s"
+        return GhOutput(124, "", f"gh {' '.join(args)} timed out after {timeout:g}s")
     except OSError as exc:
-        return 127, "", f"could not start gh: {exc}"
-    return res.returncode, res.stdout or "", res.stderr or ""
+        return GhOutput(127, "", f"could not start gh: {exc}")
+    return GhOutput(res.returncode, res.stdout or "", res.stderr or "")
 
 
 def _step_ran(step: object) -> bool:
@@ -99,9 +153,7 @@ def _step_ran(step: object) -> bool:
     if status and status != "queued":
         return True
     return bool(
-        str(step.get("conclusion") or "").lower()
-        or step.get("started_at")
-        or step.get("startedAt")
+        str(step.get("conclusion") or "").lower() or step.get("started_at") or step.get("startedAt")
     )
 
 
@@ -129,7 +181,7 @@ def is_failed_job(job: dict) -> bool:
     )
 
 
-def evaluate(run: dict, *, wait_complete: bool = False) -> tuple[str, list[dict]]:
+def evaluate(run: dict, *, wait_complete: bool = False) -> RunEvaluation:
     """Pure: classify one `gh run view --json status,conclusion,jobs` sample.
 
     Returns `("failed", failed_jobs)` as soon as any real job failed (ignoring
@@ -142,19 +194,19 @@ def evaluate(run: dict, *, wait_complete: bool = False) -> tuple[str, list[dict]
     jobs = run.get("jobs") or []
     failed = [job for job in jobs if is_failed_job(job)]
     if not wait_complete and failed:
-        return "failed", failed
+        return RunEvaluation("failed", failed)
     if run.get("status") != "completed":
-        return "pending", []
+        return RunEvaluation("pending", [])
     if failed:
-        return "failed", failed
+        return RunEvaluation("failed", failed)
     conclusion = run.get("conclusion")
     if not isinstance(conclusion, str):
-        return "pending", []
+        return RunEvaluation("pending", [])
     if conclusion in FAILED:
-        return "failed", []
+        return RunEvaluation("failed", [])
     if conclusion in {"success", "neutral", "skipped"}:
-        return "success", []
-    return "pending", []
+        return RunEvaluation("success", [])
+    return RunEvaluation("pending", [])
 
 
 def render_jobs(jobs: list[dict]) -> str:
@@ -217,7 +269,7 @@ class _UsageParser(argparse.ArgumentParser):
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    p = _UsageParser(prog="run_watch.py", description=__doc__.splitlines()[0])
+    p = _UsageParser(prog="run_watch.py", description=(__doc__ or "").splitlines()[0])
     p.add_argument("run_id", type=int)
     p.add_argument("--repo", default=None)
     p.add_argument("--timeout", type=float, default=3300.0)
@@ -235,17 +287,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return ns
 
 
-def _parse_repo_target(repo: str) -> tuple[str | None, str]:
+def _parse_repo_target(repo: str) -> _RepoTarget:
     """Split an optional GitHub Enterprise hostname prefix from `owner/repo`."""
     parts = repo.split("/")
     if len(parts) == 3:
-        return parts[0], "/".join(parts[1:])
-    return None, repo
+        return _RepoTarget(parts[0], "/".join(parts[1:]))
+    return _RepoTarget(None, repo)
 
 
-def _record_rate_limit_backoff(
-    status: int, headers: dict[str, str], err: str, body: str = ""
-) -> bool:
+# stringly: edge
+def _record_rate_limit_backoff(status: int, headers: _HeaderMap, err: str, body: str = "") -> bool:
     """Detect HTTP 403/429 rate-limit signals and advance bounded backoff."""
     global _RATE_LIMIT_UNTIL, _RATE_LIMIT_STREAK
     lower_headers = {k.lower(): v.strip() for k, v in headers.items()}
@@ -276,6 +327,7 @@ def _clear_rate_limit_backoff() -> None:
     _RATE_LIMIT_UNTIL = 0.0
 
 
+# stringly: edge
 def _cache_terminal_run(cache_key: str, normalized: dict) -> None:
     if normalized.get("status") != "completed":
         return
@@ -290,31 +342,31 @@ def _cache_terminal_run(cache_key: str, normalized: dict) -> None:
     _TERMINAL_RUNS[cache_key] = dict(normalized)
 
 
-def _parse_http_response(
-    out: str, cached: tuple[str, object] | None, err: str
-) -> tuple[str | None, str | None, object | None, bool]:
+# stringly: edge
+def _parse_http_response(out: str, cached: EtagEntry | None, err: str) -> _ParsedHttp:
     """Parse HTTP headers/body from `gh api -i`; returns (body, etag, replay, failed)."""
     header, _, body = out.replace("\r\n", "\n").partition("\n\n")
     lines = header.splitlines()
     parts = lines[0].split()
     status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-    headers = dict(line.split(":", 1) for line in lines[1:] if ":" in line)
+    headers = _HeaderMap(line.split(":", 1) for line in lines[1:] if ":" in line)
     if status == 304 and cached:
         _clear_rate_limit_backoff()
-        return None, None, cached[1], False
+        return _ParsedHttp(None, None, cached.data, False)
     if status in (403, 429) and _record_rate_limit_backoff(status, headers, err, body):
-        return None, None, None, True
+        return _ParsedHttp(None, None, None, True)
     if status != 200:
-        return None, None, None, True
+        return _ParsedHttp(None, None, None, True)
     etag = next((v.strip() for k, v in headers.items() if k.lower() == "etag"), None)
-    return body, etag, None, False
+    return _ParsedHttp(body, etag, None, False)
 
 
+# stringly: edge
 def _decode_api_response(
     cache_key: str,
     broker: bool,
-    cached: tuple[str, object] | None,
-    result: tuple[int, str, str],
+    cached: EtagEntry | None,
+    result: GhOutput,
 ) -> object | None:
     code, out, err = result
     if "clud: gh read broker: rate-limit reserve" in err:
@@ -327,7 +379,7 @@ def _decode_api_response(
             return None
     else:
         body, etag = out, None
-        if code != 0 and _record_rate_limit_backoff(403, {}, err, body):
+        if code != 0 and _record_rate_limit_backoff(403, _HeaderMap(), err, body):
             return None
     if code != 0:
         sys.stderr.write(f"run_watch: REST page unavailable: {err.strip()[:300]}\n")
@@ -338,7 +390,7 @@ def _decode_api_response(
         return None
     _clear_rate_limit_backoff()
     if etag:
-        _ETAGS[cache_key] = (etag, data)
+        _ETAGS[cache_key] = EtagEntry(etag, data)
     return data
 
 
@@ -353,7 +405,7 @@ def api_get(path: str, hostname: str | None = None) -> object | None:
     if hostname:
         api_args += ["--hostname", hostname]
     if not broker and cached:
-        api_args += ["-H", f"If-None-Match: {cached[0]}"]
+        api_args += ["-H", f"If-None-Match: {cached.etag}"]
     return _decode_api_response(cache_key, broker, cached, gh("api", *api_args))
 
 
@@ -404,7 +456,7 @@ def valid_job(job: object, seen: set[int]) -> bool:
     return True
 
 
-def validate_page(data: object, expected: int | None, seen: set[int]) -> tuple[int, list] | None:
+def validate_page(data: object, expected: int | None, seen: set[int]) -> ValidatedPage | None:
     """Reject malformed, oversized, duplicate, or changing job pages."""
     if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
         return None
@@ -419,18 +471,18 @@ def validate_page(data: object, expected: int | None, seen: set[int]) -> tuple[i
         return None
     if any(not valid_job(job, seen) for job in batch):
         return None
-    return count, batch
+    return ValidatedPage(count, batch)
 
 
 def job_pages(
     repo: str, run_id: int, attempt: int, *, wait_complete: bool = False
-) -> tuple[list[dict] | None, str]:
+) -> JobPagesResult:
     """Retrieve every page for one exact attempt; fail closed on partial data."""
     parts = repo.split("/")
     hostname = parts[0] if len(parts) == 3 else None
     if hostname:
         repo = "/".join(parts[1:])
-    jobs: list[dict] = []
+    jobs: list[dict[str, JsonValue]] = []
     seen: set[int] = set()
     expected: int | None = None
     for page in range(1, MAX_PAGES + 1):
@@ -441,19 +493,19 @@ def job_pages(
         data = api_get(path, hostname) if hostname else api_get(path)
         result = validate_page(data, expected, seen)
         if result is None:
-            return None, f"job page {page} unavailable, invalid, or inconsistent"
-        expected, batch = result
+            return JobPagesResult(None, f"job page {page} unavailable, invalid, or inconsistent")
+        expected, batch = result.total_count, result.jobs
         jobs.extend(batch)
         if len(jobs) > expected:
-            return None, "job pages exceed the declared count"
+            return JobPagesResult(None, "job pages exceed the declared count")
         # A confirmed failure is conclusive even when later pages are unavailable.
         if not wait_complete and any(is_failed_job(job) for job in batch):
-            return jobs, ""
+            return JobPagesResult(jobs, "")
         if len(jobs) == expected:
-            return jobs, ""
+            return JobPagesResult(jobs, "")
         if len(batch) != PAGE_SIZE:
-            return None, "job pages are incomplete"
-    return None, "job page limit exceeded"
+            return JobPagesResult(None, "job pages are incomplete")
+    return JobPagesResult(None, "job page limit exceeded")
 
 
 def resolve_repo() -> str | None:
@@ -489,7 +541,8 @@ def fetch(run_id: int, repo: str | None, *, wait_complete: bool = False) -> dict
     if wait_complete and run["status"] != "completed":
         run["jobs"] = []
         return run
-    jobs, reason = job_pages(repo, run_id, run["attempt"], wait_complete=wait_complete)
+    pages = job_pages(repo, run_id, run["attempt"], wait_complete=wait_complete)
+    jobs, reason = pages.jobs, pages.detail
     if jobs is None:
         sys.stderr.write(
             f"run_watch: run {run_id} attempt {run['attempt']} "

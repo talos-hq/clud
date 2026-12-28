@@ -11,6 +11,7 @@ than told the server is up.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,6 +21,12 @@ from tests import process
 from tests._timeouts import scaled_http_conn
 
 pytestmark = pytest.mark.integration
+
+
+@dataclass(frozen=True)
+class _ProbeResponse:
+    status: int
+    body: bytes
 
 
 def test_serve_health_probe_is_token_gated_and_provider_free(
@@ -56,37 +63,38 @@ def test_serve_health_probe_is_token_gated_and_provider_free(
         assert client_token not in line
         assert provider_key not in line
         address = urlsplit(line.strip().split("listening at ", 1)[1])
-        assert address.hostname == "127.0.0.1"
+        host = address.hostname
+        assert host == "127.0.0.1"
         assert address.port is not None
 
-        def probe(method: str, token: str | None) -> tuple[int, bytes]:
-            connection = scaled_http_conn(address.hostname, address.port, timeout=15)
+        def probe(method: str, token: str | None) -> _ProbeResponse:
+            connection = scaled_http_conn(host, address.port, timeout=15)
             headers = {} if token is None else {"x-api-key": token}
             connection.request(method, "/healthz", headers=headers)
             response = connection.getresponse()
             data = response.read()
             connection.close()
-            return response.status, data
+            return _ProbeResponse(status=response.status, body=data)
 
-        status, body = probe("GET", client_token)
-        assert status == 200
-        assert json.loads(body) == {"status": "ok"}
-        assert client_token not in body.decode()
-        assert provider_key not in body.decode()
+        ok = probe("GET", client_token)
+        assert ok.status == 200
+        assert json.loads(ok.body) == {"status": "ok"}
+        assert client_token not in ok.body.decode()
+        assert provider_key not in ok.body.decode()
 
-        head_status, head_body = probe("HEAD", client_token)
-        assert head_status == 200
-        assert head_body == b""
+        head = probe("HEAD", client_token)
+        assert head.status == 200
+        assert head.body == b""
 
-        missing_status, missing_body = probe("GET", None)
-        assert missing_status == 401
-        assert b"ok" not in missing_body
+        missing = probe("GET", None)
+        assert missing.status == 401
+        assert b"ok" not in missing.body
 
-        wrong_status, _ = probe("GET", "wrong-client-token")
-        assert wrong_status == 401
+        wrong = probe("GET", "wrong-client-token")
+        assert wrong.status == 401
 
         # The probe is a liveness door, not a second provider surface.
-        unrouted = scaled_http_conn(address.hostname, address.port, timeout=15)
+        unrouted = scaled_http_conn(host, address.port, timeout=15)
         unrouted.request("POST", "/healthz", body="{}", headers={"x-api-key": client_token})
         unrouted_response = unrouted.getresponse()
         assert unrouted_response.status == 404

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from email.message import Message
 from http.client import IncompleteRead
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -57,7 +58,9 @@ def run(run_id: int, pr: int, created: str, status: str = "in_progress") -> dict
 
 
 def _http_error(code: int, path: str = "repos/o/r/git/ref/heads/x") -> HTTPError:
-    return HTTPError(f"https://api.github.com/{path}", code, f"HTTP {code}", hdrs=None, fp=None)
+    return HTTPError(
+        f"https://api.github.com/{path}", code, f"HTTP {code}", hdrs=Message(), fp=None
+    )
 
 
 def test_only_older_live_runs_of_the_same_pr_are_superseded() -> None:

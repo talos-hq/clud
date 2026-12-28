@@ -95,7 +95,8 @@ class MatrixCase:
 
 def _classify_request(payload: dict[str, JsonValue]) -> str:
     tools = payload.get("tools")
-    messages = payload.get("messages") or []
+    raw_messages = payload.get("messages")
+    messages = raw_messages if isinstance(raw_messages, list) else []
     last_text = _extract_text(messages[-1]) if messages else ""
     lower = last_text.lower()
     if "summarize" in lower and (
@@ -267,11 +268,19 @@ class SyntheticHarnessState:
             if kind == "compact_summary":
                 self.pending_compact_summary = False
             model = str(payload.get("model", ""))
-            max_tokens = payload.get("max_tokens")
+            raw_max_tokens = payload.get("max_tokens")
+            max_tokens = (
+                raw_max_tokens
+                if isinstance(raw_max_tokens, int) and not isinstance(raw_max_tokens, bool)
+                else None
+            )
             out_cfg = payload.get("output_config")
-            effort = out_cfg.get("effort") if isinstance(out_cfg, dict) else None
-            messages = payload.get("messages") or []
-            tools = payload.get("tools") or []
+            raw_effort = out_cfg.get("effort") if isinstance(out_cfg, dict) else None
+            effort = raw_effort if isinstance(raw_effort, str) else None
+            raw_messages = payload.get("messages")
+            messages = raw_messages if isinstance(raw_messages, list) else []
+            raw_tools = payload.get("tools")
+            tools = raw_tools if isinstance(raw_tools, list) else []
 
             if kind == "side_call":
                 sample = UsageSample(input_tokens=600, cached_tokens=0, output_tokens=32)
@@ -689,7 +698,8 @@ def run_case(
         env = _build_child_env(case, base_url, config_dir)
         started = time.monotonic()
         proc = RunningProcess(cmd, cwd=tmp, env=env, timeout=timeout_s)
-        exit_code = proc.wait(timeout=timeout_s)
+        raw_exit_code = proc.wait(timeout=timeout_s)
+        exit_code = raw_exit_code if isinstance(raw_exit_code, int) else -1
         elapsed_ms = int((time.monotonic() - started) * 1000)
         server.shutdown()
         server.server_close()
@@ -721,7 +731,9 @@ def _summarize_case(
             pre_compact_msgs = before[-1].message_count
         if after:
             post_compact_msgs = after[0].message_count
-    max_tokens_seen = sorted({r.max_tokens for r in main_reqs if r.max_tokens is not None})
+    max_tokens_seen: list[JsonValue] = [
+        *sorted({r.max_tokens for r in main_reqs if r.max_tokens is not None})
+    ]
     return {
         "schema": FIXTURE_SCHEMA_VERSION,
         "case": asdict(case),
@@ -1173,7 +1185,7 @@ def build_bracket_matrix() -> list[MatrixCase]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--mode", choices=("smoke", "full", "bracket"), default="smoke")
     parser.add_argument("--claude", default=shutil.which("claude") or "claude")
     parser.add_argument("--output", type=Path, default=None)

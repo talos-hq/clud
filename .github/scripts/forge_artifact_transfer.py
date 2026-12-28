@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+# pyright: strict, reportMissingTypeStubs=none
 """Cross-platform Forge CI streaming artifact transfer helper.
 
 Uses Python stdlib + `running-process` (already present in clud's CI venv) so it
@@ -31,8 +32,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, cast
 
 from running_process import PIPE, STDOUT, RunningProcess, TimeoutExpired
 
@@ -71,11 +73,42 @@ class DaemonHandoffResult:
     sha256: str
 
 
+class TransferMode(Enum):
+    DIRECT = "direct"
+    DIRECT_R2 = "direct-r2"
+    DAEMON = "daemon"
+    STREAM_SPOOL = "stream-spool"
+    REDIRECT_R2 = "redirect-r2"
+    LOCAL_LAN = "local-lan"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+class LeaseMode(Enum):
+    REDIRECT_R2 = "redirect_r2"
+    R2_DIRECT = "r2_direct"
+    STREAM_LEASE = "stream_lease"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, value: str) -> LeaseMode:
+        try:
+            return cls(value)
+        except ValueError as exc:
+            raise RuntimeError(f"unknown lease mode: {value}") from exc
+
+
 @dataclass(frozen=True)
 class UploadResult:
     size_bytes: int
     sha256: str
-    mode: str = "direct"
+    mode: TransferMode = TransferMode.DIRECT
 
 
 @dataclass(frozen=True)
@@ -109,7 +142,7 @@ class StreamAttempt:
 class DownloadResult:
     size_bytes: int
     sha256: str
-    mode: str
+    mode: TransferMode
 
 
 @dataclass(frozen=True)
@@ -120,7 +153,7 @@ class LocalLanFetchResult:
 
 @dataclass(frozen=True)
 class LeaseResponse:
-    mode: str
+    mode: LeaseMode
     url: str | None
     stream_url: str | None
     sha256: str | None
@@ -135,7 +168,7 @@ class NativeRunResult:
 
 @dataclass(frozen=True)
 class NativeTelemetry:
-    mode: str
+    mode: TransferMode
     size_bytes: int
 
 
@@ -258,14 +291,22 @@ def _first_int(mapping: dict[str, JsonValue], *keys: str) -> int:
     return 0
 
 
+def _as_json_object(value: object) -> dict[str, JsonValue] | None:
+    if not isinstance(value, dict):
+        return None
+    raw = cast(dict[object, object], value)
+    return {str(k): cast(JsonValue, v) for k, v in raw.items()}
+
+
 def _extract_json_str_field(body_text: str, field: str, context: str) -> str:
     try:
         parsed: object = json.loads(body_text) if body_text.strip() else {}
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"{context} returned invalid JSON") from exc
-    if not isinstance(parsed, dict):
+    obj = _as_json_object(parsed)
+    if obj is None:
         raise RuntimeError(f"{context} returned non-object JSON")
-    value = _optional_str(parsed.get(field))
+    value = _optional_str(obj.get(field))
     if value is None:
         raise RuntimeError(f"{context} missing '{field}'")
     return value
@@ -368,12 +409,13 @@ def _stream_put_file(
 
 
 def _parse_direct_r2_part(item: object, file_size: int) -> DirectR2Part:
-    if not isinstance(item, dict):
+    obj = _as_json_object(item)
+    if obj is None:
         raise RuntimeError("direct-r2/init part entry must be a JSON object")
-    part_number = _optional_int(item.get("part_number"))
-    offset = _optional_int(item.get("offset"))
-    size = _optional_int(item.get("size"))
-    url = _optional_str(item.get("url"))
+    part_number = _optional_int(obj.get("part_number"))
+    offset = _optional_int(obj.get("offset"))
+    size = _optional_int(obj.get("size"))
+    url = _optional_str(obj.get("url"))
     if (
         part_number is None
         or part_number < 1
@@ -414,17 +456,21 @@ def _init_direct_r2_session(
     if not (200 <= resp.status < 300):
         raise RuntimeError(f"direct-r2/init HTTP {resp.status}: {resp.body_text}")
     parsed: object = json.loads(resp.body_text) if resp.body_text.strip() else {}
-    if not isinstance(parsed, dict):
+    obj = _as_json_object(parsed)
+    if obj is None:
         raise RuntimeError(f"invalid direct-r2/init JSON: {resp.body_text}")
-    mode = _optional_str(parsed.get("mode"))
+    mode = _optional_str(obj.get("mode"))
     if mode != "direct_r2":
         return None
-    upload_id = _optional_str(parsed.get("upload_id"))
-    r2_upload_id = _optional_str(parsed.get("r2_upload_id"))
-    raw_parts = parsed.get("parts")
+    upload_id = _optional_str(obj.get("upload_id"))
+    r2_upload_id = _optional_str(obj.get("r2_upload_id"))
+    raw_parts = obj.get("parts")
     if not upload_id or not r2_upload_id or not isinstance(raw_parts, list) or not raw_parts:
         raise RuntimeError(f"invalid direct-r2/init response: {resp.body_text}")
-    parts = tuple(_parse_direct_r2_part(item, file_digest.size_bytes) for item in raw_parts)
+    parts = tuple(
+        _parse_direct_r2_part(item, file_digest.size_bytes)
+        for item in cast(list[object], raw_parts)
+    )
     return DirectR2Session(
         upload_id=upload_id,
         r2_upload_id=r2_upload_id,
@@ -559,8 +605,9 @@ def _complete_direct_r2_upload(
     if not (200 <= resp.status < 300):
         raise RuntimeError(f"direct-r2/complete HTTP {resp.status}: {resp.body_text}")
     parsed_body: object = json.loads(resp.body_text) if resp.body_text.strip() else {}
-    if isinstance(parsed_body, dict):
-        remote_sha = _optional_str(parsed_body.get("sha256"))
+    body_obj = _as_json_object(parsed_body)
+    if body_obj is not None:
+        remote_sha = _optional_str(body_obj.get("sha256"))
         if remote_sha and remote_sha.lower() != file_digest.sha256.lower():
             raise RuntimeError(
                 f"upload SHA-256 mismatch: expected {file_digest.sha256}, "
@@ -569,7 +616,7 @@ def _complete_direct_r2_upload(
     return UploadResult(
         size_bytes=file_digest.size_bytes,
         sha256=file_digest.sha256,
-        mode="direct-r2",
+        mode=TransferMode.DIRECT_R2,
     )
 
 
@@ -637,8 +684,9 @@ def upload_direct_streaming(
     if not (200 <= resp.status < 300):
         raise RuntimeError(f"direct upload HTTP {resp.status}: {resp.body_text}")
     parsed_body: object = json.loads(resp.body_text) if resp.body_text.strip() else {}
-    if isinstance(parsed_body, dict):
-        remote_sha = _optional_str(parsed_body.get("sha256"))
+    body_obj = _as_json_object(parsed_body)
+    if body_obj is not None:
+        remote_sha = _optional_str(body_obj.get("sha256"))
         if remote_sha and remote_sha.lower() != file_digest.sha256.lower():
             raise RuntimeError(
                 f"upload SHA-256 mismatch: expected {file_digest.sha256}, "
@@ -647,7 +695,7 @@ def upload_direct_streaming(
     return UploadResult(
         size_bytes=file_digest.size_bytes,
         sha256=file_digest.sha256,
-        mode="direct",
+        mode=TransferMode.DIRECT,
     )
 
 
@@ -800,52 +848,61 @@ def _parse_last_json_object(stdout: str) -> object:
     return None
 
 
-def _normalize_handoff_mode(via: str | None, raw_mode: str | None, default_mode: str) -> str:
+def _normalize_handoff_mode(
+    via: str | None, raw_mode: str | None, default_mode: TransferMode
+) -> TransferMode:
     if via in ("direct_r2", "direct-r2") or raw_mode in ("direct_r2", "direct-r2"):
-        return "direct-r2"
+        return TransferMode.DIRECT_R2
     if via == "daemon":
-        return "daemon"
+        return TransferMode.DAEMON
     if via in ("direct_upload", "direct"):
-        return "direct"
+        return TransferMode.DIRECT
     return default_mode
 
 
-def _parse_native_handoff_telemetry(stdout: str, default_mode: str) -> NativeTelemetry:
-    parsed = _parse_last_json_object(stdout)
-    if isinstance(parsed, dict):
+def _parse_native_handoff_telemetry(
+    stdout: str, default_mode: TransferMode | str
+) -> NativeTelemetry:
+    fallback = (
+        default_mode
+        if isinstance(default_mode, TransferMode)
+        else (TransferMode.DAEMON if default_mode == "daemon" else TransferMode.DIRECT)
+    )
+    parsed = _as_json_object(_parse_last_json_object(stdout))
+    if parsed is not None:
         via = _optional_str(parsed.get("via"))
         raw_mode = _optional_str(parsed.get("mode"))
-        mode = _normalize_handoff_mode(via, raw_mode, default_mode)
+        mode = _normalize_handoff_mode(via, raw_mode, fallback)
         size_bytes = _optional_int(parsed.get("size_bytes")) or 0
         return NativeTelemetry(mode=mode, size_bytes=size_bytes)
-    return NativeTelemetry(mode=default_mode, size_bytes=0)
+    return NativeTelemetry(mode=fallback, size_bytes=0)
 
 
 def _parse_native_fetch_telemetry(stdout: str) -> NativeTelemetry:
-    parsed = _parse_last_json_object(stdout)
-    if isinstance(parsed, dict):
+    parsed = _as_json_object(_parse_last_json_object(stdout))
+    if parsed is not None:
         raw_mode = _optional_str(parsed.get("mode"))
         if raw_mode in ("r2_direct", "redirect_r2", "redirect-r2"):
-            mode = "redirect-r2"
+            mode = TransferMode.REDIRECT_R2
         elif raw_mode in ("stream_lease", "stream_spool", "stream-spool"):
-            mode = "stream-spool"
+            mode = TransferMode.STREAM_SPOOL
         elif raw_mode in ("local_lan", "local-lan"):
-            mode = "local-lan"
+            mode = TransferMode.LOCAL_LAN
         else:
-            mode = raw_mode or "redirect-r2"
+            mode = TransferMode.REDIRECT_R2
         size_bytes = _optional_int(parsed.get("size_bytes")) or 0
         return NativeTelemetry(mode=mode, size_bytes=size_bytes)
-    return NativeTelemetry(mode="redirect-r2", size_bytes=0)
+    return NativeTelemetry(mode=TransferMode.REDIRECT_R2, size_bytes=0)
 
 
 def _run_native_handoff(native: str, args: argparse.Namespace, *, token: str | None = None) -> int:
     cmd = _build_native_handoff_cmd(native, args, token=token)
     res = _run_native_cmd(cmd)
     if res.returncode == 0:
-        default_mode = "daemon" if args.daemon_url else "direct"
+        default_mode = TransferMode.DAEMON if args.daemon_url else TransferMode.DIRECT
         telem = _parse_native_handoff_telemetry(res.stdout, default_mode)
         print(
-            f"[forge-artifact] action=handoff mode={telem.mode} "
+            f"[forge-artifact] action=handoff mode={telem.mode.to_wire()} "
             f"key={args.key} handoff_ms={res.elapsed_ms} "
             f"bytes={telem.size_bytes} sha256_ok=true"
         )
@@ -884,11 +941,12 @@ def _try_daemon_handoff(
                     parsed: object = json.loads(resp.body_text)
                 except json.JSONDecodeError:
                     parsed = None
-                if isinstance(parsed, dict):
-                    reported_size = _optional_int(parsed.get("size_bytes"))
+                parsed_obj = _as_json_object(parsed)
+                if parsed_obj is not None:
+                    reported_size = _optional_int(parsed_obj.get("size_bytes"))
                     if reported_size is not None:
                         size_bytes = reported_size
-                    remote_sha = _optional_str(parsed.get("sha256"))
+                    remote_sha = _optional_str(parsed_obj.get("sha256"))
                     if remote_sha and remote_sha.lower() != digest.sha256.lower():
                         raise RuntimeError(
                             f"daemon SHA-256 mismatch: expected {digest.sha256}, "
@@ -951,7 +1009,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         )
         elapsed_ms = int((time.monotonic() - start) * 1000)
         print(
-            f"[forge-artifact] action=handoff mode={upload_res.mode} "
+            f"[forge-artifact] action=handoff mode={upload_res.mode.to_wire()} "
             f"key={args.key} handoff_ms={elapsed_ms} "
             f"bytes={upload_res.size_bytes} sha256_ok=true"
         )
@@ -1016,7 +1074,7 @@ def _stream_download(
                 return DownloadResult(
                     size_bytes=offset,
                     sha256=hasher.hexdigest(),
-                    mode="stream-spool",
+                    mode=TransferMode.STREAM_SPOOL,
                 )
             finally:
                 resp.close()
@@ -1047,7 +1105,7 @@ def _download_plain_once(url: str, dest_file: Path) -> DownloadResult:
     return DownloadResult(
         size_bytes=total,
         sha256=hasher.hexdigest(),
-        mode="redirect-r2",
+        mode=TransferMode.REDIRECT_R2,
     )
 
 
@@ -1194,7 +1252,7 @@ def _run_native_fetch(
     if res.returncode == 0:
         telem = _parse_native_fetch_telemetry(res.stdout)
         print(
-            f"[forge-artifact] action=fetch mode={telem.mode} "
+            f"[forge-artifact] action=fetch mode={telem.mode.to_wire()} "
             f"key={args.key} fetch_ms={res.elapsed_ms} "
             f"bytes={telem.size_bytes} sha256_ok=true"
         )
@@ -1268,16 +1326,17 @@ def _acquire_lease(
             parsed: object = json.loads(resp.body_text) if resp.body_text else {}
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"lease returned invalid JSON: {resp.body_text}") from exc
-        if not isinstance(parsed, dict):
+        parsed_lease = _as_json_object(parsed)
+        if parsed_lease is None:
             raise RuntimeError(f"lease failed HTTP {resp.status}: {resp.body_text}")
-        mode = _optional_str(parsed.get("mode"))
+        mode = _optional_str(parsed_lease.get("mode"))
         if mode is None:
             raise RuntimeError(f"lease missing mode: {resp.body_text}")
         return LeaseResponse(
-            mode=mode,
-            url=_optional_str(parsed.get("url")),
-            stream_url=_optional_str(parsed.get("stream_url")),
-            sha256=_optional_str(parsed.get("sha256")),
+            mode=LeaseMode.from_wire(mode),
+            url=_optional_str(parsed_lease.get("url")),
+            stream_url=_optional_str(parsed_lease.get("stream_url")),
+            sha256=_optional_str(parsed_lease.get("sha256")),
         )
 
 
@@ -1336,11 +1395,11 @@ def _download_from_lease(
 ) -> DownloadResult:
     resolved_token = token if token is not None else _optional_str(getattr(args, "token", None))
     expected_sha = lease.sha256
-    if lease.mode == "redirect_r2":
+    if lease.mode is LeaseMode.REDIRECT_R2:
         if lease.url is None:
             raise RuntimeError("redirect_r2 lease missing url")
         dl = _download_plain(lease.url, tmp_tar)
-    elif lease.mode == "stream_lease":
+    elif lease.mode is LeaseMode.STREAM_LEASE:
         if lease.stream_url is None:
             raise RuntimeError("stream_lease lease missing stream_url")
         surl = lease.stream_url
@@ -1350,7 +1409,7 @@ def _download_from_lease(
         if not expected_sha:
             expected_sha = _head_sha256(base, args.key, resolved_token)
     else:
-        raise RuntimeError(f"unknown lease mode: {lease.mode}")
+        raise RuntimeError(f"unknown lease mode: {lease.mode.to_wire()}")
 
     if expected_sha and expected_sha.lower() != dl.sha256.lower():
         raise RuntimeError(f"SHA-256 mismatch: expected {expected_sha}, got {dl.sha256}")
@@ -1405,7 +1464,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         _finalize_fetched_tar(tmp_tar, out_path, args.extract)
         elapsed_ms = int((time.monotonic() - start) * 1000)
         print(
-            f"[forge-artifact] action=fetch mode={dl.mode} "
+            f"[forge-artifact] action=fetch mode={dl.mode.to_wire()} "
             f"key={args.key} fetch_ms={elapsed_ms} "
             f"bytes={dl.size_bytes} sha256_ok=true"
         )
@@ -1432,16 +1491,17 @@ def purge_prefix(
             parsed: object = json.loads(resp.body_text)
         except json.JSONDecodeError:
             parsed = None
-        if isinstance(parsed, dict):
+        parsed_purge = _as_json_object(parsed)
+        if parsed_purge is not None:
             deleted = _first_int(
-                parsed,
+                parsed_purge,
                 "deleted",
                 "deleted_r2_objects",
                 "deleted_entries",
                 "deleted_count",
             )
             bytes_reclaimed = _first_int(
-                parsed, "bytes_reclaimed", "reclaimed_bytes", "freed_bytes"
+                parsed_purge, "bytes_reclaimed", "reclaimed_bytes", "freed_bytes"
             )
     return PurgePrefixResult(deleted=deleted, bytes_reclaimed=bytes_reclaimed)
 

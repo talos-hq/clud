@@ -5,7 +5,13 @@ from __future__ import annotations
 import pytest
 
 from ci import public_release
-from ci.public_release import capture_prior, require_prerelease, require_promoted, require_rollback
+from ci.public_release import (
+    ExpectedAsset,
+    capture_prior,
+    require_prerelease,
+    require_promoted,
+    require_rollback,
+)
 
 
 def release(tag: str, *, prerelease: bool, asset_id: int = 17) -> dict:
@@ -39,7 +45,7 @@ def test_prior_snapshot_requires_public_latest_stable() -> None:
 
 def test_promotion_preserves_exact_asset_ids_digests_and_size() -> None:
     name = "clud-2.8.15-x86_64-unknown-linux-musl"
-    expected = {name: (100, "a" * 64)}
+    expected = {name: ExpectedAsset(100, "a" * 64)}
     candidate = release("2.8.15", prerelease=True)
     snapshot = require_prerelease(candidate, "2.8.15", expected)
     require_promoted(release("2.8.15", prerelease=False), snapshot)

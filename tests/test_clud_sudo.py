@@ -11,10 +11,12 @@ import os
 import shutil
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict, JsonValue
 from ci.platforms import IS_WINDOWS
 from tests._timeouts import scaled
 from tests.test_hello import _run
@@ -381,7 +383,8 @@ def _hook(tmp_path: Path, command: str):
     if os.environ.get("CLUD_TEST_BINARY"):
         sibling = Path(os.environ["CLUD_TEST_BINARY"]).with_name(name)
         binary = sibling if sibling.is_file() else None
-    binary = binary or (Path(shutil.which(name)) if shutil.which(name) else None)
+    which = shutil.which(name)
+    binary = binary or (Path(which) if which else None)
     assert binary is not None, "clud-cmd-scan test binary not found"
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
@@ -424,33 +427,42 @@ def test_agent_hook_refuses_raw_sudo_with_the_blessed_recipe(tmp_path: Path) -> 
     assert allowed.returncode == 0, allowed.stdout + allowed.stderr
 
 
-def _session_env(tmp_path: Path, **extra: str) -> tuple[dict[str, str], Path]:
+@dataclass(frozen=True)
+class _SessionEnv:
+    env: EnvDict
+    runtime: Path
+
+
+def _session_env(tmp_path: Path, **extra: str) -> _SessionEnv:
     # Unix socket paths are capped near 108 bytes and pytest's tmp_path is
     # already longer, so the runtime dir lives directly under /tmp.
     runtime = Path(tempfile.mkdtemp(prefix="cs", dir="/tmp"))
     home = tmp_path / "persistent-home"
     home.mkdir(exist_ok=True)
-    env = {
-        "CLUD_SUDO_REMEMBER_SECS": "60",
-        "CLUD_SESSION_ID": f"pytest-{os.getpid()}-{tmp_path.name}",
-        "XDG_RUNTIME_DIR": str(runtime),
-        # What clud learns about sudo must survive between calls.
-        "HOME": str(home),
-        # The leader watches this process as "the clud session".
-        "RUNNING_PROCESS_ORIGINATOR": f"CLUD:{os.getpid()}",
-        **extra,
-    }
-    return env, runtime
+    env = EnvDict(
+        {
+            "CLUD_SUDO_REMEMBER_SECS": "60",
+            "CLUD_SESSION_ID": f"pytest-{os.getpid()}-{tmp_path.name}",
+            "XDG_RUNTIME_DIR": str(runtime),
+            # What clud learns about sudo must survive between calls.
+            "HOME": str(home),
+            # The leader watches this process as "the clud session".
+            "RUNNING_PROCESS_ORIGINATOR": f"CLUD:{os.getpid()}",
+            **extra,
+        }
+    )
+    return _SessionEnv(env=env, runtime=runtime)
 
 
-def _opened_durations(prompt) -> dict[str, dict]:
+def _opened_durations(prompt) -> dict[str, JsonValue]:
     return {option["id"]: option for option in prompt["open"].get("durations") or []}
 
 
 def test_session_grant_reuses_one_prompt_until_forgotten(tmp_path: Path) -> None:
     """#3108, #3121 6.1: a chosen duration keeps the leader's ticket, so the
     next `clud sudo` in the session runs without a prompt until --forget."""
-    cache_env, runtime = _session_env(tmp_path, FAKE_LOKR_DURATION="session")
+    session = _session_env(tmp_path, FAKE_LOKR_DURATION="session")
+    cache_env, runtime = session.env, session.runtime
     try:
         first, _calls, prompts = _sudo(tmp_path, "password", [PASSWORD], extra_env=cache_env)
         assert first.returncode == 0, first.stderr
@@ -460,8 +472,11 @@ def test_session_grant_reuses_one_prompt_until_forgotten(tmp_path: Path) -> None
         assert len(prompts) == 1
         durations = _opened_durations(prompts[0])
         assert list(durations) == ["once", "session", "8h", "24h"]
-        assert all(option["enabled"] for option in durations.values())
-        assert "this clud session" in durations["session"]["detail"]
+        assert all(isinstance(option, dict) and option["enabled"] for option in durations.values())
+        session_opt = durations["session"]
+        assert isinstance(session_opt, dict)
+        assert isinstance(session_opt["detail"], str)
+        assert "this clud session" in session_opt["detail"]
         assert prompts[0]["replies"][-1] == {"type": "accepted"}
         second, _calls, prompts = _sudo(tmp_path, "password", [], extra_env=cache_env)
         assert second.returncode == 0, second.stderr
@@ -489,7 +504,8 @@ def test_session_grant_reuses_one_prompt_until_forgotten(tmp_path: Path) -> None
 
 def test_just_this_once_leaves_no_ticket_in_a_session(tmp_path: Path) -> None:
     """#3121 8.3 item 7: "Just this once" is one-shot even inside a session."""
-    cache_env, runtime = _session_env(tmp_path)
+    session = _session_env(tmp_path)
+    cache_env, runtime = session.env, session.runtime
     try:
         first, calls, prompts = _sudo(tmp_path, "password", [PASSWORD], extra_env=cache_env)
         assert first.returncode == 0, first.stderr
@@ -506,7 +522,8 @@ def test_just_this_once_leaves_no_ticket_in_a_session(tmp_path: Path) -> None:
 def test_a_policy_without_tickets_downgrades_then_disables_durations(tmp_path: Path) -> None:
     """#3121 6.4 / 8.3 item 9: timestamp_timeout=0 ends in Downgraded, and the
     next prompt shows every duration disabled with its reason."""
-    cache_env, runtime = _session_env(tmp_path, FAKE_LOKR_DURATION="8h")
+    session = _session_env(tmp_path, FAKE_LOKR_DURATION="8h")
+    cache_env, runtime = session.env, session.runtime
     try:
         first, _calls, prompts = _sudo(tmp_path, "no-ticket", [PASSWORD], extra_env=cache_env)
         assert first.returncode == 0, first.stderr
@@ -518,10 +535,16 @@ def test_a_policy_without_tickets_downgrades_then_disables_durations(tmp_path: P
         assert second.returncode == 0, second.stderr
         assert len(prompts) == 2, "nothing could be remembered"
         durations = _opened_durations(prompts[1])
-        assert durations["once"]["enabled"]
+        once_opt = durations["once"]
+        assert isinstance(once_opt, dict)
+        assert once_opt["enabled"]
         for key in ("session", "8h", "24h"):
-            assert not durations[key]["enabled"]
-            assert "asks for the password every time" in durations[key]["why_disabled"]
+            opt = durations[key]
+            assert isinstance(opt, dict)
+            assert not opt["enabled"]
+            why = opt["why_disabled"]
+            assert isinstance(why, str)
+            assert "asks for the password every time" in why
     finally:
         _sudo(tmp_path, "password", [], "--forget", extra_env=cache_env)
         shutil.rmtree(runtime, ignore_errors=True)
@@ -530,15 +553,18 @@ def test_a_policy_without_tickets_downgrades_then_disables_durations(tmp_path: P
 def test_a_global_ticket_is_described_as_user_wide(tmp_path: Path) -> None:
     """#3121 8.3 item 10: with timestamp_type=global the helper line says the
     grant covers all of the user's processes."""
-    cache_env, runtime = _session_env(tmp_path, FAKE_LOKR_DURATION="session")
+    session = _session_env(tmp_path, FAKE_LOKR_DURATION="session")
+    cache_env, runtime = session.env, session.runtime
     try:
         first, _calls, _prompts = _sudo(tmp_path, "global", [PASSWORD], extra_env=cache_env)
         assert first.returncode == 0, first.stderr
         _sudo(tmp_path, "global", [], "--forget", extra_env=cache_env)
         second, _calls, prompts = _sudo(tmp_path, "global", ["CANCEL"], extra_env=cache_env)
         assert second.returncode == 3, second.stderr
-        detail = _opened_durations(prompts[-1])["session"]["detail"]
-        assert "all of your processes on this computer" in detail
+        session_opt = _opened_durations(prompts[-1])["session"]
+        assert isinstance(session_opt, dict)
+        assert isinstance(session_opt["detail"], str)
+        assert "all of your processes on this computer" in session_opt["detail"]
     finally:
         _sudo(tmp_path, "password", [], "--forget", extra_env=cache_env)
         shutil.rmtree(runtime, ignore_errors=True)
@@ -552,15 +578,18 @@ def test_a_grant_ends_when_its_clud_session_exits(tmp_path: Path) -> None:
     from tests import process
 
     session = process.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    cache_env, runtime = _session_env(
+    session_env = _session_env(
         tmp_path, FAKE_LOKR_DURATION="session", RUNNING_PROCESS_ORIGINATOR=f"CLUD:{session.pid}"
     )
+    cache_env, runtime = session_env.env, session_env.runtime
     try:
         first, _calls, _prompts = _sudo(tmp_path, "password", [PASSWORD], extra_env=cache_env)
         assert first.returncode == 0, first.stderr
         session.kill()
         session.wait()
-        deadline = time.monotonic() + scaled(15)
+        budget = scaled(15)
+        assert budget is not None
+        deadline = time.monotonic() + budget
         while time.monotonic() < deadline:
             status, _calls, _prompts = _sudo(
                 tmp_path, "password", [], "--status", extra_env=cache_env

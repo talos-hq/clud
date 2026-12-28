@@ -243,7 +243,8 @@ def _offload_remote_gate(
     if code == EX_TEMPFAIL:
         outcome: OutcomeKind = classify_outcome(code, worker_fault=True)
         print(
-            f"Dells unavailable or draining (outcome_kind={outcome}); falling back to local ./push",
+            f"Dells unavailable or draining (outcome_kind={outcome.to_wire()}); "
+            "falling back to local ./push",
             file=sys.stderr,
         )
         return None
@@ -357,7 +358,7 @@ def _execute_steps(
         if code != 0:
             outcome = classify_outcome(code, worker_fault=code == EX_TEMPFAIL)
             print(
-                f"./push: {step.name} failed (exit {code}, outcome_kind={outcome}); "
+                f"./push: {step.name} failed (exit {code}, outcome_kind={outcome.to_wire()}); "
                 "nothing after it ran",
                 file=sys.stderr,
             )

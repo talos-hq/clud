@@ -36,7 +36,7 @@ def test_interactive_attach_returns_the_session_exit_code_when_it_ends(
     """
     state_dir = tmp_path / "daemon-state"
     env = managed_env(mock_env, state_dir)
-    launcher, session_id = launch_detached(
+    launched = launch_detached(
         clud_binary,
         env,
         "--codex",
@@ -46,6 +46,7 @@ def test_interactive_attach_returns_the_session_exit_code_when_it_ends(
         "--mock-exit-code",
         "7",
     )
+    launcher, session_id = launched.proc, launched.session_id
     attach: PseudoTerminalProcess | None = None
     try:
         assert wait_for_exit(launcher, timeout=DETACH_EXIT_TIMEOUT) == 0

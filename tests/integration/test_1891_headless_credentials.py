@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_LINUX
 
 from .test_mock_agents import _run
@@ -31,8 +32,15 @@ FILE_CANARY = "sk-or-v1-canary-file-1891"
 ENV_CANARY = "sk-or-v1-canary-env-1891"
 
 
-def _headless(mock_env: dict[str, str]) -> dict[str, str]:
-    env = mock_env.copy()
+@dataclass(frozen=True)
+class _ProviderRow:
+    provider: str
+    status: str
+    source: str | None = None
+
+
+def _headless(mock_env: dict[str, str]) -> EnvDict:
+    env = EnvDict(mock_env)
     for name in (
         "DBUS_SESSION_BUS_ADDRESS",
         "CLUD_TEST_SECRET_STORE_DIR",
@@ -49,18 +57,19 @@ def _headless(mock_env: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def _openrouter_row(clud: Path, env: dict[str, str]) -> dict[str, Any]:
+def _openrouter_row(clud: Path, env: dict[str, str]) -> _ProviderRow:
     result = _run(clud, "auth", "status", "--json", env=env)
     assert result.returncode == 0, result.stderr
     for canary in (FILE_CANARY, ENV_CANARY):
         assert canary not in result.stdout + result.stderr
     rows = json.loads(result.stdout)["providers"]
-    return next(row for row in rows if row["provider"] == "openrouter")
+    raw = next(row for row in rows if row["provider"] == "openrouter")
+    return _ProviderRow(provider=raw["provider"], status=raw["status"], source=raw.get("source"))
 
 
 def test_headless_host_reads_the_fallback_file(clud_binary: Path, mock_env: dict[str, str]) -> None:
     env = _headless(mock_env)
-    assert _openrouter_row(clud_binary, env)["status"] == "login_required"
+    assert _openrouter_row(clud_binary, env).status == "login_required"
 
     credentials = Path(env["HOME"]) / ".clud" / "credentials"
     credentials.mkdir(parents=True, mode=0o700)
@@ -69,8 +78,8 @@ def test_headless_host_reads_the_fallback_file(clud_binary: Path, mock_env: dict
     os.chmod(record, 0o600)
 
     row = _openrouter_row(clud_binary, env)
-    assert row["status"] == "configured"
-    assert row["source"] == "file"
+    assert row.status == "configured"
+    assert row.source == "file"
 
 
 def test_headless_host_falls_back_to_the_env_var(
@@ -80,7 +89,7 @@ def test_headless_host_falls_back_to_the_env_var(
     env["OPENROUTER_API_KEY"] = ENV_CANARY
 
     row = _openrouter_row(clud_binary, env)
-    assert row["status"] == "configured"
-    assert row["source"] == "env"
+    assert row.status == "configured"
+    assert row.source == "env"
     credentials = Path(env["HOME"]) / ".clud" / "credentials"
     assert not credentials.exists(), "env keys are never persisted"

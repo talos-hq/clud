@@ -4,10 +4,12 @@ import json
 import signal
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import JsonValue, StrIntMap
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import poll_until, scaled, scaled_deadline, scaled_float
@@ -31,9 +33,15 @@ from ._daemon_helpers import (
 pytestmark = pytest.mark.integration
 
 
+@dataclass(frozen=True)
+class CtrlCProfile:
+    metadata: dict[str, JsonValue]
+    profile: dict[str, JsonValue]
+
+
 def wait_for_ctrl_c_profile(
     read_metadata: Callable[[], dict], timeout: float = 10.0
-) -> tuple[dict, dict] | None:
+) -> CtrlCProfile | None:
     """Poll one nonblocking metadata read per turn within a single deadline."""
     deadline = scaled_deadline(timeout)
     while time.monotonic() < deadline:
@@ -46,7 +54,7 @@ def wait_for_ctrl_c_profile(
         else:
             profile = metadata.get("ctrl_c") or {}
             if metadata.get("exit_code") == 130 and profile.get("daemon_kill_ms") is not None:
-                return metadata, profile
+                return CtrlCProfile(metadata=metadata, profile=profile)
         time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
     return None
 
@@ -152,7 +160,7 @@ def test_wait_for_ctrl_c_profile_retries_missing_metadata_then_reads_profile() -
 
     result = wait_for_ctrl_c_profile(delayed_metadata, timeout=0.5)
     assert result is not None
-    assert result[1]["daemon_kill_ms"] == 12
+    assert result.profile["daemon_kill_ms"] == 12
     assert calls == 2
 
 
@@ -218,8 +226,8 @@ def test_kill_daemon_for_session_treats_an_already_stopped_shared_daemon_as_clea
     metadata_path.parent.mkdir(parents=True)
     metadata_path.write_text("{}", encoding="utf-8")
 
-    def shared_daemon_metadata(_state_dir: Path, _session_id: str) -> dict[str, int]:
-        return {"daemon_pid": 12345}
+    def shared_daemon_metadata(_state_dir: Path, _session_id: str) -> StrIntMap:
+        return StrIntMap({"daemon_pid": 12345})
 
     def daemon_was_already_stopped(_pid: int) -> None:
         raise ProcessLookupError("shared daemon already stopped")
@@ -312,7 +320,7 @@ class TestDaemonManagedSessionFlags:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -322,6 +330,7 @@ class TestDaemonManagedSessionFlags:
             "--mock-sleep-ms",
             "3000",
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT) == 0
 
@@ -340,7 +349,7 @@ class TestDaemonManagedSessionFlags:
         launch_cwd.mkdir()
         launch_cwd_2.mkdir()
         # Create two sessions so attach (no args) lists instead of auto-attaching
-        proc1, session_id = launch_detached(
+        launched1 = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -351,7 +360,8 @@ class TestDaemonManagedSessionFlags:
             "60000",
             cwd=launch_cwd,
         )
-        proc2, session_id_2 = launch_detached(
+        proc1, session_id = launched1.proc, launched1.session_id
+        launched2 = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -362,6 +372,7 @@ class TestDaemonManagedSessionFlags:
             "60000",
             cwd=launch_cwd_2,
         )
+        proc2, session_id_2 = launched2.proc, launched2.session_id
         try:
             assert wait_for_exit(proc1, timeout=DETACH_EXIT_TIMEOUT) == 0
             assert wait_for_exit(proc2, timeout=DETACH_EXIT_TIMEOUT) == 0
@@ -388,7 +399,7 @@ class TestDaemonManagedSessionFlags:
         launch_cwd = tmp_path / "workspace"
         launch_cwd.mkdir()
         release = tmp_path / "release-list-worker"
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -399,6 +410,7 @@ class TestDaemonManagedSessionFlags:
             str(release),
             cwd=launch_cwd,
         )
+        proc, session_id = launched.proc, launched.session_id
         try:
             assert wait_for_exit(proc, timeout=DETACH_EXIT_TIMEOUT) == 0
             metadata = session_metadata(state_dir, session_id)
@@ -425,7 +437,7 @@ class TestDaemonManagedSessionFlags:
         env = managed_env(mock_env, state_dir)
         started = tmp_path / "detachable-started.json"
         release = tmp_path / "release-detachable-worker"
-        kwargs: dict[str, object] = {}
+        kwargs: dict[str, int] = {}
         if IS_WINDOWS:
             kwargs["creationflags"] = process.CREATE_NEW_PROCESS_GROUP
 
@@ -510,7 +522,7 @@ class TestDaemonManagedSessionFlags:
         # arbitrary piped stdin as a yes/no answer.
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        kwargs: dict[str, object] = {}
+        kwargs: dict[str, int] = {}
         if IS_WINDOWS:
             kwargs["creationflags"] = process.CREATE_NEW_PROCESS_GROUP
 
@@ -549,7 +561,10 @@ class TestDaemonManagedSessionFlags:
                 proc.kill()
                 proc.wait(timeout=5)
 
-        stderr_tail = proc.stderr.read() if proc.stderr else ""
+        raw_stderr = proc.stderr.read() if proc.stderr else ""
+        stderr_tail = (
+            raw_stderr if isinstance(raw_stderr, str) else raw_stderr.decode("utf-8", "replace")
+        )
         assert proc.returncode == 0, (
             f"expected 0 (backgrounded) got {proc.returncode}; stderr={stderr_tail}"
         )
@@ -583,7 +598,7 @@ class TestDaemonManagedSessionFlags:
         for attempt in range(attempts):
             state_dir = tmp_path / f"daemon-state-{attempt}"
             env = daemon_env(mock_env, state_dir)
-            kwargs: dict[str, object] = {}
+            kwargs: dict[str, int] = {}
             if IS_WINDOWS:
                 kwargs["creationflags"] = process.CREATE_NEW_PROCESS_GROUP
 
@@ -639,7 +654,7 @@ class TestDaemonManagedSessionFlags:
                         + ctrl_c_metadata_diagnostics(state_dir, session_id, proc.returncode)
                     )
                     continue
-                _metadata, profile = result
+                profile = result.profile
 
                 assert profile.get("fast_path") is True
                 cli_handoff_ms = profile.get("cli_handoff_ms")
@@ -729,7 +744,7 @@ class TestDaemonManagedSessionFlags:
     ) -> None:
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        proc, session_id = launch_detached(
+        launched = launch_detached(
             clud_binary,
             env,
             "--codex",
@@ -739,6 +754,7 @@ class TestDaemonManagedSessionFlags:
             "--mock-sleep-ms",
             "30000",
         )
+        proc, session_id = launched.proc, launched.session_id
 
         first_attach = process.Popen(
             [str(clud_binary), "attach", session_id],
@@ -785,7 +801,7 @@ class TestDaemonManagedSessionFlags:
         # answers. Even a queued "n" should detach/background immediately.
         state_dir = tmp_path / "daemon-state"
         env = managed_env(mock_env, state_dir)
-        kwargs: dict[str, object] = {}
+        kwargs: dict[str, int] = {}
         if IS_WINDOWS:
             kwargs["creationflags"] = process.CREATE_NEW_PROCESS_GROUP
 
@@ -827,7 +843,10 @@ class TestDaemonManagedSessionFlags:
                 proc.kill()
                 proc.wait(timeout=5)
 
-        stderr_tail = proc.stderr.read() if proc.stderr else ""
+        raw_stderr = proc.stderr.read() if proc.stderr else ""
+        stderr_tail = (
+            raw_stderr if isinstance(raw_stderr, str) else raw_stderr.decode("utf-8", "replace")
+        )
         assert proc.returncode == 0, (
             f"expected 0 (backgrounded) got {proc.returncode}; stderr={stderr_tail}"
         )

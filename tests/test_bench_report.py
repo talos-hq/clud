@@ -3,8 +3,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from bench.idle_cpu.harness import ProcessIdentity, _discard_reused_pids, _identity_matches
-from bench.idle_cpu.report import EVENT_LINE_SLACK, assemble_report, budget_violations
+from bench.idle_cpu.harness import (
+    ProcessIdentity,
+    SampleMap,
+    _discard_reused_pids,
+    _identity_matches,
+)
+from bench.idle_cpu.report import (
+    EVENT_LINE_SLACK,
+    ProcessSample,
+    assemble_report,
+    budget_violations,
+)
 
 
 def _report() -> dict:
@@ -15,12 +25,12 @@ def _report() -> dict:
         window_secs=60,
         roles={10: "daemon", 20: "client-root"},
         before={
-            10: {"cpu_seconds": 4.0, "ctx_switches": 100},
-            20: {"cpu_seconds": 1.0, "ctx_switches": 10},
+            10: ProcessSample(cpu_seconds=4.0, ctx_switches=100),
+            20: ProcessSample(cpu_seconds=1.0, ctx_switches=10),
         },
         after={
-            10: {"cpu_seconds": 4.2, "ctx_switches": 120},
-            20: {"cpu_seconds": 1.5, "ctx_switches": 13},
+            10: ProcessSample(cpu_seconds=4.2, ctx_switches=120),
+            20: ProcessSample(cpu_seconds=1.5, ctx_switches=13),
         },
         event_lines_before=4,
         event_lines_after=9,
@@ -102,8 +112,8 @@ def test_report_json_shape_is_stable() -> None:
 
 
 def test_reused_pid_is_discarded_from_second_sample() -> None:
-    before = {10: {"create_time": 1.0, "cpu_seconds": 1.0, "ctx_switches": 1}}
-    after = {10: {"create_time": 2.0, "cpu_seconds": 99.0, "ctx_switches": 99}}
+    before = SampleMap({10: ProcessSample(create_time=1.0, cpu_seconds=1.0, ctx_switches=1)})
+    after = SampleMap({10: ProcessSample(create_time=2.0, cpu_seconds=99.0, ctx_switches=99)})
     assert _discard_reused_pids(before, after) == {}
 
 

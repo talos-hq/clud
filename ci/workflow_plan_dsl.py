@@ -12,14 +12,238 @@ import dataclasses
 import json
 import re
 import typing
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Generic, TypeAlias, TypeVar, cast
+from typing import Generic, Protocol, TypeAlias, TypeVar, cast
 
 JsonScalar: TypeAlias = None | bool | int | float | str
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
+
+
+class NeedResult(Enum):
+    """GitHub Actions `needs.<job>.result` values."""
+
+    SUCCESS = "success"
+    SKIPPED = "skipped"
+    FAILURE = "failure"
+    CANCELLED = "cancelled"
+    EMPTY = ""
+    OTHER = "<other>"
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, raw: object) -> NeedResult:
+        if not isinstance(raw, str):
+            return cls.EMPTY
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            return cls.EMPTY
+        for member in cls:
+            if member not in (cls.EMPTY, cls.OTHER) and member.value == cleaned:
+                return member
+        return cls.OTHER
+
+    def is_ok_or_skipped(self) -> bool:
+        return self in (NeedResult.SUCCESS, NeedResult.SKIPPED)
+
+    def is_failed_or_cancelled(self) -> bool:
+        return self in (NeedResult.FAILURE, NeedResult.CANCELLED)
+
+    def is_unsuccessful_nonempty(self) -> bool:
+        return self not in (NeedResult.EMPTY, NeedResult.SUCCESS, NeedResult.SKIPPED)
+
+
+class WorkflowEvent(Enum):
+    """GitHub Actions `github.event_name` values."""
+
+    PUSH = "push"
+    PULL_REQUEST = "pull_request"
+    PULL_REQUEST_TARGET = "pull_request_target"
+    MERGE_GROUP = "merge_group"
+    SCHEDULE = "schedule"
+    WORKFLOW_DISPATCH = "workflow_dispatch"
+    OTHER = ""
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, raw: object) -> WorkflowEvent:
+        if not isinstance(raw, str):
+            return cls.OTHER
+        cleaned = raw.strip()
+        for member in cls:
+            if member is not cls.OTHER and member.value == cleaned:
+                return member
+        return cls.OTHER
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+class PoolMode(Enum):
+    """Runner pool routing mode (`CLUD_LINUX_X64_POOL_MODE`)."""
+
+    AUTO = ""
+    HOSTED = "hosted"
+    SELF_HOSTED = "self-hosted"
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, raw: object) -> PoolMode:
+        if isinstance(raw, cls):
+            return raw
+        if not isinstance(raw, str):
+            return cls.AUTO
+        cleaned = raw.strip().lower()
+        for member in cls:
+            if member.value == cleaned:
+                return member
+        return cls.AUTO
+
+
+class RunnerOs(Enum):
+    """GitHub Actions `runner.os` values."""
+
+    LINUX = "linux"
+    WINDOWS = "windows"
+    MACOS = "macos"
+    OTHER = ""
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, raw: object) -> RunnerOs:
+        if not isinstance(raw, str):
+            return cls.OTHER
+        cleaned = raw.strip().lower()
+        for member in cls:
+            if member is not cls.OTHER and member.value == cleaned:
+                return member
+        return cls.OTHER
+
+
+class RunnerEnv(Enum):
+    """GitHub Actions `runner.environment` values."""
+
+    SELF_HOSTED = "self-hosted"
+    HOSTED = "hosted"
+    OTHER = ""
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, raw: object) -> RunnerEnv:
+        if not isinstance(raw, str):
+            return cls.OTHER
+        cleaned = raw.strip().lower()
+        for member in cls:
+            if member is not cls.OTHER and member.value == cleaned:
+                return member
+        return cls.OTHER
+
+
+class BuildTarget(Enum):
+    """Target triples built and tested in clud workflows."""
+
+    LINUX_X64 = "x86_64-unknown-linux-gnu"
+    LINUX_ARM64 = "aarch64-unknown-linux-gnu"
+    LINUX_MUSL_X64 = "x86_64-unknown-linux-musl"
+    LINUX_MUSL_ARM64 = "aarch64-unknown-linux-musl"
+    WINDOWS_X64 = "x86_64-pc-windows-msvc"
+    WINDOWS_ARM64 = "aarch64-pc-windows-msvc"
+    MACOS_X64 = "x86_64-apple-darwin"
+    MACOS_ARM64 = "aarch64-apple-darwin"
+    OTHER = ""
+
+    # stringly: edge
+    @classmethod
+    def from_wire(cls, raw: object) -> BuildTarget:
+        if not isinstance(raw, str):
+            return cls.OTHER
+        cleaned = raw.strip()
+        for member in cls:
+            if member is not cls.OTHER and member.value == cleaned:
+                return member
+        return cls.OTHER
+
+    @property
+    def is_windows(self) -> bool:
+        return self in (BuildTarget.WINDOWS_X64, BuildTarget.WINDOWS_ARM64)
+
+    @property
+    def is_macos(self) -> bool:
+        return self in (BuildTarget.MACOS_X64, BuildTarget.MACOS_ARM64)
+
+
+# stringly: edge
+def is_self_hosted_labels(runner_labels: str) -> bool:
+    """True when a JSON runner-labels string selects a self-hosted runner."""
+    return RunnerEnv.SELF_HOSTED.value in runner_labels
+
+
+# stringly: edge
+def parse_bool_flag(raw: str) -> bool:
+    """Parse a workflow string boolean (`'true'` case-insensitively)."""
+    return raw.strip().lower() == "true"
+
+
+class PlanObject(dict[str, object]):
+    """Decoded JSON object from `needs` or a Stage-1 plan payload."""
+
+
+class NeedsMap(Protocol):
+    """Read-only structural protocol for `toJSON(needs)` mappings."""
+
+    def __getitem__(self, key: str, /) -> object: ...
+
+    def __contains__(self, key: object, /) -> bool: ...
+
+    def __iter__(self) -> Iterator[str]: ...
+
+
+def parse_needs_json(raw: str) -> PlanObject:
+    """Decode `NEEDS_JSON` into a `PlanObject` (empty on non-mapping payloads)."""
+    parsed: object = json.loads(raw or "{}")
+    if isinstance(parsed, Mapping):
+        return PlanObject(cast(Mapping[str, object], parsed))
+    return PlanObject()
+
+
+def need_entry(needs: NeedsMap, job_id: str) -> PlanObject:
+    raw = needs[job_id] if job_id in needs else None
+    if isinstance(raw, Mapping):
+        return PlanObject(cast(Mapping[str, object], raw))
+    return PlanObject()
+
+
+def need_result(needs: NeedsMap, job_id: str) -> NeedResult:
+    return NeedResult.from_wire(need_entry(needs, job_id).get("result"))
+
+
+def need_outputs(needs: NeedsMap, job_id: str) -> PlanObject:
+    outputs = need_entry(needs, job_id).get("outputs")
+    if isinstance(outputs, Mapping):
+        return PlanObject(cast(Mapping[str, object], outputs))
+    return PlanObject()
+
+
+def need_plan(needs: NeedsMap, job_id: str) -> PlanObject:
+    raw = need_outputs(needs, job_id).get("plan")
+    if not isinstance(raw, str) or not raw.strip():
+        return PlanObject()
+    parsed: object = json.loads(raw)
+    if isinstance(parsed, Mapping):
+        return PlanObject(cast(Mapping[str, object], parsed))
+    return PlanObject()
+
+
+@dataclass(frozen=True)
+class GithubFileEntry:
+    """One `key=value` line appended to `GITHUB_OUTPUT` or `GITHUB_ENV`."""
+
+    key: str
+    value: str
+
 
 T = TypeVar("T")
 TSchema = TypeVar("TSchema")
@@ -98,17 +322,17 @@ def write_typed_plan(plan: object, output_path: Path | str | None, *, key: str =
     return encoded
 
 
-def append_github_file(path: Path | str | None, entries: Sequence[tuple[str, str]]) -> None:
+def append_github_file(path: Path | str | None, entries: Sequence[GithubFileEntry]) -> None:
     """Append `key=value` lines to `GITHUB_OUTPUT` or `GITHUB_ENV`."""
     if path is None or not entries:
         return
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("a", encoding="utf-8") as handle:
-        for key, value in entries:
-            if "\n" in value or "\r" in value:
-                raise ValueError(f"multiline value not allowed for {key!r}")
-            handle.write(f"{key}={value}\n")
+        for entry in entries:
+            if "\n" in entry.value or "\r" in entry.value:
+                raise ValueError(f"multiline value not allowed for {entry.key!r}")
+            handle.write(f"{entry.key}={entry.value}\n")
 
 
 def _gha_literal(value: object) -> str:
@@ -394,6 +618,7 @@ def _parse_block_key(raw: str) -> _YamlBlockKey | None:
     return None
 
 
+# stringly: edge
 def _split_kv(line: str) -> KeyVal | None:
     if ":" not in line:
         return None
@@ -480,6 +705,7 @@ def _parse_job_body(job_id: str, comments: tuple[str, ...], body_lines: list[str
     )
 
 
+# stringly: edge
 def extract_jobs(text: str) -> dict[str, ParsedJob]:
     """Parse top-level `jobs:` blocks from a GitHub Actions workflow using stdlib only."""
     lines = text.splitlines()

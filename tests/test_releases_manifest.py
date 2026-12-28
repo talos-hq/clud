@@ -5,16 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 
+from ci.ci_types import StrBytesMap
 from installer import verify_site
 from installer.catalog import TARGETS
 from installer.releases_manifest import (
     RELEASES_MANIFEST_URL,
+    PackageKind,
     classify_asset,
     releases_manifest_from_releases,
     render_releases_page,
@@ -75,7 +78,13 @@ def _asset(tag: str, name: str, payload: bytes) -> dict:
     }
 
 
-def _full_release(tag: str) -> tuple[dict, dict[str, bytes]]:
+@dataclass(frozen=True)
+class _FullRelease:
+    release: dict
+    url_map: StrBytesMap
+
+
+def _full_release(tag: str) -> _FullRelease:
     ver = tag.removeprefix("v")
     blobs: dict[str, bytes] = {
         f"clud-{ver}-x86_64-pc-windows-msvc.exe": _pe(0x8664),
@@ -96,7 +105,7 @@ def _full_release(tag: str) -> tuple[dict, dict[str, bytes]]:
             data = b"\x7fELFstub"
         blobs[f"clud-{ver}-py3-none-{wheel_platform}.whl"] = _wheel(exe, data)
     assets = [_asset(tag, name, payload) for name, payload in blobs.items()]
-    url_map = {a["browser_download_url"]: blobs[a["name"]] for a in assets}
+    url_map = StrBytesMap({a["browser_download_url"]: blobs[a["name"]] for a in assets})
     rel = {
         "tag_name": tag,
         "published_at": "2026-12-02T16:02:07Z",
@@ -105,39 +114,42 @@ def _full_release(tag: str) -> tuple[dict, dict[str, bytes]]:
         "prerelease": False,
         "assets": assets,
     }
-    return rel, url_map
+    return _FullRelease(rel, url_map)
 
 
 def test_classify_asset_covers_all_package_types() -> None:
     ver = "2.8.77"
-    assert classify_asset(f"clud-{ver}-x86_64-pc-windows-msvc.exe", ver)["kind"] == "native_binary"
+    assert (
+        classify_asset(f"clud-{ver}-x86_64-pc-windows-msvc.exe", ver).kind
+        is PackageKind.NATIVE_BINARY
+    )
     uni = classify_asset(f"clud-{ver}-universal-apple-darwin", ver)
-    assert (uni["kind"], uni["os"], uni["arch"], uni["variant"]) == (
-        "native_binary",
+    assert (uni.kind, uni.os, uni.arch, uni.variant) == (
+        PackageKind.NATIVE_BINARY,
         "darwin",
         "universal",
         "universal",
     )
     dmg = classify_asset(f"clud-{ver}-macos.dmg", ver)
-    assert (dmg["kind"], dmg["os"], dmg["arch"]) == ("installer", "darwin", "universal")
+    assert (dmg.kind, dmg.os, dmg.arch) == (PackageKind.INSTALLER, "darwin", "universal")
     whl = classify_asset(f"clud-{ver}-py3-none-win_amd64.whl", ver)
-    assert (whl["kind"], whl["os"], whl["arch"]) == ("wheel", "windows", "x86_64")
-    assert classify_asset(f"clud-{ver}.tar.gz", ver)["kind"] == "sdist"
-    assert classify_asset("SHA256SUMS", ver)["kind"] == "checksums"
-    assert classify_asset("BUILD-IDS.txt", ver)["kind"] == "metadata"
-    assert classify_asset("installer-candidate-manifest.json", ver)["kind"] == "catalog"
+    assert (whl.kind, whl.os, whl.arch) == (PackageKind.WHEEL, "windows", "x86_64")
+    assert classify_asset(f"clud-{ver}.tar.gz", ver).kind is PackageKind.SDIST
+    assert classify_asset("SHA256SUMS", ver).kind is PackageKind.CHECKSUMS
+    assert classify_asset("BUILD-IDS.txt", ver).kind is PackageKind.METADATA
+    assert classify_asset("installer-candidate-manifest.json", ver).kind is PackageKind.CATALOG
     sym = classify_asset(f"clud-v{ver}-aarch64-apple-darwin-symbols.tar.zst", ver)
-    assert (sym["kind"], sym["os"], sym["arch"]) == ("symbols", "darwin", "aarch64")
+    assert (sym.kind, sym.os, sym.arch) == (PackageKind.SYMBOLS, "darwin", "aarch64")
 
 
 def test_build_site_publishes_full_releases_manifest_and_history(tmp_path: Path) -> None:
-    rel_new, map_new = _full_release("2.8.77")
-    rel_old, map_old = _full_release("v2.8.65")
-    rel_pre, map_pre = _full_release("2.8.78")
-    rel_pre["prerelease"] = True
-    blobs = {**map_old, **map_new, **map_pre}
+    new = _full_release("2.8.77")
+    old = _full_release("v2.8.65")
+    pre = _full_release("2.8.78")
+    pre.release["prerelease"] = True
+    blobs = {**old.url_map, **new.url_map, **pre.url_map}
 
-    build_site(tmp_path, [rel_pre, rel_new, rel_old], lambda url: blobs[url])
+    build_site(tmp_path, [pre.release, new.release, old.release], lambda url: blobs[url])
 
     assert verify_site.verify(tmp_path) == "2.8.77"
     assert "releases/manifest.json" in published_paths()
@@ -174,10 +186,10 @@ def test_build_site_publishes_full_releases_manifest_and_history(tmp_path: Path)
 
 
 def test_releases_manifest_reuses_verified_universal_darwin() -> None:
-    rel, url_map = _full_release("2.8.77")
-    first = releases_manifest_from_releases([rel], "2.8.77", lambda url: url_map[url])
+    full = _full_release("2.8.77")
+    first = releases_manifest_from_releases([full.release], "2.8.77", lambda url: full.url_map[url])
     second = releases_manifest_from_releases(
-        [rel],
+        [full.release],
         "2.8.77",
         lambda _url: pytest.fail("should reuse previously verified universal-apple-darwin"),
         verified_manifest=first,
@@ -186,20 +198,20 @@ def test_releases_manifest_reuses_verified_universal_darwin() -> None:
 
 
 def test_releases_manifest_rejects_invalid_universal_darwin_binary() -> None:
-    rel, url_map = _full_release("2.8.77")
+    full = _full_release("2.8.77")
     bad = b"not-a-fat-macho"
-    for asset in rel["assets"]:
+    for asset in full.release["assets"]:
         if asset["name"] == "clud-2.8.77-universal-apple-darwin":
             asset["size"] = len(bad)
             asset["digest"] = "sha256:" + hashlib.sha256(bad).hexdigest()
-            url_map[asset["browser_download_url"]] = bad
+            full.url_map[asset["browser_download_url"]] = bad
     with pytest.raises(ValueError, match="fat Mach-O"):
-        releases_manifest_from_releases([rel], "2.8.77", lambda url: url_map[url])
+        releases_manifest_from_releases([full.release], "2.8.77", lambda url: full.url_map[url])
 
 
 def test_verify_site_rejects_tampered_releases_page_or_manifest(tmp_path: Path) -> None:
-    rel, url_map = _full_release("2.8.77")
-    build_site(tmp_path, [rel], lambda url: url_map[url])
+    full = _full_release("2.8.77")
+    build_site(tmp_path, [full.release], lambda url: full.url_map[url])
     assert verify_site.verify(tmp_path) == "2.8.77"
 
     releases_html = tmp_path / "releases" / "index.html"
@@ -237,10 +249,12 @@ def test_verify_site_rejects_tampered_releases_page_or_manifest(tmp_path: Path) 
 
 
 def test_rollback_does_not_reuse_unverified_historical_universal_darwin() -> None:
-    rel_new, map_new = _full_release("2.8.78")
-    rel_old, map_old = _full_release("2.8.77")
-    blobs = {**map_old, **map_new}
-    prior = releases_manifest_from_releases([rel_new, rel_old], "2.8.78", lambda url: blobs[url])
+    new = _full_release("2.8.78")
+    old = _full_release("2.8.77")
+    blobs = {**old.url_map, **new.url_map}
+    prior = releases_manifest_from_releases(
+        [new.release, old.release], "2.8.78", lambda url: blobs[url]
+    )
 
     fetched: list[str] = []
 
@@ -249,9 +263,9 @@ def test_rollback_does_not_reuse_unverified_historical_universal_darwin() -> Non
         return blobs[url]
 
     rolled_back = releases_manifest_from_releases(
-        [rel_old], "2.8.77", track_fetch, verified_manifest=prior
+        [old.release], "2.8.77", track_fetch, verified_manifest=prior
     )
-    assert rolled_back["channels"]["latest-stable"] == "2.8.77"
+    assert rolled_back["channels"] == {"latest-stable": "2.8.77"}
     assert any(url.endswith("clud-2.8.77-universal-apple-darwin") for url in fetched)
 
 
@@ -285,31 +299,35 @@ def test_rollback_does_not_reuse_unverified_historical_universal_darwin() -> Non
     ],
 )
 def test_corrupt_cached_manifest_falls_back_cleanly(corrupt: dict) -> None:
-    rel, url_map = _full_release("2.8.77")
+    full = _full_release("2.8.77")
     built = releases_manifest_from_releases(
-        [rel], "2.8.77", lambda url: url_map[url], verified_manifest=corrupt
+        [full.release], "2.8.77", lambda url: full.url_map[url], verified_manifest=corrupt
     )
-    assert built["channels"]["latest-stable"] == "2.8.77"
+    assert built["channels"] == {"latest-stable": "2.8.77"}
 
 
 def test_releases_manifest_handles_null_assets_and_rejects_duplicates() -> None:
-    rel, url_map = _full_release("2.8.77")
+    full = _full_release("2.8.77")
     broken = {"tag_name": "2.8.76", "published_at": "2026-12-01T00:00:00Z", "assets": None}
-    built = releases_manifest_from_releases([broken, rel], "2.8.77", lambda url: url_map[url])
-    assert [entry["version"] for entry in built["releases"]] == ["2.8.77"]
+    built = releases_manifest_from_releases(
+        [broken, full.release], "2.8.77", lambda url: full.url_map[url]
+    )
+    releases = built["releases"]
+    assert isinstance(releases, list)
+    assert [entry["version"] for entry in releases if isinstance(entry, dict)] == ["2.8.77"]
 
-    dup = {**rel, "assets": [*rel["assets"], rel["assets"][0]]}
+    dup = {**full.release, "assets": [*full.release["assets"], full.release["assets"][0]]}
     with pytest.raises(ValueError, match="duplicate release asset"):
-        releases_manifest_from_releases([dup], "2.8.77", lambda url: url_map[url])
+        releases_manifest_from_releases([dup], "2.8.77", lambda url: full.url_map[url])
 
 
 def test_verify_site_rejects_foreign_pages_url_bad_header_and_missing_history(
     tmp_path: Path,
 ) -> None:
-    rel_new, map_new = _full_release("2.8.77")
-    rel_old, map_old = _full_release("2.8.75")
-    blobs = {**map_old, **map_new}
-    build_site(tmp_path, [rel_new, rel_old], lambda url: blobs[url])
+    new = _full_release("2.8.77")
+    old = _full_release("2.8.75")
+    blobs = {**old.url_map, **new.url_map}
+    build_site(tmp_path, [new.release, old.release], lambda url: blobs[url])
     assert verify_site.verify(tmp_path) == "2.8.77"
 
     manifest_path = tmp_path / "releases" / "manifest.json"

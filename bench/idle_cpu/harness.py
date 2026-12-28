@@ -33,7 +33,7 @@ from running_process import (
 
 from ci.ci_types import EnvDict, JsonValue
 
-from .report import assemble_report, budget_violations
+from .report import ProcessSample, assemble_report, budget_violations
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BASELINE_DIR = ROOT / "bench" / "idle_cpu"
@@ -105,10 +105,6 @@ class PidRoleMap(dict[int, str]):
     """Mapping from PID to benchmark process role."""
 
 
-class ProcessSample(dict[str, float | int | None]):
-    """Per-process CPU and context-switch measurement."""
-
-
 class SampleMap(dict[int, ProcessSample]):
     """Mapping from PID to its `ProcessSample`."""
 
@@ -153,7 +149,10 @@ def _start_daemon(clud_binary: Path, env: dict[str, str], state_dir: Path, workd
     )
     if result.returncode != 0:
         raise RuntimeError(f"daemon restart failed: {result.stderr.strip()}")
-    return int(_read_json(state_dir / "daemon.json")["pid"])
+    pid = _read_json(state_dir / "daemon.json")["pid"]
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        raise RuntimeError(f"daemon.json missing integer pid: {pid!r}")
+    return pid
 
 
 def _launch_session(

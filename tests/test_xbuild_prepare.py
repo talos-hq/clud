@@ -8,6 +8,7 @@ counterpart: same command, same exported variables, applied in-process.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -67,12 +68,18 @@ def test_without_soldr_on_path_it_finds_the_repo_venv_install(
     assert calls[0][0] == str(soldr)
 
 
+@dataclass(frozen=True)
+class _RunKwargs:
+    check: object
+    env: object
+
+
 class _Calls(list[list[str]]):
     """Recorded `process.run` argv lists, plus the kwargs each was given."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.kwargs: list[dict[str, object]] = []
+        self.kwargs: list[_RunKwargs] = []
 
 
 def _fake_soldr(monkeypatch: pytest.MonkeyPatch, *, returncode: int = 0) -> _Calls:
@@ -81,7 +88,7 @@ def _fake_soldr(monkeypatch: pytest.MonkeyPatch, *, returncode: int = 0) -> _Cal
 
     def run(command: list[str], **kwargs: object) -> SimpleNamespace:
         calls.append(command)
-        calls.kwargs.append(kwargs)
+        calls.kwargs.append(_RunKwargs(check=kwargs.get("check"), env=kwargs.get("env")))
         env_file = Path(command[command.index("--github-env") + 1])
         env_file.write_text(
             "CC_aarch64_unknown_linux_gnu=/tc/bin/aarch64-linux-gnu-gcc\nPATH=/tc/bin:/usr/bin\n",
@@ -106,8 +113,10 @@ def test_it_runs_soldr_prepare_and_applies_the_exported_env(
     # A non-zero exit must reach our own SystemExit, not running-process's
     # CalledProcessError, and the caller's env is what prepare runs under.
     kwargs = calls.kwargs[0]
-    assert kwargs["check"] is False
-    assert kwargs["env"]["SOLDR_BINARY"] == "/opt/soldr"
+    assert kwargs.check is False
+    env_kwarg = kwargs.env
+    assert isinstance(env_kwarg, dict)
+    assert env_kwarg["SOLDR_BINARY"] == "/opt/soldr"
     assert applied == ["CC_aarch64_unknown_linux_gnu", "PATH"]
     # The same variables CI's later steps see, now visible to every child.
     assert env["CC_aarch64_unknown_linux_gnu"] == "/tc/bin/aarch64-linux-gnu-gcc"

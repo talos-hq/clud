@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from tests import process
 from tests._timeouts import poll_until, scaled
 
@@ -85,7 +86,7 @@ def _launch_clud(
         )
 
 
-def _registry_env(base: dict[str, str], tmp_path: Path, max_instances: int = 8) -> dict[str, str]:
+def _registry_env(base: dict[str, str], tmp_path: Path, max_instances: int = 8) -> EnvDict:
     """Build an env that isolates the test's session registry from the host's.
 
     Pointing both `CLUD_SESSION_DB` and `CLUD_SESSION_LOCK` at the test's
@@ -96,7 +97,7 @@ def _registry_env(base: dict[str, str], tmp_path: Path, max_instances: int = 8) 
     Callers pass `--no-daemon` so the test doesn't leave a long-lived
     `clud __daemon` child wedged behind it.
     """
-    env = dict(base)
+    env = EnvDict(base)
     env["CLUD_SESSION_DB"] = str(tmp_path / "sessions.redb")
     env["CLUD_SESSION_LOCK"] = str(tmp_path / "sessions.lock")
     env["CLUD_MAX_INSTANCES"] = str(max_instances)

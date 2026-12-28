@@ -17,8 +17,8 @@ import os
 import re
 import shutil
 from pathlib import Path
-from typing import Any
 
+from ci.ci_types import EnvDict, JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -39,10 +39,10 @@ def _binary(name: str) -> Path:
     raise AssertionError(f"{name} test binary not found")
 
 
-def _env(tmp_path: Path, **extra: str) -> dict[str, str]:
+def _env(tmp_path: Path, **extra: str) -> EnvDict:
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
-    env = os.environ.copy()
+    env = EnvDict(os.environ)
     env["HOME"] = str(home)
     env["USERPROFILE"] = str(home)
     for key in ("CLUD_BAD_CMD_OVERRIDE", "CLUD_ALLOW_GRIND_AGENTS"):
@@ -79,10 +79,12 @@ def _delivered(matchers: list[str], tool: str) -> bool:
 
 
 def _deliver(
-    tmp_path: Path, repo: Path, matchers: list[str], payload: dict[str, Any], **env: str
+    tmp_path: Path, repo: Path, matchers: list[str], payload: dict[str, JsonValue], **env: str
 ) -> process.CompletedProcess[str] | None:
     """Run the scanner for `payload` iff the harness would deliver it."""
-    if not _delivered(matchers, payload["tool_name"]):
+    tool_name = payload["tool_name"]
+    assert isinstance(tool_name, str)
+    if not _delivered(matchers, tool_name):
         return None
     return process.run(
         [str(_binary("clud-cmd-scan"))],

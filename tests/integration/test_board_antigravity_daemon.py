@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled_deadline, scaled_urlopen
@@ -75,7 +76,7 @@ def _wait_file(path: Path, timeout: float = 20.0) -> None:
     raise AssertionError(f"timed out waiting for {path}")
 
 
-def _clean_board_env(base: dict[str, str], state_dir: Path, home: Path) -> dict[str, str]:
+def _clean_board_env(base: dict[str, str], state_dir: Path, home: Path) -> EnvDict:
     env = daemon_env(base, state_dir)
     home.mkdir(parents=True, exist_ok=True)
     env["HOME"] = str(home)

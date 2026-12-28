@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
 from ci import auto_release_workflow_spec, ci_plan, ci_workflow_spec, installer_plan, release_plan
-from ci.workflow_plan_dsl import serialize_typed_plan
+from ci.workflow_plan_dsl import PoolMode, serialize_typed_plan
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLICATION = (
@@ -33,7 +34,12 @@ PUBLIC_ACCEPTANCE = (
 )
 
 
-def job(workflow: str, name: str) -> tuple[list[str], str]:
+class _JobSpec(NamedTuple):
+    needs: list[str]
+    condition: str
+
+
+def job(workflow: str, name: str) -> _JobSpec:
     text = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
     jobs = dict(re.findall(r"(?ms)^  ([a-z][a-z0-9-]*):\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|\Z)", text))
     body = jobs[name]
@@ -52,7 +58,7 @@ def job(workflow: str, name: str) -> tuple[list[str], str]:
                     parts.append(continuation.strip())
                 condition = " ".join(parts)
             break
-    return dependencies, condition.removeprefix("${{").removesuffix("}}").strip()
+    return _JobSpec(dependencies, condition.removeprefix("${{").removesuffix("}}").strip())
 
 
 @pytest.mark.parametrize("name", PUBLICATION)
@@ -129,7 +135,7 @@ def test_notarize_only_proof_run_never_publishes() -> None:
             notarize_only=True,
             resume_run_id="",
             forge_pool_labels="",
-            pool_mode="",
+            pool_mode=PoolMode.AUTO,
             is_fork=False,
         )
     )
@@ -152,7 +158,7 @@ def test_only_a_proof_run_builds_after_a_skipped_ci_gate() -> None:
                     notarize_only=notarize_only,
                     resume_run_id="",
                     forge_pool_labels="",
-                    pool_mode="",
+                    pool_mode=PoolMode.AUTO,
                     is_fork=False,
                 )
             )

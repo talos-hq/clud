@@ -76,7 +76,7 @@ def test_older_pass_with_newer_in_progress_run_and_no_ci_ok_is_pending(watcher, 
         _check(2, "CI OK", 1, "completed", "success"),
         _check(3, "build", 2, "in_progress", None),
     ]
-    assert _judge(watcher, checks, runs, required).state == "pending"
+    assert _judge(watcher, checks, runs, required).state is watcher.VerdictState.PENDING
 
 
 def test_head_ci_ok_success_from_newest_run_is_green(watcher) -> None:
@@ -86,7 +86,7 @@ def test_head_ci_ok_success_from_newest_run_is_green(watcher) -> None:
         _check(3, "build", 2, "completed", "success"),
         _check(4, "CI OK", 2, "completed", "success"),
     ]
-    assert _judge(watcher, checks, runs, {"CI OK"}).state == "pass"
+    assert _judge(watcher, checks, runs, {"CI OK"}).state is watcher.VerdictState.PASS
 
 
 def test_head_ci_ok_failure_from_newest_run_is_failure(watcher) -> None:
@@ -95,7 +95,7 @@ def test_head_ci_ok_failure_from_newest_run_is_failure(watcher) -> None:
         _check(1, "CI OK", 1, "completed", "success"),
         _check(4, "CI OK", 2, "completed", "failure"),
     ]
-    assert _judge(watcher, checks, runs, {"CI OK"}).state == "fail"
+    assert _judge(watcher, checks, runs, {"CI OK"}).state is watcher.VerdictState.FAIL
 
 
 def test_cancelled_newer_run_does_not_hide_the_older_pass(watcher) -> None:
@@ -104,7 +104,7 @@ def test_cancelled_newer_run_does_not_hide_the_older_pass(watcher) -> None:
         _check(1, "CI OK", 1, "completed", "success"),
         _check(4, "build", 2, "completed", "cancelled"),
     ]
-    assert _judge(watcher, checks, runs, {"CI OK"}).state == "pass"
+    assert _judge(watcher, checks, runs, {"CI OK"}).state is watcher.VerdictState.PASS
 
 
 def test_same_run_rerun_in_progress_holds_attempt_one_pass_pending(watcher) -> None:
@@ -113,7 +113,7 @@ def test_same_run_rerun_in_progress_holds_attempt_one_pass_pending(watcher) -> N
     run["run_started_at"] = "2026-10-29T10:05:00Z"
     check = _check(1, "CI OK", 1, "completed", "success")
     check["completed_at"] = "2026-10-29T10:01:00Z"
-    assert _judge(watcher, [check], [run], {"CI OK"}).state == "pending"
+    assert _judge(watcher, [check], [run], {"CI OK"}).state is watcher.VerdictState.PENDING
 
 
 def test_same_second_runs_are_ordered_by_run_number(watcher) -> None:
@@ -125,4 +125,4 @@ def test_same_second_runs_are_ordered_by_run_number(watcher) -> None:
         _check(1, "CI OK", 2948, "completed", "success"),
         _check(2, "build", 2949, "in_progress", None),
     ]
-    assert _judge(watcher, checks, [old, new], {"CI OK"}).state == "pending"
+    assert _judge(watcher, checks, [old, new], {"CI OK"}).state is watcher.VerdictState.PENDING

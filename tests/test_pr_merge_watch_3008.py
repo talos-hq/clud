@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -85,15 +86,28 @@ def _lookup_jobs(path: str, jobs_by_run: dict[int, list[dict]] | None) -> list[d
     return [{"status": "completed"}]
 
 
+@dataclass(frozen=True)
+class _PollSnapshot:
+    check_runs: list[dict]
+    workflow_runs: list[dict]
+
+
+@dataclass(frozen=True)
+class _DriveMainResult:
+    code: int
+    cancel_calls: list[tuple[str, ...]]
+    output: str = ""
+
+
 def _install_offline_api(
     watcher,
     monkeypatch: pytest.MonkeyPatch,
-    polls: list[tuple[list[dict], list[dict]]],
+    polls: list[_PollSnapshot],
     poll_idx: dict[str, int],
     jobs_by_run: dict[int, list[dict]] | None,
 ) -> list[tuple[str, ...]]:
     def latest_runs() -> list[dict]:
-        return polls[min(max(poll_idx["n"] - 1, 0), len(polls) - 1)][1]
+        return polls[min(max(poll_idx["n"] - 1, 0), len(polls) - 1)].workflow_runs
 
     def fake_gh_json(*args):
         path = args[-1]
@@ -127,14 +141,14 @@ def _drive_main(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     argv: list[str],
-    polls: list[tuple[list[dict], list[dict]]],
+    polls: list[_PollSnapshot],
     *,
     jobs_by_run: dict[int, list[dict]] | None = None,
     required: set[str] | None = None,
-) -> tuple[int, list[tuple[str, ...]], str]:
+) -> _DriveMainResult:
     """Run `watcher.main(argv)` offline and record every `gh` cancel POST."""
     monkeypatch.setattr(watcher, "_watch_root", lambda: tmp_path)
-    snapshot = watcher.PRSnapshot(PR, "OPEN", "MERGEABLE", SHA, "main", "feat/cache")
+    snapshot = watcher.PRSnapshot(PR, watcher.PRState.OPEN, "MERGEABLE", SHA, "main", "feat/cache")
     monkeypatch.setattr(watcher.PRSnapshot, "fetch", lambda *_a: snapshot)
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *_a: required)
     monkeypatch.setattr(watcher, "_sleep_remaining_interval", lambda *_a: None)
@@ -151,14 +165,14 @@ def _drive_main(
     def fake_gate(*_a, **_k):
         idx = min(poll_idx["n"], len(polls) - 1)
         poll_idx["n"] += 1
-        check_runs, workflow_runs = polls[idx]
+        poll = polls[idx]
         return watcher.GateSnapshot(
             pr=snapshot,
-            checks=[watcher.CheckRow("rollup", "pending", "IN_PROGRESS")],
+            checks=[watcher.CheckRow("rollup", "pending", watcher.CheckRowState.IN_PROGRESS)],
             human_review_ids=frozenset(),
-            coderabbit_probe=watcher.CodeRabbitProbe("not_detected", 0),
-            coderabbit=watcher.CodeRabbitObservation("quiet"),
-            head_checks=watcher.HeadChecks(check_runs, workflow_runs, []),
+            coderabbit_probe=watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.NOT_DETECTED, 0),
+            coderabbit=watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET),
+            head_checks=watcher.HeadChecks(poll.check_runs, poll.workflow_runs, []),
         )
 
     monkeypatch.setattr(watcher, "fetch_gate_snapshot", fake_gate)
@@ -166,7 +180,8 @@ def _drive_main(
 
     with pytest.raises(SystemExit) as exc:
         watcher.main(argv)
-    return int(exc.value.code), cancel_calls, ""
+    assert isinstance(exc.value.code, int)
+    return _DriveMainResult(exc.value.code, cancel_calls)
 
 
 def test_repro_3008_plain_watch_with_zero_step_cancelled_job_never_cancels(
@@ -176,7 +191,7 @@ def test_repro_3008_plain_watch_with_zero_step_cancelled_job_never_cancels(
     and a healthy `Cache Budget` run. Plain watch makes ZERO cancel API calls
     and waits for `Cache Budget` to go green.
     """
-    poll1 = (
+    poll1 = _PollSnapshot(
         [
             _check(
                 JANITOR_JOB,
@@ -194,7 +209,7 @@ def test_repro_3008_plain_watch_with_zero_step_cancelled_job_never_cancels(
             _run(BUDGET_RUN, BUDGET_WORKFLOW, "in_progress", None),
         ],
     )
-    poll2 = (
+    poll2 = _PollSnapshot(
         [
             _check(
                 JANITOR_JOB,
@@ -233,7 +248,7 @@ def test_repro_3008_plain_watch_with_zero_step_cancelled_job_never_cancels(
         ],
     }
 
-    code, cancel_calls, _ = _drive_main(
+    result = _drive_main(
         watcher,
         monkeypatch,
         tmp_path,
@@ -241,8 +256,8 @@ def test_repro_3008_plain_watch_with_zero_step_cancelled_job_never_cancels(
         [poll1, poll2],
         jobs_by_run=jobs_by_run,
     )
-    assert cancel_calls == []
-    assert code == watcher.EXIT_GREEN
+    assert result.cancel_calls == []
+    assert result.code == watcher.EXIT_GREEN
 
 
 def test_opt_in_cancel_still_ignores_zero_step_cancelled_job(
@@ -251,7 +266,7 @@ def test_opt_in_cancel_still_ignores_zero_step_cancelled_job(
     """Even with `--cancel-on-failure` or `--cancel-on fail`, a 0-step
     GitHub-cancelled job is not a real failure and must not trigger cancels.
     """
-    poll1 = (
+    poll1 = _PollSnapshot(
         [
             _check(JANITOR_JOB, "CI Pre / Cache janitor", JANITOR_RUN, "completed", "cancelled"),
             _check(BUDGET_JOB, "Cache Budget", BUDGET_RUN, "completed", "success"),
@@ -273,7 +288,7 @@ def test_opt_in_cancel_still_ignores_zero_step_cancelled_job(
         ]
     }
     for extra in (["--cancel-on-failure"], ["--cancel-on", "fail"]):
-        code, cancel_calls, _ = _drive_main(
+        result = _drive_main(
             watcher,
             monkeypatch,
             tmp_path,
@@ -281,8 +296,8 @@ def test_opt_in_cancel_still_ignores_zero_step_cancelled_job(
             [poll1],
             jobs_by_run=jobs_by_run,
         )
-        assert cancel_calls == [], extra
-        assert code == watcher.EXIT_GREEN, extra
+        assert result.cancel_calls == [], extra
+        assert result.code == watcher.EXIT_GREEN, extra
 
 
 def test_cancel_on_failure_is_opt_in_only_on_real_failure(
@@ -294,10 +309,10 @@ def test_cancel_on_failure_is_opt_in_only_on_real_failure(
     assert watcher.CANCEL_ON_DEFAULTS == set()
     default_opts = watcher._resolve_cancel_options(watcher.parse_args([str(PR)]))
     assert default_opts.on == set()
-    assert default_opts.mode == "none"
+    assert default_opts.mode is watcher.CancelMode.NONE
 
     older_run = 46259795000
-    poll = (
+    poll = _PollSnapshot(
         [_check(BUDGET_JOB, "Cache Budget", BUDGET_RUN, "completed", "failure")],
         [
             {
@@ -320,7 +335,7 @@ def test_cancel_on_failure_is_opt_in_only_on_real_failure(
     }
 
     # Default: no cancel API calls.
-    code, cancel_calls, _ = _drive_main(
+    result = _drive_main(
         watcher,
         monkeypatch,
         tmp_path,
@@ -329,13 +344,13 @@ def test_cancel_on_failure_is_opt_in_only_on_real_failure(
         jobs_by_run=jobs_by_run,
     )
     out = capsys.readouterr().out
-    assert code == watcher.EXIT_REQUIRED_FAIL
-    assert cancel_calls == []
+    assert result.code == watcher.EXIT_REQUIRED_FAIL
+    assert result.cancel_calls == []
     assert "cancelling the failing run" not in out
 
     # Explicit opt-in via --cancel-on-failure and --cancel-on fail: cancels older run.
     for extra in (["--cancel-on-failure"], ["--cancel-on", "fail"]):
-        code, cancel_calls, _ = _drive_main(
+        result = _drive_main(
             watcher,
             monkeypatch,
             tmp_path,
@@ -344,9 +359,9 @@ def test_cancel_on_failure_is_opt_in_only_on_real_failure(
             jobs_by_run=jobs_by_run,
         )
         capsys.readouterr()
-        assert code == watcher.EXIT_REQUIRED_FAIL, extra
-        assert len(cancel_calls) == 1, extra
-        assert f"repos/{REPO}/actions/runs/{older_run}/cancel" in cancel_calls[0]
+        assert result.code == watcher.EXIT_REQUIRED_FAIL, extra
+        assert len(result.cancel_calls) == 1, extra
+        assert f"repos/{REPO}/actions/runs/{older_run}/cancel" in result.cancel_calls[0]
 
 
 @pytest.mark.parametrize(
@@ -414,11 +429,11 @@ def test_judge_check_runs_ignores_zero_step_cancelled_shapes(
         None,
     )
     if expected:
-        assert verdict.state == "pending"
+        assert verdict.state is watcher.VerdictState.PENDING
         assert verdict.failing == []
         assert verdict.failing_run_ids == {}
     else:
-        assert verdict.state == "fail"
+        assert verdict.state is watcher.VerdictState.FAIL
         assert [j.name for j in verdict.failing] == ["CI Pre / Cache janitor"]
 
 
@@ -428,7 +443,7 @@ def test_real_cancelled_job_with_steps_fails_and_cancels_only_when_opted_in(
     """A cancelled job that actually ran steps still fails when unreplaced,
     but only invokes run cancellation when explicitly opted in.
     """
-    poll = (
+    poll = _PollSnapshot(
         [_check(JANITOR_JOB, "Static checks", JANITOR_RUN, "completed", "cancelled")],
         [_run(JANITOR_RUN, JANITOR_WORKFLOW, "completed", "cancelled")],
     )
@@ -459,7 +474,7 @@ def test_real_cancelled_job_with_steps_fails_and_cancels_only_when_opted_in(
 
     monkeypatch.setattr(watcher, "cancel_pr_runs", spy_cancel)
 
-    code, cancel_calls, _ = _drive_main(
+    result = _drive_main(
         watcher,
         monkeypatch,
         tmp_path,
@@ -467,11 +482,11 @@ def test_real_cancelled_job_with_steps_fails_and_cancels_only_when_opted_in(
         [poll],
         jobs_by_run=jobs_by_run,
     )
-    assert code == watcher.EXIT_REQUIRED_FAIL
-    assert cancel_calls == []
+    assert result.code == watcher.EXIT_REQUIRED_FAIL
+    assert result.cancel_calls == []
     assert cancel_scopes == []
 
-    code, _cancel_calls, _ = _drive_main(
+    result = _drive_main(
         watcher,
         monkeypatch,
         tmp_path,
@@ -479,7 +494,7 @@ def test_real_cancelled_job_with_steps_fails_and_cancels_only_when_opted_in(
         [poll],
         jobs_by_run=jobs_by_run,
     )
-    assert code == watcher.EXIT_REQUIRED_FAIL
+    assert result.code == watcher.EXIT_REQUIRED_FAIL
     assert cancel_scopes == [{JANITOR_WORKFLOW: JANITOR_RUN}]
 
 
@@ -489,7 +504,7 @@ def test_zero_step_cancelled_job_never_cancels_sibling_runs_even_with_opt_in(
     """Even with `--cancel-on-failure` and another run still in progress on
     the head, a 0-step cancelled job must not trigger any cancel API call.
     """
-    poll1 = (
+    poll1 = _PollSnapshot(
         [
             _check(
                 JANITOR_JOB,
@@ -507,7 +522,7 @@ def test_zero_step_cancelled_job_never_cancels_sibling_runs_even_with_opt_in(
             _run(BUDGET_RUN, BUDGET_WORKFLOW, "in_progress", None),
         ],
     )
-    poll2 = (
+    poll2 = _PollSnapshot(
         [
             _check(
                 JANITOR_JOB,
@@ -536,7 +551,7 @@ def test_zero_step_cancelled_job_never_cancels_sibling_runs_even_with_opt_in(
             }
         ]
     }
-    code, cancel_calls, _ = _drive_main(
+    result = _drive_main(
         watcher,
         monkeypatch,
         tmp_path,
@@ -544,5 +559,5 @@ def test_zero_step_cancelled_job_never_cancels_sibling_runs_even_with_opt_in(
         [poll1, poll2],
         jobs_by_run=jobs_by_run,
     )
-    assert cancel_calls == []
-    assert code == watcher.EXIT_GREEN
+    assert result.cancel_calls == []
+    assert result.code == watcher.EXIT_GREEN

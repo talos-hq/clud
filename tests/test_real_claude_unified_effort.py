@@ -13,12 +13,14 @@ import json
 import os
 import shutil
 import threading
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import pytest
 
+from ci.ci_types import EnvDict, JsonValue, StrMap
 from ci.platforms import IS_WINDOWS
 from tests import process
 
@@ -26,8 +28,15 @@ DISCOVERY_ID = "clud-claude-codex-terra"
 EFFORTS = ("low", "high", "xhigh", "max")
 
 
+@dataclass(frozen=True)
+class _CapturedRequest:
+    path: str
+    body: dict[str, JsonValue]
+    headers: StrMap
+
+
 class _GatewayHandler(BaseHTTPRequestHandler):
-    requests: ClassVar[list[dict[str, Any]]] = []
+    requests: ClassVar[list[_CapturedRequest]] = []
     gets: ClassVar[list[str]] = []
 
     def do_GET(self) -> None:
@@ -53,12 +62,16 @@ class _GatewayHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         length = int(self.headers.get("content-length", "0"))
         raw = self.rfile.read(length)
+        raw_body: JsonValue
         try:
-            body = json.loads(raw)
+            raw_body = json.loads(raw)
         except json.JSONDecodeError:
-            body = {"_invalid_json": True}
-        headers = {name.lower(): value for name, value in self.headers.items()}
-        type(self).requests.append({"path": self.path, "body": body, "headers": headers})
+            raw_body = {"_invalid_json": True}
+        body: dict[str, JsonValue] = (
+            raw_body if isinstance(raw_body, dict) else {"_value": raw_body}
+        )
+        headers = StrMap({name.lower(): value for name, value in self.headers.items()})
+        type(self).requests.append(_CapturedRequest(path=self.path, body=body, headers=headers))
         # The protocol signal under test is the outbound request. A permanent
         # local response keeps the fixture fast and prevents client retries.
         response = json.dumps(
@@ -101,7 +114,7 @@ def _claude_command() -> str | None:
     return str(native) if native.is_file() else resolved
 
 
-def _isolated_claude_env(home: Path, base_url: str) -> dict[str, str]:
+def _isolated_claude_env(home: Path, base_url: str) -> EnvDict:
     """Build the minimum OS environment around fixture-owned credentials."""
     allowed = (
         "COMSPEC",
@@ -115,7 +128,7 @@ def _isolated_claude_env(home: Path, base_url: str) -> dict[str, str]:
         "TMP",
         "WINDIR",
     )
-    env = {name: os.environ[name] for name in allowed if name in os.environ}
+    env = EnvDict({name: os.environ[name] for name in allowed if name in os.environ})
     config = home / "claude-config"
     app_data = home / "app-data"
     local_app_data = home / "local-app-data"
@@ -182,13 +195,15 @@ def test_synthetic_model_receives_each_cli_effort_at_the_loopback_gateway(
             captured = [
                 request
                 for request in _GatewayHandler.requests[before:]
-                if request["path"].split("?", 1)[0] == "/v1/messages"
-                and request["body"].get("model") == DISCOVERY_ID
+                if request.path.split("?", 1)[0] == "/v1/messages"
+                and request.body.get("model") == DISCOVERY_ID
             ]
             assert captured, f"Claude Code sent no Messages request for effort={effort}"
-            observed = [request["body"].get("output_config") for request in captured]
-            assert captured[-1]["body"]["output_config"]["effort"] == effort, observed
-            headers = captured[-1]["headers"]
+            observed = [request.body.get("output_config") for request in captured]
+            output_config = captured[-1].body.get("output_config")
+            assert isinstance(output_config, dict), observed
+            assert output_config["effort"] == effort, observed
+            headers = captured[-1].headers
             assert headers.get("x-clud-gateway-token") == "fixture-token-canary"
             credential_headers = {
                 name: value

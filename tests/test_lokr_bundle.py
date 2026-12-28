@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import tomllib
+
+
+@dataclass(frozen=True, order=True)
+class _Semver:
+    major: int
+    minor: int
+    patch: int
+
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -25,10 +34,10 @@ def test_build_rs_has_no_external_lokr_bundle_env_vars() -> None:
     assert "CLUD_LOKR_" not in build_rs
 
 
-def _semver_tuple(version: str) -> tuple[int, int, int]:
+def _semver(version: str) -> _Semver:
     parts = version.split(".")
     assert len(parts) >= 3, f"expected semver X.Y.Z, got {version!r}"
-    return (int(parts[0]), int(parts[1]), int(parts[2]))
+    return _Semver(int(parts[0]), int(parts[1]), int(parts[2]))
 
 
 def test_cargo_lock_unifies_lokr_and_clud_on_single_kernal_api_with_paste_support() -> None:
@@ -42,10 +51,10 @@ def test_cargo_lock_unifies_lokr_and_clud_on_single_kernal_api_with_paste_suppor
     assert len(kernal_versions) == 1, (
         f"expected single kernal-api in Cargo.lock, found {kernal_versions}"
     )
-    assert _semver_tuple(kernal_versions[0]) >= (0, 1, 50), (
+    assert _semver(kernal_versions[0]) >= _Semver(0, 1, 50), (
         f"kernal-api >= 0.1.50 required for gfx-egui clipboard paste, found {kernal_versions[0]}"
     )
     assert len(lokr_versions) == 1, f"expected single lokr in Cargo.lock, found {lokr_versions}"
-    assert _semver_tuple(lokr_versions[0]) >= (0, 1, 6), (
+    assert _semver(lokr_versions[0]) >= _Semver(0, 1, 6), (
         f"lokr >= 0.1.6 required for clipboard paste support, found {lokr_versions[0]}"
     )

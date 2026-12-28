@@ -5,16 +5,17 @@ from __future__ import annotations
 import json
 import shlex
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests.harness.harness import Harness
+from tests.harness.harness import Harness, JsonMapping
 from tests.harness.test_grind import _after, _bash, _no_notes, _structured
 
 
-def _message_texts(messages: list[dict[str, Any]]) -> list[str]:
+def _message_texts(messages: Sequence[JsonMapping]) -> list[str]:
     texts = []
     for message in messages:
         content = message.get("content", [])

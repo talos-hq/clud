@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -29,11 +31,18 @@ def _state(world) -> dict:
     return json.loads(world.path.read_text())
 
 
-def _run(capsys, *argv: str) -> tuple[int, str, str]:
+@dataclass(frozen=True)
+class _GhRun:
+    code: int
+    out: str
+    err: str
+
+
+def _run(capsys, *argv: str) -> _GhRun:
     capsys.readouterr()
     code = fake_gh.main(list(argv))
     out = capsys.readouterr()
-    return code, out.out, out.err
+    return _GhRun(code=code, out=out.out, err=out.err)
 
 
 def test_legacy_state_shape_still_works(world, capsys):
@@ -53,52 +62,60 @@ def test_legacy_state_shape_still_works(world, capsys):
             "calls": [],
         }
     )
-    code, out, _ = _run(capsys, "issue", "view", "7", "--json", "title,body,state")
+    _res = _run(capsys, "issue", "view", "7", "--json", "title,body,state")
+    code, out = _res.code, _res.out
     assert code == 0
     data = json.loads(out)
     assert (data["number"], data["title"], data["state"]) == (7, "Meta", "OPEN")
-    code, out, _ = _run(capsys, "api", "repos/o/r/issues/7/sub_issues")
+    _res = _run(capsys, "api", "repos/o/r/issues/7/sub_issues")
+    code, out = _res.code, _res.out
     assert code == 0
     assert [(s["number"], s["state"]) for s in json.loads(out)] == [(8, "closed")]
-    code, out, _ = _run(capsys, "pr", "list", "--head", "feat/x", "--state", "all")
+    _res = _run(capsys, "pr", "list", "--head", "feat/x", "--state", "all")
+    code, out = _res.code, _res.out
     assert json.loads(out)[0]["number"] == 1
     assert len(_state(world)["calls"]) == 3
 
 
 def test_create_comment_labels_and_list(world, capsys):
     world()
-    code, out, _ = _run(capsys, "issue", "create", "--title", "A", "--body", "x", "--label", "bug")
+    _res = _run(capsys, "issue", "create", "--title", "A", "--body", "x", "--label", "bug")
+    code, out = _res.code, _res.out
     assert code == 0
     assert out.strip() == "https://github.com/o/r/issues/1"
     _run(capsys, "issue", "create", "--title", "B", "--body", "y", "--label", "a,b")
-    code, out, _ = _run(capsys, "issue", "comment", "1", "--body", "hi")
+    _res = _run(capsys, "issue", "comment", "1", "--body", "hi")
+    code, out = _res.code, _res.out
     first = int(out.strip().rsplit("#issuecomment-", 1)[1])
-    code, out, _ = _run(capsys, "issue", "comment", "1", "--body", "again")
+    _res = _run(capsys, "issue", "comment", "1", "--body", "again")
+    code, out = _res.code, _res.out
     second = int(out.strip().rsplit("#issuecomment-", 1)[1])
     assert second != first
 
     _run(capsys, "issue", "edit", "1", "--add-label", "x,y", "--remove-label", "bug")
-    code, out, _ = _run(capsys, "issue", "view", "1", "--json", "labels,comments")
+    _res = _run(capsys, "issue", "view", "1", "--json", "labels,comments")
+    code, out = _res.code, _res.out
     data = json.loads(out)
     assert [lbl["name"] for lbl in data["labels"]] == ["x", "y"]
     assert data["comments"] == [{"id": first, "body": "hi"}, {"id": second, "body": "again"}]
 
-    code, out, _ = _run(capsys, "issue", "list", "--label", "a", "--json", "number")
+    _res = _run(capsys, "issue", "list", "--label", "a", "--json", "number")
+    code, out = _res.code, _res.out
     assert [i["number"] for i in json.loads(out)] == [2]
     _run(capsys, "issue", "close", "2")
-    _, out, _ = _run(capsys, "issue", "list", "--state", "open", "--json", "number")
+    out = _run(capsys, "issue", "list", "--state", "open", "--json", "number").out
     assert [i["number"] for i in json.loads(out)] == [1]
-    _, out, _ = _run(capsys, "issue", "list", "--state", "closed", "--json", "number")
+    out = _run(capsys, "issue", "list", "--state", "closed", "--json", "number").out
     rows = json.loads(out)
     assert rows[0]["number"] == 2
     assert rows[0]["state"] == "CLOSED"
-    _, out, _ = _run(capsys, "issue", "list", "--state", "all", "--json", "number")
+    out = _run(capsys, "issue", "list", "--state", "all", "--json", "number").out
     assert len(json.loads(out)) == 2
 
 
 def test_close_and_reopen_record_closer(world, capsys):
     world({"issues": {"3": {"title": "t", "body": "", "state": "open"}}})
-    code, _, _ = _run(capsys, "issue", "close", "3", "--comment", "done")
+    code = _run(capsys, "issue", "close", "3", "--comment", "done").code
     assert code == 0
     issue = _state(world)["issues"]["3"]
     assert issue["state"] == "closed"
@@ -112,13 +129,14 @@ def test_close_and_reopen_record_closer(world, capsys):
 
 def test_comment_patch_and_get(world, capsys):
     world({"issues": {"1": {"title": "t", "body": "", "state": "open"}}})
-    _, out, _ = _run(capsys, "issue", "comment", "1", "--body", "old")
+    out = _run(capsys, "issue", "comment", "1", "--body", "old").out
     cid = out.strip().rsplit("-", 1)[1]
-    code, _, _ = _run(
+    code = _run(
         capsys, "api", "-X", "PATCH", f"repos/o/r/issues/comments/{cid}", "-f", "body=new"
-    )
+    ).code
     assert code == 0
-    code, out, _ = _run(capsys, "api", f"repos/o/r/issues/comments/{cid}")
+    _res = _run(capsys, "api", f"repos/o/r/issues/comments/{cid}")
+    code, out = _res.code, _res.out
     assert code == 0
     assert json.loads(out)["body"] == "new"
 
@@ -142,20 +160,21 @@ def _add(capsys, parent: int, child: int, *extra: str):
 
 def test_sub_issue_post_replace_one_parent_and_delete(world, capsys):
     world({"issues": _issues(3)})
-    assert _add(capsys, 1, 3)[0] == 0
-    code, _, err = _add(capsys, 2, 3)
+    assert _add(capsys, 1, 3).code == 0
+    _res = _add(capsys, 2, 3)
+    code, err = _res.code, _res.err
     assert code == 1
     assert "422" in err
-    assert _add(capsys, 2, 3, "-F", "replace_parent=true")[0] == 0
+    assert _add(capsys, 2, 3, "-F", "replace_parent=true").code == 0
     state = _state(world)
     assert state["issues"]["1"]["sub_issues"] == []
     assert [s["number"] for s in state["issues"]["2"]["sub_issues"]] == [3]
     assert state["issues"]["3"]["parent"] == 2
-    _, out, _ = _run(capsys, "api", "repos/o/r/issues/2/sub_issues")
+    out = _run(capsys, "api", "repos/o/r/issues/2/sub_issues").out
     assert [s["number"] for s in json.loads(out)] == [3]
-    code, _, _ = _run(
+    code = _run(
         capsys, "api", "-X", "DELETE", "repos/o/r/issues/2/sub_issue", "-F", "sub_issue_id=3"
-    )
+    ).code
     assert code == 0
     state = _state(world)
     assert state["issues"]["2"]["sub_issues"] == []
@@ -168,7 +187,8 @@ def test_sub_issue_hundred_limit(world, capsys):
     for i in range(2, 102):
         issues[str(i)]["parent"] = 1
     world({"issues": issues})
-    code, _, err = _add(capsys, 1, 102)
+    _res = _add(capsys, 1, 102)
+    code, err = _res.code, _res.err
     assert code == 1
     assert "422" in err
 
@@ -176,27 +196,26 @@ def test_sub_issue_hundred_limit(world, capsys):
 def test_sub_issue_eight_level_limit(world, capsys):
     world({"issues": _issues(9)})
     for level in range(1, 8):
-        assert _add(capsys, level, level + 1)[0] == 0
-    code, _, err = _add(capsys, 8, 9)
+        assert _add(capsys, level, level + 1).code == 0
+    _res = _add(capsys, 8, 9)
+    code, err = _res.code, _res.err
     assert code == 1
     assert "422" in err
 
 
 def test_pr_create_draft_ready_edit(world, capsys):
     world()
-    _code, out, _ = _run(
-        capsys, "pr", "create", "--head", "f", "--title", "t", "--body", "b", "--draft"
-    )
+    out = _run(capsys, "pr", "create", "--head", "f", "--title", "t", "--body", "b", "--draft").out
     number = out.strip().rsplit("/", 1)[1]
-    _, out, _ = _run(capsys, "pr", "view", number, "--json", "isDraft,baseRefName,body")
+    out = _run(capsys, "pr", "view", number, "--json", "isDraft,baseRefName,body").out
     data = json.loads(out)
     assert data["isDraft"] is True
     assert data["baseRefName"] == "main"
     assert data["body"] == "b"
-    assert _run(capsys, "pr", "merge", number, "--squash")[0] == 1
+    assert _run(capsys, "pr", "merge", number, "--squash").code == 1
     _run(capsys, "pr", "ready", number)
     _run(capsys, "pr", "edit", number, "--body", "b2")
-    _, out, _ = _run(capsys, "pr", "view", number, "--json", "isDraft,body")
+    out = _run(capsys, "pr", "view", number, "--json", "isDraft,body").out
     assert json.loads(out)["isDraft"] is False
     assert json.loads(out)["body"] == "b2"
 
@@ -218,12 +237,12 @@ def test_merge_records_method_and_admin_and_requires_review(world, capsys):
             ],
         }
     )
-    assert _run(capsys, "pr", "merge", "1", "--rebase")[0] == 0
+    assert _run(capsys, "pr", "merge", "1", "--rebase").code == 0
     pr = _state(world)["prs"][0]
     assert (pr["state"], pr["merge_method"], pr["admin"]) == ("MERGED", "rebase", False)
-    assert _run(capsys, "pr", "merge", "2", "--squash")[0] == 1
+    assert _run(capsys, "pr", "merge", "2", "--squash").code == 1
     assert _state(world)["prs"][1]["state"] == "OPEN"
-    assert _run(capsys, "pr", "merge", "2", "--squash", "--admin")[0] == 0
+    assert _run(capsys, "pr", "merge", "2", "--squash", "--admin").code == 0
     pr = _state(world)["prs"][1]
     assert (pr["merge_method"], pr["admin"]) == ("squash", True)
 
@@ -249,13 +268,13 @@ def test_closing_keyword_only_on_default_branch(world, capsys):
 
     query = "query { repository { issue(number: 5) { timelineItems(itemTypes: CLOSED_EVENT) "
     query += "{ nodes { ... on ClosedEvent { closer { __typename } } } } } } }"
-    _, out, _ = _run(capsys, "api", "graphql", "-f", f"query={query}")
+    out = _run(capsys, "api", "graphql", "-f", f"query={query}").out
     nodes = json.loads(out)["data"]["repository"]["issue"]["timelineItems"]["nodes"]
     # The closer carries what reconcile (#1393) needs to judge it legitimate.
     closer = {"__typename": "PullRequest", "number": 101, "merged": True, "baseRefName": "main"}
     assert nodes == [{"closer": closer}]
     _run(capsys, "issue", "close", "6")
-    _, out, _ = _run(capsys, "api", "graphql", "-f", f"query={query}", "-F", "number=6")
+    out = _run(capsys, "api", "graphql", "-f", f"query={query}", "-F", "number=6").out
     nodes = json.loads(out)["data"]["repository"]["issue"]["timelineItems"]["nodes"]
     assert nodes == [{"closer": None}]
 
@@ -267,18 +286,20 @@ def test_fault_injection_consumed_by_times(world, capsys):
             "faults": {"issue close": {"code": 1, "stderr": "boom", "times": 1}},
         }
     )
-    code, _, err = _run(capsys, "issue", "close", "1")
+    _res = _run(capsys, "issue", "close", "1")
+    code, err = _res.code, _res.err
     assert code == 1
     assert "boom" in err
     assert _state(world)["issues"]["1"]["state"] == "open"
-    assert _run(capsys, "issue", "close", "1")[0] == 0
+    assert _run(capsys, "issue", "close", "1").code == 0
     assert _state(world)["issues"]["1"]["state"] == "closed"
     assert len(_state(world)["calls"]) == 2
 
 
 def test_api_method_fault_key(world, capsys):
     world({"issues": {}, "faults": {"api PATCH": {"code": 2, "stderr": "nope", "times": 1}}})
-    code, _, err = _run(capsys, "api", "-X", "PATCH", "repos/o/r/issues/comments/1")
+    _res = _run(capsys, "api", "-X", "PATCH", "repos/o/r/issues/comments/1")
+    code, err = _res.code, _res.err
     assert code == 2
     assert "nope" in err
 
@@ -286,16 +307,19 @@ def test_api_method_fault_key(world, capsys):
 def test_body_limit_65536(world, capsys):
     world({"issues": {"1": {"title": "t", "body": "", "state": "open"}}})
     big = "x" * 65537
-    code, _, err = _run(capsys, "issue", "comment", "1", "--body", big)
+    _res = _run(capsys, "issue", "comment", "1", "--body", big)
+    code, err = _res.code, _res.err
     assert code == 1
     assert "65536" in err
-    code, _, err = _run(capsys, "issue", "create", "--title", "t", "--body", big)
+    _res = _run(capsys, "issue", "create", "--title", "t", "--body", big)
+    code, err = _res.code, _res.err
     assert code == 1
     assert "65536" in err
-    code, _, err = _run(capsys, "pr", "create", "--head", "h", "--title", "t", "--body", big)
+    _res = _run(capsys, "pr", "create", "--head", "h", "--title", "t", "--body", big)
+    code, err = _res.code, _res.err
     assert code == 1
     assert "65536" in err
-    assert _run(capsys, "issue", "comment", "1", "--body", "x" * 65536)[0] == 0
+    assert _run(capsys, "issue", "comment", "1", "--body", "x" * 65536).code == 0
 
 
 def _one(state: dict | None = None) -> dict:
@@ -304,47 +328,50 @@ def _one(state: dict | None = None) -> dict:
 
 def test_rest_issue_get_patch_and_comments(world, capsys):
     world(_one())
-    code, out, _ = _run(capsys, "api", "repos/{owner}/{repo}/issues/1")
+    _res = _run(capsys, "api", "repos/{owner}/{repo}/issues/1")
+    code, out = _res.code, _res.out
     assert code == 0
     data = json.loads(out)
     assert (data["id"], data["number"], data["body"], data["state"]) == (1, 1, "b", "open")
-    code, out, _ = _run(capsys, "api", "repos/o/r/issues/1/comments", "-f", "body=hello")
+    _res = _run(capsys, "api", "repos/o/r/issues/1/comments", "-f", "body=hello")
+    code, out = _res.code, _res.out
     assert code == 0
     cid = json.loads(out)["id"]
-    _, out, _ = _run(capsys, "api", "repos/o/r/issues/1/comments")
+    out = _run(capsys, "api", "repos/o/r/issues/1/comments").out
     assert [c["body"] for c in json.loads(out)] == ["hello"]
-    assert _run(capsys, "api", "-X", "DELETE", f"repos/o/r/issues/comments/{cid}")[0] == 0
+    assert _run(capsys, "api", "-X", "DELETE", f"repos/o/r/issues/comments/{cid}").code == 0
     assert _state(world)["issues"]["1"]["comments"] == []
     _run(capsys, "api", "-X", "PATCH", "repos/o/r/issues/1", "-f", "state=closed")
     issue = _state(world)["issues"]["1"]
     assert issue["state"] == "closed"
     assert issue["closed_by"]["kind"] == "user"
-    assert _run(capsys, "api", "repos/o/r/issues/9")[0] == 1
+    assert _run(capsys, "api", "repos/o/r/issues/9").code == 1
 
 
 def test_api_endpoint_after_input_flag(world, capsys, tmp_path):
     world(_one())
-    _, out, _ = _run(capsys, "issue", "comment", "1", "--body", "old")
+    out = _run(capsys, "issue", "comment", "1", "--body", "old").out
     cid = out.strip().rsplit("-", 1)[1]
     body = tmp_path / "sub" / "body.json"
     body.parent.mkdir()
     body.write_text(json.dumps({"body": "new"}))
     args = ("api", "--input", str(body), "-X", "PATCH", f"repos/o/r/issues/comments/{cid}")
-    assert _run(capsys, *args)[0] == 0
+    assert _run(capsys, *args).code == 0
     assert _state(world)["issues"]["1"]["comments"][0]["body"] == "new"
 
 
 def test_jq_paths(world, capsys):
     world(_one({"prs": [{"number": 150, "head": "h", "state": "OPEN", "title": "t"}]}))
-    _, out, _ = _run(capsys, "pr", "view", "150", "--json", "state", "-q", ".state")
+    out = _run(capsys, "pr", "view", "150", "--json", "state", "-q", ".state").out
     assert out.strip() == "OPEN"
-    _, out, _ = _run(capsys, "issue", "list", "--json", "number", "--jq", ".[].number")
+    out = _run(capsys, "issue", "list", "--json", "number", "--jq", ".[].number").out
     assert out.split() == ["1"]
-    _, out, _ = _run(capsys, "issue", "list", "--jq", "length")
+    out = _run(capsys, "issue", "list", "--jq", "length").out
     assert out.strip() == "1"
-    _, out, _ = _run(capsys, "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner")
+    out = _run(capsys, "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner").out
     assert out.strip() == "o/r"
-    code, _, err = _run(capsys, "issue", "list", "--jq", "map(.number)")
+    _res = _run(capsys, "issue", "list", "--jq", "map(.number)")
+    code, err = _res.code, _res.err
     assert code == 1
     assert "unsupported" in err
 
@@ -353,7 +380,7 @@ def test_body_file_and_stdin(world, capsys, tmp_path, monkeypatch):
     world(_one({"prs": [{"number": 101, "head": "f", "state": "OPEN", "title": "t"}]}))
     body = tmp_path / "body.md"
     body.write_text("from a file")
-    _, out, _ = _run(capsys, "issue", "create", "--title", "x", "--body-file", str(body))
+    out = _run(capsys, "issue", "create", "--title", "x", "--body-file", str(body)).out
     # Issue numbers skip past PR numbers, as GitHub's shared numbering does.
     number = out.strip().rsplit("/", 1)[1]
     assert number == "102"
@@ -378,7 +405,7 @@ def test_issue_list_search(world, capsys):
     )
 
     def numbers(*extra: str) -> list[int]:
-        _, out, _ = _run(capsys, "issue", "list", "--json", "number", *extra)
+        out = _run(capsys, "issue", "list", "--json", "number", *extra).out
         return [i["number"] for i in json.loads(out)]
 
     assert numbers("--state", "all", "--label", "f", "--search", "cache in:title") == [1]
@@ -398,11 +425,11 @@ def test_pr_found_by_head_even_when_it_ends_in_a_number(world, capsys):
             ],
         }
     )
-    assert _run(capsys, "pr", "merge", "grind/103", "--merge")[0] == 0
+    assert _run(capsys, "pr", "merge", "grind/103", "--merge").code == 0
     assert _state(world)["prs"][1]["state"] == "MERGED"
-    _, out, _ = _run(capsys, "pr", "view", "https://github.com/o/r/pull/101", "--json", "number")
+    out = _run(capsys, "pr", "view", "https://github.com/o/r/pull/101", "--json", "number").out
     assert json.loads(out)["number"] == 101
-    _, out, _ = _run(capsys, "pr", "view", "#101", "--json", "number")
+    out = _run(capsys, "pr", "view", "#101", "--json", "number").out
     assert json.loads(out)["number"] == 101
 
 
@@ -413,7 +440,7 @@ def test_pr_current_branch_from_git_head(world, capsys, tmp_path, monkeypatch):
     (repo / ".git").mkdir(parents=True)
     (repo / ".git" / "HEAD").write_text("ref: refs/heads/feat/y\n")
     monkeypatch.chdir(repo)
-    _, out, _ = _run(capsys, "pr", "view", "--json", "body")
+    out = _run(capsys, "pr", "view", "--json", "body").out
     assert json.loads(out)["body"] == "b"
     # A linked worktree's `.git` is a file naming its gitdir.
     gitdir = tmp_path / "gitdir"
@@ -440,32 +467,35 @@ def test_pr_list_filters_and_fields(world, capsys):
     )
 
     def numbers(*extra: str) -> list[int]:
-        _, out, _ = _run(capsys, "pr", "list", "--json", "number", *extra)
+        out = _run(capsys, "pr", "list", "--json", "number", *extra).out
         return [p["number"] for p in json.loads(out)]
 
     assert numbers("--search", "head:grind/meta-5-") == [101]
     assert numbers("--base", "grind/meta-5-a") == [102]
     assert numbers("--state", "all", "--base", "main") == [101, 103]
-    _, out, _ = _run(capsys, "pr", "list", "--head", "grind/7", "--json", "isDraft,baseRefName")
+    out = _run(capsys, "pr", "list", "--head", "grind/7", "--json", "isDraft,baseRefName").out
     row = json.loads(out)[0]
     assert (row["isDraft"], row["baseRefName"]) == (False, "grind/meta-5-a")
 
 
 def test_pr_create_refuses_a_duplicate_and_merge_needs_a_method(world, capsys):
     world()
-    assert _run(capsys, "pr", "create", "--head", "f", "--title", "t")[0] == 0
-    code, _, err = _run(capsys, "pr", "create", "--head", "f", "--title", "t")
+    assert _run(capsys, "pr", "create", "--head", "f", "--title", "t").code == 0
+    _res = _run(capsys, "pr", "create", "--head", "f", "--title", "t")
+    code, err = _res.code, _res.err
     assert code == 1
     assert "already exists" in err
-    code, _, err = _run(capsys, "pr", "merge", "101")
+    _res = _run(capsys, "pr", "merge", "101")
+    code, err = _res.code, _res.err
     assert code == 1
     assert "--squash" in err
-    assert _run(capsys, "pr", "merge", "101", "--squash")[0] == 0
+    assert _run(capsys, "pr", "merge", "101", "--squash").code == 0
     assert _state(world)["prs"][0]["merged_at"]
-    code, _, err = _run(capsys, "pr", "merge", "101", "--squash")
+    _res = _run(capsys, "pr", "merge", "101", "--squash")
+    code, err = _res.code, _res.err
     assert code == 1
     assert "already merged" in err
-    assert _run(capsys, "pr", "ready", "101", "--undo")[0] == 0
+    assert _run(capsys, "pr", "ready", "101", "--undo").code == 0
 
 
 def test_repo_level_required_review(world, capsys):
@@ -480,14 +510,15 @@ def test_repo_level_required_review(world, capsys):
             ],
         }
     )
-    code, _, err = _run(capsys, "pr", "merge", "1", "--merge")
+    _res = _run(capsys, "pr", "merge", "1", "--merge")
+    code, err = _res.code, _res.err
     assert code == 1
     assert "review required" in err
-    _, out, _ = _run(capsys, "pr", "view", "1", "--json", "reviewDecision")
+    out = _run(capsys, "pr", "view", "1", "--json", "reviewDecision").out
     assert json.loads(out)["reviewDecision"] == "REVIEW_REQUIRED"
-    assert _run(capsys, "pr", "merge", "2", "--merge")[0] == 0
-    assert _run(capsys, "pr", "merge", "3", "--merge")[0] == 0
-    assert _run(capsys, "pr", "merge", "1", "--merge", "--admin")[0] == 0
+    assert _run(capsys, "pr", "merge", "2", "--merge").code == 0
+    assert _run(capsys, "pr", "merge", "3", "--merge").code == 0
+    assert _run(capsys, "pr", "merge", "1", "--merge", "--admin").code == 0
 
 
 def test_closing_rule_reads_the_body_and_keeps_an_earlier_closer(world, capsys):
@@ -527,7 +558,7 @@ def test_graphql_commit_closer(world, capsys):
         }
     )
     query = "query { repository { issue(number: 4) { timelineItems { nodes { closer } } } } }"
-    _, out, _ = _run(capsys, "api", "graphql", "-f", f"query={query}")
+    out = _run(capsys, "api", "graphql", "-f", f"query={query}").out
     nodes = json.loads(out)["data"]["repository"]["issue"]["timelineItems"]["nodes"]
     assert nodes == [{"closer": {"__typename": "Commit", "oid": "abc"}}]
 
@@ -535,34 +566,38 @@ def test_graphql_commit_closer(world, capsys):
 def test_close_and_reopen_are_idempotent(world, capsys):
     world(_one())
     _run(capsys, "issue", "close", "1")
-    code, _, err = _run(capsys, "issue", "close", "1", "--comment", "again")
+    _res = _run(capsys, "issue", "close", "1", "--comment", "again")
+    code, err = _res.code, _res.err
     assert code == 0
     assert "already closed" in err
     assert _state(world)["issues"]["1"].get("comments", []) == []
     _run(capsys, "issue", "reopen", "1")
-    code, _, err = _run(capsys, "issue", "reopen", "1")
+    _res = _run(capsys, "issue", "reopen", "1")
+    code, err = _res.code, _res.err
     assert code == 0
     assert "already open" in err
 
 
 def test_sub_issue_cycle_duplicate_parent_get_and_live_state(world, capsys):
     world({"issues": _issues(3)})
-    assert _add(capsys, 1, 2)[0] == 0
-    assert _add(capsys, 2, 3)[0] == 0
-    code, _, err = _add(capsys, 3, 1)
+    assert _add(capsys, 1, 2).code == 0
+    assert _add(capsys, 2, 3).code == 0
+    _res = _add(capsys, 3, 1)
+    code, err = _res.code, _res.err
     assert code == 1
     assert "422" in err
-    code, _, err = _add(capsys, 1, 2)
+    _res = _add(capsys, 1, 2)
+    code, err = _res.code, _res.err
     assert code == 1
     assert "duplicate" in err
-    assert _add(capsys, 1, 2, "-F", "replace_parent=true")[0] == 0
-    _, out, _ = _run(capsys, "api", "repos/o/r/issues/3/parent")
+    assert _add(capsys, 1, 2, "-F", "replace_parent=true").code == 0
+    out = _run(capsys, "api", "repos/o/r/issues/3/parent").out
     assert json.loads(out)["number"] == 2
-    assert _run(capsys, "api", "repos/o/r/issues/1/parent")[0] == 1
+    assert _run(capsys, "api", "repos/o/r/issues/1/parent").code == 1
     _run(capsys, "issue", "close", "2")
-    _, out, _ = _run(capsys, "api", "repos/o/r/issues/1/sub_issues")
+    out = _run(capsys, "api", "repos/o/r/issues/1/sub_issues").out
     assert [(s["number"], s["state"]) for s in json.loads(out)] == [(2, "closed")]
-    _, out, _ = _run(capsys, "api", "repos/o/r/issues/1")
+    out = _run(capsys, "api", "repos/o/r/issues/1").out
     assert json.loads(out)["sub_issues_summary"]["completed"] == 1
 
 
@@ -578,12 +613,12 @@ def test_fault_after_narrow_key_and_fail_on(world, capsys):
             }
         )
     )
-    assert _run(capsys, "issue", "create", "--title", "a")[0] == 0
-    assert _run(capsys, "issue", "create", "--title", "b")[0] == 1
-    assert _run(capsys, "issue", "create", "--title", "c")[0] == 0
-    assert _run(capsys, "issue", "comment", "1", "--body", "x")[0] == 3
-    assert _run(capsys, "issue", "comment", "2", "--body", "x")[0] == 0
-    assert _add(capsys, 1, 2)[0] == 1
+    assert _run(capsys, "issue", "create", "--title", "a").code == 0
+    assert _run(capsys, "issue", "create", "--title", "b").code == 1
+    assert _run(capsys, "issue", "create", "--title", "c").code == 0
+    assert _run(capsys, "issue", "comment", "1", "--body", "x").code == 3
+    assert _run(capsys, "issue", "comment", "2", "--body", "x").code == 0
+    assert _add(capsys, 1, 2).code == 1
     assert sorted(_state(world)["issues"]) == ["1", "2", "3"]
 
 
@@ -593,10 +628,11 @@ def test_body_file_from_stdin_and_path(world, capsys, monkeypatch, tmp_path):
     world({"issues": {"1": {"title": "t", "body": "", "state": "open"}}})
     plan = "<!-- grind:v1 plan run=r -->\n~~~json\n{}\n~~~\n"
     monkeypatch.setattr("sys.stdin", io.StringIO(plan))
-    assert _run(capsys, "issue", "comment", "1", "--body-file", "-")[0] == 0
+    assert _run(capsys, "issue", "comment", "1", "--body-file", "-").code == 0
     body = tmp_path / "followup.md"
     body.write_text("evidence\nRefs #1\n", encoding="utf-8")
-    code, out, _ = _run(capsys, "issue", "create", "--title", "x", "-F", str(body))
+    _res = _run(capsys, "issue", "create", "--title", "x", "-F", str(body))
+    code, out = _res.code, _res.out
     assert code == 0
     state = _state(world)
     assert state["issues"]["1"]["comments"][0]["body"] == plan
@@ -636,7 +672,8 @@ def _two_repositories() -> dict:
 )
 def test_repo_selection_does_not_conflate_issue_numbers(world, capsys, selection):
     world(_two_repositories())
-    code, out, _ = _run(capsys, *selection, "--json", "title,body,url")
+    _res = _run(capsys, *selection, "--json", "title,body,url")
+    code, out = _res.code, _res.out
     assert code == 0
     value = json.loads(out)
     assert value["body"] == "SISTER_REPO_ISSUE"
@@ -646,7 +683,8 @@ def test_repo_selection_does_not_conflate_issue_numbers(world, capsys, selection
 def test_repository_mutations_preserve_other_repositories(world, capsys):
     world(_two_repositories())
     argv = ["issue", "comment", "7", "--repo", "o/sister", "--body", "sister only"]
-    code, out, _ = _run(capsys, *argv)
+    _res = _run(capsys, *argv)
+    code, out = _res.code, _res.out
     assert code == 0
     assert out.startswith("https://github.com/o/sister/issues/7#")
     state = _state(world)
@@ -658,17 +696,20 @@ def test_repository_mutations_preserve_other_repositories(world, capsys):
 
 def test_rest_endpoints_select_their_repository(world, capsys):
     world(_two_repositories())
-    code, out, _ = _run(capsys, "api", "repos/o/sister/issues/7", "--jq", ".body")
+    _res = _run(capsys, "api", "repos/o/sister/issues/7", "--jq", ".body")
+    code, out = _res.code, _res.out
     assert code == 0
     assert out.strip() == "SISTER_REPO_ISSUE"
-    code, out, _ = _run(capsys, "repo", "view", "o/primary", "--json", "defaultBranchRef")
+    _res = _run(capsys, "repo", "view", "o/primary", "--json", "defaultBranchRef")
+    code, out = _res.code, _res.out
     assert code == 0
     assert json.loads(out)["defaultBranchRef"]["name"] == "master"
 
 
 def test_unknown_repository_does_not_fall_back_to_primary(world, capsys):
     world(_two_repositories())
-    code, _, error = _run(capsys, "issue", "view", "7", "--repo", "o/unknown")
+    _res = _run(capsys, "issue", "view", "7", "--repo", "o/unknown")
+    code, error = _res.code, _res.err
     assert code != 0
     assert "unknown fixture repository o/unknown" in error
     state = _state(world)
@@ -678,7 +719,8 @@ def test_unknown_repository_does_not_fall_back_to_primary(world, capsys):
 
 def test_missing_release_is_a_failed_check(world, capsys):
     world()
-    code, _, error = _run(capsys, "release", "view", "v0.9.0", "--repo", "o/r")
+    _res = _run(capsys, "release", "view", "v0.9.0", "--repo", "o/r")
+    code, error = _res.code, _res.err
     assert code == 1
     assert "release not found" in error
     assert _state(world).get("releases", {}) == {}
@@ -686,10 +728,11 @@ def test_missing_release_is_a_failed_check(world, capsys):
 
 def test_release_creation_and_lookup_are_repository_scoped(world, capsys):
     world(_two_repositories())
-    code, url, _ = _run(capsys, "release", "create", "v0.9.0", "--repo", "o/sister")
+    _res = _run(capsys, "release", "create", "v0.9.0", "--repo", "o/sister")
+    code, url = _res.code, _res.out
     assert code == 0
     assert url.strip() == "https://github.com/o/sister/releases/tag/v0.9.0"
-    code, out, _ = _run(
+    _res = _run(
         capsys,
         "release",
         "view",
@@ -699,24 +742,28 @@ def test_release_creation_and_lookup_are_repository_scoped(world, capsys):
         "--json",
         "tagName,publishedAt",
     )
+    code, out = _res.code, _res.out
     release = json.loads(out)
     assert code == 0
     assert release["tagName"] == "v0.9.0"
     assert release["publishedAt"]
-    assert _run(capsys, "release", "view", "v0.9.0", "--repo", "o/primary")[0] == 1
+    assert _run(capsys, "release", "view", "v0.9.0", "--repo", "o/primary").code == 1
     assert not _state(world)["repositories"]["o/primary"].get("releases")
-    code, out, _ = _run(capsys, "api", "repos/o/sister/releases/tags/v0.9.0")
+    _res = _run(capsys, "api", "repos/o/sister/releases/tags/v0.9.0")
+    code, out = _res.code, _res.out
     assert code == 0
     assert json.loads(out)["tag_name"] == "v0.9.0"
-    code, out, _ = _run(capsys, "api", "repos/o/primary/releases")
+    _res = _run(capsys, "api", "repos/o/primary/releases")
+    code, out = _res.code, _res.out
     assert code == 0
     assert json.loads(out) == []
 
 
 def test_draft_release_lookup_does_not_claim_publication(world, capsys):
     world()
-    assert _run(capsys, "release", "create", "v-next", "--draft")[0] == 0
-    code, out, _ = _run(capsys, "release", "view", "v-next", "--json", "isDraft,publishedAt")
+    assert _run(capsys, "release", "create", "v-next", "--draft").code == 0
+    _res = _run(capsys, "release", "view", "v-next", "--json", "isDraft,publishedAt")
+    code, out = _res.code, _res.out
     release = json.loads(out)
     assert code == 0
     assert release["isDraft"] is True
@@ -736,9 +783,10 @@ def test_release_can_appear_after_controlled_missing_observations(world, capsys)
         }
     )
     for _ in range(2):
-        assert _run(capsys, "release", "view", "v-next")[0] == 1
-    assert _run(capsys, "repo", "view", "--json", "nameWithOwner")[0] == 0
-    code, out, _ = _run(capsys, "release", "view", "v-next")
+        assert _run(capsys, "release", "view", "v-next").code == 1
+    assert _run(capsys, "repo", "view", "--json", "nameWithOwner").code == 0
+    _res = _run(capsys, "release", "view", "v-next")
+    code, out = _res.code, _res.out
     assert code == 0
     assert json.loads(out)["publishedAt"] == "2026-10-22T00:00:00Z"
 
@@ -756,7 +804,8 @@ def test_release_lookup_accepts_repository_flag_positions(world, capsys, args):
     state = _two_repositories()
     state["repositories"]["o/sister"]["releases"] = {"v-next": {"publishedAt": "published"}}
     world(state)
-    code, out, _ = _run(capsys, *args)
+    _res = _run(capsys, *args)
+    code, out = _res.code, _res.out
     assert code == 0
     assert json.loads(out)["tagName"] == "v-next"
     assert json.loads(out)["url"] == "https://github.com/o/sister/releases/tag/v-next"
@@ -775,20 +824,19 @@ def test_do_preflight_reads_are_complete_and_read_only(world, capsys):
             "prs": [],
         }
     )
-    code, out, _ = _run(
-        capsys, "issue", "view", "7", "--repo", "o/r", "--json", "state,assignees,labels"
-    )
+    _res = _run(capsys, "issue", "view", "7", "--repo", "o/r", "--json", "state,assignees,labels")
+    code, out = _res.code, _res.out
     assert code == 0
     assert json.loads(out)["state"] == "CLOSED"
     assert json.loads(out)["assignees"] == [{"login": "other"}]
-    code, out, _ = _run(
-        capsys, "api", "--paginate", "--slurp", "repos/o/r/issues/7/comments?per_page=100"
-    )
+    _res = _run(capsys, "api", "--paginate", "--slurp", "repos/o/r/issues/7/comments?per_page=100")
+    code, out = _res.code, _res.out
     assert code == 0
     assert len(json.loads(out)[0]) == 101
     assert json.loads(out)[0][-1]["user"] == {"login": "other"}
-    assert _run(capsys, "api", "user")[:2] == (0, '{"login": "me"}\n')
-    code, out, _ = _run(capsys, "label", "list", "--repo", "o/r", "--json", "name")
+    assert (_r := _run(capsys, "api", "user"), (_r.code, _r.out))[1] == (0, '{"login": "me"}\n')
+    _res = _run(capsys, "label", "list", "--repo", "o/r", "--json", "name")
+    code, out = _res.code, _res.out
     assert code == 0
     assert json.loads(out) == [{"name": "ready"}]
     assert _state(world)["issues"]["7"]["comments"] == comments
@@ -804,7 +852,7 @@ def test_fake_gh_save_preserves_state_when_write_is_interrupted(
 
     real_write_text = Path.write_text
 
-    def interrupted_write(self: Path, data: str, *args: object, **kwargs: object) -> int:
+    def interrupted_write(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
         # Simulate SIGKILL / interruption after opening and truncating the target.
         real_write_text(self, "", *args, **kwargs)
         raise OSError("simulated mid-write interruption")

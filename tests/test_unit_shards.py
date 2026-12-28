@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ import pytest
 
 from ci import pytest_shard, run_bundle
 from ci.ci_matrix import LINUX_X64_UNIT_SHARDS, MACOS_X64_INTEGRATION_SHARDS, MACOS_X64_TIERS
+from ci.ci_types import EnvDict
 from ci.env import is_clud_session_var
 from ci.pytest_shard import (
     SHARD_OPTION,
@@ -346,16 +348,30 @@ def test_the_shard_option_is_not_an_environment_variable() -> None:
 # ---------------------------------------------------------- run_bundle glue --
 
 
+@dataclass(frozen=True)
+class _PytestCall:
+    marker: str
+    env: EnvDict
+    extra: list[str]
+    suite: str
+
+
+@dataclass
+class _RecordedCalls:
+    harnesses: int = 0
+    pytest: list[_PytestCall] = field(default_factory=list)
+
+
 @pytest.fixture
-def recorded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, object]:
-    calls: dict[str, object] = {"harnesses": 0, "pytest": []}
+def recorded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _RecordedCalls:
+    calls = _RecordedCalls()
 
     def fake_harnesses(bundle: Path, manifest: dict, env: dict[str, str]) -> int:
-        calls["harnesses"] = int(calls["harnesses"]) + 1  # type: ignore[call-overload]
+        calls.harnesses += 1
         return 0
 
     def fake_pytest(marker: str, env: dict[str, str], extra: list[str], *, suite: str) -> int:
-        calls["pytest"].append((marker, dict(env), list(extra), suite))  # type: ignore[attr-defined]
+        calls.pytest.append(_PytestCall(marker, EnvDict(env), list(extra), suite))
         if SHARD_OPTION in extra:  # what the real plugin prints after filtering
             spec = extra[extra.index(SHARD_OPTION) + 1]
             (tmp_path / "pytest-unit.log").write_text(f"{applied_marker(spec)} 1 of 2 tests\n")
@@ -367,29 +383,29 @@ def recorded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, objec
     return calls
 
 
-def test_rust_shard_runs_harnesses_and_no_pytest(recorded: dict[str, object]) -> None:
+def test_rust_shard_runs_harnesses_and_no_pytest(recorded: _RecordedCalls) -> None:
     assert run_unit_suite(Path("b"), {}, {}, parse_shard("rust"), []) == 0
-    assert recorded["harnesses"] == 1
-    assert recorded["pytest"] == []
+    assert recorded.harnesses == 1
+    assert recorded.pytest == []
 
 
 def test_python_shard_runs_pytest_with_its_slice_and_no_harnesses(
-    recorded: dict[str, object],
+    recorded: _RecordedCalls,
 ) -> None:
     assert run_unit_suite(Path("b"), {}, {"X": "1"}, parse_shard("py2of2"), ["-q"]) == 0
-    assert recorded["harnesses"] == 0
-    ((marker, env, extra, suite),) = recorded["pytest"]  # type: ignore[misc]
-    assert (marker, suite) == ("not integration", "unit")
-    assert env == {"X": "1"}
-    assert extra == ["-p", "ci.pytest_shard", "--clud-shard", "2/2", "-q"]
+    assert recorded.harnesses == 0
+    (call,) = recorded.pytest
+    assert (call.marker, call.suite) == ("not integration", "unit")
+    assert call.env == {"X": "1"}
+    assert call.extra == ["-p", "ci.pytest_shard", "--clud-shard", "2/2", "-q"]
 
 
-def test_all_runs_everything_unsharded(recorded: dict[str, object]) -> None:
+def test_all_runs_everything_unsharded(recorded: _RecordedCalls) -> None:
     assert run_unit_suite(Path("b"), {}, {}, parse_shard("all"), []) == 0
-    assert recorded["harnesses"] == 1
-    ((_, _, extra, _),) = recorded["pytest"]  # type: ignore[misc]
-    assert SHARD_OPTION not in extra
-    assert "ci.pytest_shard" not in extra
+    assert recorded.harnesses == 1
+    (call,) = recorded.pytest
+    assert SHARD_OPTION not in call.extra
+    assert "ci.pytest_shard" not in call.extra
 
 
 def test_a_failing_rust_shard_skips_pytest(monkeypatch: pytest.MonkeyPatch) -> None:

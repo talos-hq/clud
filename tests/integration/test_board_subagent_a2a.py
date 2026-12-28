@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from ci.ci_types import JsonValue
 from tests import process
 from tests._timeouts import scaled_deadline, scaled_urlopen
 from tests.test_mcp_server import _FakeCtx
@@ -457,7 +458,7 @@ def test_foreground_clud_registers_and_releases_board_lease_on_exit(
         assert children[0]["state"] == "idle"
 
 
-def _run_hook(clud_binary: Path, event: str, payload: dict[str, object], env: dict[str, str]):
+def _run_hook(clud_binary: Path, event: str, payload: dict[str, JsonValue], env: dict[str, str]):
     result = process.run(
         [str(clud_binary), "__cmd-scan", "--event", event],
         input=json.dumps(payload),
@@ -470,7 +471,7 @@ def _run_hook(clud_binary: Path, event: str, payload: dict[str, object], env: di
     return result
 
 
-def _post_board_agent(state_dir: Path, payload: dict[str, object]) -> dict:
+def _post_board_agent(state_dir: Path, payload: dict[str, JsonValue]) -> dict:
     info = json.loads((state_dir / "daemon.json").read_text(encoding="utf-8"))
     req = urllib.request.Request(
         f"http://127.0.0.1:{info['dashboard_port']}/v1/board/agents",

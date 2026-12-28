@@ -1,6 +1,7 @@
 """#2764: a verified landed version bump hands off to the existing release."""
 
 import base64
+from email.message import Message
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
@@ -155,7 +156,7 @@ class GitHub:
                 return {"published_at": "2026-11-01T00:00:00Z"}
         elif "/runs?" in path:
             return {"workflow_runs": self.runs}
-        raise HTTPError(path, 404, "Not Found", {}, None)
+        raise HTTPError(path, 404, "Not Found", Message(), None)
 
     def write(self, path, body):
         if path == "git/tags":
@@ -166,14 +167,14 @@ class GitHub:
             tag = body["ref"].removeprefix("refs/tags/")
             if self.race:
                 self.tags[tag] = {"type": "commit", "sha": self.race}
-                raise HTTPError(path, 422, "Reference already exists", {}, None)
+                raise HTTPError(path, 422, "Reference already exists", Message(), None)
             assert tag not in self.tags, "Never overwrite an existing ref"
             self.tags[tag] = {"type": "tag", "sha": body["sha"]}
             return {}
         assert path == "actions/workflows/auto-release.yml/dispatches"
         if self.fail_dispatch:
             self.fail_dispatch = False
-            raise HTTPError(path, 503, "Unavailable", {}, None)
+            raise HTTPError(path, 503, "Unavailable", Message(), None)
         tag = body["inputs"]["tag"]
         assert body["ref"] == f"refs/tags/{tag}"
         target = self.tags[tag]
@@ -339,7 +340,7 @@ def test_tag_creation_race_reconciles_without_force(remote, winner):
 
 def test_authorization_errors_are_not_treated_as_absence(remote, monkeypatch):
     def forbidden(path, **_kwargs):
-        raise HTTPError(path, 403, "Forbidden", {}, None)
+        raise HTTPError(path, 403, "Forbidden", Message(), None)
 
     monkeypatch.setattr(auto_tag, "api", forbidden)
     with pytest.raises(HTTPError):

@@ -14,15 +14,21 @@ canonical `when_gated(...)` expression.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import cast
 
-from ci.workflow_plan_dsl import write_typed_plan
+from ci.workflow_plan_dsl import (
+    NeedResult,
+    NeedsMap,
+    WorkflowEvent,
+    need_plan,
+    need_result,
+    parse_needs_json,
+    write_typed_plan,
+)
 
 
 class InstallerMode(Enum):
@@ -92,7 +98,7 @@ class CandidateCatalogGatePlan:
 
 def compute_installer_plan(inp: InstallerPlanInput) -> InstallerPlan:
     """Compute all lane booleans and pinned checkout coordinates once."""
-    is_pr = inp.event_name.strip() == "pull_request"
+    is_pr = WorkflowEvent.from_wire(inp.event_name) is WorkflowEvent.PULL_REQUEST
     labels = {label.strip() for label in inp.pr_labels.split(",") if label.strip()}
     run_candidate_lanes = is_pr and bool(labels & {"ci-full", "ci:full"})
     tag = inp.release_tag.strip()
@@ -114,34 +120,11 @@ def compute_installer_plan(inp: InstallerPlanInput) -> InstallerPlan:
     )
 
 
-def _need_result(needs: Mapping[str, object], job_id: str) -> str:
-    raw = needs.get(job_id)
-    if not isinstance(raw, Mapping):
-        return ""
-    entry = cast(Mapping[str, object], raw)
-    result = entry.get("result")
-    return result.strip().lower() if isinstance(result, str) else ""
-
-
-def _plan_from_needs(needs: Mapping[str, object]) -> Mapping[str, object]:
-    raw = needs.get("plan")
-    if not isinstance(raw, Mapping):
-        return {}
-    outputs = cast(Mapping[str, object], raw).get("outputs")
-    if not isinstance(outputs, Mapping):
-        return {}
-    plan_raw = cast(Mapping[str, object], outputs).get("plan")
-    if not isinstance(plan_raw, str) or not plan_raw.strip():
-        return {}
-    parsed = json.loads(plan_raw)
-    return cast(Mapping[str, object], parsed) if isinstance(parsed, Mapping) else {}
-
-
-def evaluate_candidate_build_gate(needs: Mapping[str, object]) -> CandidateGatePlan:
-    plan = _plan_from_needs(needs)
+def evaluate_candidate_build_gate(needs: NeedsMap) -> CandidateGatePlan:
+    plan = need_plan(needs, "plan")
     ok = (
-        _need_result(needs, "plan") == "success"
-        and _need_result(needs, "candidate-build") == "success"
+        need_result(needs, "plan") is NeedResult.SUCCESS
+        and need_result(needs, "candidate-build") is NeedResult.SUCCESS
         and bool(plan.get("run_candidate_lanes", False))
     )
     source_ref = str(plan.get("source_ref") or "")
@@ -154,11 +137,11 @@ def evaluate_candidate_build_gate(needs: Mapping[str, object]) -> CandidateGateP
     )
 
 
-def evaluate_candidate_catalog_gate(needs: Mapping[str, object]) -> CandidateCatalogGatePlan:
-    plan = _plan_from_needs(needs)
+def evaluate_candidate_catalog_gate(needs: NeedsMap) -> CandidateCatalogGatePlan:
+    plan = need_plan(needs, "plan")
     ok = (
-        _need_result(needs, "plan") == "success"
-        and _need_result(needs, "candidate-catalog") == "success"
+        need_result(needs, "plan") is NeedResult.SUCCESS
+        and need_result(needs, "candidate-catalog") is NeedResult.SUCCESS
         and bool(plan.get("run_candidate_lanes", False))
     )
     source_ref = str(plan.get("source_ref") or "")
@@ -201,10 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     stage = parse_gate_stage(args.stage)
-    needs_raw: object = json.loads(os.environ.get("NEEDS_JSON", "{}") or "{}")
-    needs: Mapping[str, object] = (
-        cast(Mapping[str, object], needs_raw) if isinstance(needs_raw, Mapping) else {}
-    )
+    needs = parse_needs_json(os.environ.get("NEEDS_JSON", "{}"))
     gate_plan: CandidateGatePlan | CandidateCatalogGatePlan = (
         evaluate_candidate_build_gate(needs)
         if stage is InstallerGateStage.CANDIDATE_BUILD

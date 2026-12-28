@@ -62,9 +62,12 @@ import re
 import secrets
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeAlias
+
+JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 # Bounded stdout (#1676, docs/architecture/bounded-output.md): a result over
 # STDOUT_CAP_BYTES prints its head, a truncation notice, and the path of an
@@ -130,6 +133,12 @@ CONTEXT_ERROR_MARKERS = (
 )
 
 
+@dataclass(frozen=True)
+class ToolCall:
+    tool: str
+    fingerprint: str
+
+
 @dataclass
 class Response:
     message_id_fp: str
@@ -139,8 +148,8 @@ class Response:
     input_tokens: int = 0
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
-    stop_reason: str | None = None
-    calls: list[tuple[str, str]] = field(default_factory=list)
+    finish_cause: str | None = None
+    calls: list[ToolCall] = field(default_factory=list)
 
     @property
     def context_tokens(self) -> int:
@@ -161,7 +170,7 @@ def launch_context_key(session_id: str) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
 
-def _setting(v: Any) -> dict[str, Any] | None:
+def _setting(v: Any) -> dict[str, JsonValue] | None:
     if not isinstance(v, dict) or v.get("source") not in _SOURCES:
         return None
     value = v.get("value")
@@ -174,7 +183,7 @@ def _match(pattern: re.Pattern[str], v: Any) -> str | None:
     return v if isinstance(v, str) and pattern.fullmatch(v) else None
 
 
-def load_launch_context(state_dir: Path, session_id: str) -> dict[str, Any] | None:
+def load_launch_context(state_dir: Path, session_id: str) -> dict[str, JsonValue] | None:
     """Read and allowlist the record for ``session_id``; None when absent or bad."""
     key = launch_context_key(session_id)
     path = state_dir / "launch-context" / (key + ".json")
@@ -231,7 +240,7 @@ def _text_of(obj: Any) -> str:
     return ""
 
 
-def _result_bytes(block: dict[str, Any]) -> int:
+def _result_bytes(block: dict[str, JsonValue]) -> int:
     content = block.get("content")
     if isinstance(content, str):
         return len(content.encode("utf-8"))
@@ -252,7 +261,7 @@ def _percentile(values: list[int], pct: int) -> int:
     return ordered[min(max(rank, 1), len(ordered)) - 1]
 
 
-def sustained_context(contexts: list[int], floor: int) -> dict[str, Any]:
+def sustained_context(contexts: list[int], floor: int) -> dict[str, JsonValue]:
     """The tokens one session re-sent above ``floor`` (#2233).
 
     ``premium_tokens`` is ``sum(context - floor)`` over every response that
@@ -274,20 +283,20 @@ def sustained_context(contexts: list[int], floor: int) -> dict[str, Any]:
 
 
 def analyze(  # noqa: C901
-    rows: list[dict[str, Any]],
+    rows: Sequence[JsonValue],
     *,
     burst_threshold: int = DEFAULT_BURST_THRESHOLD,
     jump_threshold: int = DEFAULT_JUMP_THRESHOLD,
     context_floor: int = DEFAULT_CONTEXT_FLOOR,
     salt: bytes | None = None,
     state_dir: Path | None = None,
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     salt = salt if salt is not None else secrets.token_bytes(16)
     session_id: str | None = None
     responses: dict[str, Response] = {}
     order: list[str] = []
-    compactions: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
+    compactions: list[JsonValue] = []
+    errors: list[JsonValue] = []
     result_count = 0
     result_total = 0
     result_max = 0
@@ -297,11 +306,14 @@ def analyze(  # noqa: C901
         if not isinstance(row, dict):
             malformed += 1
             continue
-        if session_id is None and isinstance(row.get("sessionId"), str) and row["sessionId"]:
-            session_id = row["sessionId"]
-        ts = row.get("timestamp") if isinstance(row.get("timestamp"), str) else None
+        raw_sid = row.get("sessionId")
+        if session_id is None and isinstance(raw_sid, str) and raw_sid:
+            session_id = raw_sid
+        raw_ts = row.get("timestamp")
+        ts: str | None = raw_ts if isinstance(raw_ts, str) else None
         rtype = row.get("type")
-        msg = row.get("message") if isinstance(row.get("message"), dict) else {}
+        raw_msg = row.get("message")
+        msg = raw_msg if isinstance(raw_msg, dict) else {}
 
         if rtype == "system" and row.get("subtype") == "compact_boundary":
             meta = row.get("compactMetadata")
@@ -332,7 +344,8 @@ def analyze(  # noqa: C901
                 responses[mid] = resp
                 order.append(mid)
             resp.last_ts = ts or resp.last_ts
-            usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+            raw_usage = msg.get("usage")
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
             # Usage repeats on every row of one response: keep the maximum,
             # never the sum.
             resp.output_tokens = max(resp.output_tokens, _int(usage.get("output_tokens")))
@@ -343,14 +356,16 @@ def analyze(  # noqa: C901
             resp.cache_creation_tokens = max(
                 resp.cache_creation_tokens, _int(usage.get("cache_creation_input_tokens"))
             )
-            if isinstance(msg.get("stop_reason"), str):
-                resp.stop_reason = msg["stop_reason"]
+            stop_reason = msg.get("stop_reason")
+            if isinstance(stop_reason, str):
+                resp.finish_cause = stop_reason
             content = msg.get("content")
             for block in content if isinstance(content, list) else []:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
-                    name = block.get("name") if isinstance(block.get("name"), str) else "?"
+                    raw_name = block.get("name")
+                    name = raw_name if isinstance(raw_name, str) else "?"
                     canon = json.dumps(block.get("input"), sort_keys=True, default=str)
-                    resp.calls.append((name, _fingerprint(salt, name + "\0" + canon)))
+                    resp.calls.append(ToolCall(name, _fingerprint(salt, name + "\0" + canon)))
         elif rtype == "user":
             content = msg.get("content")
             for block in content if isinstance(content, list) else []:
@@ -360,29 +375,31 @@ def analyze(  # noqa: C901
                     result_total += n
                     result_max = max(result_max, n)
 
-    resp_out = []
-    bursts = []
-    jumps = []
+    resp_out: list[JsonValue] = []
+    resp_contexts: list[int] = []
+    bursts: list[JsonValue] = []
+    jumps: list[JsonValue] = []
     prev_ctx: int | None = None
     for mid in order:
         r = responses[mid]
-        counts: dict[tuple[str, str], int] = {}
-        longest: dict[tuple[str, str], int] = {}
-        run_key, run_len = None, 0
+        counts: dict[ToolCall, int] = {}
+        longest: dict[ToolCall, int] = {}
+        run_key: ToolCall | None = None
+        run_len = 0
         for call in r.calls:
             counts[call] = counts.get(call, 0) + 1
             run_len = run_len + 1 if call == run_key else 1
             run_key = call
             longest[call] = max(longest.get(call, 0), run_len)
-        for (name, fp), n in sorted(counts.items(), key=lambda kv: -kv[1]):
+        for call_key, n in sorted(counts.items(), key=lambda kv: -kv[1]):
             if n >= burst_threshold:
                 bursts.append(
                     {
                         "response": r.message_id_fp,
-                        "tool": name,
-                        "call_fingerprint": fp,
+                        "tool": call_key.tool,
+                        "call_fingerprint": call_key.fingerprint,
                         "copies": n,
-                        "longest_streak": longest[(name, fp)],
+                        "longest_streak": longest[call_key],
                         "output_tokens": r.output_tokens,
                         "first_timestamp": r.first_ts,
                         "last_timestamp": r.last_ts,
@@ -395,13 +412,14 @@ def analyze(  # noqa: C901
             )
         if ctx:
             prev_ctx = ctx
+        resp_contexts.append(ctx)
         resp_out.append(
             {
                 "response": r.message_id_fp,
                 "first_timestamp": r.first_ts,
                 "output_tokens": r.output_tokens,
                 "context_tokens": ctx,
-                "stop_reason": r.stop_reason,
+                "stop_reason": r.finish_cause,
                 "tool_calls": len(r.calls),
             }
         )
@@ -424,9 +442,7 @@ def analyze(  # noqa: C901
         "compactions": compactions,
         "context_jumps": jumps,
         "context_errors": errors,
-        "sustained_context": sustained_context(
-            [row["context_tokens"] for row in resp_out], max(0, context_floor)
-        ),
+        "sustained_context": sustained_context(resp_contexts, max(0, context_floor)),
         "tool_results": {
             "count": result_count,
             "total_bytes": result_total,
@@ -440,22 +456,37 @@ def analyze(  # noqa: C901
     }
 
 
-def _max_context_line(report: dict[str, Any]) -> str:
-    mc = report["max_context_tokens"]
+def _as_dict(value: JsonValue) -> dict[str, JsonValue]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_dicts(value: JsonValue) -> list[dict[str, JsonValue]]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _max_context_line(report: dict[str, JsonValue]) -> str:
+    mc = _as_dict(report.get("max_context_tokens"))
     if report.get("launch_context") is None:
-        return f"max context: {mc['source']}"
-    return f"max context: {mc['value']} (source: {mc['source']})"
+        return f"max context: {mc.get('source')}"
+    return f"max context: {mc.get('value')} (source: {mc.get('source')})"
 
 
-def sustained_context_lines(s: dict[str, Any]) -> list[str]:
+def sustained_context_lines(s: dict[str, JsonValue]) -> list[str]:
     """The history-premium summary, plus the lever when the premium is large."""
+    floor_tokens = _int(s.get("floor_tokens"))
+    median_tokens = _int(s.get("median_context_tokens"))
+    p90_tokens = _int(s.get("p90_context_tokens"))
+    peak_tokens = _int(s.get("peak_context_tokens"))
+    premium_tokens = _int(s.get("premium_tokens"))
     lines = [
-        f"sustained context: {s['responses_over_floor']}/{s['responses']} responses at or"
-        f" above {s['floor_tokens'] // 1000}k, median {s['median_context_tokens'] // 1000}k,"
-        f" p90 {s['p90_context_tokens'] // 1000}k, peak {s['peak_context_tokens'] // 1000}k,"
-        f" premium {s['premium_tokens'] / 1e6:.1f}M tokens"
+        f"sustained context: {s.get('responses_over_floor')}/{s.get('responses')} responses at or"
+        f" above {floor_tokens // 1000}k, median {median_tokens // 1000}k,"
+        f" p90 {p90_tokens // 1000}k, peak {peak_tokens // 1000}k,"
+        f" premium {premium_tokens / 1e6:.1f}M tokens"
     ]
-    if s["premium_tokens"] >= PREMIUM_HINT_TOKENS:
+    if premium_tokens >= PREMIUM_HINT_TOKENS:
         lines.append(
             "  that premium is history re-sent on every request, not tool output: a"
             " long-lived session is cheaper when it compacts earlier"
@@ -464,42 +495,47 @@ def sustained_context_lines(s: dict[str, Any]) -> list[str]:
     return lines
 
 
-def render_text(report: dict[str, Any]) -> str:
+def render_text(report: dict[str, JsonValue]) -> str:
+    tool_results = _as_dict(report.get("tool_results"))
+    bursts = _as_dicts(report.get("repeated_call_bursts"))
+    compactions = _as_dicts(report.get("compactions"))
+    jumps = _as_dicts(report.get("context_jumps"))
+    errors = _as_dicts(report.get("context_errors"))
     lines = [
         f"rows: {report['rows']} (malformed: {report['malformed_rows']})",
         f"responses (by message id): {report['responses']}",
         f"output tokens (once per response): {report['output_tokens_total']}"
         f" (max single response: {report['max_output_tokens_single_response']})",
         f"tool calls: {report['tool_calls_total']}",
-        f"tool results: {report['tool_results']['count']} totaling"
-        f" {report['tool_results']['total_bytes']} bytes"
-        f" (largest {report['tool_results']['max_bytes']})",
+        f"tool results: {tool_results.get('count')} totaling"
+        f" {tool_results.get('total_bytes')} bytes"
+        f" (largest {tool_results.get('max_bytes')})",
         _max_context_line(report),
-        *sustained_context_lines(report["sustained_context"]),
-        f"repeated tool-call bursts: {len(report['repeated_call_bursts'])}",
+        *sustained_context_lines(_as_dict(report.get("sustained_context"))),
+        f"repeated tool-call bursts: {len(bursts)}",
     ]
-    for b in report["repeated_call_bursts"]:
+    for b in bursts:
         lines.append(
             f"  {b['copies']} x {b['tool']} [{b['call_fingerprint']}] in response"
             f" {b['response']} (streak {b['longest_streak']}, {b['output_tokens']} output"
             f" tokens, {b['first_timestamp']} .. {b['last_timestamp']})"
         )
-    launch = report.get("launch_context")
-    if launch:
-        compact = launch.get("auto_compact_window") or {}
+    raw_launch = report.get("launch_context")
+    if isinstance(raw_launch, dict):
+        compact = _as_dict(raw_launch.get("auto_compact_window"))
         lines.append(
-            f"launch: route: {launch['route']} provider: {launch['provider']}"
-            f" model: {launch['wire_model']} clud: {launch['clud_version']}"
+            f"launch: route: {raw_launch['route']} provider: {raw_launch['provider']}"
+            f" model: {raw_launch['wire_model']} clud: {raw_launch['clud_version']}"
             f" auto-compact window: {compact.get('value')} (source: {compact.get('source')})"
         )
-    lines.append(f"compaction boundaries: {len(report['compactions'])}")
-    for c in report["compactions"]:
+    lines.append(f"compaction boundaries: {len(compactions)}")
+    for c in compactions:
         lines.append(f"  {c['timestamp']} trigger={c['trigger']} pre_tokens={c['pre_tokens']}")
-    lines.append(f"context jumps: {len(report['context_jumps'])}")
-    for j in report["context_jumps"]:
+    lines.append(f"context jumps: {len(jumps)}")
+    for j in jumps:
         lines.append(f"  {j['timestamp']} {j['from']} -> {j['to']}")
-    lines.append(f"context errors: {len(report['context_errors'])}")
-    for e in report["context_errors"]:
+    lines.append(f"context errors: {len(errors)}")
+    for e in errors:
         lines.append(f"  {e['timestamp']} {e['kind']}")
     return "\n".join(lines)
 
@@ -519,7 +555,7 @@ def load_rows(path: Path) -> list[Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("transcript", type=Path)
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("--burst-threshold", type=int, default=DEFAULT_BURST_THRESHOLD)

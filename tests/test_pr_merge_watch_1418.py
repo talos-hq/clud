@@ -47,11 +47,25 @@ class Clock:
 
 
 def opts(watcher, on=frozenset({"fail", "timeout", "review", "closed"})):
-    return watcher.CancelOptions(set(on), "runs", 30, False, False, True, False)
+    return watcher.CancelOptions(set(on), watcher.CancelMode.RUNS, 30, False, False, True, False)
 
 
-def snap(watcher, head="aaa111", mergeable="MERGEABLE", merge_state="CLEAN", state="OPEN"):
-    return watcher.PRSnapshot(527, state, mergeable, head, "main", "feat", merge_state)
+def snap(
+    watcher,
+    head="aaa111",
+    mergeable="MERGEABLE",
+    merge_state=None,
+    state=None,
+):
+    return watcher.PRSnapshot(
+        527,
+        watcher.PRState.OPEN if state is None else state,
+        mergeable,
+        head,
+        "main",
+        "feat",
+        watcher.MergeState.CLEAN if merge_state is None else merge_state,
+    )
 
 
 def gate(
@@ -60,7 +74,7 @@ def gate(
     *,
     head="aaa111",
     mergeable="MERGEABLE",
-    merge_state="CLEAN",
+    merge_state=None,
     runs=None,
     check_runs=None,
 ):
@@ -71,14 +85,14 @@ def gate(
         pr=snap(watcher, head, mergeable, merge_state),
         checks=list(checks),
         human_review_ids=frozenset(),
-        coderabbit_probe=watcher.CodeRabbitProbe("not_detected", 0),
-        coderabbit=watcher.CodeRabbitObservation("quiet"),
+        coderabbit_probe=watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.NOT_DETECTED, 0),
+        coderabbit=watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET),
         head_checks=head_checks,
     )
 
 
 def green_row(watcher):
-    return watcher.CheckRow("linux", "pass", "SUCCESS")
+    return watcher.CheckRow("linux", "pass", watcher.CheckRowState.SUCCESS)
 
 
 @pytest.fixture
@@ -111,7 +125,7 @@ def env(watcher, tmp_path, monkeypatch):
     return state
 
 
-def run(watcher, env, repo="zackees/clud", timeout=3600, on=None, **kwargs):
+def run(watcher, env, repo: str | None = "zackees/clud", timeout=3600, on=None, **kwargs):
     cancel = opts(watcher, on=on) if on is not None else opts(watcher)
     with pytest.raises(SystemExit) as exc:
         watcher.watch(
@@ -175,7 +189,9 @@ def test_a_pr_adding_the_first_workflow_is_not_no_workflows(watcher, env, monkey
 
 def test_a_conflicting_pr_with_no_checks_exits_conflict(watcher, env, monkeypatch) -> None:
     monkeypatch.setattr(watcher, "fetch_workflow_presence", lambda *a: False)
-    env["set_gates"](lambda n: gate(watcher, mergeable="CONFLICTING", merge_state="DIRTY"))
+    env["set_gates"](
+        lambda n: gate(watcher, mergeable="CONFLICTING", merge_state=watcher.MergeState.DIRTY)
+    )
     assert run(watcher, env) == watcher.EXIT_CONFLICT
 
 
@@ -185,7 +201,7 @@ def test_a_slow_external_required_check_is_not_cut_off_by_the_grace(
     # An external CI posts a pending status; no Actions run ever exists. The
     # required check has not reported yet, but checks clearly do report here.
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *a: {"lint"})
-    pending = [watcher.CheckRow("buildkite", "pending", "PENDING")]
+    pending = [watcher.CheckRow("buildkite", "pending", watcher.CheckRowState.PENDING)]
     env["set_gates"](lambda n: gate(watcher, pending, runs=[], check_runs=[]))
     watcher_statuses = [{"context": "buildkite", "state": "pending", "id": 1}]
     real_gate = gate
@@ -238,8 +254,10 @@ def test_judge_keeps_missing_required_pending_until_runs_finish(watcher) -> None
     # #3017: runs_grace_elapsed alone no longer cuts off a missing required
     # check; only finished head runs prove it will never report.
     verdict = watcher.judge_check_runs([], [], "aaa111", {"lint"}, runs_grace_elapsed=True)
-    assert verdict.state == "pending"
-    assert watcher.judge_check_runs([], [], "aaa111", {"lint"}).state == "pending"
+    assert verdict.state is watcher.VerdictState.PENDING
+    assert (
+        watcher.judge_check_runs([], [], "aaa111", {"lint"}).state is watcher.VerdictState.PENDING
+    )
     done_run = {
         "id": 1,
         "head_sha": "aaa111",
@@ -247,7 +265,10 @@ def test_judge_keeps_missing_required_pending_until_runs_finish(watcher) -> None
         "status": "completed",
         "conclusion": "success",
     }
-    assert watcher.judge_check_runs([], [done_run], "aaa111", {"lint"}).state == "never_reported"
+    assert (
+        watcher.judge_check_runs([], [done_run], "aaa111", {"lint"}).state
+        is watcher.VerdictState.NEVER_REPORTED
+    )
 
 
 # ---- mergeability ----
@@ -255,7 +276,12 @@ def test_judge_keeps_missing_required_pending_until_runs_finish(watcher) -> None
 
 def test_green_but_conflicting_exits_conflict_within_one_poll(watcher, env) -> None:
     env["set_gates"](
-        lambda n: gate(watcher, [green_row(watcher)], mergeable="CONFLICTING", merge_state="DIRTY")
+        lambda n: gate(
+            watcher,
+            [green_row(watcher)],
+            mergeable="CONFLICTING",
+            merge_state=watcher.MergeState.DIRTY,
+        )
     )
     assert run(watcher, env) == watcher.EXIT_CONFLICT
     assert env["polls"] == 1
@@ -266,7 +292,12 @@ def test_green_but_conflicting_exits_conflict_within_one_poll(watcher, env) -> N
 
 def test_mergeable_unknown_is_transient_only_for_a_bounded_number_of_polls(watcher, env) -> None:
     env["set_gates"](
-        lambda n: gate(watcher, [green_row(watcher)], mergeable="UNKNOWN", merge_state="UNKNOWN")
+        lambda n: gate(
+            watcher,
+            [green_row(watcher)],
+            mergeable="UNKNOWN",
+            merge_state=watcher.MergeState.UNKNOWN,
+        )
     )
     assert run(watcher, env) == watcher.EXIT_CONFLICT
     assert env["polls"] == watcher.MERGEABLE_UNKNOWN_MAX_POLLS
@@ -279,7 +310,12 @@ def test_a_queued_pr_with_mergeable_unknown_is_not_a_false_conflict(
     """#1973: GitHub reports UNKNOWN for every queued PR; follow the queue."""
 
     def queued_gate(n):
-        snapshot = gate(watcher, [green_row(watcher)], mergeable="UNKNOWN", merge_state="UNKNOWN")
+        snapshot = gate(
+            watcher,
+            [green_row(watcher)],
+            mergeable="UNKNOWN",
+            merge_state=watcher.MergeState.UNKNOWN,
+        )
         snapshot.pr.merge_pending = True
         return snapshot
 
@@ -363,7 +399,9 @@ def test_a_hung_gh_call_cannot_outlive_the_timeout(watcher, env) -> None:
     # timeout), then fails; the watch must still stop at --timeout.
     def hung(n):
         env["clock"].now += 400
-        return gate(watcher, [watcher.CheckRow("linux", "pending", "IN_PROGRESS")])
+        return gate(
+            watcher, [watcher.CheckRow("linux", "pending", watcher.CheckRowState.IN_PROGRESS)]
+        )
 
     env["set_gates"](hung)
     assert run(watcher, env, timeout=540) == watcher.EXIT_TIMEOUT
@@ -374,7 +412,7 @@ def test_a_hung_gh_call_cannot_outlive_the_timeout(watcher, env) -> None:
 
 
 def test_watch_never_cancels_runs_on_a_sha_it_did_not_start_on(watcher, env) -> None:
-    pending = [watcher.CheckRow("linux", "pending", "IN_PROGRESS")]
+    pending = [watcher.CheckRow("linux", "pending", watcher.CheckRowState.IN_PROGRESS)]
     env["set_gates"](lambda n: gate(watcher, pending, head="aaa111" if n == 1 else "bbb222"))
     assert run(watcher, env, timeout=100) == watcher.EXIT_TIMEOUT
     assert env["cancels"] == []
@@ -387,7 +425,7 @@ def test_watch_never_cancels_runs_on_a_sha_it_did_not_start_on(watcher, env) -> 
 def test_timeout_never_cancels_by_default(watcher, env) -> None:
     """#1332: a watcher timeout is not a CI failure; the lander re-watches after one."""
     assert "timeout" not in watcher.CANCEL_ON_DEFAULTS
-    pending = [watcher.CheckRow("linux", "pending", "IN_PROGRESS")]
+    pending = [watcher.CheckRow("linux", "pending", watcher.CheckRowState.IN_PROGRESS)]
     env["set_gates"](lambda n: gate(watcher, pending))
     on = frozenset(watcher.CANCEL_ON_DEFAULTS)
     assert run(watcher, env, timeout=100, on=on) == watcher.EXIT_TIMEOUT
@@ -395,7 +433,7 @@ def test_timeout_never_cancels_by_default(watcher, env) -> None:
 
 
 def test_timeout_still_cancels_when_asked_to(watcher, env) -> None:
-    pending = [watcher.CheckRow("linux", "pending", "IN_PROGRESS")]
+    pending = [watcher.CheckRow("linux", "pending", watcher.CheckRowState.IN_PROGRESS)]
     env["set_gates"](lambda n: gate(watcher, pending))
     on = frozenset({*watcher.CANCEL_ON_DEFAULTS, "timeout"})
     assert run(watcher, env, timeout=100, on=on) == watcher.EXIT_TIMEOUT
@@ -534,9 +572,12 @@ def test_coderabbit_that_speaks_after_the_probe_said_none_still_stops_the_watch(
     watcher, env
 ) -> None:
     """#1332: a probe that found no CodeRabbit is re-checked, so a late review is not missed."""
-    pending = [watcher.CheckRow("linux", "pending", "IN_PROGRESS")]
+    pending = [watcher.CheckRow("linux", "pending", watcher.CheckRowState.IN_PROGRESS)]
     late = watcher.CodeRabbitObservation(
-        "actionable", actionable=True, unresolved_threads=1, ids=frozenset({7})
+        watcher.CodeRabbitState.ACTIONABLE,
+        actionable=True,
+        unresolved_threads=1,
+        ids=frozenset({7}),
     )
 
     def gates(n):
@@ -552,15 +593,15 @@ def test_coderabbit_that_speaks_after_the_probe_said_none_still_stops_the_watch(
 
 
 def test_no_coderabbit_anywhere_keeps_the_watch_unchanged(watcher, env) -> None:
-    pending = [watcher.CheckRow("linux", "pending", "IN_PROGRESS")]
+    pending = [watcher.CheckRow("linux", "pending", watcher.CheckRowState.IN_PROGRESS)]
     env["set_gates"](lambda n: gate(watcher, pending))
     assert run(watcher, env, timeout=100) == watcher.EXIT_TIMEOUT
     assert not [e for e in events(env) if e.get("event") == "review_activity"]
 
 
 def test_a_skipped_review_is_not_re_enabled_by_the_recheck(watcher, env) -> None:
-    pending = [watcher.CheckRow("linux", "pending", "IN_PROGRESS")]
-    skipped = watcher.CodeRabbitObservation("skipped", reason="docs only")
+    pending = [watcher.CheckRow("linux", "pending", watcher.CheckRowState.IN_PROGRESS)]
+    skipped = watcher.CodeRabbitObservation(watcher.CodeRabbitState.SKIPPED, detail="docs only")
 
     def gates(n):
         snapshot = gate(watcher, pending)

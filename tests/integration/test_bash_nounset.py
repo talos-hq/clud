@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -50,9 +51,17 @@ pytestmark = [
 _TIMEOUT = 30
 
 
-def _probe(
-    clud: Path, env: dict[str, str], report: Path
-) -> tuple[process.CompletedProcess[str], dict]:
+@dataclass(frozen=True)
+class _NounsetProbe:
+    result: process.CompletedProcess[str]
+    spawned: bool
+    bash_env: str
+    exit_code: int | None
+    stdout: str
+    stderr: str
+
+
+def _probe(clud: Path, env: dict[str, str], report: Path) -> _NounsetProbe:
     """Launch clud so the mock agent runs one bash command, and read back
     what that shell did."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
@@ -67,24 +76,32 @@ def _probe(
         f"the mock agent never wrote its report; clud may not have launched it.\n"
         f"stdout: {result.stdout}\nstderr: {result.stderr}"
     )
-    return result, json.loads(report.read_text(encoding="utf-8"))["bash_nounset_probe"]
+    raw = json.loads(report.read_text(encoding="utf-8"))["bash_nounset_probe"]
+    return _NounsetProbe(
+        result=result,
+        spawned=bool(raw["spawned"]),
+        bash_env=str(raw["bash_env"] or ""),
+        exit_code=raw["exit_code"],
+        stdout=str(raw["stdout"]),
+        stderr=str(raw["stderr"]),
+    )
 
 
 def test_unset_variable_aborts_the_shell(
     clud_binary: Path, mock_env: dict[str, str], tmp_path: Path
 ) -> None:
-    _, probe = _probe(clud_binary, mock_env, tmp_path / "armed.json")
+    probe = _probe(clud_binary, mock_env, tmp_path / "armed.json")
 
-    assert probe["spawned"], probe
-    assert probe["bash_env"], "clud must have set BASH_ENV on the backend"
+    assert probe.spawned, probe
+    assert probe.bash_env, "clud must have set BASH_ENV on the backend"
     # The failure has to be loud and name the variable. A nonzero exit alone
     # would also be satisfied by a bash that broke for some unrelated reason.
-    assert probe["exit_code"] not in (0, None), probe
-    assert "unbound variable" in probe["stderr"], probe
-    assert "SP" in probe["stderr"], probe
+    assert probe.exit_code not in (0, None), probe
+    assert "unbound variable" in probe.stderr, probe
+    assert "SP" in probe.stderr, probe
     # And it must not have run: an empty expansion reaching the command is the
     # entire incident.
-    assert probe["stdout"] == "", probe
+    assert probe.stdout == "", probe
 
 
 def test_opt_out_restores_stock_shell_behaviour(
@@ -96,9 +113,9 @@ def test_opt_out_restores_stock_shell_behaviour(
     has to work from the environment a user can actually set."""
     env = {**mock_env, "CLUD_NO_BASH_NOUNSET": "1"}
 
-    _, probe = _probe(clud_binary, env, tmp_path / "opted-out.json")
+    probe = _probe(clud_binary, env, tmp_path / "opted-out.json")
 
-    assert probe["spawned"], probe
-    assert probe["exit_code"] == 0, probe
-    assert probe["stdout"] == "[]", probe
-    assert "unbound variable" not in probe["stderr"], probe
+    assert probe.spawned, probe
+    assert probe.exit_code == 0, probe
+    assert probe.stdout == "[]", probe
+    assert "unbound variable" not in probe.stderr, probe

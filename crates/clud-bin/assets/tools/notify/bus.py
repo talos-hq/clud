@@ -62,6 +62,7 @@ import socket
 import sys
 from collections import deque
 from pathlib import Path
+from typing import NamedTuple
 
 DEFAULT_BUFFER = 256
 CONNECT_TIMEOUT_S = 2.0
@@ -213,14 +214,19 @@ def _read_addr() -> dict:
     return {"host": str(info["host"]), "port": int(info["port"]), "token": str(info["token"])}
 
 
-def connect(timeout: float | None) -> tuple[socket.socket, str]:
-    """Open a client connection to the broker; (sock, token)."""
+class BrokerConnection(NamedTuple):
+    sock: socket.socket
+    token: str
+
+
+def connect(timeout: float | None) -> BrokerConnection:
+    """Open a client connection to the broker."""
     try:
         info = _read_addr()
     except (OSError, ValueError, KeyError) as exc:
         raise ConnectionRefusedError(f"no broker address at {addr_path()}: {exc}") from exc
     sock = socket.create_connection((info["host"], info["port"]), timeout=timeout)
-    return sock, info["token"]
+    return BrokerConnection(sock, info["token"])
 
 
 def _send(sock: socket.socket, message: dict) -> None:
@@ -306,9 +312,9 @@ async def serve(buffer: int) -> None:
 
 
 def _request(op: dict, timeout: float | None) -> socket.socket:
-    sock, token = connect(timeout)
-    _send(sock, {**op, "token": token})
-    return sock
+    conn = connect(timeout)
+    _send(conn.sock, {**op, "token": conn.token})
+    return conn.sock
 
 
 def publish_event(event: dict) -> bool:

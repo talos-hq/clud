@@ -51,7 +51,10 @@ def test_generic_exit_annotation_yields_to_a_real_error(watcher) -> None:
 
 def test_uninformative_gate_failure_diagnoses_advisory_failures(watcher) -> None:
     primary = watcher.FailureReport(
-        watcher.CheckRow(name="CI OK", bucket="fail", state="FAILURE"), "1", "", None
+        watcher.CheckRow(name="CI OK", bucket="fail", state=watcher.CheckRowState.FAILURE),
+        "1",
+        "",
+        None,
     )
     advisory = ["Dylint (host)", "Test unit (rust)", "Test unit (py1)", "Test unit (py2)"]
     built = []
@@ -67,7 +70,10 @@ def test_uninformative_gate_failure_diagnoses_advisory_failures(watcher) -> None
 
 def test_informative_failure_needs_no_root_causes(watcher) -> None:
     primary = watcher.FailureReport(
-        watcher.CheckRow(name="Test", bucket="fail", state="FAILURE"), "1", "FAILED t::x", None
+        watcher.CheckRow(name="Test", bucket="fail", state=watcher.CheckRowState.FAILURE),
+        "1",
+        "FAILED t::x",
+        None,
     )
     assert watcher.root_cause_reports(primary, ["other"], lambda name: name) == []
 

@@ -13,11 +13,13 @@ from __future__ import annotations
 import json
 import threading
 import uuid
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import StrMap
 from tests import process
 from tests._timeouts import scaled_float, scaled_http_conn
 
@@ -31,9 +33,34 @@ _IMAGE_PAYLOAD = {
 _PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 8
 
 
+@dataclass(frozen=True)
+class _RecordedRequest:
+    path: str
+    headers: StrMap
+    body: bytes
+
+
+@dataclass(frozen=True)
+class _FormField:
+    name: str
+    value: str
+
+
+@dataclass(frozen=True)
+class _FormFile:
+    name: str
+    data: bytes
+
+
+@dataclass(frozen=True)
+class _MultipartPayload:
+    body: bytes
+    content_type: str
+
+
 class _FakeImagesServer:
     def __init__(self) -> None:
-        self.requests: list[tuple[str, dict[str, str], bytes]] = []
+        self.requests: list[_RecordedRequest] = []
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -43,7 +70,9 @@ class _FakeImagesServer:
             def do_POST(self) -> None:
                 size = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(size)
-                owner.requests.append((self.path, dict(self.headers), body))
+                owner.requests.append(
+                    _RecordedRequest(path=self.path, headers=StrMap(self.headers), body=body)
+                )
                 payload = json.dumps(_IMAGE_PAYLOAD).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -62,24 +91,27 @@ class _FakeImagesServer:
         self._thread.join(timeout=scaled_float(5))
 
 
-def _multipart(fields: list[tuple[str, str]], files: list[tuple[str, bytes]]) -> tuple[bytes, str]:
+def _multipart(fields: list[_FormField], files: list[_FormFile]) -> _MultipartPayload:
     boundary = "----clud" + uuid.uuid4().hex
     chunks: list[bytes] = []
-    for name, value in fields:
+    for item in fields:
         chunks.append(f"--{boundary}\r\n".encode())
-        chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
-        chunks.append(value.encode())
+        chunks.append(f'Content-Disposition: form-data; name="{item.name}"\r\n\r\n'.encode())
+        chunks.append(item.value.encode())
         chunks.append(b"\r\n")
-    for name, data in files:
+    for item in files:
         chunks.append(f"--{boundary}\r\n".encode())
         chunks.append(
-            f'Content-Disposition: form-data; name="{name}"; filename="{name}.png"\r\n'.encode()
+            f'Content-Disposition: form-data; name="{item.name}"; '
+            f'filename="{item.name}.png"\r\n'.encode()
         )
         chunks.append(b"Content-Type: image/png\r\n\r\n")
-        chunks.append(data)
+        chunks.append(item.data)
         chunks.append(b"\r\n")
     chunks.append(f"--{boundary}--\r\n".encode())
-    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+    return _MultipartPayload(
+        body=b"".join(chunks), content_type=f"multipart/form-data; boundary={boundary}"
+    )
 
 
 def _post(address, path: str, body: bytes, content_type: str, token: str):
@@ -134,15 +166,22 @@ def test_serve_rewrites_a_multipart_image_edit_into_json(
         assert isinstance(line, str), (line, child.poll())
         address = urlsplit(line.strip().split("listening at ", 1)[1])
 
-        body, content_type = _multipart(
-            [("model", "gpt-image-1.5"), ("prompt", "make it blue"), ("n", "1")],
-            [("image", _PNG), ("mask", b"mask-bytes")],
+        payload = _multipart(
+            [
+                _FormField("model", "gpt-image-1.5"),
+                _FormField("prompt", "make it blue"),
+                _FormField("n", "1"),
+            ],
+            [_FormFile("image", _PNG), _FormFile("mask", b"mask-bytes")],
         )
-        status, answer = _post(address, "/v1/images/edits", body, content_type, token)
+        status, answer = _post(
+            address, "/v1/images/edits", payload.body, payload.content_type, token
+        )
         assert status == 200, answer
         assert json.loads(answer) == _IMAGE_PAYLOAD
         assert len(upstream.requests) == 1
-        path, headers, raw = upstream.requests[0]
+        req = upstream.requests[0]
+        path, headers, raw = req.path, req.headers, req.body
         assert path.endswith("/images/generations"), path
         forwarded = json.loads(raw)
         assert forwarded["model"] == "gpt-image-1.5"
@@ -173,10 +212,12 @@ def test_serve_refuses_an_edit_without_an_image_before_spending(
         assert isinstance(line, str), (line, child.poll())
         address = urlsplit(line.strip().split("listening at ", 1)[1])
 
-        body, content_type = _multipart(
-            [("model", "gpt-image-1.5"), ("prompt", "make it blue")], []
+        payload = _multipart(
+            [_FormField("model", "gpt-image-1.5"), _FormField("prompt", "make it blue")], []
         )
-        status, answer = _post(address, "/v1/images/edits", body, content_type, token)
+        status, answer = _post(
+            address, "/v1/images/edits", payload.body, payload.content_type, token
+        )
         assert status == 400, answer
         envelope = json.loads(answer)
         assert envelope["error"]["type"] == "invalid_request_error"

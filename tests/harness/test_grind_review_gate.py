@@ -19,9 +19,9 @@ results of the *previous* step.
 from __future__ import annotations
 
 import json
-from typing import Any
+from collections.abc import Sequence
 
-from tests.harness.harness import Harness, RunResult
+from tests.harness.harness import Harness, JsonMapping, MockRole, MutableJsonMapping, RunResult
 from tests.harness.test_grind import (
     _after,
     _bash,
@@ -42,11 +42,11 @@ REAL_REJECTION = "The retry path drops the error; the change is wrong."
 NOT_RUN = "Nothing has been run yet. My role can't run tests or lint, so I cannot confirm it."
 
 
-def _review(roles: list[dict[str, Any]], goal: str, verdict: dict[str, Any]) -> None:
+def _review(roles: Sequence[MutableJsonMapping], goal: str, verdict: JsonMapping) -> None:
     _set_steps(roles, f"reviewer:{goal}", [_structured(verdict)])
 
 
-def _park_role(h: Harness, goal: str) -> dict[str, Any]:
+def _park_role(h: Harness, goal: str) -> MockRole:
     """The integrator's park call for `goal`: its file onto wip/grind-<goal>.
 
     Listed before the goal's integrator role, which also matches "Goal <g>:".

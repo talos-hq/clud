@@ -18,6 +18,7 @@ import contextlib
 import json
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import psutil
@@ -63,7 +64,14 @@ def _wait_for_presence(
     raise AssertionError("session never registered checkout presence")
 
 
-def _start_newer_daemon(tmp_path: Path) -> tuple[process.Popen, int, Path]:
+@dataclass(frozen=True)
+class _NewerDaemon:
+    proc: process.Popen
+    port: int
+    count_file: Path
+
+
+def _start_newer_daemon(tmp_path: Path) -> _NewerDaemon:
     """A listener that stands in for the upgraded daemon and counts probes."""
     port_file = tmp_path / "newer-daemon.port"
     count_file = tmp_path / "newer-daemon.probes"
@@ -99,7 +107,7 @@ def _start_newer_daemon(tmp_path: Path) -> tuple[process.Popen, int, Path]:
         while not port_file.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         assert port_file.exists(), "stand-in daemon failed to start"
-        return daemon, int(port_file.read_text()), count_file
+        return _NewerDaemon(proc=daemon, port=int(port_file.read_text()), count_file=count_file)
     except BaseException:
         if daemon.poll() is None:
             daemon.kill()
@@ -198,7 +206,8 @@ def test_old_session_disables_presence_when_a_newer_daemon_takes_over(
         # The upgrade. Publish the newer daemon first, then remove the old
         # one, so the session's reconnect sees the newer build rather than an
         # empty state dir it would fill with a fresh daemon of its own version.
-        newer_daemon, port, count_file = _start_newer_daemon(tmp_path)
+        newer = _start_newer_daemon(tmp_path)
+        newer_daemon, port, count_file = newer.proc, newer.port, newer.count_file
         assert newer_daemon.pid is not None
         info_path.write_text(
             json.dumps(
@@ -215,6 +224,7 @@ def test_old_session_disables_presence_when_a_newer_daemon_takes_over(
         _wait_until_dead(old_daemon)
 
         probes_at_quiet = _wait_for_probes_to_stop(count_file, session)
+        assert session.pid is not None
         cpu_before = _cpu_seconds(session.pid)
         _drain_stderr(session, stderr, _QUIET_WINDOW_SECS)
         cpu_used = _cpu_seconds(session.pid) - cpu_before
@@ -230,7 +240,7 @@ def test_old_session_disables_presence_when_a_newer_daemon_takes_over(
             "after presence went quiet"
         )
     finally:
-        if session.poll() is None:
+        if session.poll() is None and session.pid is not None:
             process.terminate_process_tree(session.pid)
         if newer_daemon is not None and newer_daemon.poll() is None:
             newer_daemon.kill()

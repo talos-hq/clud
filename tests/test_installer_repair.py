@@ -9,10 +9,12 @@ import re
 import select
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests._timeouts import scaled
 from tests.process import run as run_process
@@ -53,13 +55,17 @@ class InstallerTerminal:
                 self.status = status
 
     def expect(self, marker: bytes) -> None:
-        deadline = time.monotonic() + scaled(30)
+        budget = scaled(30)
+        assert budget is not None
+        deadline = time.monotonic() + budget
         while marker not in self.output and self.status is None and time.monotonic() < deadline:
             self.read()
         assert marker in self.output, self.output.decode(errors="replace")
 
     def finish(self) -> int:
-        deadline = time.monotonic() + scaled(30)
+        budget = scaled(30)
+        assert budget is not None
+        deadline = time.monotonic() + budget
         while self.status is None and time.monotonic() < deadline:
             self.read()
         assert self.status is not None, self.output.decode(errors="replace")
@@ -82,13 +88,19 @@ def installer_terminal(env: dict[str, str], flags: tuple[str, ...] = ()):
         os.close(master)
 
 
-def setup_home(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+@dataclass(frozen=True)
+class _HomeEnv:
+    home: Path
+    env: EnvDict
+
+
+def setup_home(tmp_path: Path) -> _HomeEnv:
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
-    env = isolated_env(home)
+    env = EnvDict(isolated_env(home))
     env["SHELL"] = required_shell("bash")
     env["PATH"] = "/usr/bin:/bin"
-    return home, env
+    return _HomeEnv(home=home, env=env)
 
 
 @pytest.mark.parametrize("decision", ["approve", "decline", "conflict_again"])
@@ -98,7 +110,8 @@ def test_activation_repair_requires_separate_bounded_consent(
     decision: str,
     structured: bool,
 ) -> None:
-    home, env = setup_home(tmp_path)
+    setup = setup_home(tmp_path)
+    home, env = setup.home, setup.env
     profile = home / ".bashrc"
     profile.write_text("# original\n")
     profile.chmod(0o600)
@@ -149,7 +162,8 @@ def test_activation_repair_requires_separate_bounded_consent(
 
 @pytest.mark.parametrize("structured", [False, True])
 def test_unattended_activation_failure_never_repairs(tmp_path: Path, structured: bool) -> None:
-    home, env = setup_home(tmp_path)
+    setup = setup_home(tmp_path)
+    home, env = setup.home, setup.env
     original = "clud() { printf '%s\\n' shadowed; }\n"
     profiles = [home / ".bash_profile", home / ".bashrc"]
     for profile in profiles:
@@ -190,7 +204,8 @@ def terminal_report(terminal: InstallerTerminal) -> dict:
 
 
 def test_installer_json_cancellation_precedes_commit(tmp_path: Path) -> None:
-    home, env = setup_home(tmp_path)
+    setup = setup_home(tmp_path)
+    home, env = setup.home, setup.env
     with installer_terminal(env, ("--installer-json",)) as terminal:
         terminal.expect(b"Install clud")
         os.write(terminal.master, b"\x03")

@@ -50,6 +50,7 @@ def test_clean_checkout_that_stays_clean_reports_nothing(repo: Path) -> None:
     before = tracked_files.snapshot(repo)
     (repo / "untracked.txt").write_text("scratch\n")
     after = tracked_files.snapshot(repo)
+    assert before is not None
     assert before == {}
     assert after is not None
     assert tracked_files.changed_paths(before, after) == []
