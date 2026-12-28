@@ -27,7 +27,7 @@ def test_linux_runner_applies_rlimit_without_shell_wrapper(monkeypatch) -> None:
 
     monkeypatch.setattr(ci_platform, "host_system", lambda: "Linux")
     assert xbuild._run_argv(["cargo", "clippy"]) == ["cargo", "clippy"]
-    if sys.platform == "linux":
+    if ci_platform.IS_LINUX:
         import resource
 
         before = resource.getrlimit(resource.RLIMIT_AS)
