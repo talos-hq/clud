@@ -239,25 +239,43 @@ fn elevation_supported() -> bool {
     true
 }
 
-/// Draw the user's eye when a prompt is about to open: ring the bell and
-/// post an OSC 9 desktop notification on the controlling terminal, if any.
-/// The window may still open behind others where the desktop refuses focus.
+/// Post an OSC 9 desktop notification on the controlling terminal when a
+/// prompt is about to open, if real UI is enabled. Uses ST (`ESC \`) rather
+/// than raw BEL (`\x07`) so background terminals do not trigger compositor
+/// attention / focus steals (#3545).
 fn announce(options: &Options) {
-    if super::test_mode() {
-        return;
-    }
-    ring_terminal(&options.title);
+    announce_with(
+        options,
+        super::test_mode(),
+        super::real_ui_disabled(),
+        ring_terminal,
+    );
 }
 
-/// Ring the terminal bell and post an OSC 9 notification on the controlling
-/// terminal, if there is one.
+fn announce_with(
+    options: &Options,
+    test_mode: bool,
+    real_ui_disabled: bool,
+    emit: impl FnOnce(&str),
+) {
+    if test_mode || real_ui_disabled {
+        return;
+    }
+    emit(&options.title);
+}
+
+/// Post an OSC 9 notification on the controlling terminal, if there is one,
+/// without emitting ASCII BEL (`\x07`) (#3545).
 fn ring_terminal(title: &str) {
     if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
-        use std::io::Write;
-        let title: String = title.chars().filter(|c| !c.is_control()).collect();
-        let _ = write!(tty, "\x07\x1b]9;{title}\x07");
-        let _ = tty.flush();
+        let _ = write_terminal_notice(title, &mut tty);
     }
+}
+
+fn write_terminal_notice(title: &str, writer: &mut impl std::io::Write) -> std::io::Result<()> {
+    let title: String = title.chars().filter(|c| !c.is_control()).collect();
+    write!(writer, "\x1b]9;{title}\x1b\\")?;
+    writer.flush()
 }
 
 /// The argv that posts a desktop notification on this host, if it has a
@@ -290,7 +308,7 @@ pub(super) fn notification_argv(title: &str, body: &str) -> Option<Vec<String>> 
     None
 }
 
-/// Post a desktop notification and ring the terminal bell (spec R5). Best
+/// Post a desktop notification and an OSC 9 terminal notice (spec R5). Best
 /// effort: a missing notifier is not an error, and nothing waits long.
 pub(crate) fn alert_user(title: &str, body: &str) {
     if super::real_ui_disabled() || super::test_mode() {
@@ -446,5 +464,49 @@ mod tests {
     #[test]
     fn unit_test_locate_fails_closed_as_unavailable_without_opening_ui() {
         assert_eq!(locate(), Err(Failure::Unavailable));
+    }
+
+    #[test]
+    fn announce_is_noop_when_real_ui_disabled_3545() {
+        assert!(super::super::real_ui_disabled());
+        let options = Options::try_parse_from([
+            "secret",
+            "--title",
+            "Deploy token for fixture.example",
+            "--message",
+            "Authenticate fixture deployment; find token in fixture settings",
+            "--to-file",
+            "unused",
+        ])
+        .unwrap();
+        for (test_mode, real_ui_disabled) in [(false, true), (true, false), (true, true)] {
+            let mut emitted = false;
+            announce_with(&options, test_mode, real_ui_disabled, |_| emitted = true);
+            assert!(
+                !emitted,
+                "announce() must be a no-op when test_mode={test_mode} real_ui_disabled={real_ui_disabled}"
+            );
+        }
+        let mut emitted = None;
+        announce_with(&options, false, false, |title| {
+            emitted = Some(title.to_owned());
+        });
+        assert_eq!(
+            emitted.as_deref(),
+            Some("Deploy token for fixture.example"),
+            "announce() should still notify when interactive UI is enabled"
+        );
+    }
+
+    #[test]
+    fn ring_terminal_emits_osc9_without_bel_3545() {
+        let mut buf = Vec::new();
+        write_terminal_notice("Deploy token\x07\x1b[31m", &mut buf).unwrap();
+        let rendered = String::from_utf8(buf).unwrap();
+        assert!(
+            !rendered.contains('\x07'),
+            "terminal notice must not emit ASCII BEL: {rendered:?}"
+        );
+        assert_eq!(rendered, "\x1b]9;Deploy token[31m\x1b\\");
     }
 }

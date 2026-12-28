@@ -88,16 +88,16 @@ pub(super) fn warn_once_on_terminal_failure(
         return;
     }
     let message = error.client_message();
-    // The leading `\x07` is a terminal bell for the headless/fallback path:
-    // this is the failure most likely to be waiting on a user who has looked
-    // away from an unattended run. Interactive sessions get an Alert toast.
+    // Emit plain diagnostic text on the headless/fallback path without a
+    // leading `\x07` BEL: background terminal bells trigger compositor window
+    // attention and focus stealing (#3545). Interactive sessions get an Alert toast.
     emit_bridge_notice(
         status_usage,
         TERMINAL_FAILURE_TOAST_KEY,
         &format!("codex bridge: {message}"),
         crate::toast::Severity::Alert,
         None,
-        &format!("\x07[clud] codex bridge: {message}"),
+        &format!("[clud] codex bridge: {message}"),
     );
 }
 
@@ -664,7 +664,7 @@ pub(super) fn publish_cache_health_alert(
             crate::toast::Severity::Warn,
             Some(Duration::from_secs(15)),
             &format!(
-                "\x07[clud] codex bridge: cache degraded ({detail}); the next misses may be stopped before more plan usage is consumed"
+                "[clud] codex bridge: cache degraded ({detail}); the next misses may be stopped before more plan usage is consumed"
             ),
         ),
         CacheHealth::FuseTripped => emit_bridge_notice(
@@ -674,7 +674,7 @@ pub(super) fn publish_cache_health_alert(
             crate::toast::Severity::Alert,
             None,
             &format!(
-                "\x07[clud] codex bridge: cache-health fuse armed ({detail}); the next Codex request will be stopped before another large uncached replay"
+                "[clud] codex bridge: cache-health fuse armed ({detail}); the next Codex request will be stopped before another large uncached replay"
             ),
         ),
         CacheHealth::Cold | CacheHealth::Healthy => {}
@@ -750,5 +750,115 @@ pub(super) fn cache_health_name(health: CacheHealth) -> &'static str {
         CacheHealth::Healthy => "healthy",
         CacheHealth::Degraded => "degraded",
         CacheHealth::FuseTripped => "fuse_tripped",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discarded_sink_fallback_diagnostics_omit_bel_3545() {
+        let _lock = crate::loop_console::deferred_test_lock();
+        let _guard = crate::loop_console::StderrGuard::acquire();
+        let _ = crate::loop_console::take_deferred_for_test();
+
+        let status_usage: SharedStatusUsage = Arc::new(Mutex::new(StatusUsageState::default()));
+        let err = PipelineError::Upstream(crate::codex_upstream::UpstreamError::Credentials(
+            "session expired",
+        ));
+        let terminal_msg = err.client_message();
+        warn_once_on_terminal_failure(&err, Some(&status_usage));
+        publish_cache_health_alert(
+            &status_usage,
+            CacheHealthAlert {
+                level: CacheHealth::Degraded,
+                scope: "main",
+                input_tokens: 123_000,
+                cached_input_tokens: 6_150,
+                low_cache_turns: 2,
+            },
+        );
+        publish_cache_health_alert(
+            &status_usage,
+            CacheHealthAlert {
+                level: CacheHealth::FuseTripped,
+                scope: "main",
+                input_tokens: 234_000,
+                cached_input_tokens: 4_680,
+                low_cache_turns: 3,
+            },
+        );
+
+        let lines = crate::loop_console::take_deferred_for_test();
+        let terminal_line = lines
+            .iter()
+            .find(|line| line.contains(&terminal_msg))
+            .unwrap_or_else(|| panic!("missing terminal failure fallback diagnostic in {lines:?}"));
+        let degraded_line = lines
+            .iter()
+            .find(|line| line.contains("cache degraded (main: 123K in"))
+            .unwrap_or_else(|| panic!("missing degraded fallback diagnostic in {lines:?}"));
+        let fuse_line = lines
+            .iter()
+            .find(|line| line.contains("cache-health fuse armed (main: 234K in"))
+            .unwrap_or_else(|| panic!("missing fuse fallback diagnostic in {lines:?}"));
+
+        for line in [terminal_line, degraded_line, fuse_line] {
+            assert!(
+                !line.contains('\x07'),
+                "fallback diagnostic must not emit ASCII BEL: {line:?}"
+            );
+            assert!(
+                line.starts_with("[clud] codex bridge: "),
+                "fallback diagnostic should preserve readable prefix: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_toast_sink_receives_notices_unchanged_3545() {
+        let _lock = crate::loop_console::deferred_test_lock();
+        let _guard = crate::loop_console::StderrGuard::acquire();
+        let _ = crate::loop_console::take_deferred_for_test();
+
+        let status_usage: SharedStatusUsage = Arc::new(Mutex::new(StatusUsageState::default()));
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        lock_state(&status_usage).unwrap().toast_sink =
+            crate::toast::ToastSink::Recorder(Arc::clone(&events));
+
+        let err = PipelineError::Upstream(crate::codex_upstream::UpstreamError::Credentials(
+            "session expired",
+        ));
+        warn_once_on_terminal_failure(&err, Some(&status_usage));
+        publish_cache_health_alert(
+            &status_usage,
+            CacheHealthAlert {
+                level: CacheHealth::Degraded,
+                scope: "main",
+                input_tokens: 345_000,
+                cached_input_tokens: 17_250,
+                low_cache_turns: 2,
+            },
+        );
+        publish_cache_health_alert(
+            &status_usage,
+            CacheHealthAlert {
+                level: CacheHealth::FuseTripped,
+                scope: "main",
+                input_tokens: 456_000,
+                cached_input_tokens: 9_120,
+                low_cache_turns: 3,
+            },
+        );
+
+        let deferred = crate::loop_console::take_deferred_for_test();
+        assert!(
+            !deferred
+                .iter()
+                .any(|line| { line.contains("main: 345K in") || line.contains("main: 456K in") }),
+            "interactive toast sink should not fall back to stderr diagnostics: {deferred:?}"
+        );
+        assert_eq!(events.lock().unwrap().len(), 3);
     }
 }

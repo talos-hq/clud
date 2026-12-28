@@ -11,7 +11,19 @@ use kernal_api::gfx::{
 use super::{Failure, Preview, APPROVAL_LIFETIME};
 
 pub(super) fn approve(preview: &Preview) -> Result<(), Failure> {
-    if !crate::platform::secret_prompt::graphics_available() {
+    approve_with(
+        preview,
+        crate::platform::secret_prompt::graphics_available(),
+        |options, app| gfx::run(options, app).map_err(|_| Failure::Unavailable),
+    )
+}
+
+fn approve_with(
+    preview: &Preview,
+    graphics_available: bool,
+    run_window: impl FnOnce(WindowOptions, ApprovalApp) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    if crate::secret_prompt::real_ui_disabled() || !graphics_available {
         return Err(Failure::Unavailable);
     }
     let accepted = Arc::new(AtomicBool::new(false));
@@ -25,7 +37,7 @@ pub(super) fn approve(preview: &Preview) -> Result<(), Failure> {
         first_frame: true,
         focus_approve: false,
     };
-    gfx::run(options, app).map_err(|_| Failure::Unavailable)?;
+    run_window(options, app)?;
     if accepted.load(Ordering::Acquire) {
         Ok(())
     } else {
@@ -182,5 +194,35 @@ mod tests {
         assert_eq!(image.width(), 680);
         assert_eq!(image.height(), 520);
         assert!(!accepted.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn approve_short_circuits_when_real_ui_disabled_3545() {
+        assert!(crate::secret_prompt::real_ui_disabled());
+        let preview = Preview {
+            target: PathBuf::from("/tmp/settings.json"),
+            reason: "User requested it".into(),
+            changes: vec![Change {
+                pointer: "/web_term/enabled".into(),
+                before: Some(json!(true)),
+                after: Some(json!(false)),
+            }],
+            roots: false,
+            created: Instant::now(),
+        };
+        let mut ran = false;
+        let result = approve_with(&preview, true, |_options, _app| {
+            ran = true;
+            Ok(())
+        });
+        assert!(
+            matches!(result, Err(Failure::Unavailable)),
+            "approve must fail closed as Unavailable when real_ui_disabled() is true, got {result:?}"
+        );
+        assert!(
+            !ran,
+            "approve must never invoke gfx::run or frame.request_focus() when real_ui_disabled() is true"
+        );
+        assert!(matches!(approve(&preview), Err(Failure::Unavailable)));
     }
 }
