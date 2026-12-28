@@ -194,12 +194,43 @@ fn use_suspended_spawn(capture: bool, stdout_terminal: bool, stderr_terminal: bo
 /// executables and every POSIX target stay as plain `Argv` so we keep the
 /// well-defined argv contract end-to-end.
 pub fn command_spec_for_subprocess(argv: Vec<String>) -> CommandSpec {
+    command_spec_for_subprocess_with(argv, imp::batch_shell_command, || which::which("node").ok())
+}
+
+fn command_spec_for_subprocess_with(
+    argv: Vec<String>,
+    batch_shell: impl FnOnce(&[String]) -> Option<String>,
+    find_node: impl FnOnce() -> Option<PathBuf>,
+) -> CommandSpec {
     let argv = with_real_git_or_gh(argv);
-    if let Some(command) = imp::batch_shell_command(&argv) {
+    let argv = unwrap_npm_cmd_shim_argv(argv, find_node);
+    if let Some(command) = batch_shell(&argv) {
         return CommandSpec::Shell(command);
     }
 
     CommandSpec::Argv(argv)
+}
+
+fn unwrap_npm_cmd_shim_argv(
+    argv: Vec<String>,
+    find_node: impl FnOnce() -> Option<PathBuf>,
+) -> Vec<String> {
+    let Some(program) = argv.first() else {
+        return argv;
+    };
+    let lower = program.to_ascii_lowercase();
+    if !(lower.ends_with(".cmd") || lower.ends_with(".bat")) {
+        return argv;
+    }
+    let cmd_path = std::path::Path::new(program);
+    if let Some((node, script)) = unwrap_npm_cmd_shim(cmd_path, find_node) {
+        let mut rewritten = Vec::with_capacity(argv.len() + 1);
+        rewritten.push(node.to_string_lossy().into_owned());
+        rewritten.push(script.to_string_lossy().into_owned());
+        rewritten.extend(argv.into_iter().skip(1));
+        return rewritten;
+    }
+    argv
 }
 
 /// Issue #1486: clud's own `git` / `gh` spawns (GC probes, `worktrees.rs`,
@@ -410,7 +441,7 @@ pub(crate) fn capture_separate_with_env(
         Ok(exit) => (exit, None),
         Err(error) => {
             let _ = process.kill();
-            let _ = process.wait(Some(Duration::from_secs(30)));
+            reap_after_kill(&process, Duration::from_secs(30), "capture_separate");
             (-1, Some(error.to_string()))
         }
     };
@@ -446,6 +477,62 @@ pub(crate) fn wait_for_subprocess_exit(
     }
 }
 
+/// Wait for a child process's post-exit capture drain under `timeout` (#2159),
+/// surfacing timeout/pipe-orphan hangs (#3196) instead of silently discarding `Err`.
+pub(crate) fn wait_for_capture_drain(
+    process: &running_process::NativeProcess,
+    timeout: Duration,
+    context: &str,
+) -> Option<i32> {
+    match process.wait(Some(timeout)) {
+        Ok(code) => Some(code),
+        Err(running_process::ProcessError::Timeout) => {
+            crate::loop_console::diagnostic!(
+                "[clud] warning: {context}: post-exit capture drain timed out after {}ms \
+                 (a descendant may still hold an inherited pipe handle)",
+                timeout.as_millis()
+            );
+            None
+        }
+        Err(err) => {
+            crate::loop_console::diagnostic!(
+                "[clud] warning: {context}: post-exit capture drain wait failed: {err}"
+            );
+            None
+        }
+    }
+}
+
+/// Reap an already-killed child process under `timeout`, warning on timeout
+/// instead of silently discarding the wait result.
+pub(crate) fn reap_after_kill(
+    process: &running_process::NativeProcess,
+    timeout: Duration,
+    context: &str,
+) {
+    if let Err(running_process::ProcessError::Timeout) = process.wait(Some(timeout)) {
+        crate::loop_console::diagnostic!(
+            "[clud] warning: {context}: post-kill reap timed out after {}ms",
+            timeout.as_millis()
+        );
+    }
+}
+
+/// Reap an already-killed [`ManagedSubprocess`] under `timeout`, warning on timeout
+/// instead of silently discarding the wait result.
+pub(crate) fn reap_managed_after_kill(
+    process: &ManagedSubprocess,
+    timeout: Duration,
+    context: &str,
+) {
+    if let Err(err) = process.wait(Some(timeout)) {
+        crate::loop_console::diagnostic!(
+            "[clud] warning: {context}: post-kill reap failed after {}ms: {err}",
+            timeout.as_millis()
+        );
+    }
+}
+
 /// Wait for a finite child operation. Timeouts trigger a bounded kill/reap
 /// attempt, while the original timeout remains visible to the caller.
 pub(crate) fn wait_or_terminate(
@@ -455,14 +542,76 @@ pub(crate) fn wait_or_terminate(
     let result = process.wait(Some(budget));
     if matches!(result, Err(running_process::ProcessError::Timeout)) {
         let _ = process.kill();
-        let _ = process.wait(Some(std::time::Duration::from_secs(2)));
+        reap_after_kill(
+            process,
+            std::time::Duration::from_secs(2),
+            "wait_or_terminate",
+        );
     }
     result
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{argv_is_batch_wrapped, command_spec_for_subprocess, use_suspended_spawn};
+    use super::{
+        argv_is_batch_wrapped, command_spec_for_subprocess, command_spec_for_subprocess_with,
+        use_suspended_spawn,
+    };
+
+    #[test]
+    fn command_spec_for_subprocess_unwraps_npm_cmd_shim_to_direct_node_argv() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let js_dir = dir.path().join("node_modules").join("pkg").join("bin");
+        std::fs::create_dir_all(&js_dir).unwrap();
+        let script = js_dir.join("cli.js");
+        std::fs::write(&script, "console.log('ok');\n").unwrap();
+        let shim = dir.path().join("tool.cmd");
+        std::fs::write(
+            &shim,
+            "@ECHO off\r\n\"node\" \"%dp0%\\node_modules\\pkg\\bin\\cli.js\" %*\r\n",
+        )
+        .unwrap();
+        let fake_node = dir.path().join("node.exe");
+        std::fs::write(&fake_node, b"").unwrap();
+
+        let spec = command_spec_for_subprocess_with(
+            vec![
+                shim.to_string_lossy().into_owned(),
+                "--mcp-config={\"a\":1}".into(),
+            ],
+            |_argv| Some("SHOULD_NOT_WRAP".into()),
+            || Some(fake_node.clone()),
+        );
+        // Once unwrapped, `batch_shell` sees `node.exe` (not `.cmd`), so real
+        // `imp::batch_shell_command` returns `None`. Simulate that check:
+        assert!(matches!(spec, running_process::CommandSpec::Shell(_)));
+        let spec_real = command_spec_for_subprocess_with(
+            vec![
+                shim.to_string_lossy().into_owned(),
+                "--mcp-config={\"a\":1}".into(),
+            ],
+            |argv| {
+                let first = argv.first()?.to_ascii_lowercase();
+                (first.ends_with(".cmd") || first.ends_with(".bat")).then(|| "cmd /c".into())
+            },
+            || Some(fake_node.clone()),
+        );
+        match spec_real {
+            running_process::CommandSpec::Argv(args) => {
+                assert_eq!(
+                    args,
+                    vec![
+                        fake_node.to_string_lossy().into_owned(),
+                        script.to_string_lossy().into_owned(),
+                        "--mcp-config={\"a\":1}".into(),
+                    ]
+                );
+            }
+            running_process::CommandSpec::Shell(cmd) => {
+                panic!("expected npm .cmd shim to unwrap to Argv, got Shell({cmd:?})");
+            }
+        }
+    }
 
     #[test]
     fn suspended_spawn_selection_matches_the_pipe_ownership_boundary() {

@@ -110,7 +110,11 @@ fn fetch_sessions(executable: &str, cwd: &Path, timeout: Duration) -> Result<Vec
     let _ = process.close_stdin();
     if process.wait(Some(Duration::from_millis(500))).is_err() {
         let _ = process.kill();
-        let _ = process.wait(Some(Duration::from_secs(1)));
+        crate::subprocess::reap_after_kill(
+            &process,
+            Duration::from_secs(1),
+            "antigravity_cli history",
+        );
     }
     result
 }

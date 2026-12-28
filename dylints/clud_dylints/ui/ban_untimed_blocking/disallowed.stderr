@@ -119,7 +119,7 @@ LL |     Write::write_all(stream, buf);
    |     ^^^^^^^^^^^^^^^^
 
 error: bounded wait result discarded with `let _ =`; handle or log timeouts explicitly (RUST-037)
-  --> $DIR/disallowed.rs:55:5
+  --> $DIR/disallowed.rs:69:5
    |
 LL |     let _ = sync::join();
    |     ^^^^^^^^^^^^^^^^^^^^^
@@ -130,5 +130,17 @@ note: the lint level is defined here
 LL | #![deny(unknown_lints, ban_untimed_blocking, ban_discarded_wait_result)]
    |                                              ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: aborting due to 20 previous errors
+error: bounded wait result discarded with `let _ =`; handle or log timeouts explicitly (RUST-037)
+  --> $DIR/disallowed.rs:70:5
+   |
+LL |     let _ = NativeProcess.wait();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: bounded wait result discarded with `let _ =`; handle or log timeouts explicitly (RUST-037)
+  --> $DIR/disallowed.rs:71:5
+   |
+LL |     let _ = ManagedSubprocess.wait();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 22 previous errors
 

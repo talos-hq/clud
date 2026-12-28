@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 use crate::worktrees::parse_worktree_porcelain;
 
-use super::extern_repo::probe_cmd;
+use super::extern_repo::log_probe_stderr;
 use super::repo_branch::{
     repo_branch_verdict, BranchAction, BranchCheckout, RepoBranchFacts, RepoBranchVerdict,
 };
@@ -24,6 +24,7 @@ use super::repo_worktree_probe::{
     ahead_of_default, commit_diff, default_ref, git, patch_landed_with, pr_fact_for_branch,
     tip_covered_by, work_tree_status, PrRecord,
 };
+use crate::tools::gh::{GhClient, GhRequest};
 
 /// One row of `gh pr list --json number,state,headRefName,headRefOid,baseRefName`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -119,23 +120,22 @@ pub(crate) fn lookup_branch_prs(
     if !url.contains("github.com") {
         return None;
     }
-    let limit = limit.to_string();
-    let (code, out) = probe_cmd(
-        "gh",
-        repo_root,
-        &[
-            "pr",
-            "list",
-            "--state",
-            "all",
-            "--limit",
-            &limit,
-            "--json",
-            "number,state,headRefName,headRefOid,baseRefName",
-        ],
-        timeout,
-    )?;
-    (code == 0).then(|| serde_json::from_str(&out).ok())?
+    let out = GhClient::in_dir(repo_root)
+        .call_with_deadline(
+            GhRequest::PrList {
+                state: "all",
+                limit: Some(limit),
+                head: None,
+                json_fields: "number,state,headRefName,headRefOid,baseRefName",
+            },
+            timeout,
+        )
+        .ok()?;
+    if out.code != 0 {
+        log_probe_stderr("gh", &["pr", "list"], out.code, &out.stderr);
+        return None;
+    }
+    serde_json::from_str(&out.stdout).ok()
 }
 
 /// PRs whose head is `branch`, for the one-branch session nudge: far
@@ -149,41 +149,40 @@ pub(crate) fn lookup_branch_prs_for_head(
     if !url.contains("github.com") {
         return None;
     }
-    let (code, out) = probe_cmd(
-        "gh",
-        repo_root,
-        &[
-            "pr",
-            "list",
-            "--state",
-            "all",
-            "--head",
-            branch,
-            "--json",
-            "number,state,headRefName,headRefOid,baseRefName",
-        ],
-        timeout,
-    )?;
-    (code == 0).then(|| serde_json::from_str(&out).ok())?
+    let out = GhClient::in_dir(repo_root)
+        .call_with_deadline(
+            GhRequest::PrList {
+                state: "all",
+                limit: None,
+                head: Some(branch),
+                json_fields: "number,state,headRefName,headRefOid,baseRefName",
+            },
+            timeout,
+        )
+        .ok()?;
+    if out.code != 0 {
+        log_probe_stderr("gh", &["pr", "list"], out.code, &out.stderr);
+        return None;
+    }
+    serde_json::from_str(&out.stdout).ok()
 }
 
 /// The repository's `delete_branch_on_merge`, through `gh api`.
 pub(crate) fn lookup_delete_on_merge(repo_root: &Path) -> Option<bool> {
-    let (code, out) = probe_cmd(
-        "gh",
-        repo_root,
-        &[
-            "api",
-            "repos/{owner}/{repo}",
-            "--jq",
-            ".delete_branch_on_merge",
-        ],
-        GH_SETTING_TIMEOUT,
-    )?;
-    if code != 0 {
+    let out = GhClient::in_dir(repo_root)
+        .call_with_deadline(
+            GhRequest::ApiJq {
+                endpoint: "repos/{owner}/{repo}",
+                jq: ".delete_branch_on_merge",
+            },
+            GH_SETTING_TIMEOUT,
+        )
+        .ok()?;
+    if out.code != 0 {
+        log_probe_stderr("gh", &["api"], out.code, &out.stderr);
         return None;
     }
-    match out.trim() {
+    match out.stdout.trim() {
         "true" => Some(true),
         "false" => Some(false),
         _ => None,

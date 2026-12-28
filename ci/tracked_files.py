@@ -44,6 +44,7 @@ def _git_status(root: Path) -> str | None:
             cwd=root,
             capture_output=True,
             text=True,
+            timeout=30,
         )
     except OSError:  # git is not installed
         return None

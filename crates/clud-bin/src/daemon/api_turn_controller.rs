@@ -376,7 +376,11 @@ fn drain_jsonl(
     // Exit is not end of output: the last lines can reach the capture queue
     // after the exit code on a loaded machine. `wait` runs running-process's
     // bounded capture drain, so the queue is complete once it returns (#2159).
-    let _ = process.wait(Some(Duration::from_secs(2)));
+    crate::subprocess::wait_for_capture_drain(
+        &process,
+        Duration::from_secs(2),
+        "api_turn_controller",
+    );
     process.drain_combined().into_iter().for_each(observe);
     result
 }

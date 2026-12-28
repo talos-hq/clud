@@ -39,8 +39,7 @@ def main() -> int:
     native = _native_path()
     if native is None:
         print(
-            "[block-bad-cmd hook] CLUD_EXE is not a clud executable; "
-            "reinstall or upgrade clud.",
+            "[block-bad-cmd hook] CLUD_EXE is not a clud executable; reinstall or upgrade clud.",
             file=sys.stderr,
         )
         return 1
@@ -52,11 +51,11 @@ def main() -> int:
             stderr=PIPE,
             text=False,
             check=False,
+            timeout=30,
         )
     except FileNotFoundError:
         print(
-            "[block-bad-cmd hook] the launching clud disappeared; "
-            "reinstall or upgrade clud.",
+            "[block-bad-cmd hook] the launching clud disappeared; reinstall or upgrade clud.",
             file=sys.stderr,
         )
         return 1

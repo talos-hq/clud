@@ -22,18 +22,19 @@ def test_bundle_scratch_does_not_collide_with_the_build_entrypoint() -> None:
     assert bundle.CI_SCRATCH != bundle.ROOT / "build"
 
 
-def test_linux_runner_wraps_cargo_with_memory_limit(monkeypatch) -> None:
+def test_linux_runner_applies_rlimit_without_shell_wrapper(monkeypatch) -> None:
     from ci import platforms as ci_platform
 
     monkeypatch.setattr(ci_platform, "host_system", lambda: "Linux")
-    assert xbuild._run_argv(["cargo", "clippy"]) == [
-        "bash",
-        "-c",
-        'ulimit -v 13000000; exec "$@"',
-        "clud-xbuild",
-        "cargo",
-        "clippy",
-    ]
+    assert xbuild._run_argv(["cargo", "clippy"]) == ["cargo", "clippy"]
+    if ci_platform.IS_LINUX:
+        import resource
+
+        before = resource.getrlimit(resource.RLIMIT_AS)
+        with xbuild._linux_memory_limit():
+            during = resource.getrlimit(resource.RLIMIT_AS)
+            assert during[0] <= xbuild.LINUX_BUILD_AS_LIMIT_BYTES
+        assert resource.getrlimit(resource.RLIMIT_AS) == before
 
 
 def test_non_linux_runner_does_not_wrap_cargo(monkeypatch) -> None:

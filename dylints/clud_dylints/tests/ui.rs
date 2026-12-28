@@ -8,12 +8,15 @@ const LINTS: &[&str] = &[
     "ban_discarded_wait_result",
     "ban_live_tui_stderr",
     "ban_manual_slash_normalize",
+    "ban_raw_command_new",
     "ban_raw_local_socket_name",
     "ban_raw_pid_signal",
     "ban_raw_std_env_consts_cmp",
     "ban_raw_target_triple_string_ops",
     "ban_sqlite_open_in_loop",
     "ban_stringly_closed_set_struct_field",
+    "ban_swallowed_child_stdio",
+    "ban_tool_argv_outside_manifest",
     "ban_untimed_blocking",
     "enforce_lokr_boundary",
     "enforce_platform_boundary",
@@ -119,4 +122,22 @@ fn ban_raw_pid_signal() {
 #[test]
 fn ban_raw_local_socket_name() {
     run_only("ban_raw_local_socket_name", &["ban_raw_local_socket_name"]);
+}
+
+#[test]
+fn ban_swallowed_child_stdio() {
+    run_only("ban_swallowed_child_stdio", &["ban_swallowed_child_stdio"]);
+}
+
+#[test]
+fn ban_raw_command_new() {
+    run_only("ban_raw_command_new", &["ban_raw_command_new"]);
+}
+
+#[test]
+fn ban_tool_argv_outside_manifest() {
+    run_only(
+        "ban_tool_argv_outside_manifest",
+        &["ban_tool_argv_outside_manifest"],
+    );
 }

@@ -20,7 +20,7 @@ use crate::gc::worktree_root::is_under_worktree_root;
 use crate::session_registry::{LivenessProbe, OsLivenessProbe};
 use crate::worktrees::{parse_worktree_porcelain, WorktreeEntry};
 
-use super::extern_repo::{git_discovery_env_is_poisoned, probe_cmd};
+use super::extern_repo::{git_discovery_env_is_poisoned, log_probe_stderr, probe_cmd_streams};
 use super::repo_worktree::{
     repo_worktree_verdict, reserved_dir_verdict, PrFact, RepoWorktreeFacts, RepoWorktreeVerdict,
     ReservedDirFacts,
@@ -148,9 +148,12 @@ pub(super) fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     let timeout = crate::test_env::scaled(GIT_TIMEOUT);
     #[cfg(not(test))]
     let timeout = GIT_TIMEOUT;
-    match probe_cmd("git", cwd, args, timeout)? {
-        (0, out) => Some(out),
-        _ => None,
+    let (code, out, err) = probe_cmd_streams("git", cwd, args, timeout)?;
+    if code == 0 {
+        Some(out)
+    } else {
+        log_probe_stderr("git", args, code, &err);
+        None
     }
 }
 
@@ -170,25 +173,22 @@ pub(crate) fn lookup_prs_with_timeout(
     if !url.contains("github.com") {
         return None;
     }
-    let (code, out) = probe_cmd(
-        "gh",
-        repo_root,
-        &[
-            "pr",
-            "list",
-            "--state",
-            "all",
-            "--limit",
-            "500",
-            "--json",
-            "number,state,headRefName,headRefOid",
-        ],
-        gh_timeout,
-    )?;
-    if code != 0 {
+    let out = crate::tools::gh::GhClient::in_dir(repo_root)
+        .call_with_deadline(
+            crate::tools::gh::GhRequest::PrList {
+                state: "all",
+                limit: Some(500),
+                head: None,
+                json_fields: "number,state,headRefName,headRefOid",
+            },
+            gh_timeout,
+        )
+        .ok()?;
+    if out.code != 0 {
+        log_probe_stderr("gh", &["pr", "list"], out.code, &out.stderr);
         return None;
     }
-    serde_json::from_str(&out).ok()
+    serde_json::from_str(&out.stdout).ok()
 }
 
 pub(super) fn default_ref(cwd: &Path) -> Option<String> {
@@ -239,15 +239,22 @@ pub(super) fn tip_covered_by(cwd: &Path, tip: &str, head: &str) -> Option<bool> 
     if tip == head {
         return Some(true);
     }
-    match probe_cmd(
-        "git",
-        cwd,
-        &["merge-base", "--is-ancestor", tip, head],
-        GIT_TIMEOUT,
-    )? {
-        (0, _) => Some(true),
-        (1, _) => Some(false),
-        _ => None,
+    let out = crate::tools::git::GitClient::in_dir(cwd)
+        .call_with_deadline(
+            crate::tools::git::GitRequest::MergeBaseIsAncestor {
+                ancestor: tip,
+                descendant: head,
+            },
+            GIT_TIMEOUT,
+        )
+        .ok()?;
+    match out.code {
+        0 => Some(true),
+        1 => Some(false),
+        code => {
+            log_probe_stderr("git", &["merge-base", "--is-ancestor"], code, &out.stderr);
+            None
+        }
     }
 }
 

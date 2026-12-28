@@ -113,6 +113,8 @@ pub fn set_read_timeout(channel: &Channel, timeout: Option<Duration>) -> io::Res
 pub fn spawn(argv: &[String]) -> io::Result<(Child, Channel)> {
     let mut words: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
     words.extend(SESSION_ARGS.iter().map(Into::into));
+    // reason: lokr is a long-lived secret-prompt session over stdin/stdout pipes; suppressing stderr prevents secret-adjacent leakage and unread-pipe deadlocks
+    #[cfg_attr(dylint_lib = "clud_dylints", allow(ban_swallowed_child_stdio))]
     let stdio = running_process::SpawnStdio {
         stdin: running_process::StdioSource::Pipe,
         stdout: running_process::StdioSource::Pipe,

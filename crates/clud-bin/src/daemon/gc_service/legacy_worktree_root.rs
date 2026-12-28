@@ -77,16 +77,17 @@ fn move_entry(from: &Path, to: &Path) -> Result<(), String> {
         return std::fs::rename(from, to).map_err(|error| error.to_string());
     }
     let main = main_repository(from)?;
-    let (from_text, to_text) = (from.to_string_lossy(), to.to_string_lossy());
-    match super::extern_repo::probe_cmd_streams(
-        "git",
-        &main,
-        &["worktree", "move", &from_text, &to_text],
+    match crate::tools::git::GitClient::in_dir(&main).call_with_deadline(
+        crate::tools::git::GitRequest::WorktreeMove { from, to },
         GIT_MOVE_TIMEOUT,
     ) {
-        Some((0, _, _)) => Ok(()),
-        Some((code, _, err)) => Err(format!("git worktree move exited {code}: {}", err.trim())),
-        None => Err("git worktree move timed out or failed to start".to_string()),
+        Ok(out) if out.code == 0 => Ok(()),
+        Ok(out) => Err(format!(
+            "git worktree move exited {}: {}",
+            out.code,
+            out.error_excerpt()
+        )),
+        Err(_) => Err("git worktree move timed out or failed to start".to_string()),
     }
 }
 
@@ -94,15 +95,24 @@ const GIT_MOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120
 
 /// The main working tree of the repository `worktree` belongs to.
 fn main_repository(worktree: &Path) -> Result<PathBuf, String> {
-    let out = super::extern_repo::probe_cmd(
-        "git",
-        worktree,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        GIT_MOVE_TIMEOUT,
-    )
-    .filter(|(code, _)| *code == 0)
-    .ok_or("git rev-parse --git-common-dir failed")?;
-    let common = PathBuf::from(out.1.trim());
+    let out = crate::tools::git::GitClient::in_dir(worktree)
+        .call_with_deadline(
+            crate::tools::git::GitRequest::RevParseGitCommonDir { absolute: true },
+            GIT_MOVE_TIMEOUT,
+        )
+        .map_err(|_| "git rev-parse --git-common-dir timed out or failed to start".to_string())?;
+    if out.code != 0 {
+        let excerpt = out.error_excerpt();
+        return Err(if excerpt.is_empty() {
+            format!("git rev-parse --git-common-dir failed (exit {})", out.code)
+        } else {
+            format!(
+                "git rev-parse --git-common-dir failed (exit {}): {excerpt}",
+                out.code
+            )
+        });
+    }
+    let common = PathBuf::from(out.stdout.trim());
     Ok(match common.file_name() {
         Some(name) if name == ".git" => common.parent().map_or(common.clone(), Path::to_path_buf),
         _ => common,

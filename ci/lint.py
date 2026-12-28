@@ -13,10 +13,10 @@ if str(ROOT) not in sys.path:
 from ci import process  # noqa: E402
 
 
-def run(cmd: list[str]) -> int:
+def run(cmd: list[str], *, timeout: int | float = 600) -> int:
     from ci.env import clean_env
 
-    return process.run(cmd, cwd=ROOT, env=clean_env()).returncode
+    return process.run(cmd, cwd=ROOT, env=clean_env(), timeout=timeout).returncode
 
 
 # `soldr lint` steps that need no compile, by their `--only` names. soldr rejects
@@ -88,7 +88,10 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
     from ci.env import soldr_path
     from ci.fetch_fallbacks import main as check_fetch_fallbacks
     from ci.harness_budget import main as check_harness_budget
+    from ci.indirect_launch_ratchet import main as check_indirect_launch_ratchet
     from ci.installer_workflow_spec import main as check_installer_workflow_spec
+    from ci.python_process_timeouts import main as check_python_process_timeouts
+    from ci.swallowed_stdio_ratchet import main as check_swallowed_stdio_ratchet
 
     soldr = soldr_path()
     if soldr is None and not (static_only and within_soldr_lint):
@@ -154,6 +157,18 @@ def main(argv: list[str] | None = None) -> int:  # noqa: C901
         return 1
     if check_installer_workflow_spec(["--check"]) != 0:
         return 1
+    # #3554: explicit timeouts on production Python process spawns and bounded
+    # asyncio subprocess communication / stderr capture.
+    if check_python_process_timeouts() != 0:
+        return 1
+    # #3554: zero-slack ratchet for swallowed child stdio across Python, shell,
+    # GitHub Actions workflows, and Rust allow-reason comments.
+    if check_swallowed_stdio_ratchet([]) != 0:
+        return 1
+    # #3554: zero-slack ratchet for indirect shell launches and ToolManifest
+    # boundary enforcement under `crates/clud-bin/src/tools/`.
+    if check_indirect_launch_ratchet([]) != 0:
+        return 1
     if static_only or soldr is None:
         return 0
     return 1 if run_soldr_lint(rust_lint_argv(soldr, host_only)) != 0 else 0
@@ -170,7 +185,7 @@ def run_soldr_lint(argv: list[str]) -> int:
     from ci.env import clean_env
 
     env = {**clean_env(), STATIC_DONE_ENV: "1"}
-    return process.run(argv, cwd=ROOT, env=env).returncode
+    return process.run(argv, cwd=ROOT, env=env, timeout=1800).returncode
 
 
 if __name__ == "__main__":

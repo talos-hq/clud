@@ -15,6 +15,7 @@ from clud.backend_protocol import Backend
 
 _STARTUP_TIMEOUT = 30
 _STOP_TIMEOUT = 10
+_STDERR_TAIL_LIMIT = 4096
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,7 @@ class GatewayManager:
         self._process: asyncio.subprocess.Process | None = None
         self._connection: GatewayConnection | None = None
         self._drains: list[asyncio.Task] = []
+        self._stderr_tail: bytearray = bytearray()
 
     def _running(self) -> bool:
         return self._process is not None and self._process.returncode is None
@@ -113,7 +115,10 @@ class GatewayManager:
                 stderr = self._process.stderr
                 if stdout is None or stderr is None:
                     raise ValueError("gateway subprocess missing stdout/stderr pipes")
-                self._drains = [asyncio.create_task(self._discard(stderr))]
+                self._stderr_tail = bytearray()
+                self._drains = [
+                    asyncio.create_task(self._capture_stderr_tail(stderr, self._stderr_tail))
+                ]
                 line = await asyncio.wait_for(stdout.readline(), timeout=_STARTUP_TIMEOUT)
                 url = _parse_gateway_url(line.decode("utf-8", "replace").strip())
                 self._connection = GatewayConnection(selection, url, token)
@@ -125,7 +130,8 @@ class GatewayManager:
                 raise
             except (OSError, ValueError, asyncio.TimeoutError):
                 await self._stop()
-                return {
+                stderr_excerpt = self._format_stderr_tail(token)
+                payload: dict[str, object] = {
                     "error": "gateway startup failed or timed out",
                     "remedy": (
                         "Check the port and upstream credentials: clud auth login codex "
@@ -133,10 +139,30 @@ class GatewayManager:
                         "ANTHROPIC_API_KEY for Claude; clud auth login openrouter for OpenRouter"
                     ),
                 }
+                if stderr_excerpt:
+                    payload["stderr_tail"] = stderr_excerpt
+                return payload
+
+    @staticmethod
+    async def _capture_stderr_tail(stream: asyncio.StreamReader, tail: bytearray) -> None:
+        """Drain stderr continuously while retaining a bounded tail for startup diagnostics."""
+        while chunk := await stream.read(4096):
+            tail.extend(chunk)
+            overflow = len(tail) - _STDERR_TAIL_LIMIT
+            if overflow > 0:
+                del tail[:overflow]
+
+    def _format_stderr_tail(self, token: str) -> str:
+        raw = bytes(self._stderr_tail).decode("utf-8", "replace").strip()
+        if not raw:
+            return ""
+        if token:
+            raw = raw.replace(token, "[redacted]")
+        return raw
 
     @staticmethod
     async def _discard(stream: asyncio.StreamReader) -> None:
-        # Drain without retaining/logging provider output or secret-bearing diagnostics.
+        # Drain stdout after reading the startup banner so the child never blocks on a full pipe.
         while await stream.read(8192):
             pass
 

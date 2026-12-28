@@ -30,6 +30,7 @@ Design: docs/architecture/ci.md
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -37,7 +38,7 @@ import shlex
 import shutil
 import sys
 import tempfile
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Iterator, Mapping, MutableMapping
 from pathlib import Path
 from typing import TextIO
 
@@ -95,18 +96,41 @@ def _is_windows(target: str) -> bool:
     return "windows" in target
 
 
-def _run_argv(argv: list[str]) -> list[str]:
-    """Apply Linux's build memory limit without bypassing running-process.
+LINUX_BUILD_AS_LIMIT_BYTES = 13_000_000 * 1024
 
-    `running_process` intentionally rejects Python's `preexec_fn`. Use a small
-    argv-only Bash wrapper on Linux instead: it applies the same 13 GB virtual
-    memory cap the old pre-exec hook supplied, then replaces itself with cargo.
-    """
+
+def _run_argv(argv: list[str]) -> list[str]:
+    """Return direct argv without a shell wrapper; Linux memory caps use RLIMIT_AS."""
+    return list(argv)
+
+
+@contextlib.contextmanager
+def _linux_memory_limit(limit_bytes: int = LINUX_BUILD_AS_LIMIT_BYTES) -> Iterator[None]:
+    """Apply Linux's 13 GB virtual-memory cap via ``resource.setrlimit`` without a shell."""
     from ci.platforms import host_system
 
     if host_system() != "Linux":
-        return argv
-    return ["bash", "-c", 'ulimit -v 13000000; exec "$@"', "clud-xbuild", *argv]
+        yield
+        return
+    try:
+        import resource
+    except ImportError:
+        yield
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    new_soft = min(limit_bytes, hard) if hard != resource.RLIM_INFINITY else limit_bytes
+    if soft != resource.RLIM_INFINITY:
+        new_soft = min(new_soft, soft)
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (new_soft, hard))
+    except (OSError, ValueError):
+        yield
+        return
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
 
 
 def target_env(target: str, env: dict[str, str]) -> EnvDict:
@@ -231,7 +255,8 @@ def cargo_argv(subcommand: list[str], target: str, strategy: str) -> list[str]:
 def run(argv: list[str], env: dict[str, str]) -> int:
     command = _run_argv(argv)
     print(f"+ {' '.join(command)}", flush=True)
-    return process.run(command, cwd=ROOT, env=env).returncode
+    with _linux_memory_limit():
+        return process.run(command, cwd=ROOT, env=env, timeout=3600).returncode
 
 
 def cargo_target_dir(env: dict[str, str], default: Path) -> Path:
@@ -280,7 +305,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
         args.strategy,
     )
     print(f"+ {' '.join(harness)}", flush=True)
-    proc = process.run(harness, cwd=ROOT, env=env, capture_output=True, text=True)
+    proc = process.run(harness, cwd=ROOT, env=env, capture_output=True, text=True, timeout=3600)
     messages = cargo_messages.parse(proc.stdout or "")
     _write_terminated(sys.stderr, proc.stderr or "")
     if proc.returncode != 0:
@@ -349,7 +374,12 @@ def cmd_standalone(args: argparse.Namespace) -> int:
         staged.chmod(0o755)
         if not defer_native_check:
             result = process.run(
-                [str(staged), "--version"], cwd=ROOT, env=env, capture_output=True, text=True
+                [str(staged), "--version"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
             if result.returncode != 0 or result.stdout.strip() != f"clud {version}":
                 raise ValueError(
@@ -396,7 +426,9 @@ def cmd_candidate(args: argparse.Namespace) -> int:
         verify_format(payload, kind, arch)
     if os_name != "windows":
         destination.chmod(0o755)
-    source_sha = process.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT).strip()
+    source_sha = str(
+        process.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, timeout=30)
+    ).strip()
     metadata = {
         "source_sha": source_sha,
         "target": args.target,
@@ -658,7 +690,9 @@ def _rustc_version_fingerprint(env: dict[str, str]) -> str | None:
 
         soldr = env.get("SOLDR_BINARY") or soldr_path(env)
         argv = [soldr, "rustc", "-vV"] if soldr else ["rustc", "-vV"]
-        result = process.run(argv, cwd=ROOT, env=env, capture_output=True, text=True, check=False)
+        result = process.run(
+            argv, cwd=ROOT, env=env, capture_output=True, text=True, check=False, timeout=30
+        )
     except OSError:
         return None
     if result.returncode != 0:
@@ -674,7 +708,7 @@ def _host_triple() -> str | None:
 
         soldr = soldr_path()
         argv = [soldr, "rustc", "-vV"] if soldr else ["rustc", "-vV"]
-        result = process.run(argv, capture_output=True, text=True, check=False)
+        result = process.run(argv, capture_output=True, text=True, check=False, timeout=30)
     except OSError:
         return None
     for line in (result.stdout or "").splitlines():
@@ -754,7 +788,7 @@ def prepare_toolchain_locally(
         env_file = Path(tmp) / "github.env"
         command = [soldr, "prepare", "--target", target, "--github-env", str(env_file)]
         print(f"+ {' '.join(command)}", flush=True)
-        result = process.run(command, cwd=ROOT, env=dict(env), check=False)
+        result = process.run(command, cwd=ROOT, env=dict(env), check=False, timeout=1800)
         if result.returncode != 0:
             raise SystemExit(
                 f"error: `soldr prepare --target {target}` exited {result.returncode}; "

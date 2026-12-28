@@ -317,12 +317,14 @@ fn run_baseline(script: &str) -> Result<String, String> {
     command.current_dir(cwd.path());
     let mut output =
         kernal_api::platform::fs::temporary_file().map_err(|error| error.to_string())?;
+    let mut stderr_file =
+        kernal_api::platform::fs::temporary_file().map_err(|error| error.to_string())?;
     let mut child = spawn_with_env_policy(
         &mut command,
         SpawnStdio {
             stdin: StdioSource::Null,
             stdout: StdioSource::File(&output),
-            stderr: StdioSource::Null,
+            stderr: StdioSource::File(&stderr_file),
             drain_timeout: Some(Duration::from_secs(1)),
             show_console: false,
         },
@@ -341,7 +343,19 @@ fn run_baseline(script: &str) -> Result<String, String> {
         thread::sleep(Duration::from_millis(20));
     };
     if code != 0 {
-        return Err(format!("OS-built User environment probe exited {code}"));
+        let mut stderr_bytes = Vec::new();
+        if stderr_file.seek(SeekFrom::Start(0)).is_ok() {
+            let _ = (&mut stderr_file)
+                .take(4 * 1024)
+                .read_to_end(&mut stderr_bytes);
+        }
+        let excerpt = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        if excerpt.is_empty() {
+            return Err(format!("OS-built User environment probe exited {code}"));
+        }
+        return Err(format!(
+            "OS-built User environment probe exited {code}: {excerpt}"
+        ));
     }
     output
         .seek(SeekFrom::Start(0))

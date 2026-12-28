@@ -211,15 +211,23 @@ class CommandOutput:
     stdout: str
 
 
-def _out(argv: Sequence[str]) -> CommandOutput:
-    res = process.run(list(argv), cwd=ROOT, capture_output=True, text=True, check=False)
+def _out(argv: Sequence[str], *, timeout: int | float = 60) -> CommandOutput:
+    res = process.run(
+        list(argv), cwd=ROOT, capture_output=True, text=True, check=False, timeout=timeout
+    )
     return CommandOutput(returncode=res.returncode, stdout=(res.stdout or "").strip())
 
 
-def _step(argv: Sequence[str], *, env: Mapping[str, str] | None = None) -> int:
+def _step(
+    argv: Sequence[str], *, env: Mapping[str, str] | None = None, timeout: int | float = 1800
+) -> int:
     print(f"./push: $ {' '.join(argv)}", flush=True)
     return process.run(
-        list(argv), cwd=ROOT, env=None if env is None else dict(env), check=False
+        list(argv),
+        cwd=ROOT,
+        env=None if env is None else dict(env),
+        check=False,
+        timeout=timeout,
     ).returncode
 
 

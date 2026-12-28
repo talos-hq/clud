@@ -379,6 +379,28 @@ def _is_antigravity_subcommand_error(err_text: str) -> bool:
     return "antigravity cannot be combined" in err_text.lower()
 
 
+_CLI_API_INFO_TIMEOUT = 30.0
+_CLI_DRY_RUN_TIMEOUT = 60.0
+
+
+async def _communicate_bounded(
+    proc: asyncio.subprocess.Process, timeout: float
+) -> tuple[bytes, bytes]:
+    """Run ``proc.communicate()`` with a hard timeout, killing and reaping on expiry."""
+    try:
+        return await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            pass
+        raise
+
+
 async def _run_api_info_cli(clud_bin: str, *extra_args: str) -> tuple[DaemonEndpoint | None, str]:
     """Invoke ``<clud_bin> [*extra_args] daemon api-info --json``."""
     try:
@@ -393,7 +415,10 @@ async def _run_api_info_cli(clud_bin: str, *extra_args: str) -> tuple[DaemonEndp
         )
     except FileNotFoundError:
         return None, f"clud binary '{clud_bin}' not found"
-    out, err = await proc.communicate()
+    try:
+        out, err = await _communicate_bounded(proc, _CLI_API_INFO_TIMEOUT)
+    except asyncio.TimeoutError:
+        return None, f"clud daemon api-info timed out after {int(_CLI_API_INFO_TIMEOUT)}s"
     if proc.returncode != 0:
         return None, err.decode("utf-8", "replace").strip()
     try:
@@ -2293,7 +2318,10 @@ async def dry_run(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    out, err = await proc.communicate()
+    try:
+        out, err = await _communicate_bounded(proc, _CLI_DRY_RUN_TIMEOUT)
+    except asyncio.TimeoutError:
+        return _dump({"error": f"clud --dry-run timed out after {int(_CLI_DRY_RUN_TIMEOUT)}s"})
     raw = out.decode("utf-8", "replace")
     start, end = raw.find("{"), raw.rfind("}")
     if start != -1 and end > start:

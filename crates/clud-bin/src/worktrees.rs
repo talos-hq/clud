@@ -276,7 +276,9 @@ fn plan_in(
     env: &CleanEnv<'_>,
 ) -> Result<(Vec<Classified>, Plan), String> {
     let main_repo = main_repo.to_path_buf();
-    let raw = run_git(&main_repo, &["worktree", "list", "--porcelain"])?;
+    let raw = crate::tools::git::GitClient::in_dir(&main_repo)
+        .stdout_ok(crate::tools::git::GitRequest::WorktreeListPorcelain)
+        .map_err(|err| err.to_string())?;
     let entries = parse_worktree_porcelain(&raw);
 
     // Issue #1606: the daemon's squash-aware verdict for every worktree,
@@ -975,10 +977,9 @@ pub fn locate_main_repo_root() -> Result<PathBuf, String> {
 /// to resolve from the tool call's reported `cwd`, which can differ from the
 /// hook process's own cwd).
 pub fn locate_main_repo_root_from(start: &Path) -> Result<PathBuf, String> {
-    let out = run_git(
-        start,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
+    let out = crate::tools::git::GitClient::in_dir(start)
+        .stdout_ok(crate::tools::git::GitRequest::RevParseGitCommonDir { absolute: true })
+        .map_err(|err| err.to_string())?;
     let common = PathBuf::from(out.trim());
     // `--git-common-dir` points at `<main>/.git` (or a bare repo dir). The
     // main worktree is its parent. If the path's filename is `.git`, take
@@ -1069,8 +1070,9 @@ pub(crate) fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
 /// Any unexpected git error is treated as `Dirty` (safer default — we'd
 /// rather skip than mistakenly remove).
 pub fn classify_status(path: &Path) -> WorktreeStatus {
+    let git = crate::tools::git::GitClient::in_dir(path);
     // Dirty check first — cheap and definitive.
-    match run_git(path, &["status", "--porcelain"]) {
+    match git.stdout_ok(crate::tools::git::GitRequest::StatusPorcelain) {
         Ok(out) if !out.trim().is_empty() => return WorktreeStatus::Dirty,
         Ok(_) => {}
         Err(_) => return WorktreeStatus::Dirty,
@@ -1079,10 +1081,11 @@ pub fn classify_status(path: &Path) -> WorktreeStatus {
     // Branch-gone check via `git for-each-ref` over the current branch.
     // `git rev-parse --abbrev-ref HEAD` yields the branch name; "HEAD"
     // means detached.
-    let branch = match run_git(path, &["rev-parse", "--abbrev-ref", "HEAD"]) {
-        Ok(s) => s.trim().to_string(),
-        Err(_) => return WorktreeStatus::Dirty,
-    };
+    let branch =
+        match git.stdout_ok(crate::tools::git::GitRequest::RevParseAbbrevRef { rev: "HEAD" }) {
+            Ok(s) => s.trim().to_string(),
+            Err(_) => return WorktreeStatus::Dirty,
+        };
     if branch == "HEAD" || branch.is_empty() {
         return WorktreeStatus::NoUpstream;
     }
@@ -1090,27 +1093,29 @@ pub fn classify_status(path: &Path) -> WorktreeStatus {
     // Use `git for-each-ref --format='%(upstream:track)'` to detect [gone].
     // The format produces literally "[gone]" if the upstream has been
     // deleted, "[ahead N]" / "[behind N]" / empty otherwise.
-    let track = run_git(
-        path,
-        &[
-            "for-each-ref",
-            "--format=%(upstream:track)",
-            &format!("refs/heads/{}", branch),
-        ],
-    )
-    .unwrap_or_default();
+    let ref_name = format!("refs/heads/{branch}");
+    let track = git
+        .stdout_ok(crate::tools::git::GitRequest::ForEachRefUpstreamTrack {
+            ref_name: &ref_name,
+        })
+        .unwrap_or_default();
     if track.contains("gone") {
         return WorktreeStatus::BranchGone;
     }
 
     // Does the branch have an upstream at all? `rev-parse @{u}` errors when
     // there's no upstream — that's the "no-upstream" signal.
-    if run_git(path, &["rev-parse", "--abbrev-ref", "@{u}"]).is_err() {
+    if git
+        .stdout_ok(crate::tools::git::GitRequest::RevParseAbbrevRef { rev: "@{u}" })
+        .is_err()
+    {
         return WorktreeStatus::NoUpstream;
     }
 
     // Unpushed commits?
-    match run_git(path, &["rev-list", "--count", "@{u}..HEAD"]) {
+    match git.stdout_ok(crate::tools::git::GitRequest::RevListCount {
+        range: "@{u}..HEAD",
+    }) {
         Ok(out) => {
             let n: u64 = out.trim().parse().unwrap_or(0);
             if n > 0 {

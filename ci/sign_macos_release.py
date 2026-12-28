@@ -423,7 +423,7 @@ def sign_dist(dist_dir: Path, config: SigningConfig, tool_dir: Path) -> None:
         def sign_files(label: str, files: list[Path]) -> None:
             for path in files:
                 print(f"rcodesign: signing {label}:{path.name} as {config.identity}")
-                process.run(sign_command(rcodesign, p12, password, path), check=True)
+                process.run(sign_command(rcodesign, p12, password, path), check=True, timeout=300)
 
         failures = []
         for wheel in macos_wheels(dist_dir):
@@ -434,9 +434,9 @@ def sign_dist(dist_dir: Path, config: SigningConfig, tool_dir: Path) -> None:
         raise SigningError("unsigned macOS release binaries:\n" + "\n".join(failures))
 
 
-def _quiet(command: list[str]) -> QuietOutput:
+def _quiet(command: list[str], *, timeout: int | float = 1800) -> QuietOutput:
     """Run without ever echoing ``command``: notarytool's argv holds the password."""
-    completed = process.run(command, capture_output=True, text=True, check=False)
+    completed = process.run(command, capture_output=True, text=True, check=False, timeout=timeout)
     return QuietOutput(completed.returncode, completed.stdout or "", completed.stderr or "")
 
 
@@ -524,8 +524,8 @@ def verify_dist(dist_dir: Path, identity: str) -> None:
         raise SigningError("unsigned macOS release binaries:\n" + "\n".join(failures))
 
 
-def _output(command: list[str]) -> CommandOutput:
-    completed = process.run(command, capture_output=True, text=True, check=False)
+def _output(command: list[str], *, timeout: int | float = 120) -> CommandOutput:
+    completed = process.run(command, capture_output=True, text=True, check=False, timeout=timeout)
     return CommandOutput(completed.returncode, f"{completed.stdout or ''}{completed.stderr or ''}")
 
 
@@ -585,7 +585,11 @@ def smoke_dist(dist_dir: Path, identity: str, version: str | None) -> None:
                 print(f"skip-exec (non-host arch without Rosetta): {wheel.name}")
                 continue
             out = process.run(
-                [str(clud), "--version"], capture_output=True, text=True, check=True
+                [str(clud), "--version"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
             ).stdout.strip()
             print(out)
             executed_native += 1

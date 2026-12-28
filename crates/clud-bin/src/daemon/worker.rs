@@ -546,7 +546,11 @@ fn run_repeat_once(
     loop {
         if !identity_is_alive(daemon) {
             let _ = process.kill();
-            let _ = process.wait(Some(Duration::from_secs(2)));
+            crate::subprocess::reap_after_kill(
+                &process,
+                Duration::from_secs(2),
+                "daemon worker orphan kill",
+            );
             report_worker_state(shared.set_exit_code(137));
             return false;
         }
@@ -571,7 +575,7 @@ fn run_repeat_once(
     // Exit is not end of output: the last lines can reach the capture queue
     // after the exit code on a loaded machine. `wait` runs running-process's
     // bounded capture drain, so the queue is complete once it returns (#2159).
-    let _ = process.wait(Some(Duration::from_secs(2)));
+    crate::subprocess::wait_for_capture_drain(&process, Duration::from_secs(2), "daemon worker");
     for event in process.drain_combined() {
         let mut chunk = event.line;
         chunk.push(b'\n');

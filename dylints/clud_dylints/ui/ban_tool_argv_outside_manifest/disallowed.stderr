@@ -1,0 +1,38 @@
+error: `std::process::Command::new` is forbidden inside `crates/clud-bin/src/tools/<tool>/` outside `manifest.rs` / `*_manifest.rs`; render argv inside `ToolManifest::render` (#3554)
+  --> $DIR/disallowed.rs:18:19
+   |
+LL |     let mut cmd = Command::new("git");
+   |                   ^^^^^^^^^^^^
+   |
+note: the lint level is defined here
+  --> $DIR/disallowed.rs:1:24
+   |
+LL | #![deny(unknown_lints, ban_tool_argv_outside_manifest)]
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `std::process::Command::arg` is forbidden inside `crates/clud-bin/src/tools/<tool>/` outside `manifest.rs` / `*_manifest.rs`; render argv inside `ToolManifest::render` (#3554)
+  --> $DIR/disallowed.rs:19:5
+   |
+LL |     cmd.arg("status");
+   |     ^^^^^^^^^^^^^^^^^
+
+error: `std::process::Command::args` is forbidden inside `crates/clud-bin/src/tools/<tool>/` outside `manifest.rs` / `*_manifest.rs`; render argv inside `ToolManifest::render` (#3554)
+  --> $DIR/disallowed.rs:20:5
+   |
+LL |     cmd.args(["--porcelain"]);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `NativeProcess::new` is forbidden inside `crates/clud-bin/src/tools/<tool>/` outside `manifest.rs` / `*_manifest.rs`; render argv inside `ToolManifest::render` (#3554)
+  --> $DIR/disallowed.rs:21:13
+   |
+LL |     let _ = NativeProcess::new();
+   |             ^^^^^^^^^^^^^^^^^^
+
+error: `CommandSpec::Argv` is forbidden inside `crates/clud-bin/src/tools/<tool>/` outside `manifest.rs` / `*_manifest.rs`; render argv inside `ToolManifest::render` (#3554)
+  --> $DIR/disallowed.rs:22:13
+   |
+LL |     let _ = CommandSpec::Argv(vec!["git".into()]);
+   |             ^^^^^^^^^^^^^^^^^
+
+error: aborting due to 5 previous errors
+

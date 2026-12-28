@@ -17,12 +17,6 @@
 //! a launch at all (#1803) — it reads GitHub through `gh` and exits.
 
 use std::path::Path;
-use std::time::Duration;
-
-use running_process::ReadStatus;
-
-use crate::subprocess::ManagedSubprocess;
-use crate::win_creation_flags::invisible_helper_creationflags;
 
 /// Split a git remote URL into `(host, repo_path)`.
 ///
@@ -90,18 +84,11 @@ pub fn issues_url_from_remote(remote: &str) -> Result<String, String> {
 /// Read the `origin` remote URL from the git repo containing `cwd`.
 /// Returns `None` when git fails, there is no `origin`, or the value is blank.
 pub fn git_remote_url(cwd: &Path) -> Option<String> {
-    let argv = vec![
-        "git".to_string(),
-        "-C".to_string(),
-        cwd.to_string_lossy().to_string(),
-        "config".to_string(),
-        "--get".to_string(),
-        "remote.origin.url".to_string(),
-    ];
-    let (code, out) = run_captured(argv).ok()?;
-    if code != 0 {
-        return None;
-    }
+    let out = crate::tools::git::GitClient::in_dir(cwd)
+        .stdout_ok(crate::tools::git::GitRequest::ConfigGet {
+            key: "remote.origin.url",
+        })
+        .ok()?;
     let url = out.trim();
     if url.is_empty() {
         None
@@ -135,27 +122,6 @@ pub fn grind_notice(url: &str, color: bool) -> String {
     } else {
         format!("[clud] accessing {url} and grinding")
     }
-}
-
-fn run_captured(argv: Vec<String>) -> Result<(i32, String), String> {
-    let process = ManagedSubprocess::start_inheriting_env(
-        argv,
-        None,
-        true,
-        invisible_helper_creationflags(),
-    )?;
-    let mut buf = Vec::<u8>::new();
-    loop {
-        match process.read_stdout(Some(Duration::from_millis(100))) {
-            ReadStatus::Line(line) => buf.extend_from_slice(&line),
-            ReadStatus::Timeout => {
-                let _ = process.poll();
-            }
-            ReadStatus::Eof => break,
-        }
-    }
-    let code = process.wait(Some(Duration::from_secs(10)))?;
-    Ok((code, String::from_utf8_lossy(&buf).into_owned()))
 }
 
 #[cfg(test)]

@@ -151,8 +151,7 @@ Subcommands: init | up | run -- <cmd...> | shell | verify | clean | doctor
 def _project_key(path: Path) -> str:
     """Stable short hash of the absolute project path so two checkouts
     on the same host don't share build volumes by accident."""
-    return hashlib.blake2b(str(path.resolve()).encode("utf-8"),
-                           digest_size=6).hexdigest()
+    return hashlib.blake2b(str(path.resolve()).encode("utf-8"), digest_size=6).hexdigest()
 
 
 def _volume_name(path: Path, role: str) -> str:
@@ -189,8 +188,7 @@ def _label_args(path: Path, role: str) -> list[str]:
     return args
 
 
-def _docker(*args: str, check: bool = True,
-            capture: bool = False) -> CompletedProcess:
+def _docker(*args: str, check: bool = True, capture: bool = False) -> CompletedProcess:
     """Wrap docker so we can swap shells later if needed. On Windows we
     rely on Docker Desktop's CLI being on PATH; the harness assumes
     native path quoting (see SKILL.md `path-conversion` table)."""
@@ -200,6 +198,7 @@ def _docker(*args: str, check: bool = True,
         check=check,
         capture_output=capture,
         text=True,
+        timeout=3600,
     )
 
 
@@ -235,11 +234,14 @@ def cmd_up(path: Path) -> int:
     # image config that the running container still pins — the exact duplicate
     # buildup the issue reported. If the container already exists, just start it;
     # `clean` forces a rebuild after a Dockerfile change.
-    existing = _docker("ps", "-aq", "-f", f"name=^{name}$",
-                       capture=True, check=False).stdout.strip()
+    existing = _docker(
+        "ps", "-aq", "-f", f"name=^{name}$", capture=True, check=False
+    ).stdout.strip()
     if existing:
-        sys.stdout.write(f"container {name} already exists ({existing[:12]}) "
-                         f"— starting (run `clean` first to rebuild)\n")
+        sys.stdout.write(
+            f"container {name} already exists ({existing[:12]}) "
+            f"— starting (run `clean` first to rebuild)\n"
+        )
         _docker("start", name, check=False)
         return 0
 
@@ -250,32 +252,63 @@ def cmd_up(path: Path) -> int:
     # subsequent `docker run` needs; plain `docker build` is the fallback for
     # a Docker without buildx.
     if _ensure_builder():
-        _docker("buildx", "build", "--builder", BUILDER_NAME, "--load",
-                *_label_args(path, "image"),
-                "-t", image, "-f", str(dockerfile), str(stack_dir))
+        _docker(
+            "buildx",
+            "build",
+            "--builder",
+            BUILDER_NAME,
+            "--load",
+            *_label_args(path, "image"),
+            "-t",
+            image,
+            "-f",
+            str(dockerfile),
+            str(stack_dir),
+        )
     else:
-        _docker("build", *_label_args(path, "image"),
-                "-t", image, "-f", str(dockerfile), str(stack_dir))
+        _docker(
+            "build", *_label_args(path, "image"), "-t", image, "-f", str(dockerfile), str(stack_dir)
+        )
 
     vol_args = []
-    for role, mount in (("target", "/target"), ("cargo-home", "/cargo-home"),
-                        ("rustup-home", "/rustup-home"),
-                        ("cargo-chef", "/cargo-chef"),
-                        ("soldr-home", "/root/.soldr")):
+    for role, mount in (
+        ("target", "/target"),
+        ("cargo-home", "/cargo-home"),
+        ("rustup-home", "/rustup-home"),
+        ("cargo-chef", "/cargo-chef"),
+        ("soldr-home", "/root/.soldr"),
+    ):
         vol = _volume_name(path, role)
         # Pre-create the volume with labels; `docker run -v name:...` would
         # otherwise auto-create it unlabeled, invisible to label-scoped gc.
-        _docker("volume", "create", *_label_args(path, "volume"),
-                "--label", f"{LABEL_NS}.cache-role={role}", vol,
-                check=False, capture=True)
+        _docker(
+            "volume",
+            "create",
+            *_label_args(path, "volume"),
+            "--label",
+            f"{LABEL_NS}.cache-role={role}",
+            vol,
+            check=False,
+            capture=True,
+        )
         vol_args += ["-v", f"{vol}:{mount}"]
 
     sys.stdout.write(f"starting container {name}...\n")
-    _docker("run", "-d", "--init", "--name", name,
-            *_label_args(path, "container"),
-            "-v", f"{path.resolve()}:/src:ro",
-            *vol_args,
-            image, "tail", "-f", "/dev/null")
+    _docker(
+        "run",
+        "-d",
+        "--init",
+        "--name",
+        name,
+        *_label_args(path, "container"),
+        "-v",
+        f"{path.resolve()}:/src:ro",
+        *vol_args,
+        image,
+        "tail",
+        "-f",
+        "/dev/null",
+    )
     return 0
 
 
@@ -306,8 +339,7 @@ def cmd_run(path: Path, cmdline: list[str]) -> int:
 def cmd_shell(path: Path) -> int:
     name = _container_name(path)
     cmd_up(path)
-    rc = _docker("exec", "-it", "-w", "/src", name, "bash", "-l",
-                 check=False).returncode
+    rc = _docker("exec", "-it", "-w", "/src", name, "bash", "-l", check=False).returncode
     return rc
 
 
@@ -324,8 +356,7 @@ def cmd_verify(path: Path) -> int:
 def cmd_clean(path: Path) -> int:
     name = _container_name(path)
     _docker("rm", "-f", name, check=False)
-    for role in ("target", "cargo-home", "rustup-home", "cargo-chef",
-                 "soldr-home"):
+    for role in ("target", "cargo-home", "rustup-home", "cargo-chef", "soldr-home"):
         _docker("volume", "rm", _volume_name(path, role), check=False)
     sys.stdout.write(f"removed container + {STACK} volumes for {path}\n")
     return 0
@@ -348,9 +379,12 @@ def buildx_prune_args(threshold_hours: float, *, force: bool) -> list[str]:
     inferred from a live daemon CI cannot run.
     """
     args = [
-        "buildx", "prune",
-        "--builder", BUILDER_NAME,
-        "--filter", f"until={threshold_hours:g}h",
+        "buildx",
+        "prune",
+        "--builder",
+        BUILDER_NAME,
+        "--filter",
+        f"until={threshold_hours:g}h",
     ]
     if force:
         args.append("--force")
@@ -358,13 +392,11 @@ def buildx_prune_args(threshold_hours: float, *, force: bool) -> list[str]:
 
 
 def _buildx_available() -> bool:
-    return _docker("buildx", "version", capture=True,
-                   check=False).returncode == 0
+    return _docker("buildx", "version", capture=True, check=False).returncode == 0
 
 
 def _builder_exists() -> bool:
-    return _docker("buildx", "inspect", BUILDER_NAME,
-                   capture=True, check=False).returncode == 0
+    return _docker("buildx", "inspect", BUILDER_NAME, capture=True, check=False).returncode == 0
 
 
 def _ensure_builder() -> bool:
@@ -378,8 +410,10 @@ def _ensure_builder() -> bool:
         return False
     if _builder_exists():
         return True
-    return _docker("buildx", "create", "--name", BUILDER_NAME,
-                   capture=True, check=False).returncode == 0
+    return (
+        _docker("buildx", "create", "--name", BUILDER_NAME, capture=True, check=False).returncode
+        == 0
+    )
 
 
 def _prune_buildkit_cache(threshold_hours: float, *, force: bool) -> None:
@@ -393,19 +427,19 @@ def _prune_buildkit_cache(threshold_hours: float, *, force: bool) -> None:
         sys.stdout.write("buildkit: buildx unavailable — skipping cache prune\n")
         return
     if not _builder_exists():
-        sys.stdout.write(
-            f"buildkit: no {BUILDER_NAME} builder — nothing of ours to prune\n")
+        sys.stdout.write(f"buildkit: no {BUILDER_NAME} builder — nothing of ours to prune\n")
         return
     args = buildx_prune_args(threshold_hours, force=force)
     if not force:
         sys.stdout.write(
             f"buildkit: would run `docker {' '.join(args)}` "
-            f"(clud namespace only; other builders untouched)\n")
+            f"(clud namespace only; other builders untouched)\n"
+        )
         return
     _docker(*args, capture=True, check=False)
     sys.stdout.write(
-        f"buildkit: pruned records older than {threshold_hours:g}h "
-        f"in builder {BUILDER_NAME}\n")
+        f"buildkit: pruned records older than {threshold_hours:g}h in builder {BUILDER_NAME}\n"
+    )
 
 
 #: How many managed generations under the shared clud tag prefix count as
@@ -420,9 +454,13 @@ DENSITY_THRESHOLD = 3
 CROWDED_GRACE_HOURS = 12.0
 
 
-def gc_plan(groups: list[dict], *, threshold_hours: float = 48.0,
-            density_threshold: int = DENSITY_THRESHOLD,
-            crowded_grace_hours: float = CROWDED_GRACE_HOURS) -> tuple[list, list]:
+def gc_plan(
+    groups: list[dict],
+    *,
+    threshold_hours: float = 48.0,
+    density_threshold: int = DENSITY_THRESHOLD,
+    crowded_grace_hours: float = CROWDED_GRACE_HOURS,
+) -> tuple[list, list]:
     """Pure garbage-collection decision over managed resource groups (#518).
 
     Each group is a dict with keys: ``project_key`` (str), ``age_hours``
@@ -464,9 +502,7 @@ def gc_plan(groups: list[dict], *, threshold_hours: float = 48.0,
             to_remove.append((key, "worktree-gone"))
         elif age >= threshold_hours:
             to_remove.append((key, "stale-past-threshold"))
-        elif (crowded
-              and not group.get("referenced", False)
-              and age >= crowded_grace_hours):
+        elif crowded and not group.get("referenced", False) and age >= crowded_grace_hours:
             to_remove.append((key, "crowded-prefix-accelerated"))
         else:
             kept.append((key, "within-grace"))
@@ -480,8 +516,7 @@ def cmd_gc(path: Path, *, force: bool, threshold_hours: float = 48.0) -> int:
     groups = _discover_managed_groups(selected_key)
     to_remove, kept = gc_plan(groups, threshold_hours=threshold_hours)
 
-    sys.stdout.write(f"managed groups: {len(groups)} "
-                     f"(threshold {threshold_hours:g}h)\n")
+    sys.stdout.write(f"managed groups: {len(groups)} (threshold {threshold_hours:g}h)\n")
     for key, reason in kept:
         sys.stdout.write(f"  KEEP   {key}  ({reason})\n")
     for key, reason in to_remove:
@@ -528,8 +563,10 @@ def _discover_managed_groups(selected_key: str) -> list[dict]:
     # clud marker, so this cannot pick up a third-party volume (e.g. the
     # unrelated `soldr-perf-target` volume is not matched).
     for kind, args in (
-        ("container", ["ps", "-a", "--filter", f"label={label}",
-                       "--format", "{{.Labels}}\t{{.CreatedAt}}"]),
+        (
+            "container",
+            ["ps", "-a", "--filter", f"label={label}", "--format", "{{.Labels}}\t{{.CreatedAt}}"],
+        ),
         ("volume", ["volume", "ls", "--format", "{{.Name}}"]),
     ):
         out = _docker(*args, capture=True, check=False).stdout
@@ -558,13 +595,16 @@ def _discover_managed_groups(selected_key: str) -> list[dict]:
     for key in sorted(keys):
         root = roots.get(key)
         age_hours = ((now - created[key]) / 3600.0) if key in created else 0.0
-        groups.append({
-            "project_key": key,
-            "age_hours": age_hours,
-            "root_exists": (root is not None and Path(root).exists())
-            if root is not None else True,
-            "is_selected": key == selected_key,
-        })
+        groups.append(
+            {
+                "project_key": key,
+                "age_hours": age_hours,
+                "root_exists": (root is not None and Path(root).exists())
+                if root is not None
+                else True,
+                "is_selected": key == selected_key,
+            }
+        )
     return groups
 
 
@@ -578,15 +618,22 @@ def _volume_created_epochs(keys: list[str]) -> dict[str, float]:
     wanted = set(keys)
     names = [
         name.strip()
-        for name in _docker("volume", "ls", "--format", "{{.Name}}",
-                            capture=True, check=False).stdout.splitlines()
+        for name in _docker(
+            "volume", "ls", "--format", "{{.Name}}", capture=True, check=False
+        ).stdout.splitlines()
         if name.strip() and _parse_managed_line("volume", name.strip())[0] in wanted
     ]
     if not names:
         return {}
-    out = _docker("volume", "inspect", *names,
-                  "--format", "{{.Name}}\t{{.CreatedAt}}",
-                  capture=True, check=False).stdout
+    out = _docker(
+        "volume",
+        "inspect",
+        *names,
+        "--format",
+        "{{.Name}}\t{{.CreatedAt}}",
+        capture=True,
+        check=False,
+    ).stdout
     oldest: dict[str, float] = {}
     for line in out.splitlines():
         name, _, created_at = line.strip().partition("\t")
@@ -609,9 +656,7 @@ def _parse_managed_line(kind: str, line: str):
         return None, None, None
     # container: "<labels>\t<created-at>"; labels are k=v,k=v.
     labels_str, _, created_str = line.partition("\t")
-    labels = dict(
-        kv.split("=", 1) for kv in labels_str.split(",") if "=" in kv
-    )
+    labels = dict(kv.split("=", 1) for kv in labels_str.split(",") if "=" in kv)
     key = labels.get(f"{LABEL_NS}.project-key")
     root = labels.get(f"{LABEL_NS}.project-root")
     created = _parse_docker_created_at(created_str.strip())
@@ -624,6 +669,7 @@ def _parse_docker_created_at(text: str):
     if not text:
         return None
     import datetime
+
     # Docker emits e.g. "2026-07-28 11:04:46 -0700 PDT"; drop the trailing tz
     # name which %z cannot parse.
     trimmed = text.rsplit(" ", 1)[0] if text.count(" ") >= 3 else text
@@ -640,22 +686,29 @@ def _parse_docker_created_at(text: str):
 def _remove_managed_group(key: str) -> None:
     """Force-remove one managed group: its containers, then its volumes."""
     containers = _docker(
-        "ps", "-aq", "--filter", f"label={LABEL_NS}.project-key={key}",
-        capture=True, check=False).stdout.split()
+        "ps", "-aq", "--filter", f"label={LABEL_NS}.project-key={key}", capture=True, check=False
+    ).stdout.split()
     for cid in containers:
         _docker("rm", "-f", cid, check=False, capture=True)
     # Union of labelled volumes and same-key volumes matched by name prefix:
     # a legacy group predates labelling entirely, so a label-only removal would
     # discover the group in `gc` and then silently delete nothing.
     volumes = set(
-        _docker("volume", "ls", "-q", "--filter",
-                f"label={LABEL_NS}.project-key={key}",
-                capture=True, check=False).stdout.split()
+        _docker(
+            "volume",
+            "ls",
+            "-q",
+            "--filter",
+            f"label={LABEL_NS}.project-key={key}",
+            capture=True,
+            check=False,
+        ).stdout.split()
     )
     volumes.update(
         name.strip()
-        for name in _docker("volume", "ls", "--format", "{{.Name}}",
-                            capture=True, check=False).stdout.splitlines()
+        for name in _docker(
+            "volume", "ls", "--format", "{{.Name}}", capture=True, check=False
+        ).stdout.splitlines()
         if name.strip() and _parse_managed_line("volume", name.strip())[0] == key
     )
     for vol in sorted(volumes):
@@ -674,6 +727,7 @@ def cmd_doctor(_path: Path | None = None) -> int:
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
         if ping.returncode != 0:
             failures.append(f"docker daemon not reachable: {ping.stderr.strip()}")
@@ -685,7 +739,8 @@ def cmd_doctor(_path: Path | None = None) -> int:
         # but we can warn loudly.
         if "MSYSTEM" in os.environ:
             sys.stdout.write(
-                "WARN: detected MSYS shell ($MSYSTEM=" + os.environ["MSYSTEM"]
+                "WARN: detected MSYS shell ($MSYSTEM="
+                + os.environ["MSYSTEM"]
                 + "). `docker -v` flag values may be path-mangled — prefer "
                 "PowerShell for docker invocations from this tool.\n"
             )
@@ -695,7 +750,11 @@ def cmd_doctor(_path: Path | None = None) -> int:
         try:
             r = RunningProcess.run(
                 ["docker", "run", "--rm", "alpine:3", "date", "+%s"],
-                capture_output=True, text=True, check=True, timeout=20)
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=20,
+            )
             container_epoch = int(r.stdout.strip())
             host_epoch = int(time.time())
             skew = abs(container_epoch - host_epoch)
@@ -704,7 +763,8 @@ def cmd_doctor(_path: Path | None = None) -> int:
                 failures.append(
                     f"clock skew {skew}s exceeds 1s budget; warm incremental"
                     " builds will treat fresh outputs as stale and rebuild"
-                    " from scratch")
+                    " from scratch"
+                )
         except (CalledProcessError, TimeoutExpired, OSError, ValueError) as e:
             failures.append(f"clock skew probe failed: {e}")
 
@@ -718,8 +778,7 @@ def cmd_doctor(_path: Path | None = None) -> int:
 
 
 def main(argv: list[str]) -> int:  # noqa: C901
-    p = argparse.ArgumentParser(prog="docker_build_soldr", add_help=False,
-                                description=USAGE)
+    p = argparse.ArgumentParser(prog="docker_build_soldr", add_help=False, description=USAGE)
     p.add_argument("path", nargs="?", default=".")
     p.add_argument("sub", nargs="?", default="verify")
     p.add_argument("rest", nargs=argparse.REMAINDER)

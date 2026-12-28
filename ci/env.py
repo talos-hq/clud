@@ -88,6 +88,7 @@ def _cargo_host_triple() -> str | None:
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     if result.returncode != 0:
         return None
@@ -164,6 +165,7 @@ def _find_vsdevcmd() -> Path | None:
         check=False,
         capture_output=True,
         text=True,
+        timeout=30,
     )
     installation_path = result.stdout.strip()
     if not installation_path:
@@ -205,6 +207,7 @@ def _windows_build_env() -> EnvDict:
         capture_output=True,
         text=True,
         env=env,
+        timeout=60,
     )
     if result.returncode != 0:
         return env

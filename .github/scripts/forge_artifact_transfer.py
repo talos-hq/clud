@@ -752,6 +752,7 @@ def _run_native_cmd(cmd: list[str]) -> NativeRunResult:
         stderr=PIPE,
         text=False,
         check=False,
+        timeout=600,
     )
     elapsed_ms = int((time.monotonic() - start) * 1000)
     raw_stdout = (

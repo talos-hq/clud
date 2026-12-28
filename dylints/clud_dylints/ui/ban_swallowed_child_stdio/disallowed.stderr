@@ -1,0 +1,44 @@
+error: `Command::stdout(Stdio::null())` swallows the child's stdout; capture or log it, or add `#[cfg_attr(dylint_lib = "clud_dylints", allow(ban_swallowed_child_stdio))]` with a `// reason:` comment
+  --> $DIR/disallowed.rs:29:5
+   |
+LL |     cmd.stdout(Stdio::null());
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: the lint level is defined here
+  --> $DIR/disallowed.rs:1:24
+   |
+LL | #![deny(unknown_lints, ban_swallowed_child_stdio)]
+   |                        ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `Command::stderr(Stdio::null())` swallows the child's stderr; capture or log it, or add `#[cfg_attr(dylint_lib = "clud_dylints", allow(ban_swallowed_child_stdio))]` with a `// reason:` comment
+  --> $DIR/disallowed.rs:30:5
+   |
+LL |     cmd.stderr(Stdio::null());
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `SpawnStdio::stdout: Null` swallows the child's stdout; capture or log it, or add `#[cfg_attr(dylint_lib = "clud_dylints", allow(ban_swallowed_child_stdio))]` with a `// reason:` comment
+  --> $DIR/disallowed.rs:36:9
+   |
+LL |         stdout: StdioSource::Null,
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `SpawnStdio::stderr: Null` swallows the child's stderr; capture or log it, or add `#[cfg_attr(dylint_lib = "clud_dylints", allow(ban_swallowed_child_stdio))]` with a `// reason:` comment
+  --> $DIR/disallowed.rs:37:9
+   |
+LL |         stderr: StdioSource::Null,
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `DaemonStdio::stdout: Null` swallows the child's stdout; capture or log it, or add `#[cfg_attr(dylint_lib = "clud_dylints", allow(ban_swallowed_child_stdio))]` with a `// reason:` comment
+  --> $DIR/disallowed.rs:40:9
+   |
+LL |         stdout: DaemonStdioSource::Null,
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `DaemonStdio::stderr: Null` swallows the child's stderr; capture or log it, or add `#[cfg_attr(dylint_lib = "clud_dylints", allow(ban_swallowed_child_stdio))]` with a `// reason:` comment
+  --> $DIR/disallowed.rs:41:9
+   |
+LL |         stderr: DaemonStdioSource::Null,
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 6 previous errors
+

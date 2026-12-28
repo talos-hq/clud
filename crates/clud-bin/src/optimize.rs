@@ -339,23 +339,19 @@ fn rewrite_gitignore_for_repo_settings(original: &str) -> String {
 
 fn ensure_not_ignored(repo_root: &Path, path: &Path) -> io::Result<()> {
     let relative = path.strip_prefix(repo_root).unwrap_or(path);
-    match run_status(
-        vec![
-            "git".to_string(),
-            "check-ignore".to_string(),
-            "--quiet".to_string(),
-            relative.to_string_lossy().to_string(),
-        ],
-        Some(repo_root),
-    )? {
+    let out = crate::tools::git::GitClient::in_dir(repo_root)
+        .call(crate::tools::git::GitRequest::CheckIgnoreQuiet { path: relative })
+        .map_err(io::Error::other)?;
+    match out.code {
         0 => Err(io::Error::other(format!(
             "{} is still ignored by git",
             relative.display()
         ))),
         1 => Ok(()),
         _ => Err(io::Error::other(format!(
-            "git check-ignore failed for {}",
-            relative.display()
+            "git check-ignore failed for {}: {}",
+            relative.display(),
+            out.error_excerpt()
         ))),
     }
 }
@@ -370,19 +366,16 @@ fn stage_repo_directive(path: &Path) -> io::Result<()> {
 }
 
 fn stage_repo_path(repo_root: &Path, relative: &Path) -> io::Result<()> {
-    let code = run_status(
-        vec![
-            "git".to_string(),
-            "add".to_string(),
-            relative.to_string_lossy().to_string(),
-        ],
-        Some(repo_root),
-    )?;
-    if code == 0 {
+    let out = crate::tools::git::GitClient::in_dir(repo_root)
+        .call(crate::tools::git::GitRequest::AddPath { path: relative })
+        .map_err(io::Error::other)?;
+    if out.code == 0 {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "git add failed with exit code {code}"
+            "git add failed with exit code {}: {}",
+            out.code,
+            out.error_excerpt()
         )))
     }
 }
@@ -397,20 +390,21 @@ fn display_repo_path(path: &Path) -> String {
 
 fn ensure_soldr_installed(version: &str) -> Result<String, String> {
     if version.eq_ignore_ascii_case("latest") {
-        let code = run_status(
-            vec![
-                "uv".to_string(),
-                "tool".to_string(),
-                "install".to_string(),
-                "--force".to_string(),
-                "soldr".to_string(),
-            ],
-            None,
-        )
-        .map_err(|error| format!("run rolling-latest soldr install: {error}"))?;
-        return (code == 0)
+        let out = crate::tools::uv::UvClient::ambient()
+            .call(crate::tools::uv::UvRequest::ToolInstall {
+                package: "soldr",
+                force: true,
+            })
+            .map_err(|error| format!("run rolling-latest soldr install: {error}"))?;
+        return (out.code == 0)
             .then(|| "installed rolling-latest soldr via uv".to_string())
-            .ok_or_else(|| format!("rolling-latest soldr install exited with code {code}"));
+            .ok_or_else(|| {
+                format!(
+                    "rolling-latest soldr install exited with code {}: {}",
+                    out.code,
+                    out.error_excerpt()
+                )
+            });
     }
     if let Ok(path) = which::which("soldr") {
         return Ok(format!("soldr already installed at {}", path.display()));
@@ -573,10 +567,6 @@ fn expand_zip_via_powershell(
             )
         })
     })
-}
-
-fn run_status(argv: Vec<String>, cwd: Option<&Path>) -> io::Result<i32> {
-    run_status_string(argv, cwd).map_err(io::Error::other)
 }
 
 fn run_status_string(argv: Vec<String>, cwd: Option<&Path>) -> Result<i32, String> {

@@ -269,7 +269,9 @@ def _gnu_tar() -> str | None:
     tar_bin = shutil.which("tar")
     if not tar_bin:
         return None
-    result = process.run([tar_bin, "--version"], capture_output=True, text=True, check=False)
+    result = process.run(
+        [tar_bin, "--version"], capture_output=True, text=True, check=False, timeout=30
+    )
     return tar_bin if result.returncode == 0 and "GNU tar" in (result.stdout or "") else None
 
 
@@ -291,6 +293,7 @@ def _write_zstd_archive(staging: Path, dest: Path) -> Path:
                     ".",
                 ],
                 check=True,
+                timeout=600,
             )
         else:
             raw = Path(scratch) / "bundle.tar"
@@ -299,6 +302,7 @@ def _write_zstd_archive(staging: Path, dest: Path) -> Path:
             process.run(
                 ["zstd", "-q", "-9", "--long=27", "-T0", str(raw), "-o", str(compressed)],
                 check=True,
+                timeout=600,
             )
         compressed.replace(archive)
     (dest / ARCHIVE_NAME).unlink(missing_ok=True)
@@ -324,12 +328,13 @@ def _write_gzip_archive(staging: Path, dest: Path) -> Path:
                         ".",
                     ],
                     check=True,
+                    timeout=600,
                 )
             else:
                 raw = Path(scratch) / "bundle.tar"
                 with tarfile.open(raw, "w:") as tar:
                     tar.add(staging, arcname=".")
-                process.run(["pigz", "-q", "-6", str(raw)], check=True)
+                process.run(["pigz", "-q", "-6", str(raw)], check=True, timeout=600)
                 Path(f"{raw}.gz").replace(compressed)
             compressed.replace(archive)
     else:
@@ -367,7 +372,7 @@ def unpack(archive_dir: Path, dest: Path) -> int:
             return 1
         with TemporaryDirectory(dir=dest.parent) as scratch:
             raw = Path(scratch) / "bundle.tar"
-            process.run(["zstd", "-dq", str(archive), "-o", str(raw)], check=True)
+            process.run(["zstd", "-dq", str(archive), "-o", str(raw)], check=True, timeout=600)
             _extract_archive(raw, dest)
     else:
         _extract_archive(archive, dest)

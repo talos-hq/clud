@@ -85,7 +85,9 @@ def _find_binary(name: str, env_name: str) -> Path | None:
 def _ensure_binary(name: str, env_name: str) -> Path:
     if binary := _find_binary(name, env_name):
         return binary
-    result = RunningProcess.run(["soldr", "cargo", "build", "-p", name], cwd=ROOT, check=False)
+    result = RunningProcess.run(
+        ["soldr", "cargo", "build", "-p", name], cwd=ROOT, check=False, timeout=1800
+    )
     if result.returncode != 0:
         raise RuntimeError(f"soldr cargo build -p {name} failed with {result.returncode}")
     if binary := _find_binary(name, env_name):
@@ -329,7 +331,12 @@ def _wait_gone(identities: list[ProcessIdentity], timeout: float = 15.0) -> list
 
 def _head() -> str:
     result = RunningProcess.run(
-        ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
     )
     return result.stdout.strip()
 

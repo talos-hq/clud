@@ -206,7 +206,18 @@ impl<'tcx> LateLintPass<'tcx> for BanUntimedBlocking {
         let is_file_lock_wait = crate_matches
             && path.iter().any(|part| part.as_str() == "file_lock")
             && matches!(last, Some("lock_exclusive_until" | "lock_shared_until"));
-        if is_sync_wait || is_file_lock_wait {
+        let is_process_wait = (first == Some("running_process")
+            && path.iter().any(|part| part.as_str() == "NativeProcess")
+            && matches!(last, Some("wait" | "wait_impl")))
+            || (crate_matches
+                && path.iter().any(|part| part.as_str() == "ManagedSubprocess")
+                && last == Some("wait"))
+            || (span_is_ui_fixture(cx, local.span)
+                && path
+                    .iter()
+                    .any(|part| matches!(part.as_str(), "NativeProcess" | "ManagedSubprocess"))
+                && last == Some("wait"));
+        if is_sync_wait || is_file_lock_wait || is_process_wait {
             cx.opt_span_lint(
                 BAN_DISCARDED_WAIT_RESULT,
                 Some(local.span),

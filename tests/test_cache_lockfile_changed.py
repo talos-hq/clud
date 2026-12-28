@@ -20,7 +20,7 @@ def test_lockfile_change_earlier_in_a_multi_commit_push_is_detected(monkeypatch,
         changed = "Cargo.lock\n" if before in argv else ""
         return SimpleNamespace(returncode=0, stdout=changed, stderr="")
 
-    monkeypatch.setattr(cache_lockfile_changed, "run", compare)
+    monkeypatch.setattr(cache_lockfile_changed.process, "run", compare)
     assert cache_lockfile_changed.main() == 0
     assert output.read_text(encoding="utf-8") == "changed=true\n"
 
@@ -30,7 +30,7 @@ def test_unknown_push_base_conservatively_requires_pruning(monkeypatch, tmp_path
     output = tmp_path / "output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.setattr(
-        cache_lockfile_changed,
+        cache_lockfile_changed.process,
         "run",
         lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="", stderr=""),
     )

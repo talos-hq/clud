@@ -14,7 +14,7 @@ from ci import process
 
 
 def _git_output(argv: list[str]) -> str:
-    res = process.run(argv, capture_output=True, text=True, check=True)
+    res = process.run(argv, capture_output=True, text=True, check=True, timeout=30)
     return (res.stdout or "").strip()
 
 
@@ -73,6 +73,7 @@ def _check_not_already_published(
             capture_output=True,
             text=True,
             check=False,
+            timeout=60,
         )
         if result.returncode == 0 and (result.stdout or "").strip():
             data = json.loads(result.stdout)
@@ -119,6 +120,7 @@ def main() -> int:
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     existing_sha = (existing_tag.stdout or "").strip()
     resume_run_id = env.get("RESUME_RUN_ID", "").strip()

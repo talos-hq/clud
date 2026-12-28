@@ -87,7 +87,7 @@ const MAX_RESULT_STRING_PER_MODULE: &[(&str, usize)] = &[
     ("clud-bin/src/gh_broker/service.rs", 3),
     ("clud-bin/src/gh_broker/store.rs", 17),
     ("clud-bin/src/gh_broker/upstream.rs", 5),
-    ("clud-bin/src/grind.rs", 3),
+    ("clud-bin/src/grind.rs", 2),
     ("clud-bin/src/grind_facts.rs", 8),
     ("clud-bin/src/grind_reconcile.rs", 17),
     ("clud-bin/src/hook_health/prompts.rs", 1),

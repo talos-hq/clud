@@ -58,6 +58,7 @@ def get_diff(rev_left: str, rev_right: str) -> str:
         capture_output=True,
         text=True,
         check=False,
+        timeout=60,
     )
     if result.returncode != 0 and not result.stdout:
         return f"git diff failed (exit {result.returncode}):\n{result.stderr}"
@@ -172,14 +173,8 @@ def render_html(rev_left: str, rev_right: str, files: list[FileDiff]) -> str:
     nav_items = []
     for i, f in enumerate(files):
         escaped = html.escape(f.path)
-        nav_items.append(
-            f'<a class="nav-item" data-idx="{i}" href="#">{escaped}</a>'
-        )
-    nav = (
-        "\n".join(nav_items)
-        if nav_items
-        else '<p class="empty">(no files changed)</p>'
-    )
+        nav_items.append(f'<a class="nav-item" data-idx="{i}" href="#">{escaped}</a>')
+    nav = "\n".join(nav_items) if nav_items else '<p class="empty">(no files changed)</p>'
     title = f"git diff {html.escape(rev_left)}..{html.escape(rev_right)}"
     file_count = len(files)
     return f"""<!doctype html>
@@ -245,7 +240,7 @@ aside h2 {{ position: sticky; top: 0; background: #252526;
 <body>
 <header>
   <h1>{title}</h1>
-  <div class="meta">{file_count} file{'s' if file_count != 1 else ''} changed —
+  <div class="meta">{file_count} file{"s" if file_count != 1 else ""} changed —
                     select one on the left to see its dual-pane diff.
                     Close this window to return to the agent.</div>
 </header>

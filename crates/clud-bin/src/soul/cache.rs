@@ -565,35 +565,21 @@ fn run_safe_git_clone_with_timeout(
     target: &Path,
     timeout: Duration,
 ) -> Result<(), String> {
-    let mut argv = vec![
-        "git".to_string(),
-        "-c".to_string(),
-        "core.symlinks=false".to_string(),
-        "-c".to_string(),
-        "core.hooksPath=/dev/null".to_string(),
-        "-c".to_string(),
-        "core.fsmonitor=false".to_string(),
-        "-c".to_string(),
-        "protocol.ext.allow=never".to_string(),
-        "-c".to_string(),
-        "protocol.file.allow=never".to_string(),
-        "-c".to_string(),
-        "protocol.fd.allow=never".to_string(),
-        "clone".to_string(),
-        "--depth".to_string(),
-        "1".to_string(),
-        "--no-recurse-submodules".to_string(),
-    ];
-    if let Some(branch) = git_ref.filter(|r| !r.trim().is_empty()) {
-        if branch.starts_with('-') {
-            return Err(format!("invalid git ref `{branch}`"));
+    let branch = git_ref.filter(|r| !r.trim().is_empty());
+    if let Some(b) = branch {
+        if b.starts_with('-') {
+            return Err(format!("invalid git ref `{b}`"));
         }
-        argv.push("--branch".to_string());
-        argv.push(branch.to_string());
     }
-    argv.push("--".to_string());
-    argv.push(source.to_string());
-    argv.push(target.to_string_lossy().into_owned());
+    let argv = crate::tools::ToolManifest::render(
+        &crate::tools::git::GitManifest::ambient(),
+        crate::tools::git::GitRequest::SafeShallowClone {
+            source,
+            branch,
+            target,
+        },
+    )
+    .to_argv();
 
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     let has_ssh_cmd = env

@@ -4,6 +4,7 @@
 //! checkout — and every git call goes through `running-process`.
 
 use super::*;
+use crate::daemon::gc_service::extern_repo::probe_cmd;
 use crate::daemon::gc_service::repo_worktree::RepoWorktreeState;
 
 fn pr(number: u64, state: &str, head: &str, oid: &str) -> PrRecord {

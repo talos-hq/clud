@@ -70,10 +70,12 @@ def _pytest_ok(returncode: int) -> bool:
     return returncode in (0, _PYTEST_NO_TESTS_COLLECTED)
 
 
-def run(cmd: list[str], *, env: dict[str, str] | None = None) -> int:
+def run(cmd: list[str], *, env: dict[str, str] | None = None, timeout: int | float = 1800) -> int:
     from ci.env import clean_env
 
-    return process.run(cmd, cwd=ROOT, env=env if env is not None else clean_env()).returncode
+    return process.run(
+        cmd, cwd=ROOT, env=env if env is not None else clean_env(), timeout=timeout
+    ).returncode
 
 
 def _cargo(subcommand: list[str], *, env: dict[str, str] | None = None) -> list[str]:
@@ -319,7 +321,7 @@ def _run_suites(env: dict[str, str], argv: list[str]) -> int:
             "-v",
             *pytest_args,
         ]
-        rc = process.run(int_cmd, cwd=ROOT, env=int_env).returncode
+        rc = process.run(int_cmd, cwd=ROOT, env=int_env, timeout=1800).returncode
         if not _pytest_ok(rc):
             return 1
 

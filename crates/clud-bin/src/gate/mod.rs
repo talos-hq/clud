@@ -53,12 +53,12 @@ fn soldr_lint_table(repo: &Path) -> Option<toml_edit::Item> {
 /// Without a lint table soldr would add Dylint, Python and shell steps the repo
 /// never asked for. With one, the steps are the repo's own choice.
 /// `--host-only` leaves out Clippy on declared cross targets.
-fn rust_lint_argv(has_table: bool) -> Vec<&'static str> {
-    let mut argv = vec!["soldr", "lint", "rust", "--check", "--host-only"];
-    if !has_table {
-        argv.extend(["--only", "fmt", "--only", "clippy"]);
-    }
-    argv
+fn rust_lint_argv(has_table: bool) -> Vec<String> {
+    crate::tools::soldr::SoldrClient::ambient()
+        .render(crate::tools::soldr::SoldrRequest::LintRustHostOnly {
+            has_lint_table: has_table,
+        })
+        .to_argv()
 }
 
 /// Whether `soldr lint rust` already runs `ruff check` under this lint table.
@@ -97,20 +97,22 @@ fn detect(repo: &Path) -> Vec<Element> {
     let mut items = Vec::new();
     let lint_table = soldr_lint_table(repo);
     if repo.join("Cargo.toml").is_file() {
-        let argv = rust_lint_argv(lint_table.is_some());
-        items.push(element("soldr-lint", "lint", &argv));
+        let soldr = crate::tools::soldr::SoldrClient::ambient();
+        let lint_argv = rust_lint_argv(lint_table.is_some());
+        let lint_refs: Vec<&str> = lint_argv.iter().map(String::as_str).collect();
+        items.push(element("soldr-lint", "lint", &lint_refs));
         items.push(if which::which("cargo-nextest").is_ok() {
-            element(
-                "nextest",
-                "test",
-                &["soldr", "cargo", "nextest", "run", "--workspace"],
-            )
+            let argv = soldr
+                .render(crate::tools::soldr::SoldrRequest::CargoNextestWorkspace)
+                .to_argv();
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            element("nextest", "test", &refs)
         } else {
-            element(
-                "cargo-test",
-                "test",
-                &["soldr", "cargo", "test", "--workspace", "--quiet"],
-            )
+            let argv = soldr
+                .render(crate::tools::soldr::SoldrRequest::CargoTestWorkspaceQuiet)
+                .to_argv();
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            element("cargo-test", "test", &refs)
         });
     }
     if repo.join("pyproject.toml").is_file() {
