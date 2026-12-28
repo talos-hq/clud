@@ -4694,6 +4694,19 @@ fn write_pipeline_error(
 /// reaching the client: a drained account and an ordinary throttle are both
 /// 429, and the status has already lost the distinction the pipeline computed.
 fn error_type_for(error: &PipelineError) -> &'static str {
+    if let PipelineError::Provider(failure) = error {
+        return match failure.kind {
+            ProviderKind::BillingError => "billing_error",
+            ProviderKind::RateLimitError => "rate_limit_error",
+            ProviderKind::InvalidRequestError => "invalid_request_error",
+            ProviderKind::OverloadedError => "overloaded_error",
+            // Keep `api_error` with HTTP 502 on pre-output upstream auth
+            // failures so the caller's bridge bearer is not blamed for dead
+            // upstream credentials (see `hardening_stream_outcomes` and
+            // `PipelineError::http_status`).
+            ProviderKind::AuthenticationError | ProviderKind::Generic => "api_error",
+        };
+    }
     match error.failure_class() {
         Some(FailureClass::Exhausted) => "billing_error",
         _ => anthropic_error_type(error.http_status()),
@@ -5052,6 +5065,7 @@ fn anthropic_error_type(status: u16) -> &'static str {
         // #764 stopped folding these into 502; they need types of their own.
         499 => "request_cancelled",
         504 => "timeout_error",
+        529 => "overloaded_error",
         _ => "api_error",
     }
 }
@@ -5405,6 +5419,7 @@ fn write_response_with(
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        529 => "Overloaded",
         _ => "Error",
     };
     write!(

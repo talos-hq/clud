@@ -10187,3 +10187,174 @@ fn terminal_credential_502_sets_x_should_retry_false_while_refresh_temporary_sta
         "non-terminal REFRESH_MALFORMED must not set x-should-retry: false"
     );
 }
+
+#[derive(serde::Deserialize)]
+struct AnthropicErrorEnvelope {
+    #[serde(rename = "type")]
+    kind: String,
+    error: AnthropicErrorBody,
+}
+
+#[derive(serde::Deserialize)]
+struct AnthropicErrorBody {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+}
+
+fn parse_error_envelope(response: &str) -> AnthropicErrorEnvelope {
+    let (_, body) = response.split_once("\r\n\r\n").expect("HTTP body");
+    serde_json::from_str(body).expect("JSON error envelope")
+}
+
+#[test]
+fn pre_output_in_band_overloaded_error_returns_529_and_logs_overloaded_code() {
+    let upstream_secret = "SECRET_OVERLOAD_UPSTREAM_PROSE";
+    let failed = response_with_events(&format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n\
+         event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"overloaded_error\",\"message\":\"{upstream_secret}\"}},\"request_id\":\"req_overload\"}}}}\n\n"
+    ));
+    let upstream = FakeResponses::start_with_response(Some(failed));
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let response = request(
+        bridge.socket_addr(),
+        &authorized(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_STREAM_BODY,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&response), 529, "{response}");
+    let envelope = parse_error_envelope(&response);
+    assert_eq!(envelope.kind, "error");
+    assert_eq!(envelope.error.kind, "overloaded_error");
+    assert!(
+        envelope.error.message.contains("overloaded"),
+        "expected safe overload message: {}",
+        envelope.error.message
+    );
+    assert!(!response.contains(upstream_secret), "{response}");
+
+    let text = std::fs::read_to_string(log_path).unwrap();
+    assert!(!text.contains(upstream_secret), "{text}");
+    assert!(
+        text.contains(r#""event":"in_band_upstream_failure""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""code":"overloaded""#), "{text}");
+    assert!(text.lines().any(|line| matches!(
+        serde_json::from_str::<Event>(line).unwrap(),
+        Event::InBandUpstreamFailure {
+            category: crate::codex_sse::Category::Throttle,
+            code: Some(crate::codex_sse::ErrorCode::Overloaded),
+            request_id: Some(ref id),
+            upstream_status: 200,
+            ..
+        } if id == "req_overload"
+    )));
+    let failures: Vec<_> = terminal_failures(&text).collect();
+    assert_eq!(failures.len(), 1, "{text}");
+    assert_eq!(failures[0].downstream_status, 529);
+    assert_eq!(failures[0].upstream_status, Some(200));
+    assert!(!failures[0].committed);
+    assert_eq!(
+        failures[0].provider_kind,
+        Some(ProviderKind::OverloadedError)
+    );
+}
+
+#[test]
+fn pre_output_in_band_server_error_returns_502_and_logs_server_error_code() {
+    let upstream_secret = "SECRET_SERVER_ERROR_UPSTREAM_PROSE";
+    let failed = response_with_events(&format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n\
+         event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"server_error\",\"message\":\"{upstream_secret}\"}},\"request_id\":\"req_server_err\"}}}}\n\n"
+    ));
+    let upstream = FakeResponses::start_with_response(Some(failed));
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let response = request(
+        bridge.socket_addr(),
+        &authorized(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_STREAM_BODY,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&response), 502, "{response}");
+    let envelope = parse_error_envelope(&response);
+    assert_eq!(envelope.kind, "error");
+    assert_eq!(envelope.error.kind, "api_error");
+    assert!(!response.contains(upstream_secret), "{response}");
+
+    let text = std::fs::read_to_string(log_path).unwrap();
+    assert!(!text.contains(upstream_secret), "{text}");
+    assert!(
+        text.contains(r#""event":"in_band_upstream_failure""#),
+        "{text}"
+    );
+    assert!(text.contains(r#""code":"server_error""#), "{text}");
+    assert!(text.lines().any(|line| matches!(
+        serde_json::from_str::<Event>(line).unwrap(),
+        Event::InBandUpstreamFailure {
+            category: crate::codex_sse::Category::Provider,
+            code: Some(crate::codex_sse::ErrorCode::ServerError),
+            request_id: Some(ref id),
+            upstream_status: 200,
+            ..
+        } if id == "req_server_err"
+    )));
+    let failures: Vec<_> = terminal_failures(&text).collect();
+    assert_eq!(failures.len(), 1, "{text}");
+    assert_eq!(failures[0].downstream_status, 502);
+    assert_eq!(failures[0].upstream_status, Some(200));
+    assert!(!failures[0].committed);
+    assert_eq!(failures[0].provider_kind, Some(ProviderKind::Generic));
+}
+
+#[test]
+fn error_type_for_and_http_status_preserve_provider_kind_distinctions() {
+    let cases = [
+        (ProviderKind::BillingError, 429, "billing_error"),
+        (ProviderKind::RateLimitError, 429, "rate_limit_error"),
+        (
+            ProviderKind::InvalidRequestError,
+            400,
+            "invalid_request_error",
+        ),
+        (ProviderKind::OverloadedError, 529, "overloaded_error"),
+        // Upstream auth failures stay HTTP 502 / api_error so the local
+        // bridge bearer is not blamed for dead upstream credentials.
+        (ProviderKind::AuthenticationError, 502, "api_error"),
+        (ProviderKind::Generic, 502, "api_error"),
+    ];
+    for (kind, expected_status, expected_type) in cases {
+        let error = PipelineError::Provider(ProviderFailure {
+            kind,
+            message: "safe".into(),
+            diagnostic: None,
+        });
+        assert_eq!(error.http_status(), expected_status, "{kind}");
+        assert_eq!(error_type_for(&error), expected_type, "{kind}");
+    }
+    let overloaded = PipelineError::Provider(ProviderFailure {
+        kind: ProviderKind::OverloadedError,
+        message: "overloaded".into(),
+        diagnostic: None,
+    });
+    assert_eq!(
+        codex_pre_commit_failover_verdict(&overloaded),
+        Some(RouteVerdict::ProviderFault)
+    );
+}

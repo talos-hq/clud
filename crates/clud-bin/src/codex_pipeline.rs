@@ -225,11 +225,15 @@ impl PipelineError {
                 _ => 502,
             },
             // The classification decides the status, not the transport. A
-            // quota failure that arrived inside a 200 is still a 429.
+            // quota failure that arrived inside a 200 is still a 429, and an
+            // upstream overload maps to Anthropic's 529 overloaded status.
             Self::Provider(failure) => match failure.kind {
                 ProviderKind::BillingError | ProviderKind::RateLimitError => 429,
                 ProviderKind::InvalidRequestError => 400,
-                _ => 502,
+                ProviderKind::OverloadedError => 529,
+                // Keep 502 for upstream authentication errors: the caller's
+                // bridge bearer is valid, only the upstream credential failed.
+                ProviderKind::AuthenticationError | ProviderKind::Generic => 502,
             },
             Self::Upstream(UpstreamError::CompactMalformed) => 502,
             Self::Upstream(UpstreamError::Timeout) => 504,

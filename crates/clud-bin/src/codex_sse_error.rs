@@ -34,6 +34,18 @@ pub enum ErrorCode {
     InvalidToken,
     #[serde(alias = "invalid_request_error")]
     InvalidRequest,
+    #[serde(
+        alias = "internal_error",
+        alias = "internal_server_error",
+        alias = "bad_gateway"
+    )]
+    ServerError,
+    #[serde(
+        alias = "overloaded_error",
+        alias = "service_unavailable",
+        alias = "slow_down"
+    )]
+    Overloaded,
     #[serde(other)]
     Unknown,
 }
@@ -90,10 +102,13 @@ impl InBandFailure {
         let code = nested.code.or(direct.code).or(envelope.code);
         let kind = nested.kind.or(direct.kind);
         let (provider, category) = classify(code, kind);
+        let resolved_code = code.filter(|c| *c != ErrorCode::Unknown).or_else(|| {
+            kind.filter(|k| matches!(k, ErrorCode::Overloaded | ErrorCode::ServerError))
+        });
         Self {
             kind: provider,
             category,
-            code: code.filter(|c| *c != ErrorCode::Unknown),
+            code: resolved_code,
             request_id: response
                 .request_id
                 .or(envelope.root.request_id)
@@ -116,6 +131,9 @@ impl InBandFailure {
             Category::UnknownInvalidRequest => "upstream rejected the request as invalid (unclassified; enable CLUD_CODEX_BRIDGE_DEBUG=1 for a safe diagnostic)",
             Category::Account if self.kind == ProviderKind::BillingError => "upstream account quota exhausted -- check your plan usage, or switch providers with --claude",
             Category::Account => "upstream rejected the bridge's credentials",
+            Category::Throttle if self.kind == ProviderKind::OverloadedError => {
+                "upstream provider is overloaded"
+            }
             Category::Throttle => "upstream rate limited this request",
             Category::Provider => "upstream provider error",
         }
@@ -134,6 +152,10 @@ fn classify(code: Option<ErrorCode>, kind: Option<ErrorCode>) -> (ProviderKind, 
         (Some(C::ModelNotFound), _) => (K::InvalidRequestError, Category::ModelNotFound),
         (Some(C::UsageLimitReached), _) => (K::BillingError, Category::Account),
         (Some(C::RateLimitExceeded), _) => (K::RateLimitError, Category::Throttle),
+        (Some(C::Overloaded), _) | (_, Some(C::Overloaded)) => {
+            (K::OverloadedError, Category::Throttle)
+        }
+        (Some(C::ServerError), _) => (K::Generic, Category::Provider),
         (_, Some(C::InvalidRequest)) => (K::InvalidRequestError, Category::MalformedRequest),
         (Some(C::InvalidRequest), _) => (K::InvalidRequestError, Category::UnknownInvalidRequest),
         _ => (K::Generic, Category::Provider),
