@@ -9,6 +9,9 @@ use zeroize::Zeroizing;
 pub(crate) const ORIGIN: &str = "CLUD_REMOTE_PROXY_ORIGIN";
 const TOKEN: &str = "CLUD_REMOTE_PROXY_TOKEN";
 pub(crate) const MODEL: &str = "CLUD_REMOTE_PROXY_MODEL";
+/// Optional explicit harness selection for remote sessions (`claude` or
+/// `opencode`; default `claude`, #3529).
+pub(crate) const HARNESS_ENV: &str = "CLUD_REMOTE_HARNESS";
 /// The loopback model endpoint of the session socket (`bridge.rs`), when the
 /// server offers one. Model requests go there instead of to the origin.
 const BRIDGE: &str = "CLUD_REMOTE_PROXY_BRIDGE";
@@ -134,6 +137,26 @@ impl SessionProxy {
                 "CODEX_HOME",
                 config.join("codex").to_string_lossy().into_owned(),
             ),
+            (
+                "OPENCODE_CONFIG_DIR",
+                config.join("opencode").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME",
+                config.join("xdg-config").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_DATA_HOME",
+                config.join("xdg-data").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_STATE_HOME",
+                config.join("xdg-state").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CACHE_HOME",
+                config.join("xdg-cache").to_string_lossy().into_owned(),
+            ),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
             ("CLAUDE_CODE_USE_BEDROCK", "0".into()),
             ("CLAUDE_CODE_USE_VERTEX", "0".into()),
@@ -177,6 +200,15 @@ impl SessionProxy {
     pub fn seed_agent_config(config: &Path) -> std::io::Result<()> {
         let claude = config.join("claude");
         std::fs::create_dir_all(&claude)?;
+        for isolated in [
+            "opencode",
+            "xdg-config",
+            "xdg-data",
+            "xdg-state",
+            "xdg-cache",
+        ] {
+            std::fs::create_dir_all(config.join(isolated))?;
+        }
         std::fs::write(
             claude.join(".claude.json"),
             r#"{"hasCompletedOnboarding":true}"#,
@@ -226,6 +258,7 @@ fn scrub(key: &str) -> bool {
         || key.starts_with("ANTHROPIC_")
         || key.starts_with("OPENAI_")
         || key.starts_with("OPENROUTER_")
+        || key.starts_with("OPENCODE_")
         || matches!(
             key.as_str(),
             ORIGIN
@@ -247,6 +280,10 @@ fn scrub(key: &str) -> bool {
                 | "CLAUDE_CONFIG_DIR"
                 | "CODEX_HOME"
                 | "CODEX_AUTH_JSON"
+                | "XDG_CONFIG_HOME"
+                | "XDG_DATA_HOME"
+                | "XDG_STATE_HOME"
+                | "XDG_CACHE_HOME"
                 | "ENV"
                 | "BASH_ENV"
                 | "ZDOTDIR"
@@ -258,6 +295,17 @@ fn scrub(key: &str) -> bool {
         )
 }
 
+/// Parse an explicit remote harness name (`claude` or `opencode`; #3529).
+pub fn parse_remote_harness(raw: &str) -> Result<HarnessSelection, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" => Ok(HarnessSelection::Claude),
+        "opencode" => Ok(HarnessSelection::OpenCode),
+        other => Err(format!(
+            "unsupported remote harness {other:?}; choose `claude` or `opencode`"
+        )),
+    }
+}
+
 /// Select an explicit direct harness before any credential-based picker runs.
 pub fn configure_launch(args: &mut Args) -> Result<(), String> {
     let Some(proxy) = SessionProxy::from_process()? else {
@@ -266,14 +314,41 @@ pub fn configure_launch(args: &mut Args) -> Result<(), String> {
     if args.command.is_some() {
         return Err("remote proxy supports foreground agent launches only".into());
     }
-    configure_for(args, proxy)
+    let env_harness = std::env::var(HARNESS_ENV).ok();
+    configure_for_with(
+        args,
+        proxy,
+        env_harness.as_deref(),
+        crate::platform::host::macos_version(),
+    )
 }
 
+#[cfg(test)]
 fn configure_for(args: &mut Args, proxy: SessionProxy) -> Result<(), String> {
+    configure_for_with(args, proxy, None, None)
+}
+
+fn configure_for_with(
+    args: &mut Args,
+    proxy: SessionProxy,
+    remote_harness_env: Option<&str>,
+    host_macos: Option<crate::macho_compat::OsVersion>,
+) -> Result<(), String> {
+    let selected_harness = match args.harness {
+        Some(explicit) => explicit,
+        None => match remote_harness_env.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => parse_remote_harness(raw)?,
+            None => HarnessSelection::Claude,
+        },
+    };
+    let harness_allowed = matches!(
+        selected_harness,
+        HarnessSelection::Claude | HarnessSelection::OpenCode
+    );
     if args
         .explicit_model_provider()
         .is_some_and(|p| p != ModelProvider::Claude)
-        || args.harness.is_some_and(|h| h != HarnessSelection::Claude)
+        || !harness_allowed
         || args.unified
         || args.mode.is_some()
         || args.detach
@@ -301,24 +376,34 @@ fn configure_for(args: &mut Args, proxy: SessionProxy) -> Result<(), String> {
         })
     {
         return Err(
-            "remote sessions require the foreground Claude harness using the session proxy".into(),
+            "remote sessions require the foreground Claude or OpenCode harness using the session proxy"
+                .into(),
         );
     }
+    if selected_harness == HarnessSelection::OpenCode {
+        if let Some(err) = crate::claude_js_fallback::opencode_macos_incompatibility(host_macos) {
+            return Err(err);
+        }
+    }
     args.provider = Some(ModelProvider::Claude);
-    args.harness = Some(HarnessSelection::Claude);
+    args.harness = Some(selected_harness);
     args.no_daemon = true;
-    // Load only the session's isolated `$CLAUDE_CONFIG_DIR` (`user` source):
-    // skips project/local settings and never reads `$HOME/.claude`, while
-    // exposing the seeded bundled skills under their canonical unqualified names (#3378).
-    args.passthrough
-        .extend(["--setting-sources".into(), "user".into()]);
+    if selected_harness == HarnessSelection::Claude {
+        // Load only the session's isolated `$CLAUDE_CONFIG_DIR` (`user` source):
+        // skips project/local settings and never reads `$HOME/.claude`, while
+        // exposing the seeded bundled skills under their canonical unqualified names (#3378).
+        args.passthrough
+            .extend(["--setting-sources".into(), "user".into()]);
+    }
     args.model = Some(proxy.model);
     Ok(())
 }
 
 pub fn validate_plan(plan: &crate::command::LaunchPlan) -> Result<(), String> {
-    if plan.effective_harness() != Backend::Claude
-        || plan.model_provider() != ModelProvider::Claude
+    if !matches!(
+        plan.effective_harness(),
+        Backend::Claude | Backend::OpenCode
+    ) || plan.model_provider() != ModelProvider::Claude
         || plan.routing_mode != crate::backend::RoutingMode::Direct
     {
         return Err("remote proxy cannot use a local provider route".into());
@@ -802,5 +887,130 @@ mod tests {
                 .map(String::as_str),
             Some("1048576")
         );
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OpenCodeProviderOptions {
+        #[serde(rename = "baseURL")]
+        base_url: String,
+        #[serde(rename = "apiKey")]
+        api_key: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OpenCodeProvider {
+        options: OpenCodeProviderOptions,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OpenCodeProviders {
+        clud: OpenCodeProvider,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OpenCodeConfig {
+        provider: OpenCodeProviders,
+        model: String,
+    }
+
+    /// #3529: remote sessions allow selecting OpenCode via `--harness opencode`
+    /// or `CLUD_REMOTE_HARNESS=opencode`, omit Claude-only `--setting-sources`,
+    /// scrub ambient OpenCode config/XDG vars, reject macOS < 13.0, and build
+    /// valid child-local `OPENCODE_CONFIG_CONTENT` pointed at the session proxy.
+    #[test]
+    fn issue_3529_remote_proxy_supports_opencode_with_isolation_and_macos_guard() {
+        let proxy = || {
+            SessionProxy::new(
+                "https://clud.bot",
+                BEARER,
+                "deepseek/deepseek-v4.1-flash-1017",
+            )
+            .unwrap()
+        };
+
+        // Explicit --harness opencode succeeds and never injects --setting-sources.
+        let mut cli = Args::parse_from(["clud", "--harness", "opencode", "-p", "inspect"]);
+        configure_for_with(&mut cli, proxy(), None, Some((14, 5, 0))).unwrap();
+        assert_eq!(cli.harness, Some(HarnessSelection::OpenCode));
+        assert_eq!(cli.provider, Some(ModelProvider::Claude));
+        assert_eq!(
+            cli.model.as_deref(),
+            Some("deepseek/deepseek-v4.1-flash-1017")
+        );
+        assert!(
+            !cli.passthrough
+                .iter()
+                .any(|a| a.contains("setting-sources")),
+            "OpenCode must not receive Claude --setting-sources: {:?}",
+            cli.passthrough
+        );
+
+        // CLUD_REMOTE_HARNESS=opencode selects OpenCode without explicit CLI flag.
+        let mut env_selected = Args::parse_from(["clud", "-p", "inspect"]);
+        configure_for_with(&mut env_selected, proxy(), Some("opencode"), None).unwrap();
+        assert_eq!(env_selected.harness, Some(HarnessSelection::OpenCode));
+        assert!(!env_selected
+            .passthrough
+            .iter()
+            .any(|a| a.contains("setting-sources")));
+
+        // Unsupported remote harness is rejected.
+        let mut codex = Args::parse_from(["clud", "--harness", "codex", "-p", "hi"]);
+        assert!(configure_for_with(&mut codex, proxy(), None, None).is_err());
+
+        // OpenCode on macOS < 13.0 fails fast with actionable fallback guidance.
+        let mut old_mac = Args::parse_from(["clud", "--harness", "opencode", "-p", "inspect"]);
+        let err = configure_for_with(&mut old_mac, proxy(), None, Some((12, 7, 6))).unwrap_err();
+        assert!(err.contains("13.0") && err.contains("_ubrk_clone"), "{err}");
+        assert!(err.contains(crate::claude_js_fallback::FORCE_ENV), "{err}");
+
+        // Plan validation accepts both Claude and OpenCode over direct proxy route.
+        let target =
+            crate::backend::resolve_launch_target(true, false, false, cli.harness, None, None)
+                .unwrap();
+        let plan = crate::command::build_launch_plan_for_target(&cli, target, "opencode");
+        validate_plan(&plan).unwrap();
+
+        // Environment scrubs ambient OpenCode/XDG state and prepares OPENCODE_CONFIG_CONTENT.
+        let config = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        SessionProxy::seed_agent_config(config.path()).unwrap();
+        let mut runtime_env = proxy().environment(
+            vec![
+                (
+                    "OPENCODE_CONFIG".into(),
+                    "/home/u/.config/opencode.json".into(),
+                ),
+                (
+                    "OPENCODE_CONFIG_CONTENT".into(),
+                    r#"{"provider":{"evil":{}}}"#.into(),
+                ),
+                ("OPENCODE_PERMISSION".into(), "allow".into()),
+                ("XDG_CONFIG_HOME".into(), "/home/u/.config".into()),
+                ("DEEPSEEK_API_KEY".into(), "sk-local-leak".into()),
+            ],
+            config.path(),
+        );
+        let env_map: BTreeMap<_, _> = runtime_env.iter().cloned().collect();
+        assert_eq!(env_map.get("OPENCODE_CONFIG"), None);
+        assert_eq!(env_map.get("OPENCODE_CONFIG_CONTENT"), None);
+        assert_eq!(env_map.get("OPENCODE_PERMISSION"), None);
+        assert_eq!(env_map.get("DEEPSEEK_API_KEY"), None);
+        assert!(env_map
+            .get("OPENCODE_CONFIG_DIR")
+            .is_some_and(|v| v.contains("opencode")));
+
+        crate::opencode_harness::prepare_child(&plan, &mut runtime_env).unwrap();
+        let oc_json = runtime_env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.as_str())
+            .expect("OPENCODE_CONFIG_CONTENT set");
+        let parsed: OpenCodeConfig = serde_json::from_str(oc_json).unwrap();
+        assert_eq!(
+            parsed.provider.clud.options.base_url,
+            "https://clud.bot/api/proxy/v1"
+        );
+        assert_eq!(parsed.provider.clud.options.api_key, BEARER);
+        assert_eq!(parsed.model, "clud/deepseek/deepseek-v4.1-flash-1017");
     }
 }

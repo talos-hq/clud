@@ -335,6 +335,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "live daemon session registry and liveness",
     ),
     PartitionRule(
+        "daemon::target_sweep",
+        "macos_kernel",
+        "Darwin libproc live process scan via gc::process_use (#3508)",
+    ),
+    PartitionRule(
         "daemon::watch_service",
         "daemon",
         "live daemon watch service threads and IPC",
@@ -385,6 +390,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "live foreground PTY and signal runtime",
     ),
     PartitionRule(
+        "gc::process_use",
+        "macos_kernel",
+        "Darwin libproc live process table scan (#3508)",
+    ),
+    PartitionRule(
         "gc::registry",
         "macos_kernel",
         "multi-threaded SQLite WAL fcntl locking (flaky under Darling)",
@@ -413,6 +423,16 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "gc::session_tmp_continuation",
         "macos_kernel",
         "mtime/set_times syscalls (ENOSYS on Darling overlayfs)",
+    ),
+    PartitionRule(
+        "gc::target_sweep",
+        "macos_kernel",
+        "Darwin libproc live process scan via gc::process_use (#3508)",
+    ),
+    PartitionRule(
+        "gc::uv_cache",
+        "macos_kernel",
+        "Darwin libproc live process scan via gc::process_use (#3508)",
     ),
     PartitionRule(
         "gh_broker::client",

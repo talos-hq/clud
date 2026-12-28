@@ -106,8 +106,9 @@ fn normalize_base(base: &str) -> Result<String, &'static str> {
 /// Fill gaps in canonical served metadata for the native defaults this
 /// adapter selects. Sources and review date are recorded in opencode.md.
 pub(crate) fn context_window(wire: &str) -> Option<u32> {
-    crate::server_settings::effective_context_window(wire).or_else(|| {
-        match wire.strip_suffix("[1m]").unwrap_or(wire) {
+    crate::server_settings::effective_context_window(wire)
+        .or_else(|| crate::route_plan::built_in_context_policy(Some(wire)).max_tokens)
+        .or_else(|| match wire.strip_suffix("[1m]").unwrap_or(wire) {
             "claude-sonnet-5-5" | "claude-opus-5-5" | "claude-haiku-5-5" | "claude-fable-5-1" => {
                 Some(1_000_000)
             }
@@ -115,8 +116,7 @@ pub(crate) fn context_window(wire: &str) -> Option<u32> {
                 Some(1_048_576)
             }
             _ => None,
-        }
-    })
+        })
 }
 
 fn configure_limits(model: &mut Value, context: Option<u32>) -> Result<(), String> {
@@ -174,11 +174,17 @@ fn configure(
 /// Build only a child environment overlay. Credentials never enter argv or the plan.
 pub fn prepare_child(plan: &LaunchPlan, env: &mut Vec<(String, String)>) -> Result<(), String> {
     use crate::provider_auth::SecretStore as _;
-    let lookup = |name: &str| {
+    let remote_proxy = env
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case(crate::remote_connect::proxy::ORIGIN));
+    let lookup_child_only = |name: &str| {
         env.iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
-            .or_else(|| std::env::var(name).ok())
+    };
+    let lookup = |name: &str| {
+        lookup_child_only(name)
+            .or_else(|| (!remote_proxy).then(|| std::env::var(name).ok()).flatten())
     };
     let route = crate::route_plan::route_of(plan, &crate::route_plan::Ambient::from_child_env(env));
     let wire = route
@@ -187,30 +193,61 @@ pub fn prepare_child(plan: &LaunchPlan, env: &mut Vec<(String, String)>) -> Resu
         .as_ref()
         .map(|slot| slot.wire_id.as_str())
         .ok_or("OpenCode requires an explicit or reviewed default model")?;
-    let base = route
-        .upstreams
-        .first()
-        .map(|upstream| upstream.base_url.as_str())
-        .ok_or("OpenCode requires a Messages API upstream")?;
+    let ambient_base = if remote_proxy {
+        lookup_child_only("ANTHROPIC_BASE_URL")
+    } else {
+        lookup("ANTHROPIC_BASE_URL")
+    }
+    .map(|value| value.trim().to_string())
+    .filter(|value| !value.is_empty());
+    let base = if remote_proxy {
+        ambient_base
+            .as_deref()
+            .ok_or("remote proxy OpenCode launch requires ANTHROPIC_BASE_URL in child env")?
+    } else {
+        ambient_base
+            .as_deref()
+            .or_else(|| {
+                route
+                    .upstreams
+                    .first()
+                    .map(|upstream| upstream.base_url.as_str())
+            })
+            .ok_or("OpenCode requires a Messages API upstream")?
+    };
     let descriptor = crate::provider_registry::descriptor_for(plan.model_provider());
-    let key = if let Some(descriptor) = descriptor {
+    let key = if remote_proxy {
+        // Remote proxy sessions must use ONLY the session bearer injected into
+        // the scrubbed child environment — never parent env vars or local vaults.
+        lookup_child_only("ANTHROPIC_AUTH_TOKEN")
+    } else if let Some(descriptor) = descriptor {
         lookup(descriptor.api_key_env).or_else(|| {
-            crate::provider_auth::NativeSecretStore::new_for(descriptor.vault_service, descriptor.vault_account)
-                .ok()?.get().ok().flatten()
+            crate::provider_auth::NativeSecretStore::new_for(
+                descriptor.vault_service,
+                descriptor.vault_account,
+            )
+            .ok()?
+            .get()
+            .ok()
+            .flatten()
         })
     } else if plan.model_provider() == ModelProvider::Claude {
         lookup("ANTHROPIC_API_KEY").or_else(|| lookup("ANTHROPIC_AUTH_TOKEN"))
     } else {
         None
-    }.filter(|key| !key.trim().is_empty())
-        .ok_or("OpenCode requires this provider's API key; configure its environment variable or clud auth")?;
-    let config = configure(
-        lookup("OPENCODE_CONFIG_CONTENT").as_deref(),
-        wire,
-        base,
-        &key,
-        route.context.max_tokens,
+    }
+    .filter(|key| !key.trim().is_empty())
+    .ok_or(
+        "OpenCode requires this provider's API key; configure its environment variable or clud auth",
     )?;
+    let context = route
+        .context
+        .max_tokens
+        .or_else(|| remote_proxy.then_some(200_000));
+    let existing = (!remote_proxy)
+        .then(|| lookup("OPENCODE_CONFIG_CONTENT"))
+        .flatten();
+    let config = configure(existing.as_deref(), wire, base, &key, context)?;
     env.retain(|(name, _)| !name.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"));
     env.push(("OPENCODE_CONFIG_CONTENT".into(), config));
     Ok(())

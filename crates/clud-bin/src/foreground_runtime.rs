@@ -246,10 +246,15 @@ impl ForegroundRuntime {
             .map_err(BridgeError::Settings)?
         {
             crate::remote_connect::proxy::validate_plan(plan).map_err(BridgeError::Settings)?;
+            let mut runtime_env = proxy
+                .runtime_environment(env)
+                .map_err(BridgeError::Settings)?;
+            if plan.effective_harness() == Backend::OpenCode {
+                crate::opencode_harness::prepare_child(plan, &mut runtime_env)
+                    .map_err(BridgeError::Settings)?;
+            }
             return Ok(Self {
-                env: proxy
-                    .runtime_environment(env)
-                    .map_err(BridgeError::Settings)?,
+                env: runtime_env,
                 bridge: None,
                 claude_settings: None,
                 startup_notices: Vec::new(),

@@ -32,9 +32,103 @@ use crate::win_creation_flags::invisible_helper_creationflags;
 pub const CLAUDE_JS_PACKAGE: &str = "@anthropic-ai/claude-code";
 pub const CLAUDE_JS_VERSION: &str = "2.1.112";
 
+/// Pinned OpenCode npm package and version used for managed fallback installs.
+pub const OPENCODE_PACKAGE: &str = "opencode-ai";
+pub const OPENCODE_VERSION: &str = "1.19.5";
+
+/// Explicit opt-in environment variable forcing clud's pinned pure-JS Claude
+/// Code runtime (`node-v22.23.5` + `@anthropic-ai/claude-code@2.1.112`; #3529).
+pub const FORCE_ENV: &str = "CLUD_CLAUDE_JS_FALLBACK";
+
 /// Official baseline x86_64/arm64 Node.js LTS release (ships both `node` and
-/// `npm`, verified to run cleanly on `qemu64` without SSE3/SSE4.2/AVX/AVX2).
+/// `npm`, verified to run cleanly on `qemu64` without SSE3/SSE4.2/AVX/AVX2
+/// and compiled with macOS `minos = 11.0.0` on darwin-arm64 and darwin-x64).
 pub const NODE_VERSION: &str = "22.23.5";
+
+/// Official Node.js 20 LTS release for legacy 2017 Intel Macs on macOS 10.15
+/// Catalina (`darwin-x64` Mach-O `minos = 10.15.0`, linking only
+/// `CoreFoundation`, `libSystem.B.dylib`, and `libc++.1.dylib`; #3529).
+pub const LEGACY_INTEL_MACOS_NODE_VERSION: &str = "20.19.0";
+pub const LEGACY_INTEL_MACOS_NODE_SHA256: &str =
+    "a8554af97d6491fdbdabe63d3a1cfb9571228d25a3ad9aed2df856facb131b20";
+
+/// True when the operator explicitly requested the pinned pure-JS Claude Code
+/// runtime via `CLUD_CLAUDE_JS_FALLBACK=1` (#3529).
+pub fn force_requested() -> bool {
+    std::env::var(FORCE_ENV).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
+/// If `path` is a Mach-O native binary whose deployment target (`minos`)
+/// exceeds `host_macos`, return an actionable compatibility diagnostic (#3529).
+pub fn needs_macos_fallback(
+    path: &Path,
+    host_macos: Option<crate::macho_compat::OsVersion>,
+    aarch64: bool,
+) -> Option<String> {
+    let host = host_macos?;
+    let minos = crate::macho_compat::binary_exceeds_macos(path, host, aarch64)?;
+    Some(format!(
+        "native binary at {} requires macOS {} but this host is running macOS {}",
+        path.display(),
+        crate::macho_compat::format_os_version(minos),
+        crate::macho_compat::format_os_version(host),
+    ))
+}
+
+/// Actionable error when attempting to run or install `opencode-ai@1.19.5` on
+/// macOS `< 13.0` (`opencode-darwin-{arm64,x64}@1.19.5` has `minos = 13.0.0`
+/// and links `_ubrk_clone` from `/usr/lib/libicucore.A.dylib`; #3529).
+pub fn opencode_macos_incompatibility(
+    host_macos: Option<crate::macho_compat::OsVersion>,
+) -> Option<String> {
+    let host = host_macos?;
+    if host >= crate::macho_compat::MACOS_13_0 {
+        return None;
+    }
+    Some(format!(
+        "OpenCode ({OPENCODE_PACKAGE}@{OPENCODE_VERSION}) requires macOS 13.0+ \
+         (Mach-O minos 13.0.0 / _ubrk_clone in libicucore.A.dylib), but this host is \
+         running macOS {}. Use Claude Code instead (e.g. `clud` or \
+         `{FORCE_ENV}=1 clud`), which automatically uses clud's macOS 10.15+ (Intel) / \
+         11.0+ (Apple Silicon) pure-JS fallback ({CLAUDE_JS_PACKAGE}@{CLAUDE_JS_VERSION} \
+         on Node v{LEGACY_INTEL_MACOS_NODE_VERSION}/v{NODE_VERSION}).",
+        crate::macho_compat::format_os_version(host),
+    ))
+}
+
+/// Root of clud-managed OpenCode installations (used when global `npm` is absent).
+pub fn managed_opencode_root(home: &Path) -> PathBuf {
+    home.join(".clud").join("harnesses").join("opencode")
+}
+
+/// Versioned private prefix for the pinned OpenCode build.
+pub fn managed_opencode_prefix(home: &Path) -> PathBuf {
+    managed_opencode_root(home).join(OPENCODE_VERSION)
+}
+
+/// Wrapper executable inside the managed OpenCode prefix (`.../bin/opencode`).
+pub fn managed_opencode_executable(home: &Path) -> PathBuf {
+    managed_opencode_prefix(home).join("bin").join("opencode")
+}
+
+/// Find an already-installed managed OpenCode wrapper for this user.
+pub fn discover_managed_opencode() -> Option<PathBuf> {
+    if host::WINDOWS {
+        return None;
+    }
+    let home = crate::home::user_home()?;
+    discover_managed_opencode_in(&home)
+}
+
+pub fn discover_managed_opencode_in(home: &Path) -> Option<PathBuf> {
+    let exe = managed_opencode_executable(home);
+    exe.is_file().then_some(exe)
+}
 
 /// `--version` probes are not installs and keep a fixed cap. The Node.js
 /// download and `npm install` have no total deadline, only stall detection
@@ -46,6 +140,7 @@ const GROWTH_SAMPLE: Duration = Duration::from_secs(2);
 /// Pinned Node.js archive descriptor for the current POSIX host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeArchive {
+    pub node_version: &'static str,
     pub platform_tag: &'static str,
     pub sha256: &'static str,
 }
@@ -53,9 +148,18 @@ pub struct NodeArchive {
 impl NodeArchive {
     pub fn url(self) -> String {
         format!(
-            "https://nodejs.org/dist/v{NODE_VERSION}/node-v{NODE_VERSION}-{}.tar.gz",
-            self.platform_tag
+            "https://nodejs.org/dist/v{}/node-v{}-{}.tar.gz",
+            self.node_version, self.node_version, self.platform_tag
         )
+    }
+
+    /// Maximum Mach-O `minos` guaranteed by this Node archive on macOS.
+    pub fn macos_minos_floor(self) -> crate::macho_compat::OsVersion {
+        if self.node_version == LEGACY_INTEL_MACOS_NODE_VERSION {
+            crate::macho_compat::MACOS_10_15
+        } else {
+            crate::macho_compat::MACOS_11_0
+        }
     }
 }
 
@@ -63,23 +167,52 @@ impl NodeArchive {
 pub fn node_archive_for(linux: bool, macos: bool, aarch64: bool) -> Option<NodeArchive> {
     match (linux, macos, aarch64) {
         (true, false, false) => Some(NodeArchive {
+            node_version: NODE_VERSION,
             platform_tag: "linux-x64",
             sha256: "c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1",
         }),
         (true, false, true) => Some(NodeArchive {
+            node_version: NODE_VERSION,
             platform_tag: "linux-arm64",
             sha256: "8bd3dc69eee8f3f226315a80d7d1d4faccf217a4c8fae500168ac2e38f3bdba3",
         }),
         (false, true, false) => Some(NodeArchive {
+            node_version: NODE_VERSION,
             platform_tag: "darwin-x64",
             sha256: "c53383238206b9ae4db23c5d8a63645e2e753bec8ab51a49cc81939aa64e9422",
         }),
         (false, true, true) => Some(NodeArchive {
+            node_version: NODE_VERSION,
             platform_tag: "darwin-arm64",
             sha256: "e7131995759b61a0170b646010d2ad35a5d37b4cb0d471f3e8317eac6f742f3d",
         }),
         _ => None,
     }
+}
+
+/// Select the pinned Node.js archive for `(linux, macos, aarch64)` taking
+/// `host_macos` into account: on Intel Macs running macOS 10.15 Catalina
+/// (e.g. 2017 Intel Macs), selects `node-v20.19.0-darwin-x64` (`minos = 10.15.0`)
+/// instead of `node-v22.23.5-darwin-x64` (`minos = 11.0.0`; #3529).
+pub fn node_archive_for_macos(
+    linux: bool,
+    macos: bool,
+    aarch64: bool,
+    host_macos: Option<crate::macho_compat::OsVersion>,
+) -> Option<NodeArchive> {
+    if macos
+        && !aarch64
+        && host_macos.is_some_and(|v| {
+            v >= crate::macho_compat::MACOS_10_15 && v < crate::macho_compat::MACOS_11_0
+        })
+    {
+        return Some(NodeArchive {
+            node_version: LEGACY_INTEL_MACOS_NODE_VERSION,
+            platform_tag: "darwin-x64",
+            sha256: LEGACY_INTEL_MACOS_NODE_SHA256,
+        });
+    }
+    node_archive_for(linux, macos, aarch64)
 }
 
 /// Result of a completed Node.js pure-JS fallback installation.
@@ -191,11 +324,18 @@ fn node_major_supported(major: u32) -> bool {
 }
 
 /// Yellow warning printed when engaging the Node.js compatibility fallback.
-pub fn engaged_warning(cpu_diagnostic: &str, prefix: &Path) -> String {
+pub fn engaged_warning(diagnostic: &str, prefix: &Path) -> String {
+    engaged_warning_for_node(diagnostic, prefix, NODE_VERSION)
+}
+
+/// Yellow warning printed when engaging the Node.js compatibility fallback with
+/// an explicit Node.js version (e.g. `LEGACY_INTEL_MACOS_NODE_VERSION` on
+/// macOS 10.15 Catalina Intel hosts; #3529).
+pub fn engaged_warning_for_node(diagnostic: &str, prefix: &Path, node_version: &str) -> String {
     format!(
-        "\x1b[33m[clud] WARNING: {cpu_diagnostic}. Falling back to a private Node.js \
-         (v{NODE_VERSION}) + pure-JS {CLAUDE_JS_PACKAGE}@{CLAUDE_JS_VERSION} install at {} \
-         (slower startup, no AVX/SSE4.2 required)\x1b[0m",
+        "\x1b[33m[clud] WARNING: {diagnostic}. Falling back to a private Node.js \
+         (v{node_version}) + pure-JS {CLAUDE_JS_PACKAGE}@{CLAUDE_JS_VERSION} install at {} \
+         (slower startup, compatible with older CPUs and macOS 10.15+/11+)\x1b[0m",
         prefix.display()
     )
 }
@@ -208,7 +348,7 @@ pub fn installed_warning(done: &JsFallbackInstall) -> String {
     };
     format!(
         "\x1b[33m[clud] WARNING: Claude Code {CLAUDE_JS_VERSION} (Node.js compatibility build) \
-         is installed at {location}; startup is slower than the native binary on this CPU\x1b[0m"
+         is installed at {location}; startup is slower than the native binary\x1b[0m"
     )
 }
 
@@ -249,12 +389,66 @@ pub fn wrapper_script(node_bin: &Path, cli_js: &Path) -> String {
     )
 }
 
+/// Remove the optional voice-only `vendor/audio-capture` addon (`minos = 11.7.1`)
+/// from the staged pure-JS Claude Code tree so every remaining Mach-O binary in
+/// the fallback prefix (`bin/node`, `vendor/ripgrep/*/rg`) satisfies strict
+/// macOS 11.0 compatibility (#3529).
+pub fn prune_optional_darwin_audio_addon(app_dir: &Path) {
+    let audio_dir = app_dir
+        .join("node_modules")
+        .join("@anthropic-ai")
+        .join("claude-code")
+        .join("vendor")
+        .join("audio-capture");
+    let _ = fs::remove_dir_all(audio_dir);
+}
+
+/// Path to the platform's bundled ripgrep binary inside `@anthropic-ai/claude-code`.
+pub fn bundled_ripgrep_in(
+    app_dir: &Path,
+    macos: bool,
+    linux: bool,
+    aarch64: bool,
+) -> Option<PathBuf> {
+    let subdir = match (macos, linux, aarch64) {
+        (true, false, true) => "arm64-darwin",
+        (true, false, false) => "x64-darwin",
+        (false, true, true) => "arm64-linux",
+        (false, true, false) => "x64-linux",
+        _ => return None,
+    };
+    Some(
+        app_dir
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code")
+            .join("vendor")
+            .join("ripgrep")
+            .join(subdir)
+            .join("rg"),
+    )
+}
+
 /// Install private Node.js + `@anthropic-ai/claude-code@2.1.112` into
 /// `<home>/.clud/harnesses/claude-js/2.1.112` and link `~/.local/bin/claude`.
 pub fn install(home: &Path) -> Result<JsFallbackInstall, String> {
-    let archive = node_archive_for(host::LINUX, host::MACOS, host::AARCH64).ok_or_else(|| {
-        "private Node.js fallback is only supported on Linux and macOS".to_string()
-    })?;
+    let host_macos = host::macos_version();
+    if host::MACOS {
+        let floor = crate::macho_compat::min_macos_floor(host::AARCH64);
+        if let Some(ver) = host_macos {
+            if ver < floor {
+                return Err(format!(
+                    "macOS {} is below the {} minimum required by clud's Node.js compatibility fallback",
+                    crate::macho_compat::format_os_version(ver),
+                    crate::macho_compat::format_os_version(floor),
+                ));
+            }
+        }
+    }
+    let archive = node_archive_for_macos(host::LINUX, host::MACOS, host::AARCH64, host_macos)
+        .ok_or_else(|| {
+            "private Node.js fallback is only supported on Linux and macOS".to_string()
+        })?;
     let prefix = managed_prefix(home);
     let binary = managed_executable(home);
     if binary.is_file() {
@@ -321,6 +515,7 @@ fn stage_install(archive: NodeArchive, staging: &Path, final_prefix: &Path) -> R
         .map_err(|e| format!("cannot create {}: {e}", staged_app.display()))?;
     install_npm_package(&staged_node_bin, &staged_npm_cli, &staged_app, &npm_cache)?;
     let _ = fs::remove_dir_all(&npm_cache);
+    prune_optional_darwin_audio_addon(&staged_app);
 
     let staged_cli_js = cli_js_in(&staged_app);
     if !staged_cli_js.is_file() {
@@ -329,7 +524,20 @@ fn stage_install(archive: NodeArchive, staging: &Path, final_prefix: &Path) -> R
             staged_cli_js.display()
         ));
     }
+    if host::MACOS {
+        let floor = archive.macos_minos_floor();
+        if let Err(violations) =
+            crate::macho_compat::audit_macos_tree(staging, floor, host::AARCH64)
+        {
+            return Err(format!(
+                "staged macOS fallback failed macOS {} binary compatibility audit: {}",
+                crate::macho_compat::format_os_version(floor),
+                violations.join("; ")
+            ));
+        }
+    }
     verify_staged_cli(&staged_node_bin, &staged_cli_js)?;
+    verify_staged_ripgrep(&staged_app)?;
 
     let final_node_bin = final_prefix.join("node").join("bin").join("node");
     let final_cli_js = cli_js_in(&final_prefix.join("app"));
@@ -338,6 +546,183 @@ fn stage_install(archive: NodeArchive, staging: &Path, final_prefix: &Path) -> R
         &final_node_bin,
         &final_cli_js,
     )
+}
+
+fn verify_staged_ripgrep(staged_app: &Path) -> Result<(), String> {
+    let Some(rg) = bundled_ripgrep_in(staged_app, host::MACOS, host::LINUX, host::AARCH64) else {
+        return Ok(());
+    };
+    if !rg.is_file() {
+        return Ok(());
+    }
+    let _ = crate::platform::shim_fs::set_mode(&rg, 0o755);
+    let argv = vec![rg.to_string_lossy().into_owned(), "--version".to_string()];
+    let (code, output) = run_captured_bounded(argv, None, Bound::Total(VERIFY_TIMEOUT))?;
+    if code != 0 {
+        return Err(format!(
+            "bundled ripgrep ({}) --version exited with {code}: {}",
+            rg.display(),
+            tail(&output)
+        ));
+    }
+    Ok(())
+}
+
+/// Install `opencode-ai@1.19.5` using a private SHA-256-verified Node.js
+/// runtime into `<home>/.clud/harnesses/opencode/1.19.5` and link
+/// `~/.local/bin/opencode` when global `npm` is absent (#3529).
+pub fn install_opencode_managed(home: &Path) -> Result<PathBuf, String> {
+    if let Some(err) = opencode_macos_incompatibility(host::macos_version()) {
+        return Err(err);
+    }
+    let archive = node_archive_for(host::LINUX, host::MACOS, host::AARCH64).ok_or_else(|| {
+        "managed OpenCode install is only supported on Linux and macOS".to_string()
+    })?;
+    let prefix = managed_opencode_prefix(home);
+    let binary = managed_opencode_executable(home);
+    if binary.is_file() {
+        verify_opencode_executable(&binary, None)?;
+        let _ = link_named_into_local_bin(&binary, home, "opencode");
+        return Ok(binary);
+    }
+    let root = managed_opencode_root(home);
+    fs::create_dir_all(&root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
+    let staging = root.join(format!("{OPENCODE_VERSION}.staging-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    let staged = stage_opencode_install(archive, &staging, &prefix).and_then(|()| {
+        crate::self_install::transaction::rename_when_released(&staging, &prefix).map_err(|e| {
+            format!(
+                "cannot move managed OpenCode install into {}: {e}",
+                prefix.display()
+            )
+        })
+    });
+    if staged.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    staged?;
+    let _ = link_named_into_local_bin(&binary, home, "opencode");
+    Ok(binary)
+}
+
+fn stage_opencode_install(
+    archive: NodeArchive,
+    staging: &Path,
+    final_prefix: &Path,
+) -> Result<(), String> {
+    fs::create_dir_all(staging).map_err(|e| format!("cannot create {}: {e}", staging.display()))?;
+    let tarball = staging.join("node.tar.gz");
+    download_verified_tarball(&archive.url(), archive.sha256, &tarball)?;
+    let staged_node = staging.join("node");
+    extract_strip_first(&tarball, &staged_node)?;
+    let _ = fs::remove_file(&tarball);
+
+    let staged_node_bin = staged_node.join("bin").join("node");
+    let staged_npm_cli = staged_node
+        .join("lib")
+        .join("node_modules")
+        .join("npm")
+        .join("bin")
+        .join("npm-cli.js");
+    if !staged_node_bin.is_file() || !staged_npm_cli.is_file() {
+        return Err("extracted Node.js archive is missing bin/node or npm-cli.js".to_string());
+    }
+
+    let staged_app = staging.join("app");
+    let npm_cache = staging.join("npm-cache");
+    fs::create_dir_all(&staged_app)
+        .map_err(|e| format!("cannot create {}: {e}", staged_app.display()))?;
+    let argv = vec![
+        staged_node_bin.to_string_lossy().into_owned(),
+        staged_npm_cli.to_string_lossy().into_owned(),
+        "install".to_string(),
+        "--prefix".to_string(),
+        staged_app.to_string_lossy().into_owned(),
+        "--no-fund".to_string(),
+        "--no-audit".to_string(),
+        "--no-save".to_string(),
+        "--loglevel=error".to_string(),
+        "--fetch-timeout=0".to_string(),
+        format!("{OPENCODE_PACKAGE}@{OPENCODE_VERSION}"),
+    ];
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| k != "npm_config_cache" && k != "NPM_CONFIG_CACHE")
+        .collect();
+    env.push((
+        "npm_config_cache".to_string(),
+        npm_cache.to_string_lossy().into_owned(),
+    ));
+    let grows = [npm_cache.as_path(), staged_app.as_path()];
+    let (code, output) = run_captured_bounded(argv, Some(env), Bound::Stall(&grows))?;
+    let _ = fs::remove_dir_all(&npm_cache);
+    if code != 0 {
+        return Err(format!(
+            "managed OpenCode npm install exited with {code}: {}",
+            tail(&output)
+        ));
+    }
+
+    let staged_entry = staged_app
+        .join("node_modules")
+        .join("opencode-ai")
+        .join("bin")
+        .join("opencode");
+    if !staged_entry.is_file() {
+        return Err(format!(
+            "npm install finished but {} is missing",
+            staged_entry.display()
+        ));
+    }
+    let staged_node_dir = staged_node.join("bin");
+    verify_opencode_executable(&staged_entry, Some(&staged_node_dir))?;
+    let final_node_dir = final_prefix.join("node").join("bin");
+    let final_entry = final_prefix
+        .join("app")
+        .join("node_modules")
+        .join("opencode-ai")
+        .join("bin")
+        .join("opencode");
+    let wrapper = format!(
+        "#!/bin/sh\nPATH={}:\"$PATH\" exec {} \"$@\"\n",
+        shell_single_quote(&final_node_dir.to_string_lossy()),
+        shell_single_quote(&final_entry.to_string_lossy()),
+    );
+    let wrapper_path = staging.join("bin").join("opencode");
+    if let Some(parent) = wrapper_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    fs::write(&wrapper_path, wrapper)
+        .map_err(|e| format!("cannot write {}: {e}", wrapper_path.display()))?;
+    crate::platform::shim_fs::set_mode(&wrapper_path, 0o755)
+        .map_err(|e| format!("cannot mark {} executable: {e}", wrapper_path.display()))
+}
+
+fn verify_opencode_executable(binary: &Path, prepend_path: Option<&Path>) -> Result<(), String> {
+    let argv = vec![
+        binary.to_string_lossy().into_owned(),
+        "--version".to_string(),
+    ];
+    let env = prepend_path.map(|dir| {
+        let existing = std::env::var("PATH").unwrap_or_default();
+        let path_val = if existing.is_empty() {
+            dir.to_string_lossy().into_owned()
+        } else {
+            format!("{}:{existing}", dir.display())
+        };
+        let mut vars: Vec<(String, String)> =
+            std::env::vars().filter(|(k, _)| k != "PATH").collect();
+        vars.push(("PATH".to_string(), path_val));
+        vars
+    });
+    let (code, output) = run_captured_bounded(argv, env, Bound::Total(VERIFY_TIMEOUT))?;
+    if code != 0 {
+        return Err(format!(
+            "managed opencode --version exited with {code}: {}",
+            tail(&output)
+        ));
+    }
+    Ok(())
 }
 
 fn cli_js_in(app_dir: &Path) -> PathBuf {
@@ -536,9 +921,14 @@ fn verify_version_command(argv: Vec<String>) -> Result<(), String> {
 
 /// Best-effort symlink at `<home>/.local/bin/claude` when absent or dangling.
 fn link_into_local_bin(binary: &Path, home: &Path) -> Option<PathBuf> {
+    link_named_into_local_bin(binary, home, "claude")
+}
+
+/// Best-effort symlink at `<home>/.local/bin/<name>` when absent or dangling.
+fn link_named_into_local_bin(binary: &Path, home: &Path, name: &str) -> Option<PathBuf> {
     let bin_dir = home.join(".local").join("bin");
     fs::create_dir_all(&bin_dir).ok()?;
-    let link = bin_dir.join("claude");
+    let link = bin_dir.join(name);
     if link.symlink_metadata().is_ok() {
         if link.is_file() {
             return None;
@@ -764,6 +1154,14 @@ mod tests {
         assert!(engaged.contains(CLAUDE_JS_VERSION));
         assert!(engaged.contains(NODE_VERSION));
 
+        let legacy = engaged_warning_for_node(
+            "macOS 10.15.7",
+            Path::new("/Users/u/.clud/harnesses/claude-js/2.1.112"),
+            LEGACY_INTEL_MACOS_NODE_VERSION,
+        );
+        assert!(legacy.contains(LEGACY_INTEL_MACOS_NODE_VERSION));
+        assert!(legacy.contains("macOS 10.15.7"));
+
         let installed = installed_warning(&JsFallbackInstall {
             prefix: PathBuf::from("/p"),
             binary: PathBuf::from("/p/bin/claude"),
@@ -844,5 +1242,60 @@ mod tests {
         let native = dir.path().join("claude-native");
         fs::write(&native, b"\x7fELFnot-a-script").unwrap();
         assert!(!needs_node_fallback(&native));
+    }
+
+    #[test]
+    fn issue_3529_prune_optional_darwin_audio_addon_preserves_ripgrep() {
+        let app = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let vendor = app
+            .path()
+            .join("node_modules/@anthropic-ai/claude-code/vendor");
+        let audio = vendor.join("audio-capture/arm64-darwin/audio-capture.node");
+        let rg = vendor.join("ripgrep/arm64-darwin/rg");
+        fs::create_dir_all(audio.parent().unwrap()).unwrap();
+        fs::create_dir_all(rg.parent().unwrap()).unwrap();
+        fs::write(&audio, b"fake").unwrap();
+        fs::write(&rg, b"fake").unwrap();
+
+        prune_optional_darwin_audio_addon(app.path());
+        assert!(!audio.exists(), "audio-capture addon must be pruned");
+        assert!(rg.is_file(), "bundled ripgrep must be preserved");
+        assert_eq!(bundled_ripgrep_in(app.path(), true, false, true), Some(rg));
+    }
+
+    #[test]
+    fn issue_3529_opencode_macos_incompatibility_and_managed_discovery() {
+        assert!(opencode_macos_incompatibility(Some((12, 7, 6))).is_some());
+        assert!(opencode_macos_incompatibility(Some((11, 0, 0))).is_some());
+        assert_eq!(opencode_macos_incompatibility(Some((13, 0, 0))), None);
+        assert_eq!(opencode_macos_incompatibility(None), None);
+
+        let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        assert_eq!(discover_managed_opencode_in(home.path()), None);
+        let exe = managed_opencode_executable(home.path());
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        assert_eq!(discover_managed_opencode_in(home.path()), Some(exe));
+    }
+
+    #[test]
+    fn issue_3529_intel_catalina_selects_node_20_19_0_archive_with_10_15_floor() {
+        let catalina = node_archive_for_macos(false, true, false, Some((10, 15, 7)))
+            .expect("intel catalina archive");
+        assert_eq!(catalina.node_version, LEGACY_INTEL_MACOS_NODE_VERSION);
+        assert_eq!(catalina.platform_tag, "darwin-x64");
+        assert_eq!(
+            catalina.macos_minos_floor(),
+            crate::macho_compat::MACOS_10_15
+        );
+        assert!(catalina
+            .url()
+            .contains("v20.19.0/node-v20.19.0-darwin-x64.tar.gz"));
+
+        // Intel Big Sur+ and Apple Silicon continue using Node 22.23.5 (minos 11.0).
+        let big_sur_intel = node_archive_for_macos(false, true, false, Some((11, 7, 10))).unwrap();
+        assert_eq!(big_sur_intel.node_version, NODE_VERSION);
+        let arm64 = node_archive_for_macos(false, true, true, Some((11, 0, 0))).unwrap();
+        assert_eq!(arm64.node_version, NODE_VERSION);
     }
 }
