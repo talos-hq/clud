@@ -7693,7 +7693,7 @@ fn a_saturated_bridge_admits_the_original_request_after_the_old_budget() {
     let mut bridge = bridge;
     bridge.shutdown().unwrap();
     let log = std::fs::read_to_string(log_path).unwrap_or_default();
-    assert!(log.contains("admission_queued"), "{log}");
+    assert!(!log.contains("admission_queued"), "{log}");
     assert!(log.contains("admission_acquired"), "{log}");
     assert!(log.contains("wait_ms"), "{log}");
 }
@@ -8996,11 +8996,10 @@ fn an_in_band_400_after_a_successful_turn_is_redacted_and_classified() {
     assert_eq!(status, 200);
     assert_eq!(
         shape.input_kinds,
-        [
-            InputKind::Message,
-            InputKind::Message,
-            InputKind::FunctionCallOutput
-        ]
+        std::collections::BTreeMap::from([
+            (InputKind::Message, 2),
+            (InputKind::FunctionCallOutput, 1),
+        ])
     );
     assert!(shape.has_reasoning);
     for forbidden in [secret, tool_output, upstream_secret, "Authorization"] {
@@ -10484,5 +10483,313 @@ fn unified_synthetic_count_tokens_404_is_ambient_and_keeps_log_non_notable() {
         crate::gc::session_state::classify(tmp.path()),
         crate::gc::session_state::Retention::Ambient,
         "catalog_advertised + token_counting_unsupported must retain as Retention::Ambient"
+    );
+}
+
+/// #3585 RED -> GREEN: a 5,000-item turn failing with `context_length_exceeded`
+/// must produce a bounded `in_band_upstream_failure` line (<= 2,048 bytes), and
+/// 20 repeated failures must stay well below BridgeLog's 1 MiB cap without
+/// emitting `truncated`.
+#[test]
+fn in_band_context_length_failures_with_5000_inputs_stay_bounded_and_never_truncate() {
+    let failed_event = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"invalid_request\",\"code\":\"context_length_exceeded\",\"message\":\"too many tokens\"},\"request_id\":\"req_huge_5000\"}}\n\n";
+    let failed_reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{failed_event}",
+        failed_event.len()
+    )
+    .into_bytes();
+    let upstream = FakeResponses::start_with_response(Some(failed_reply));
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+
+    // 1,000 cycles x 5 items = 5,000 Responses input items:
+    // 3,000 Message + 1,000 FunctionCall + 1,000 FunctionCallOutput.
+    let mut messages = Vec::with_capacity(5_000);
+    for idx in 0..1_000 {
+        messages.push(serde_json::json!({"role": "user", "content": "u"}));
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": format!("call_{idx}"), "name": "t", "input": {}}]
+        }));
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": format!("call_{idx}"), "content": "ok"}]
+        }));
+        messages.push(serde_json::json!({"role": "assistant", "content": "a"}));
+        messages.push(serde_json::json!({"role": "user", "content": "u"}));
+    }
+    let body = serde_json::json!({
+        "model": "claude-x",
+        "messages": messages,
+        "stream": true,
+    })
+    .to_string();
+
+    for attempt in 0..20 {
+        let response = request(
+            bridge.socket_addr(),
+            &authorized("POST", "/v1/messages", bridge.bearer_token(), &body),
+        );
+        assert_eq!(status(&response), 400, "attempt {attempt}: {response}");
+    }
+    bridge.shutdown().unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        !text.contains(r#""event":"truncated""#),
+        "20 repeated 5,000-item failures must not truncate BridgeLog (size={} bytes)",
+        text.len()
+    );
+    assert!(
+        text.len() < crate::bridge_log::DEFAULT_MAX_BYTES / 4,
+        "20 repeated failures must stay well below 1 MiB, got {} bytes",
+        text.len()
+    );
+
+    let in_band_lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""event":"in_band_upstream_failure""#))
+        .collect();
+    assert_eq!(in_band_lines.len(), 20, "expected 20 in-band failure lines");
+    use crate::codex_pipeline::InputKind;
+    let expected_kinds = std::collections::BTreeMap::from([
+        (InputKind::Message, 3_000),
+        (InputKind::FunctionCall, 1_000),
+        (InputKind::FunctionCallOutput, 1_000),
+    ]);
+    for (idx, line) in in_band_lines.iter().enumerate() {
+        assert!(
+            line.len() <= 2_048,
+            "in_band_upstream_failure line #{idx} exceeded 2,048 bytes: {} bytes",
+            line.len()
+        );
+        match serde_json::from_str::<Event>(line).unwrap() {
+            Event::InBandUpstreamFailure {
+                request_shape,
+                code,
+                ..
+            } => {
+                assert_eq!(
+                    code,
+                    Some(crate::codex_sse::ErrorCode::ContextLengthExceeded)
+                );
+                assert_eq!(request_shape.input_count, 5_000);
+                assert_eq!(request_shape.input_kinds, expected_kinds);
+            }
+            other => panic!("unexpected parsed event for line #{idx}: {other:?}"),
+        }
+    }
+}
+
+/// #3585 RED -> GREEN: repeated requests with the same Anthropic model emit
+/// exactly one `model_substituted` line per `(requested, served)` pair per
+/// bridge instance, while a different requested model emits a new line.
+#[test]
+fn model_substituted_is_deduplicated_per_pair_per_bridge() {
+    #[derive(serde::Deserialize)]
+    struct LoggedModelSub {
+        event: String,
+        requested: Option<String>,
+        served: Option<String>,
+    }
+
+    let upstream = FakeResponses::start();
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let config = bridged_config(&upstream)
+        .with_default_model(Some(ModelSpec::parse("sol@xhigh").unwrap()))
+        .with_log_path(log_path.clone());
+    let mut bridge = BridgeHandle::start(config.clone()).unwrap();
+
+    let opus_body = PROBE_BODY.replace("claude-x", "claude-opus-5-5");
+    for i in 0..10 {
+        let response = request(
+            bridge.socket_addr(),
+            &authorized("POST", "/v1/messages", bridge.bearer_token(), &opus_body),
+        );
+        assert_eq!(status(&response), 200, "opus request #{i}: {response}");
+    }
+    let sonnet_body = PROBE_BODY.replace("claude-x", "claude-sonnet-4-5");
+    for i in 0..2 {
+        let response = request(
+            bridge.socket_addr(),
+            &authorized("POST", "/v1/messages", bridge.bearer_token(), &sonnet_body),
+        );
+        assert_eq!(status(&response), 200, "sonnet request #{i}: {response}");
+    }
+    bridge.shutdown().unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    let subs: Vec<LoggedModelSub> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<LoggedModelSub>(line).ok())
+        .filter(|rec| rec.event == "model_substituted")
+        .collect();
+    assert_eq!(
+        subs.len(),
+        2,
+        "expected 2 unique model_substituted lines:\n{text}"
+    );
+    assert_eq!(
+        subs.iter()
+            .filter(|rec| {
+                rec.requested.as_deref() == Some("claude-opus-5-5")
+                    && rec.served.as_deref() == Some("gpt-6-sol@xhigh")
+            })
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        subs.iter()
+            .filter(|rec| {
+                rec.requested.as_deref() == Some("claude-sonnet-4-5")
+                    && rec.served.as_deref() == Some("gpt-6-sol@xhigh")
+            })
+            .count(),
+        1,
+        "{text}"
+    );
+    let log = bridge.log.as_ref().expect("configured log");
+    assert!(!lock_log(log).unwrap().has_notable_records(), "{text}");
+
+    // A second bridge instance started from a cloned config gets its own dedup set.
+    let second_log_path = tmp.path().join("bridge-2.jsonl");
+    let mut second_bridge =
+        BridgeHandle::start(config.with_log_path(second_log_path.clone())).unwrap();
+    let response = request(
+        second_bridge.socket_addr(),
+        &authorized(
+            "POST",
+            "/v1/messages",
+            second_bridge.bearer_token(),
+            &opus_body,
+        ),
+    );
+    assert_eq!(status(&response), 200, "{response}");
+    second_bridge.shutdown().unwrap();
+    let second_text = std::fs::read_to_string(&second_log_path).unwrap();
+    assert_eq!(
+        second_text
+            .lines()
+            .filter(|line| line.contains(r#""event":"model_substituted""#))
+            .count(),
+        1,
+        "cloned config must not share dedup state across bridge instances:\n{second_text}"
+    );
+}
+
+/// #3585 RED -> GREEN: repeated queued accepts emit `admission_acquired` with
+/// `wait_ms` without emitting a duplicate back-to-back `admission_queued` line.
+#[test]
+fn repeated_queued_accepts_omit_redundant_admission_queued_lines() {
+    #[derive(serde::Deserialize)]
+    struct AdmissionRecord {
+        event: String,
+        wait_ms: Option<u64>,
+    }
+
+    let (admitted_tx, admitted_rx) = std::sync::mpsc::sync_channel(4);
+    let upstream = FakeResponses::start();
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge = BridgeHandle::start(
+        BridgeConfig {
+            max_concurrency: 1,
+            header_timeout: Duration::from_secs(5),
+            ..bridged_config(&upstream)
+        }
+        .with_request_hold(Duration::from_millis(120))
+        .with_admission_notifier(admitted_tx)
+        .with_log_path(log_path.clone()),
+    )
+    .unwrap();
+    let addr = bridge.socket_addr();
+    let token = bridge.bearer_token().to_owned();
+
+    let first_token = token.clone();
+    let first = thread::spawn(move || {
+        request(
+            addr,
+            &authorized("POST", "/v1/messages", &first_token, PROBE_BODY),
+        )
+    });
+    admitted_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("first request admitted");
+
+    let mut queued = Vec::new();
+    for _ in 0..3 {
+        let tok = token.clone();
+        queued.push(thread::spawn(move || {
+            request(addr, &authorized("POST", "/v1/messages", &tok, PROBE_BODY))
+        }));
+    }
+
+    assert_eq!(status(&first.join().unwrap()), 200);
+    for worker in queued {
+        assert_eq!(status(&worker.join().unwrap()), 200);
+    }
+    bridge.shutdown().unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let records: Vec<AdmissionRecord> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<AdmissionRecord>(line).ok())
+        .collect();
+    let queued_count = records
+        .iter()
+        .filter(|rec| rec.event == "admission_queued")
+        .count();
+    let acquired: Vec<&AdmissionRecord> = records
+        .iter()
+        .filter(|rec| rec.event == "admission_acquired")
+        .collect();
+    assert_eq!(
+        queued_count, 0,
+        "must not emit redundant back-to-back admission_queued lines:\n{text}"
+    );
+    assert!(
+        acquired.len() >= 2,
+        "expected repeated admission_acquired records, got {}:\n{text}",
+        acquired.len()
+    );
+    assert!(
+        acquired.iter().all(|rec| rec.wait_ms.is_some()),
+        "every admission_acquired must carry wait_ms:\n{text}"
+    );
+    let log = bridge.log.as_ref().expect("configured log");
+    assert!(!lock_log(log).unwrap().has_notable_records(), "{text}");
+}
+
+/// #3585: the per-bridge `model_substituted` deduplication set is bounded so
+/// even a caller cycling through unbounded distinct model IDs cannot flood
+/// memory or `bridge.jsonl`.
+#[test]
+fn model_substituted_dedup_set_caps_distinct_pairs() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let log: SharedBridgeLog = Arc::new(Mutex::new(BridgeLog::new(log_path.clone())));
+    let seen = Mutex::new(HashSet::new());
+
+    for idx in 0..(MAX_RECORDED_MODEL_SUBSTITUTIONS + 10) {
+        let requested = format!("claude-opus-{idx}");
+        record_model_substitution(Some(&log), &seen, &requested, "gpt-6-sol@xhigh");
+        // Repeating the same pair must never log a second time.
+        record_model_substitution(Some(&log), &seen, &requested, "gpt-6-sol@xhigh");
+    }
+    lock_log(&log).unwrap().flush();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""event":"model_substituted""#))
+        .collect();
+    assert_eq!(lines.len(), MAX_RECORDED_MODEL_SUBSTITUTIONS, "{text}");
+    assert_eq!(
+        lock_state(&seen).unwrap().len(),
+        MAX_RECORDED_MODEL_SUBSTITUTIONS
     );
 }

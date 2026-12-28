@@ -25,8 +25,7 @@ fn session(root: &std::path::Path, name: &str, bridge: Option<&str>) -> PathBuf 
 fn ambient_log() -> String {
     [
         r#"{"ts_ms":1,"event":"catalog_advertised","count":7}"#,
-        r#"{"ts_ms":2,"event":"admission_queued"}"#,
-        r#"{"ts_ms":3,"event":"admission_acquired"}"#,
+        r#"{"ts_ms":3,"event":"admission_acquired","wait_ms":12}"#,
     ]
     .join("\n")
         + "\n"
@@ -65,6 +64,21 @@ fn catalog_advertised_and_token_counting_unsupported_classify_as_ambient() {
     .join("\n")
         + "\n";
     let dir = session(tmp.path(), "1__1", Some(&body));
+    assert_eq!(classify(&dir), Retention::Ambient);
+}
+
+#[test]
+fn legacy_admission_queued_logs_still_classify_as_ambient() {
+    // Pre-#3585 session logs on disk contain `admission_queued`; retain
+    // Ambient classification so upgrading does not pin old sessions for 30d.
+    let tmp = TemporaryDirectory::new().unwrap();
+    let body = concat!(
+        r#"{"ts_ms":1,"event":"admission_queued"}"#,
+        "\n",
+        r#"{"ts_ms":1,"event":"admission_acquired","wait_ms":42}"#,
+        "\n",
+    );
+    let dir = session(tmp.path(), "1__2", Some(body));
     assert_eq!(classify(&dir), Retention::Ambient);
 }
 

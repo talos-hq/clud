@@ -32,6 +32,7 @@ use cache_notices::*;
 use context_control::*;
 use proxy::*;
 use socket::BridgeSocket;
+use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
@@ -487,6 +488,11 @@ pub struct BridgeConfig {
     /// A committed in-band auth failure cannot replay its turn. The next
     /// request forces a credential check before sending new model input.
     auth_recheck: Arc<Mutex<Option<UpstreamTarget>>>,
+    /// Distinct `(requested, served)` model-substitution pairs already written
+    /// to `bridge.jsonl` for this bridge instance (#3585). Bounded to
+    /// [`MAX_RECORDED_MODEL_SUBSTITUTIONS`] so repeated turns do not repeat the
+    /// same ambient line on every request.
+    recorded_model_substitutions: Arc<Mutex<HashSet<(String, String)>>>,
     #[cfg(test)]
     request_hold: Duration,
     #[cfg(test)]
@@ -522,6 +528,7 @@ impl Default for BridgeConfig {
             status_usage: Arc::new(Mutex::new(StatusUsageState::default())),
             turn_requests: Arc::new(AtomicUsize::new(0)),
             auth_recheck: Arc::new(Mutex::new(None)),
+            recorded_model_substitutions: Arc::new(Mutex::new(HashSet::new())),
             #[cfg(test)]
             request_hold: Duration::ZERO,
             #[cfg(test)]
@@ -739,8 +746,9 @@ pub struct BridgeHandle {
 
 impl BridgeHandle {
     pub fn start(mut config: BridgeConfig) -> Result<Self, BridgeError> {
-        // A cloned configuration must not share shutdown state across listeners.
+        // A cloned configuration must not share per-listener state across bridges.
         config.standalone_upstreams = Arc::new(crate::serve_transport::SocketRegistry::default());
+        config.recorded_model_substitutions = Arc::new(Mutex::new(HashSet::new()));
         // Resolve the bounded remote/local model checks before the listener is
         // handed to Claude. A first /v1/messages request must not spend its
         // short response deadline waiting for Codex app-server model/list.
@@ -1008,10 +1016,10 @@ fn serve(
                     // `full_since` begins at saturation, before the OS exposes
                     // a readable pending socket, so `wait_ms` is a secret-free
                     // aggregate upper bound rather than a per-client identity.
-                    // Only emit events now that an actual queued socket has
-                    // been accepted; a lone occupied worker produces neither.
+                    // Only emit a single `admission_acquired` record now that
+                    // an actual queued socket has been accepted; a lone
+                    // occupied worker produces none (#3585).
                     if let Some(wait) = full_since.take().map(|started| started.elapsed()) {
-                        record_admission_queued(log.as_ref());
                         record_admission_acquired(log.as_ref(), wait);
                     }
                     let socket = match connections.register(&stream) {
@@ -3846,19 +3854,20 @@ fn serve_codex_discovery_messages(
     if refuse_if_outside_allowlist(stream, log, &config.allowed_models, base) {
         return;
     }
-    // #1007: a built-in Anthropic row picked in `/model` arrives here as a
-    // `claude*` id and is served by the launch selection -- silently, until
-    // now. The picker cannot be constrained (DD-054), so the remedy is to
-    // detect and report: one terminal line per session, one log event per
-    // request. The substitution itself is unchanged; refusing would break the
-    // harness's own side-model calls, which share the prefix.
+    // #1007 / #3585: a built-in Anthropic row picked in `/model` arrives here
+    // as a `claude*` id and is served by the launch selection -- silently,
+    // until now. The picker cannot be constrained (DD-054), so the remedy is
+    // to detect and report: one terminal line per session, and one ambient log
+    // event per distinct `(requested, served)` pair per bridge instance. The
+    // substitution itself is unchanged; refusing would break the harness's own
+    // side-model calls, which share the prefix.
     if is_anthropic_main_model_pick(base) {
         let served = config.default_model.as_ref().map_or_else(
             || crate::codex_translate::default_model_spec().model,
             ModelSpec::display,
         );
         warn_once_on_anthropic_pick(&config.status_usage, base, &served);
-        record_model_substitution(log, base, &served);
+        record_model_substitution(log, &config.recorded_model_substitutions, base, &served);
     }
     if let Some(entry) = discovered {
         let target = codex_discovery_wire_model(config, entry, base);
@@ -4423,25 +4432,46 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
     }
 }
 
+/// Maximum distinct `(requested, served)` pairs recorded per bridge instance
+/// (#3585). Bounds both in-memory tracking and ambient log volume even if a
+/// caller cycles through arbitrary model names.
+const MAX_RECORDED_MODEL_SUBSTITUTIONS: usize = 32;
+
 /// The forensic half of #1007: which id the harness asked for and which one
 /// the bridge served in its place. Ambient, not notable -- the terminal line
 /// already carries the user's attention, and a session that keeps working on
 /// the substitute should not end with a "problems were recorded" hint.
-fn record_model_substitution(log: Option<&SharedBridgeLog>, requested: &str, served: &str) {
-    if let Some(log) = log {
-        let requested = requested
-            .chars()
-            .take(MAX_LOGGED_MODEL_CHARS)
-            .collect::<String>();
-        with_log(log, |log| {
-            log.record_ambient(serde_json::json!({
-                "ts_ms": unix_ms(),
-                "event": "model_substituted",
-                "requested": requested,
-                "served": served,
-            }))
-        });
+/// Deduplicated per `(requested, served)` pair per bridge instance (#3585).
+fn record_model_substitution(
+    log: Option<&SharedBridgeLog>,
+    seen: &Mutex<HashSet<(String, String)>>,
+    requested: &str,
+    served: &str,
+) {
+    let Some(log) = log else {
+        return;
+    };
+    let requested = requested
+        .chars()
+        .take(MAX_LOGGED_MODEL_CHARS)
+        .collect::<String>();
+    let should_record = lock_state(seen).is_ok_and(|mut recorded| {
+        if recorded.len() >= MAX_RECORDED_MODEL_SUBSTITUTIONS {
+            return false;
+        }
+        recorded.insert((requested.clone(), served.to_owned()))
+    });
+    if !should_record {
+        return;
     }
+    with_log(log, |log| {
+        log.record_ambient(serde_json::json!({
+            "ts_ms": unix_ms(),
+            "event": "model_substituted",
+            "requested": requested,
+            "served": served,
+        }))
+    });
 }
 
 /// Opt-in diagnostics. The bridge answers the harness with a sanitized error,
@@ -4821,19 +4851,6 @@ fn record_rejection_with_route(
     }
 }
 
-/// Record one contiguous interval in which new sockets remain in the kernel
-/// listener backlog. No request-derived field enters this event.
-fn record_admission_queued(log: Option<&SharedBridgeLog>) {
-    if let Some(log) = log {
-        with_log(log, |log| {
-            log.record_ambient(serde_json::json!({
-                "ts_ms": unix_ms(),
-                "event": "admission_queued",
-            }))
-        });
-    }
-}
-
 /// Record an intentional DD-043 HTTP 404 on `POST /v1/messages/count_tokens`
 /// for synthetic provider routes that do not support token counting (#3587).
 ///
@@ -4852,10 +4869,12 @@ fn record_token_counting_unsupported(log: Option<&SharedBridgeLog>) {
     }
 }
 
-/// The matching admission event is deliberately distinct from
-/// `upstream_attempt`: queue time is local scheduling, not a retried provider
-/// request. `wait_ms` is an aggregate backlog interval and contains no client
-/// identity, header, token, or request content.
+/// Record one queued socket admission with its aggregate backlog wait.
+/// Deliberately distinct from `upstream_attempt`: queue time is local
+/// scheduling, not a retried provider request. `wait_ms` is an aggregate
+/// backlog interval and contains no client identity, header, token, or
+/// request content (#3585 collapsed the redundant back-to-back
+/// `admission_queued` event into this single record).
 fn record_admission_acquired(log: Option<&SharedBridgeLog>, wait: Duration) {
     if let Some(log) = log {
         with_log(log, |log| {

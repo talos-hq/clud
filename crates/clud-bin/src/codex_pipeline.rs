@@ -1146,7 +1146,9 @@ fn history_aware_input(
     (upstream_input, turn_input, pending_outputs_recovered)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum InputKind {
     Message,
@@ -1160,8 +1162,8 @@ pub enum InputKind {
 pub struct RequestShape {
     #[serde(skip_deserializing)]
     top_level_fields: &'static [&'static str],
-    input_count: usize,
-    pub input_kinds: Vec<InputKind>,
+    pub input_count: usize,
+    pub input_kinds: BTreeMap<InputKind, usize>,
     tool_count: usize,
     has_instructions: bool,
     has_tool_choice: bool,
@@ -1172,17 +1174,17 @@ pub struct RequestShape {
 
 fn translated_request_shape(request: &crate::codex_translate::ResponsesRequest) -> RequestShape {
     use crate::codex_translate::InputItem;
-    let input_kinds = request
-        .input
-        .iter()
-        .map(|item| match item {
+    let mut input_kinds = BTreeMap::new();
+    for item in &request.input {
+        let kind = match item {
             InputItem::Message { .. } => InputKind::Message,
             InputItem::FunctionCall { .. } => InputKind::FunctionCall,
             InputItem::FunctionCallOutput { .. } => InputKind::FunctionCallOutput,
             InputItem::Reasoning { .. } => InputKind::Reasoning,
             InputItem::Compaction { .. } => InputKind::Compaction,
-        })
-        .collect();
+        };
+        *input_kinds.entry(kind).or_insert(0) += 1;
+    }
     RequestShape {
         top_level_fields: &[
             "model",
