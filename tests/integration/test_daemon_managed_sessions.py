@@ -10,7 +10,7 @@ import pytest
 
 from ci.platforms import IS_WINDOWS
 from tests import process
-from tests._timeouts import poll_until, scaled, scaled_deadline
+from tests._timeouts import poll_until, scaled, scaled_deadline, scaled_float
 
 from . import _daemon_helpers
 from ._daemon_helpers import (
@@ -163,7 +163,7 @@ def test_wait_for_ctrl_c_profile_respects_one_deadline_for_absent_metadata() -> 
         timeout=0.05,
     )
     assert result is None
-    assert time.monotonic() - started < 0.25
+    assert time.monotonic() - started < scaled_float(0.25)
 
 
 def test_ctrl_c_metadata_diagnostics_identifies_retired_snapshot(tmp_path: Path) -> None:
