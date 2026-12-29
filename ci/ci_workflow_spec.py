@@ -183,8 +183,18 @@ def build_contract() -> CiWorkflowContract:
             ),
             WithInputExpectation(
                 "test-linux-x64-integration",
+                "runner-labels",
+                POST_LINUX_BUILD_GATE.field(lambda p: p.integration_runner).as_gha(),
+            ),
+            WithInputExpectation(
+                "test-linux-x64-integration",
                 "timeout-minutes",
                 POST_LINUX_BUILD_GATE.field(lambda p: p.timeout_integration).as_gha(),
+            ),
+            WithInputExpectation(
+                "test-linux-x64-harness",
+                "runner-labels",
+                POST_LINUX_BUILD_GATE.field(lambda p: p.harness_runner).as_gha(),
             ),
             WithInputExpectation(
                 "test-linux-x64-harness",

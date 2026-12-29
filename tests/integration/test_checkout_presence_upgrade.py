@@ -31,8 +31,9 @@ from ._daemon_helpers import managed_env
 
 pytestmark = pytest.mark.integration
 
-# Two of the old 500 ms retry intervals with no new probe: presence gave up.
-_SETTLE_SECS = 1.0
+# Four of the old 500 ms retry intervals with no new probe: presence gave up
+# (wide enough for busy Windows xdist workers without false-failing on a late probe).
+_SETTLE_SECS = 2.0
 # Four of the old 500 ms retry intervals, plus margin.
 _QUIET_WINDOW_SECS = 3.0
 # An idle session in a busy CI container stays far below this. The pre-fix

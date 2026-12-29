@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const PASSWORD: &str = "pw-SENTINEL-4711";
@@ -29,6 +30,57 @@ impl Write for Shared {
     }
 }
 
+/// In-memory terminal echo double so unit tests never call `tcsetattr` or
+/// `tcflush` on the test runner's real stdin (fd 0).
+#[derive(Clone, Default)]
+struct TestEcho {
+    active: Arc<AtomicBool>,
+    fail_suppress: Arc<AtomicBool>,
+    suppress_calls: Arc<AtomicUsize>,
+    flush_calls: Arc<AtomicUsize>,
+}
+
+impl TestEcho {
+    fn hooks(&self) -> TestEchoHooks {
+        let active = Arc::clone(&self.active);
+        let fail_suppress = Arc::clone(&self.fail_suppress);
+        let suppress_calls = Arc::clone(&self.suppress_calls);
+        let flush_calls = Arc::clone(&self.flush_calls);
+        TestEchoHooks {
+            suppress_echo: Box::new(move || {
+                suppress_calls.fetch_add(1, Ordering::SeqCst);
+                if fail_suppress.load(Ordering::SeqCst) {
+                    return Err(io::Error::other("simulated echo suppression failure"));
+                }
+                active.store(true, Ordering::SeqCst);
+                let release = Arc::clone(&active);
+                Ok(EchoLease::test(move || {
+                    release.store(false, Ordering::SeqCst);
+                }))
+            }),
+            flush_stdin: Box::new(move || {
+                flush_calls.fetch_add(1, Ordering::SeqCst);
+            }),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    fn set_fail_suppress(&self, fail: bool) {
+        self.fail_suppress.store(fail, Ordering::SeqCst);
+    }
+
+    fn suppress_calls(&self) -> usize {
+        self.suppress_calls.load(Ordering::SeqCst)
+    }
+
+    fn flush_calls(&self) -> usize {
+        self.flush_calls.load(Ordering::SeqCst)
+    }
+}
+
 /// A flow wired to an in-memory leader, a console capture and every event sent.
 struct Harness {
     sudo: Sudo,
@@ -37,6 +89,7 @@ struct Harness {
     leader_in: Shared,
     replies: mpsc::Sender<Reply>,
     sent: Vec<Value>,
+    echo: TestEcho,
 }
 
 impl Harness {
@@ -44,7 +97,8 @@ impl Harness {
         let screen = Shared::default();
         let leader_in = Shared::default();
         let (replies, rx) = mpsc::channel();
-        let mut sudo = Sudo::new();
+        let echo = TestEcho::default();
+        let mut sudo = Sudo::new().with_test_echo(echo.hooks());
         sudo.user = "alice".into();
         sudo.attach(Link::fake(Box::new(leader_in.clone()), rx));
         Self {
@@ -54,6 +108,7 @@ impl Harness {
             leader_in,
             replies,
             sent: Vec::new(),
+            echo,
         }
     }
 
@@ -100,13 +155,6 @@ impl Harness {
         assert_eq!(self.type_line("y"), None);
         assert_eq!(self.sudo.phase, Phase::Password(1));
     }
-}
-
-/// The password flow exists only where the shell runs under the session
-/// leader (`sudo::advertised`); elsewhere sudo is never offered, and a
-/// console-less runner cannot hide typing, so these tests do not apply.
-fn password_flow_runs_here() -> bool {
-    crate::platform::remote_shell::SUPPORTED
 }
 
 fn state(event: Option<Value>) -> String {
@@ -239,9 +287,6 @@ fn anything_but_yes_declines_without_asking_for_the_password() {
 
 #[test]
 fn a_correct_password_reaches_only_the_leader_and_activates_sudo() {
-    if !password_flow_runs_here() {
-        return;
-    }
     let mut h = Harness::new();
     h.reach_password_prompt("r1");
     assert_eq!(h.type_line(PASSWORD), None);
@@ -277,9 +322,6 @@ fn a_correct_password_reaches_only_the_leader_and_activates_sudo() {
 
 #[test]
 fn three_wrong_passwords_deny_and_each_attempt_asks_again() {
-    if !password_flow_runs_here() {
-        return;
-    }
     let mut h = Harness::new();
     h.reach_password_prompt("r1");
     for attempt in 1..=3u8 {
@@ -305,9 +347,6 @@ fn three_wrong_passwords_deny_and_each_attempt_asks_again() {
 
 #[test]
 fn an_empty_password_declines() {
-    if !password_flow_runs_here() {
-        return;
-    }
     let mut h = Harness::new();
     h.reach_password_prompt("r1");
     assert_eq!(state(h.type_line("")), "denied");
@@ -354,9 +393,6 @@ fn no_password_needed_and_no_rights_are_reported_without_a_prompt() {
 
 #[test]
 fn drop_and_expiry_end_an_active_ticket() {
-    if !password_flow_runs_here() {
-        return;
-    }
     let mut h = Harness::new();
     h.reach_password_prompt("r1");
     h.type_line(PASSWORD);
@@ -377,9 +413,6 @@ fn drop_and_expiry_end_an_active_ticket() {
 
 #[test]
 fn dropping_while_validating_ignores_the_late_activation() {
-    if !password_flow_runs_here() {
-        return;
-    }
     let mut h = Harness::new();
     h.reach_password_prompt("r1");
     h.type_line(PASSWORD);
@@ -391,9 +424,6 @@ fn dropping_while_validating_ignores_the_late_activation() {
 
 #[test]
 fn shutdown_tells_the_leader_to_drop_and_forgets_the_link() {
-    if !password_flow_runs_here() {
-        return;
-    }
     let mut h = Harness::new();
     h.reach_password_prompt("r1");
     h.type_line(PASSWORD);
@@ -414,9 +444,6 @@ fn shutdown_tells_the_leader_to_drop_and_forgets_the_link() {
 
 #[test]
 fn shutdown_mid_password_releases_the_prompt() {
-    if !password_flow_runs_here() {
-        return;
-    }
     let mut h = Harness::new();
     h.reach_password_prompt("r1");
     h.replies.send(Reply::Dropped).unwrap();
@@ -428,9 +455,6 @@ fn shutdown_mid_password_releases_the_prompt() {
 
 #[test]
 fn the_shell_ending_ends_sudo() {
-    if !password_flow_runs_here() {
-        return;
-    }
     let mut h = Harness::new();
     h.reach_password_prompt("r1");
     h.type_line(PASSWORD);
@@ -447,9 +471,6 @@ fn the_shell_ending_ends_sudo() {
 /// nothing once it is idle (the server's stale view is corrected by `dropped`).
 #[test]
 fn the_report_for_a_resumed_session_follows_the_phase() {
-    if !password_flow_runs_here() {
-        return;
-    }
     let mut h = Harness::new();
     assert_eq!(h.sudo.report(), None);
     h.reach_password_prompt("r1");
@@ -467,4 +488,25 @@ fn the_report_for_a_resumed_session_follows_the_phase() {
     assert!(!h.sudo.report().unwrap().to_string().contains(PASSWORD));
     h.sudo.on_drop(&h.console);
     assert_eq!(h.sudo.report(), None, "a drop in flight reports nothing");
+}
+
+#[test]
+fn echo_suppression_failure_refuses_prompt_and_lease_releases_after_submit() {
+    let mut h = Harness::new();
+    h.echo.set_fail_suppress(true);
+    assert_eq!(state(h.request("r1")), "prompting");
+    assert_eq!(h.reply(Reply::NeedsPassword), None);
+    assert_eq!(h.echo.flush_calls(), 1);
+    assert_eq!(state(h.type_line("y")), "unavailable");
+    assert_eq!(h.echo.suppress_calls(), 1);
+    assert!(!h.echo.is_active());
+    assert!(!h.sudo.wants_line());
+    assert!(h.shown().contains("Cannot hide typing"));
+
+    let mut h = Harness::new();
+    h.reach_password_prompt("r2");
+    assert_eq!(h.echo.suppress_calls(), 1);
+    assert!(h.echo.is_active());
+    assert_eq!(h.type_line(PASSWORD), None);
+    assert!(!h.echo.is_active());
 }

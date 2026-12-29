@@ -49,6 +49,8 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     them themselves before the run. Missing or read-only builds are skipped,
     and so is the exact installer candidate artifact (#1718).
     """
+    if hasattr(session.config, "workerinput"):
+        return
     suffix = ".exe" if IS_WINDOWS else ""
     value = os.environ.get("CLUD_TEST_BINARY")
     clud = Path(value) if value else _REPO_ROOT / "target" / "debug" / f"clud{suffix}"

@@ -102,6 +102,14 @@ def test_clud_install_assets_syncs_clud_meta_issue_across_harnesses(
         assert installed.is_file(), f"missing installed skill: {rel}"
         assert installed.read_text(encoding="utf-8") == expected
     assert not (tmp_path / ".codex/skills/clud-meta-issue/agents/openai.yaml").exists()
+    for remote_rel in (
+        ".claude/skills/clud-hermes-install",
+        ".codex/skills/clud-hermes-install",
+        ".gemini/config/skills/clud-hermes-install",
+    ):
+        assert not (tmp_path / remote_rel).exists(), (
+            f"remote-only skill must not be installed locally: {remote_rel}"
+        )
 
 
 def test_install_assets_with_open_destination(

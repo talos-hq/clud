@@ -686,3 +686,83 @@ def test_wheels_changed_since_ignores_stale_wheels(monkeypatch, tmp_path):
     fresh.write_bytes(b"new")
 
     assert build_wheel.wheels_changed_since(before) == [fresh]
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_tag"),
+    [
+        ("x86_64-unknown-linux-gnu", "linux_x86_64"),
+        ("aarch64-unknown-linux-gnu", "linux_aarch64"),
+        ("x86_64-apple-darwin", "macosx_10_15_x86_64"),
+        ("aarch64-apple-darwin", "macosx_11_0_arm64"),
+    ],
+)
+def test_build_wheel_from_binaries_packages_non_windows_targets(
+    tmp_path, target: str, expected_tag: str
+) -> None:
+    """#3571: dev CI builds pack prebuilt binaries directly with 0755 modes and valid RECORD."""
+    import base64
+    import hashlib
+    import stat
+
+    from ci import check_wheel_modes
+
+    target_dir = tmp_path / "target"
+    binaries = target_dir / target / "debug"
+    binaries.mkdir(parents=True)
+    payload = b"\x7fELF-fake-clud-binary" if "linux" in target else b"\xcf\xfa\xed\xfe-fake-macho"
+    (binaries / "clud").write_bytes(payload)
+
+    wheel = build_wheel.build_wheel_from_binaries(
+        target=target,
+        profile="debug",
+        target_dir=target_dir,
+        dist_dir=tmp_path / "dist",
+        version="2.8.90",
+        compresslevel=1,
+    )
+
+    assert wheel.name == f"clud-2.8.90-py3-none-{expected_tag}.whl"
+    script_member = "clud-2.8.90.data/scripts/clud"
+    with zipfile.ZipFile(wheel) as archive:
+        members = set(archive.namelist())
+        assert "clud/__init__.py" in members
+        assert script_member in members
+        assert archive.read(script_member) == payload
+        script_info = archive.getinfo(script_member)
+        assert script_info.external_attr >> 16 == (stat.S_IFREG | 0o755)
+        wheel_meta = archive.read("clud-2.8.90.dist-info/WHEEL").decode()
+        assert f"Tag: py3-none-{expected_tag}\n" in wheel_meta
+        metadata = archive.read("clud-2.8.90.dist-info/METADATA").decode()
+        assert "Version: 2.8.90\n" in metadata
+        record = archive.read("clud-2.8.90.dist-info/RECORD").decode()
+        digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=").decode()
+        assert f"{script_member},sha256={digest},{len(payload)}" in record
+    assert check_wheel_modes.check_wheel(wheel) == []
+    if "linux" in target:
+        assert build_wheel.verify_wheel_scripts(wheel) == 0
+
+
+@pytest.mark.parametrize("target", ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"])
+def test_build_wheel_from_binaries_fails_closed_when_binary_missing(tmp_path, target: str) -> None:
+    with pytest.raises(RuntimeError, match="missing"):
+        build_wheel.build_wheel_from_binaries(
+            target=target,
+            profile="debug",
+            target_dir=tmp_path / "target",
+            dist_dir=tmp_path / "dist",
+            version="2.8.90",
+            compresslevel=1,
+        )
+    assert not (tmp_path / "dist").exists()
+
+
+def test_build_wheel_from_binaries_rejects_unsupported_target(tmp_path) -> None:
+    with pytest.raises(ValueError, match="unsupported wheel target"):
+        build_wheel.build_wheel_from_binaries(
+            target="sparc-unknown-none",
+            profile="debug",
+            target_dir=tmp_path / "target",
+            dist_dir=tmp_path / "dist",
+            version="2.8.90",
+        )

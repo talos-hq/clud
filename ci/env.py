@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -342,11 +343,103 @@ def scrub_clud_session_path(env: dict[str, str] | os._Environ[str]) -> list[str]
     return removed
 
 
+_TEMP_ENV_KEYS = ("TMPDIR", "TEMP", "TMP")
+
+
+def _has_git_ancestor(path: Path) -> bool:
+    """True when `path` or any ancestor contains a `.git` file, dir, or symlink."""
+    resolved = path.resolve(strict=False)
+    for ancestor in (resolved, *resolved.parents):
+        marker = ancestor / ".git"
+        if marker.exists() or marker.is_symlink():
+            return True
+    return False
+
+
+def _default_temp_candidates() -> tuple[Path, ...]:
+    candidates: list[Path] = []
+    if host_platform.host_system() != "Windows":
+        candidates.extend([Path("/var/tmp"), Path("/dev/shm")])
+    candidates.append(Path(tempfile.gettempdir()))
+    return tuple(candidates)
+
+
+def _clean_tmpdir_name() -> str:
+    getuid = getattr(os, "getuid", None)
+    return f"clud-test-tmp-{getuid()}" if callable(getuid) else "clud-test-tmp"
+
+
+def _is_owned_private_dir(target: Path) -> bool:
+    if target.is_symlink() or not target.is_dir():
+        return False
+    getuid = getattr(os, "getuid", None)
+    if callable(getuid):
+        try:
+            st = target.lstat()
+        except OSError:
+            return False
+        if st.st_uid != getuid():
+            return False
+    return not _has_git_ancestor(target) and os.access(target, os.W_OK | os.X_OK)
+
+
+def _provision_clean_tmpdir(candidates: Sequence[Path]) -> Path | None:
+    dirname = _clean_tmpdir_name()
+    for base in candidates:
+        if base.is_symlink() or not base.is_dir() or _has_git_ancestor(base):
+            continue
+        target = base / dirname
+        if target.is_symlink():
+            continue
+        try:
+            target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError:
+            continue
+        if _is_owned_private_dir(target):
+            return target
+    return None
+
+
+def _tmpdir_is_polluted(env: Mapping[str, str]) -> bool:
+    """True when any active temp-dir setting (or the OS default) sits under `.git`."""
+    configured = [Path(env[key]) for key in _TEMP_ENV_KEYS if env.get(key)]
+    if not configured:
+        return _has_git_ancestor(Path(tempfile.gettempdir()))
+    if host_platform.host_system() != "Windows" and not env.get("TMPDIR"):
+        configured.append(Path("/tmp"))
+    return any(_has_git_ancestor(path) for path in configured)
+
+
+def ensure_clean_tmpdir(
+    env: dict[str, str] | os._Environ[str],
+    *,
+    candidates: Sequence[Path] | None = None,
+) -> Path | None:
+    """Redirect temp-dir env vars away from a `.git`-polluted tree (#3638).
+
+    A stray `/tmp/.git` (or any `.git` ancestor of `TMPDIR`/`TEMP`/`TMP`) makes
+    `git` and repo discovery treat every temporary test directory as inside a
+    repository. When detected, provision a `.git`-free `clud-test-tmp` directory
+    and point `TMPDIR`, `TEMP`, and `TMP` at it.
+    """
+    if not _tmpdir_is_polluted(env):
+        return None
+    search = _default_temp_candidates() if candidates is None else candidates
+    clean = _provision_clean_tmpdir(search)
+    if clean is None:
+        return None
+    clean_str = str(clean)
+    for key in _TEMP_ENV_KEYS:
+        env[key] = clean_str
+    return clean
+
+
 def suite_env() -> EnvDict:
     """`clean_env()` minus inherited clud session variables (#1423) and shims (#1817)."""
     env = EnvDict(clean_env())
     scrub_clud_session_env(env)
     scrub_clud_session_path(env)
+    ensure_clean_tmpdir(env)
     return env
 
 

@@ -771,3 +771,175 @@ fn remote_session_deploys_hermes_install_skill_and_cleans_up_on_drop() {
         "isolated remote CLAUDE_CONFIG_DIR must be cleaned up on drop"
     );
 }
+
+#[derive(serde::Deserialize)]
+struct OpenCodeRemoteProviderOptions {
+    #[serde(rename = "baseURL")]
+    base_url: String,
+    #[serde(rename = "apiKey")]
+    api_key: String,
+}
+
+#[derive(serde::Deserialize)]
+struct OpenCodeRemoteProvider {
+    options: OpenCodeRemoteProviderOptions,
+}
+
+#[derive(serde::Deserialize)]
+struct OpenCodeRemoteProviders {
+    clud: OpenCodeRemoteProvider,
+}
+
+#[derive(serde::Deserialize)]
+struct OpenCodeRemoteConfigContent {
+    provider: OpenCodeRemoteProviders,
+    model: String,
+    #[serde(default)]
+    instructions: Vec<String>,
+}
+
+fn assert_opencode_child_overlay_wires_instructions(
+    isolated: &std::path::Path,
+    instructions_file: &std::path::Path,
+    deployed_skill: &std::path::Path,
+) {
+    let proxy = clud::remote_connect::proxy::SessionProxy::new(
+        "https://clud.bot",
+        "ct_integration_session_only_123456",
+        "deepseek/deepseek-v4.1-flash-1017",
+    )
+    .unwrap();
+    let mut child_env = proxy.environment(Vec::new(), isolated);
+    let args = clud::args::Args::parse_from([
+        "clud",
+        "--claude",
+        "--harness",
+        "opencode",
+        "--model",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "-p",
+        "hello",
+    ]);
+    let target =
+        clud::backend::resolve_launch_target(true, false, false, args.harness, None, None).unwrap();
+    let launch_plan = clud::command::build_launch_plan_for_target(&args, target, "opencode");
+    clud::opencode_harness::prepare_child(&launch_plan, &mut child_env).unwrap();
+    let oc_json = child_env
+        .iter()
+        .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+        .map(|(_, v)| v.as_str())
+        .expect("OPENCODE_CONFIG_CONTENT must be populated");
+    let parsed: OpenCodeRemoteConfigContent = serde_json::from_str(oc_json).unwrap();
+    assert_eq!(
+        parsed.provider.clud.options.base_url,
+        "https://clud.bot/api/proxy/v1"
+    );
+    assert_eq!(
+        parsed.provider.clud.options.api_key,
+        "ct_integration_session_only_123456"
+    );
+    assert_eq!(parsed.model, "clud/deepseek/deepseek-v4.1-flash-1017");
+    assert_eq!(
+        parsed.instructions,
+        vec![
+            instructions_file.to_string_lossy().into_owned(),
+            deployed_skill.to_string_lossy().into_owned(),
+        ]
+    );
+}
+
+/// #3637: Remote OpenCode sessions seed `clud-hermes-install` and
+/// `remote-session-instructions.md` into the isolated `$OPENCODE_CONFIG_DIR`,
+/// wire both paths into `OPENCODE_CONFIG_CONTENT`'s `instructions` array,
+/// launch `opencode` without touching `$HOME`, and clean up on drop.
+#[test]
+fn remote_opencode_session_seeds_instructions_and_cleans_up_without_touching_home() {
+    let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let home = root.path().join("home");
+    let bin = root.path().join("bin");
+    let user_opencode = home.join(".config").join("opencode");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(&user_opencode).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    seed_hermes_ground_truth(&home);
+
+    let opencode_exe = if clud::platform::host::WINDOWS {
+        "opencode.exe"
+    } else {
+        "opencode"
+    };
+    std::fs::copy(common::mock_agent_path(), bin.join(opencode_exe)).unwrap();
+
+    let isolated = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    clud::remote_connect::proxy::SessionProxy::seed_agent_config(isolated.path()).unwrap();
+    let isolated_claude = isolated.path().join("claude");
+    let isolated_opencode = isolated.path().join("opencode");
+    let deployed_skill = test_skills_dir(&isolated_opencode)
+        .join("clud-hermes-install")
+        .join("SKILL.md");
+    let skill_body = std::fs::read_to_string(&deployed_skill)
+        .expect("remote session must seed clud-hermes-install/SKILL.md for OpenCode");
+    assert_hermes_install_skill_covers_os_tiers(&skill_body);
+
+    let instructions_file = isolated_opencode.join("remote-session-instructions.md");
+    let instructions_body = std::fs::read_to_string(&instructions_file)
+        .expect("remote session must seed opencode/remote-session-instructions.md");
+    assert!(
+        instructions_body.contains("Remote session safety:")
+            && instructions_body.contains("clud-hermes-install")
+            && instructions_body.contains("without an explicit user request")
+            && instructions_body.contains(&deployed_skill.display().to_string()),
+        "seeded OpenCode remote instructions missing required guidance: {instructions_body}"
+    );
+
+    let env = remote_proxy_env_for_config(&home, &bin, &isolated_claude);
+    let dry_run = run_stdout(
+        &env,
+        root.path(),
+        &["--harness", "opencode", "--dry-run", "-p", "hello"],
+    );
+    let plan: RemoteDryRunPlan = serde_json::from_str(&dry_run).unwrap();
+    assert!(
+        plan.command.iter().any(|arg| arg == "--model")
+            && plan
+                .command
+                .iter()
+                .any(|arg| arg == "clud/deepseek/deepseek-v4.1-flash-1017"),
+        "OpenCode remote dry-run must target the session proxy model: {:?}",
+        plan.command
+    );
+    assert!(
+        !plan.command.iter().any(|arg| arg == "--setting-sources")
+            && !plan.command.iter().any(|arg| arg == "--plugin-dir"),
+        "OpenCode remote launch must omit Claude-only flags: {:?}",
+        plan.command
+    );
+
+    assert_opencode_child_overlay_wires_instructions(
+        isolated.path(),
+        &instructions_file,
+        &deployed_skill,
+    );
+
+    let _child_out = run_stdout(
+        &env,
+        root.path(),
+        &[
+            "--harness",
+            "opencode",
+            "--safe",
+            "--no-daemon",
+            "-p",
+            "hello",
+        ],
+    );
+    assert_eq!(std::fs::read_dir(&user_opencode).unwrap().count(), 0);
+    assert!(!test_skills_dir(&home.join(".claude"))
+        .join("clud-hermes-install")
+        .exists());
+    assert!(!home.join(".clud/credentials").exists());
+    assert_hermes_ground_truth_unchanged(&home);
+
+    drop(isolated);
+    assert!(!isolated_opencode.exists());
+}

@@ -571,3 +571,98 @@ def test_ci_workflow_spec_is_in_sync() -> None:
     assert report.in_sync, report.issues
     assert json.loads(serialize_typed_plan(compute_ci_plan(_plan_input())))["mode"] == "minimal"
     assert ci_plan.main(["preplan"]) == 0
+
+
+def test_linux_x64_integration_and_harness_route_to_hosted_ubuntu_not_dell_pool() -> None:
+    """#3633: keep Dell forge-pool for Rust builds + Lint; run 6 Linux test shards hosted."""
+    plan = compute_ci_plan(
+        _plan_input(
+            mode=CiMode.EXTENDED,
+            pool_eligible=True,
+            dell_pool=True,
+            run_linux_integration=True,
+            run_linux_harness=True,
+        )
+    )
+    plan_json = serialize_typed_plan(plan)
+    pre_build = evaluate_pre_build_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": plan_json}},
+            "cache-maint": {"result": "skipped"},
+            "pool-builds": {
+                "result": "success",
+                "outputs": {
+                    "linux_x64": '["self-hosted","forge-pool"]',
+                    "windows_x64": '["self-hosted","forge-pool"]',
+                },
+            },
+        },
+        forge_pool_labels='["self-hosted","forge-pool"]',
+    )
+    assert pre_build.linux_x64 == '["self-hosted","forge-pool"]'
+    assert pre_build.windows_x64 == '["self-hosted","forge-pool"]'
+    assert pre_build.linux_x64_integration == '"ubuntu-24.04"'
+    assert pre_build.linux_x64_harness == '"ubuntu-24.04"'
+
+    post_linux = evaluate_post_linux_build_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": plan_json}},
+            "pre-build-gate": {
+                "result": "success",
+                "outputs": {"plan": serialize_typed_plan(pre_build)},
+            },
+            "build-linux-x64": {"result": "success"},
+        }
+    )
+    assert post_linux.allow_integration is True
+    assert post_linux.allow_harness is True
+    assert post_linux.integration_runner == '"ubuntu-24.04"'
+    assert post_linux.harness_runner == '"ubuntu-24.04"'
+
+
+def test_static_checkout_hydrates_workflows_and_pyyaml_for_gate_010() -> None:
+    """#3633: [GATE-010] needs full .github/workflows/ blobs + YAML parser on forge-quick."""
+    repo_root = Path(__file__).resolve().parents[1]
+    ci_yml = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    static_block = ci_yml.split("\n  static:\n", 1)[1].split("\n  cache-maint:\n", 1)[0]
+    checkout_step = static_block.split("- name: Checkout source\n", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    assert ".github/workflows/\n" in checkout_step
+    assert ".github/workflows/ci.yml" not in checkout_step
+
+    verify_step = static_block.split("- name: Verify lint attestations\n", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    assert "BASE_SHA:" in verify_step
+    assert ".github/workflows" in verify_step
+    assert "--with pyyaml" in verify_step
+    assert "ci_lint local-gate verify --repo . --trust --github-output" in verify_step
+
+
+def test_ci_ok_uses_shallow_ci_lint_checkout_instead_of_uvx_git_clone() -> None:
+    """#3633: CI OK checks out pinned forge-ci/ci.yml into .ci-lint instead of uvx git+ clone."""
+    import tomllib
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ci_toml = tomllib.loads((repo_root / "ci.toml").read_text(encoding="utf-8"))
+    pin_sha = str(ci_toml["linter"]).removeprefix("forge-ci/ci.yml@")
+    ci_yml = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    ci_ok = ci_yml.split("\n  ci-ok:\n", 1)[1].split("\n  auto-tag:\n", 1)[0]
+
+    assert "uvx --from git+https://github.com/forge-ci/ci.yml" not in ci_ok
+    assert "repository: forge-ci/ci.yml" in ci_ok
+    assert f"ref: {pin_sha}" in ci_ok
+    assert "path: .ci-lint" in ci_ok
+    assert "ci_lint precheck --local --repo ." in ci_ok
+    assert "ci-lint gate" in ci_ok
+    assert "--with ./.ci-lint" in ci_ok
+
+
+def test_setup_build_pins_setup_soldr_v0_9_89() -> None:
+    """#3633: setup-build pins forge-ci/setup-soldr v0.9.89 (9fa267bd) for SOLDR_VERDICT_DIR."""
+    repo_root = Path(__file__).resolve().parents[1]
+    action_yml = (repo_root / ".github" / "actions" / "setup-build" / "action.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "uses: forge-ci/setup-soldr@9fa267bd942a54e44b60fbdf7204fb1fe454da72" in action_yml

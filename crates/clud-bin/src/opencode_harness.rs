@@ -145,12 +145,51 @@ fn configure_limits(model: &mut Value, context: Option<u32>) -> Result<(), Strin
     Ok(())
 }
 
+fn append_instructions(config: &mut Value, extra: &[String]) -> Result<(), &'static str> {
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let map = config
+        .as_object_mut()
+        .ok_or("OpenCode config must be a JSON object")?;
+    let entry = map.entry("instructions").or_insert_with(|| json!([]));
+    let list = entry
+        .as_array_mut()
+        .ok_or("OpenCode config instructions must be a JSON array")?;
+    for path in extra {
+        let value = Value::String(path.clone());
+        if !list.contains(&value) {
+            list.push(value);
+        }
+    }
+    Ok(())
+}
+
+fn remote_instruction_paths(config_dir: &std::path::Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    let instructions_file =
+        config_dir.join(crate::remote_connect::proxy::OPENCODE_REMOTE_INSTRUCTIONS_FILE);
+    if instructions_file.is_file() {
+        paths.push(instructions_file.to_string_lossy().into_owned());
+    }
+    let spec = crate::skills::target_spec(crate::skills::SkillTarget::Claude);
+    let hermes_skill = config_dir
+        .join(spec.skills_subdir)
+        .join("clud-hermes-install")
+        .join("SKILL.md");
+    if hermes_skill.is_file() {
+        paths.push(hermes_skill.to_string_lossy().into_owned());
+    }
+    paths
+}
+
 fn configure(
     existing: Option<&str>,
     wire: &str,
     base: &str,
     key: &str,
     context: Option<u32>,
+    extra_instructions: &[String],
 ) -> Result<String, String> {
     let mut config: Value = existing
         .map_or_else(|| Ok(json!({})), serde_json::from_str)
@@ -168,6 +207,7 @@ fn configure(
     config["model"] = json!(format!("clud/{wire}"));
     config["small_model"] = json!(format!("clud/{wire}"));
     config["enabled_providers"] = json!(["clud"]);
+    append_instructions(&mut config, extra_instructions).map_err(str::to_string)?;
     serde_json::to_string(&config).map_err(|_| "could not encode OpenCode configuration".into())
 }
 
@@ -247,7 +287,19 @@ pub fn prepare_child(plan: &LaunchPlan, env: &mut Vec<(String, String)>) -> Resu
     let existing = (!remote_proxy)
         .then(|| lookup("OPENCODE_CONFIG_CONTENT"))
         .flatten();
-    let config = configure(existing.as_deref(), wire, base, &key, context)?;
+    let remote_instructions = remote_proxy
+        .then(|| lookup_child_only("OPENCODE_CONFIG_DIR"))
+        .flatten()
+        .map(|dir| remote_instruction_paths(std::path::Path::new(&dir)))
+        .unwrap_or_default();
+    let config = configure(
+        existing.as_deref(),
+        wire,
+        base,
+        &key,
+        context,
+        &remote_instructions,
+    )?;
     env.retain(|(name, _)| !name.eq_ignore_ascii_case("OPENCODE_CONFIG_CONTENT"));
     env.push(("OPENCODE_CONFIG_CONTENT".into(), config));
     Ok(())
@@ -339,6 +391,7 @@ mod tests {
             "http://127.0.0.1:1234/anthropic/",
             "client-canary",
             Some(1_048_576),
+            &[],
         )
         .unwrap();
         let value: Value = serde_json::from_str(&config).unwrap();
@@ -366,7 +419,15 @@ mod tests {
 
     #[test]
     fn unknown_models_require_limits_and_explicit_limits_are_preserved() {
-        assert!(configure(None, "unknown", "https://api.example/v1", "secret", None).is_err());
+        assert!(configure(
+            None,
+            "unknown",
+            "https://api.example/v1",
+            "secret",
+            None,
+            &[]
+        )
+        .is_err());
         let existing = r#"{"provider":{"clud":{"models":{"unknown":{"limit":{"context":16000,"output":4096}}}}}}"#;
         let configured = configure(
             Some(existing),
@@ -374,6 +435,7 @@ mod tests {
             "https://api.example/v1",
             "secret",
             None,
+            &[],
         )
         .unwrap();
         let value: Value = serde_json::from_str(&configured).unwrap();
@@ -402,7 +464,8 @@ mod tests {
                 "model",
                 "https://api.example/v1",
                 "secret",
-                None
+                None,
+                &[],
             )
             .is_err());
         }
@@ -412,8 +475,84 @@ mod tests {
             "https://user:secret@api.example/v1",
             "secret",
             None,
+            &[],
         )
         .unwrap_err();
         assert!(!error.contains("secret"));
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ConfiguredInstructions {
+        #[serde(default)]
+        instructions: Vec<String>,
+    }
+
+    #[test]
+    fn configure_merges_instructions_without_duplicates_and_rejects_non_array() {
+        let merged = configure(
+            Some(r#"{"instructions":["/existing.md","/shared.md"]}"#),
+            "deepseek-chat",
+            "https://api.example/v1",
+            "secret",
+            Some(1_048_576),
+            &["/shared.md".into(), "/remote.md".into()],
+        )
+        .unwrap();
+        let parsed: ConfiguredInstructions = serde_json::from_str(&merged).unwrap();
+        assert_eq!(
+            parsed.instructions,
+            vec!["/existing.md", "/shared.md", "/remote.md"]
+        );
+
+        let err = configure(
+            Some(r#"{"instructions":"not-an-array"}"#),
+            "deepseek-chat",
+            "https://api.example/v1",
+            "secret",
+            Some(1_048_576),
+            &["/remote.md".into()],
+        )
+        .unwrap_err();
+        assert!(err.contains("instructions"), "{err}");
+    }
+
+    #[test]
+    fn remote_prepare_child_wires_seeded_instructions_and_hermes_skill() {
+        let config_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        crate::remote_connect::proxy::SessionProxy::seed_agent_config(config_dir.path()).unwrap();
+        let proxy = crate::remote_connect::proxy::SessionProxy::new(
+            "https://clud.bot",
+            "ct_opencode_remote_instructions_123456",
+            "deepseek/deepseek-v4.1-flash-1017",
+        )
+        .unwrap();
+        let mut env = proxy.environment(Vec::new(), config_dir.path());
+        let launch_plan = plan(&["--model", "deepseek/deepseek-v4.1-flash-1017", "-p", "hi"]);
+        prepare_child(&launch_plan, &mut env).unwrap();
+
+        let content = env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.as_str())
+            .expect("OPENCODE_CONFIG_CONTENT set");
+        let parsed: ConfiguredInstructions = serde_json::from_str(content).unwrap();
+        let opencode = config_dir.path().join("opencode");
+        let spec = crate::skills::target_spec(crate::skills::SkillTarget::Claude);
+        let instructions_path = opencode
+            .join(crate::remote_connect::proxy::OPENCODE_REMOTE_INSTRUCTIONS_FILE)
+            .to_string_lossy()
+            .into_owned();
+        let skill_path = opencode
+            .join(spec.skills_subdir)
+            .join("clud-hermes-install")
+            .join("SKILL.md")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            parsed.instructions,
+            vec![instructions_path.clone(), skill_path]
+        );
+        let body = std::fs::read_to_string(&instructions_path).unwrap();
+        assert!(body.contains(crate::remote_connect::proxy::REMOTE_SESSION_DIRECTIVE));
     }
 }

@@ -120,7 +120,7 @@ fn run_at(home: &Path, options: &Options, interactive: bool, out: &mut dyn Write
         out,
         "install: directory {} (via {})",
         dir.display(),
-        product.dir_env
+        dir_mechanism(product)
     );
 
     let config_home = configuration_home(
@@ -249,8 +249,89 @@ struct Failure {
     summary: String,
 }
 
+fn is_powershell_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
+}
+
+fn dir_mechanism(product: &Product) -> &'static str {
+    if is_powershell_path(Path::new(product.bootstrap_rel())) {
+        "-Dir"
+    } else {
+        product.dir_env
+    }
+}
+
+const fn bootstrap_cache_filename(powershell: bool) -> &'static str {
+    if powershell {
+        "bootstrap.ps1"
+    } else {
+        "bootstrap.sh"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootstrapBodyError {
+    Empty,
+    TooLarge,
+    InvalidUtf8,
+    MissingShebang,
+}
+
+impl BootstrapBodyError {
+    fn format_for(self, url: &str) -> String {
+        match self {
+            Self::Empty => format!("{url} returned an empty script"),
+            Self::TooLarge => {
+                format!("{url} is larger than the {MAX_BOOTSTRAP_BYTES}-byte bootstrap cap")
+            }
+            Self::InvalidUtf8 => format!("{url} is not a valid UTF-8 PowerShell script"),
+            Self::MissingShebang => format!("{url} is not a shell script (no shebang)"),
+        }
+    }
+}
+
+fn validate_bootstrap_body(body: &[u8], powershell: bool) -> Result<(), BootstrapBodyError> {
+    if body.is_empty() {
+        return Err(BootstrapBodyError::Empty);
+    }
+    if body.len() > MAX_BOOTSTRAP_BYTES {
+        return Err(BootstrapBodyError::TooLarge);
+    }
+    if powershell {
+        let text = std::str::from_utf8(body).map_err(|_| BootstrapBodyError::InvalidUtf8)?;
+        if text.trim().is_empty() {
+            return Err(BootstrapBodyError::Empty);
+        }
+    } else if !body.starts_with(b"#!") {
+        return Err(BootstrapBodyError::MissingShebang);
+    }
+    Ok(())
+}
+
+fn bootstrap_args(script: &Path, dir: &Path, options: &Options) -> Vec<String> {
+    let mut args = Vec::new();
+    if is_powershell_path(script) {
+        args.push("-Dir".to_string());
+        args.push(dir.to_string_lossy().into_owned());
+        if let Some(version) = &options.version {
+            args.push("-Version".to_string());
+            args.push(version.clone());
+        }
+    } else if let Some(version) = &options.version {
+        args.push("--version".to_string());
+        args.push(version.clone());
+    }
+    // Appended as-is, not behind a `--`: hermes-slim's bootstrap treats a bare
+    // `--` as "hand the rest to hermes-slim-setup", while talos' rejects any
+    // argument it does not know, so a separator is one product's syntax.
+    args.extend(options.passthrough.iter().cloned());
+    args
+}
+
 /// Download the product's bootstrap into `~/.clud/cache/install/<target>/`.
 fn fetch_bootstrap(home: &Path, product: &Product, branch: &str) -> Result<PathBuf, String> {
+    let powershell = is_powershell_path(Path::new(product.bootstrap_rel()));
     let url = product.bootstrap_url(branch);
     let agent = crate::http_client::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(15))
@@ -266,17 +347,7 @@ fn fetch_bootstrap(home: &Path, product: &Product, branch: &str) -> Result<PathB
         .take(MAX_BOOTSTRAP_BYTES as u64 + 1)
         .read_to_end(&mut body)
         .map_err(|error| format!("cannot read {url}: {error}"))?;
-    if body.is_empty() {
-        return Err(format!("{url} returned an empty script"));
-    }
-    if body.len() > MAX_BOOTSTRAP_BYTES {
-        return Err(format!(
-            "{url} is larger than the {MAX_BOOTSTRAP_BYTES}-byte bootstrap cap"
-        ));
-    }
-    if !body.starts_with(b"#!") {
-        return Err(format!("{url} is not a shell script (no shebang)"));
-    }
+    validate_bootstrap_body(&body, powershell).map_err(|error| error.format_for(&url))?;
     let directory = home
         .join(".clud")
         .join("cache")
@@ -284,7 +355,7 @@ fn fetch_bootstrap(home: &Path, product: &Product, branch: &str) -> Result<PathB
         .join(product.target);
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
-    let path = directory.join("bootstrap.sh");
+    let path = directory.join(bootstrap_cache_filename(powershell));
     std::fs::write(&path, &body)
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
     Ok(path)
@@ -305,18 +376,12 @@ fn run_bootstrap(
 
     // The host boundary decides how a script is executed: on Unix the script
     // runs through its own shebang (hermes-slim's is `#!/bin/sh`, talos' is
-    // `#!/usr/bin/env bash`), on Windows it runs under bash.
+    // `#!/usr/bin/env bash`), on Windows `.ps1` runs under PowerShell and
+    // `.sh` runs under bash.
     let mut argv = crate::platform::script_exec::script_argv(script).map_err(|error| Failure {
         summary: format!("cannot prepare {}: {error}", script.display()),
     })?;
-    if let Some(version) = &options.version {
-        argv.push("--version".to_string());
-        argv.push(version.clone());
-    }
-    // Appended as-is, not behind a `--`: hermes-slim's bootstrap treats a bare
-    // `--` as "hand the rest to hermes-slim-setup", while talos' rejects any
-    // argument it does not know, so a separator is one product's syntax.
-    argv.extend(options.passthrough.iter().cloned());
+    argv.extend(bootstrap_args(script, dir, options));
 
     let dir_value = dir.to_string_lossy().into_owned();
     let mut env: Vec<(String, String)> = std::env::vars()
@@ -447,10 +512,12 @@ mod tests {
         let code = run_at(&home, &opts, false, &mut out);
         assert_eq!(code, 0);
         let text = String::from_utf8(out).expect("utf8");
-        assert!(
-            text.contains("talos-hq/hermes-slim@main/slim/install.sh"),
-            "{text}"
-        );
+        let expected_bootstrap = if crate::platform::host::WINDOWS {
+            "talos-hq/hermes-slim@main/slim/install.ps1"
+        } else {
+            "talos-hq/hermes-slim@main/slim/install.sh"
+        };
+        assert!(text.contains(expected_bootstrap), "{text}");
         assert!(
             text.contains(home.join(".hermes-slim").to_str().expect("utf8")),
             "{text}"
@@ -530,5 +597,58 @@ mod tests {
         assert!(text.contains("hermes setup clud"), "{text}");
         assert!(!home.join(".clud").exists());
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn bootstrap_validation_enforces_shebang_for_shell_and_utf8_for_powershell() {
+        assert!(validate_bootstrap_body(b"#!/bin/sh\necho ok\n", false).is_ok());
+        assert_eq!(
+            validate_bootstrap_body(b"echo no-shebang\n", false),
+            Err(BootstrapBodyError::MissingShebang)
+        );
+        assert_eq!(
+            validate_bootstrap_body(b"", false),
+            Err(BootstrapBodyError::Empty)
+        );
+
+        assert!(validate_bootstrap_body(b"param([string]$Dir)\n", true).is_ok());
+        assert_eq!(
+            validate_bootstrap_body(b"   \r\n", true),
+            Err(BootstrapBodyError::Empty)
+        );
+        assert_eq!(
+            validate_bootstrap_body(&[0xff, 0xfe], true),
+            Err(BootstrapBodyError::InvalidUtf8)
+        );
+        assert_eq!(bootstrap_cache_filename(false), "bootstrap.sh");
+        assert_eq!(bootstrap_cache_filename(true), "bootstrap.ps1");
+    }
+
+    #[test]
+    fn bootstrap_args_map_version_and_dir_for_unix_shell_and_windows_powershell() {
+        let dir = Path::new("custom-hermes-dir");
+        let opts = Options {
+            version: Some("v0.9.1".to_string()),
+            passthrough: vec!["-NoSetup".to_string()],
+            ..Options::default()
+        };
+
+        let unix_args = bootstrap_args(Path::new("bootstrap.sh"), dir, &opts);
+        assert_eq!(unix_args, vec!["--version", "v0.9.1", "-NoSetup"]);
+
+        let ps1_args = bootstrap_args(Path::new("bootstrap.ps1"), dir, &opts);
+        assert_eq!(
+            ps1_args,
+            vec![
+                "-Dir",
+                "custom-hermes-dir",
+                "-Version",
+                "v0.9.1",
+                "-NoSetup"
+            ]
+        );
+
+        let ps1_no_version = bootstrap_args(Path::new("bootstrap.PS1"), dir, &Options::default());
+        assert_eq!(ps1_no_version, vec!["-Dir", "custom-hermes-dir"]);
     }
 }

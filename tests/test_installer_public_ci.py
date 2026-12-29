@@ -244,7 +244,9 @@ def expect_install_confirmation(
 
 
 @pytest.mark.parametrize("exits", [True, False])
-def test_missing_installer_prompt_reports_terminal_tail_and_exit_code(exits: bool) -> None:
+def test_missing_installer_prompt_reports_terminal_tail_and_exit_code(
+    monkeypatch: pytest.MonkeyPatch, exits: bool
+) -> None:
     script = (
         "import sys; print('catalog fetch started', flush=True); "
         "print('catalog unavailable: HTTP 503', file=sys.stderr, flush=True)"
@@ -255,8 +257,9 @@ def test_missing_installer_prompt_reports_terminal_tail_and_exit_code(exits: boo
         # Wait for the child's output first (a loaded runner can take seconds to
         # start Python); only then is a short wait for the absent prompt enough.
         process.expect("catalog unavailable: HTTP 503", timeout=60)
+        monkeypatch.setenv("CLUD_TEST_TIMEOUT_SCALE", "1")
         with pytest.raises(AssertionError) as error:
-            expect_installer_prompt(process, "Choose a clud release", timeout=5)
+            expect_installer_prompt(process, "Choose a clud release", timeout=0.25)
         message = str(error.value)
         assert "catalog unavailable: HTTP 503" in message
         assert "catalog fetch started" in message

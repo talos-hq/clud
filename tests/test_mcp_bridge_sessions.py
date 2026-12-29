@@ -265,7 +265,9 @@ def daemon():
     """A live in-process stand-in for the clud daemon API."""
     state = _DaemonState()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     state.base_url = f"http://127.0.0.1:{server.server_address[1]}"
     try:
@@ -281,6 +283,7 @@ def wired(bridge, daemon, tmp_path, monkeypatch):
     """Point the bridge's `clud daemon api-info` at the fake daemon."""
     doc = json.dumps({"base_url": daemon.base_url, "token": "tok"})
     monkeypatch.setenv("CLUD_BIN", _fake_clud(tmp_path, doc + "\n"))
+    monkeypatch.setattr(bridge, "_WAIT_TICK_SECONDS", 0.01)
     return daemon
 
 
@@ -515,7 +518,7 @@ def test_session_start_resumes_an_existing_session_without_creating_one(bridge, 
 
 def test_session_wait_times_out_cleanly_instead_of_erroring(bridge, wired):
     wired.seal_after_polls = 10_000  # never seals inside the budget
-    payload = _result(_run(bridge.session_wait("sess-x", _FakeCtx(), wait_seconds=1)))
+    payload = _result(_run(bridge.session_wait("sess-x", _FakeCtx(), wait_seconds=0.05)))
     assert payload["done"] is False
     assert payload["session_id"] == "sess-x"
     assert "STILL RUNNING" in payload["note"]
@@ -576,7 +579,7 @@ def test_session_wait_any_expands_only_the_session_that_woke_it(bridge, wired):
 def test_session_wait_any_times_out_cleanly_without_poll_advice(bridge, wired):
     wired.seal_after_polls = 10_000
     payload = _result(
-        _run(bridge.session_wait_any(["sess-x", "sess-y"], _FakeCtx(), wait_seconds=1))
+        _run(bridge.session_wait_any(["sess-x", "sess-y"], _FakeCtx(), wait_seconds=0))
     )
     assert payload["done"] is False
     assert "error" not in payload
@@ -597,7 +600,7 @@ def test_session_wait_any_shares_the_session_wait_budget(bridge):
 def test_session_wait_any_reports_a_vanished_child_instead_of_failing(bridge, wired):
     wired.seal_after_polls = 10_000
     payload = _result(
-        _run(bridge.session_wait_any(["missing", "sess-y"], _FakeCtx(), wait_seconds=1))
+        _run(bridge.session_wait_any(["missing", "sess-y"], _FakeCtx(), wait_seconds=0))
     )
     assert payload["done"] is False
     assert [row["session_id"] for row in payload["unreadable"]] == ["missing"]
@@ -643,7 +646,7 @@ def test_session_wait_default_budget_stays_below_hermes_client_ceiling(bridge):
 
 def test_a_timed_out_wait_says_re_arm_instead_of_poll(bridge, wired):
     wired.seal_after_polls = 10_000  # never seals inside the budget
-    payload = _result(_run(bridge.session_wait("sess-x", _FakeCtx(), wait_seconds=1)))
+    payload = _result(_run(bridge.session_wait("sess-x", _FakeCtx(), wait_seconds=0.05)))
     assert payload["done"] is False
     assert payload["next_wait_seconds"] == bridge._DEFAULT_WAIT_SECONDS
     assert "Re-arm with" in payload["note"]
