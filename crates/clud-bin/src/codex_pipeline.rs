@@ -454,12 +454,29 @@ impl MessageAggregator {
         let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) else {
             return;
         };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else {
+        #[derive(serde::Deserialize)]
+        struct FrameEnvelope {
+            #[serde(rename = "type", default)]
+            event_type: Option<String>,
+            #[serde(default)]
+            message: Option<serde_json::Value>,
+            #[serde(default)]
+            content_block: Option<serde_json::Value>,
+            #[serde(default)]
+            index: Option<u64>,
+            #[serde(default)]
+            delta: Option<serde_json::Value>,
+            #[serde(default)]
+            usage: Option<serde_json::Value>,
+            #[serde(default)]
+            error: Option<serde_json::Value>,
+        }
+        let Ok(envelope) = serde_json::from_str::<FrameEnvelope>(data) else {
             return;
         };
-        match value.get("type").and_then(serde_json::Value::as_str) {
+        match envelope.event_type.as_deref() {
             Some("message_start") => {
-                if let Some(message) = value.get("message") {
+                if let Some(message) = envelope.message.as_ref() {
                     self.id = string_at(message, "id");
                     self.model = string_at(message, "model");
                     self.input_tokens = message
@@ -475,41 +492,39 @@ impl MessageAggregator {
                 }
             }
             Some("content_block_start") => {
-                if let Some(block) = value.get("content_block") {
-                    let index = value
-                        .get("index")
-                        .and_then(serde_json::Value::as_u64)
+                if let Some(block) = envelope.content_block {
+                    let index = envelope
+                        .index
                         .map(|n| n as usize)
                         .unwrap_or_else(|| self.blocks.len());
                     self.blocks.insert(
                         index,
                         IndexedBlock {
-                            block: block.clone(),
+                            block,
                             ..IndexedBlock::default()
                         },
                     );
                     self.last_index = Some(index);
                 }
             }
-            Some("content_block_delta") => self.apply_content_block_delta(&value),
+            Some("content_block_delta") => {
+                self.apply_content_block_delta(envelope.index, envelope.delta.as_ref())
+            }
             Some("content_block_stop") => {
-                if let Some(index) = value
-                    .get("index")
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|n| n as usize)
-                    .or(self.last_index)
-                {
+                if let Some(index) = envelope.index.map(|n| n as usize).or(self.last_index) {
                     self.flush_block(index);
                 }
             }
-            Some("message_delta") => self.apply_message_delta(&value),
+            Some("message_delta") => {
+                self.apply_message_delta(envelope.delta.as_ref(), envelope.usage.as_ref())
+            }
             Some("error") => {
                 self.errored = true;
                 // Keep the classification the translator already computed.
                 // Reducing it to a bool is what forced `complete` to relabel a
                 // billing failure as a transport failure, which then became a
                 // 502 `api_error` -- the signal erased by the code holding it.
-                if let Some(error) = value.get("error") {
+                if let Some(error) = envelope.error.as_ref() {
                     self.provider_error = Some(ProviderFailure {
                         kind: error
                             .get("type")
@@ -524,48 +539,52 @@ impl MessageAggregator {
         }
     }
 
-    fn apply_content_block_delta(&mut self, value: &serde_json::Value) {
-        let index = value
-            .get("index")
-            .and_then(serde_json::Value::as_u64)
-            .map(|n| n as usize)
-            .or(self.last_index);
+    fn apply_content_block_delta(
+        &mut self,
+        raw_index: Option<u64>,
+        delta: Option<&serde_json::Value>,
+    ) {
+        let index = raw_index.map(|n| n as usize).or(self.last_index);
         let Some(entry) = index.and_then(|idx| self.blocks.get_mut(&idx)) else {
             return;
         };
-        match value.pointer("/delta/type").and_then(|kind| kind.as_str()) {
-            Some("text_delta") => entry.text.push(string_at_pointer(value, "/delta/text")),
-            Some("thinking_delta") => entry
-                .thinking
-                .push(string_at_pointer(value, "/delta/thinking")),
-            Some("signature_delta") => entry
-                .signature
-                .push(string_at_pointer(value, "/delta/signature")),
-            Some("input_json_delta") => entry
-                .partial_json
-                .push(string_at_pointer(value, "/delta/partial_json")),
+        let Some(delta) = delta else {
+            return;
+        };
+        match delta.get("type").and_then(serde_json::Value::as_str) {
+            Some("text_delta") => entry.text.push(string_at(delta, "text")),
+            Some("thinking_delta") => entry.thinking.push(string_at(delta, "thinking")),
+            Some("signature_delta") => entry.signature.push(string_at(delta, "signature")),
+            Some("input_json_delta") => entry.partial_json.push(string_at(delta, "partial_json")),
             _ => {}
         }
     }
 
-    fn apply_message_delta(&mut self, value: &serde_json::Value) {
-        if let Some(reason) = value.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
+    fn apply_message_delta(
+        &mut self,
+        delta: Option<&serde_json::Value>,
+        usage: Option<&serde_json::Value>,
+    ) {
+        if let Some(reason) = delta
+            .and_then(|d| d.get("stop_reason"))
+            .and_then(serde_json::Value::as_str)
+        {
             self.stop_reason = reason.to_string();
         }
-        if let Some(tokens) = value
-            .pointer("/usage/output_tokens")
+        if let Some(tokens) = usage
+            .and_then(|u| u.get("output_tokens"))
             .and_then(serde_json::Value::as_u64)
         {
             self.output_tokens = tokens;
         }
-        if let Some(tokens) = value
-            .pointer("/usage/input_tokens")
+        if let Some(tokens) = usage
+            .and_then(|u| u.get("input_tokens"))
             .and_then(serde_json::Value::as_u64)
         {
             self.input_tokens = tokens;
         }
-        if let Some(cached) = value
-            .pointer("/usage/cache_read_input_tokens")
+        if let Some(cached) = usage
+            .and_then(|u| u.get("cache_read_input_tokens"))
             .and_then(serde_json::Value::as_u64)
         {
             self.cached_input_tokens = cached;
@@ -637,14 +656,6 @@ impl MessageAggregator {
 fn string_at(value: &serde_json::Value, field: &str) -> String {
     value
         .get(field)
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string()
-}
-
-fn string_at_pointer(value: &serde_json::Value, pointer: &str) -> String {
-    value
-        .pointer(pointer)
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string()
@@ -827,7 +838,7 @@ fn has_truncated_function_call(item: &serde_json::Value) -> bool {
     }
     match item.get("arguments").and_then(serde_json::Value::as_str) {
         Some(args) if !args.trim().is_empty() => {
-            serde_json::from_str::<serde_json::Value>(args).is_err()
+            serde_json::from_str::<serde::de::IgnoredAny>(args).is_err()
         }
         _ => false,
     }
@@ -837,26 +848,33 @@ fn capture_output_item(
     frame: &crate::codex_sse::SseFrame,
     output_items: &mut Vec<serde_json::Value>,
 ) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame.data) else {
+    #[derive(serde::Deserialize)]
+    struct OutputItemDoneFrame<'a> {
+        #[serde(rename = "type", default)]
+        event_type: Option<&'a str>,
+        #[serde(default)]
+        item: Option<serde_json::Value>,
+    }
+    let Ok(parsed) = serde_json::from_str::<OutputItemDoneFrame<'_>>(&frame.data) else {
         return;
     };
-    if value.get("type").and_then(serde_json::Value::as_str) == Some("response.output_item.done") {
-        if let Some(item) = value.get("item") {
-            output_items.push(item.clone());
+    if parsed.event_type == Some("response.output_item.done") {
+        if let Some(item) = parsed.item {
+            output_items.push(item);
         }
     }
 }
 
 fn response_is_incomplete(frame: &crate::codex_sse::SseFrame) -> bool {
-    serde_json::from_str::<serde_json::Value>(&frame.data)
+    #[derive(serde::Deserialize)]
+    struct EventTypeFrame<'a> {
+        #[serde(rename = "type", default)]
+        event_type: Option<&'a str>,
+    }
+    serde_json::from_str::<EventTypeFrame<'_>>(&frame.data)
         .ok()
-        .and_then(|value| {
-            value
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .map(|kind| kind == "response.incomplete")
-        })
-        .unwrap_or(false)
+        .and_then(|parsed| parsed.event_type)
+        == Some("response.incomplete")
 }
 
 fn pre_output_context_length_error(
@@ -900,16 +918,15 @@ fn pre_output_provider_failure(
 }
 
 fn response_terminated(frame: &crate::codex_sse::SseFrame) -> bool {
+    #[derive(serde::Deserialize)]
+    struct EventTypeFrame<'a> {
+        #[serde(rename = "type", default)]
+        event_type: Option<&'a str>,
+    }
     matches!(
-        serde_json::from_str::<serde_json::Value>(&frame.data)
+        serde_json::from_str::<EventTypeFrame<'_>>(&frame.data)
             .ok()
-            .and_then(|value| {
-                value
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .as_deref(),
+            .and_then(|parsed| parsed.event_type),
         Some("response.completed" | "response.incomplete")
     )
 }

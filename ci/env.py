@@ -17,8 +17,9 @@ from src.clud._env import EnvKey
 
 
 def cargo_home() -> Path:
-    if os.environ.get("CARGO_HOME"):
-        return Path(os.environ["CARGO_HOME"]).expanduser()
+    configured = clud_env.get(EnvKey.CARGO_HOME)
+    if configured:
+        return Path(configured).expanduser()
     return Path.home() / ".cargo"
 
 
@@ -27,8 +28,9 @@ def cargo_bin() -> Path:
 
 
 def rustup_home() -> Path:
-    if os.environ.get("RUSTUP_HOME"):
-        return Path(os.environ["RUSTUP_HOME"]).expanduser()
+    configured = clud_env.get(EnvKey.RUSTUP_HOME)
+    if configured:
+        return Path(configured).expanduser()
     return Path.home() / ".rustup"
 
 
@@ -122,7 +124,7 @@ def _path_is_within(path: str | Path, directory: str | Path) -> bool:
 
 
 def _soldr_shims_requested(env: dict[str, str] | None = None) -> bool:
-    source = os.environ if env is None else env
+    source = clud_env.snapshot() if env is None else env
     if clud_env.flag(EnvKey.CLUD_USE_SOLDR_SHIMS, source):
         return True
 
@@ -179,7 +181,7 @@ def _find_vsdevcmd() -> Path | None:
 
 
 def _windows_build_env() -> EnvDict:
-    env = EnvDict(os.environ)
+    env = EnvDict(clud_env.snapshot())
     toolchain_bin_dir = toolchain_bin()
     use_soldr_shims = _soldr_shims_requested(env)
     if toolchain_bin_dir.is_dir():
@@ -239,23 +241,24 @@ def activate() -> None:
     if not bin_dir.is_dir():
         return
 
-    current_path = os.environ.get("PATH", "")
+    current_path = clud_env.get(EnvKey.PATH, "")
     path_parts = current_path.split(os.pathsep) if current_path else []
     normalized_cargo_bin = os.path.normcase(os.path.normpath(str(bin_dir)))
     normalized_parts = {os.path.normcase(os.path.normpath(part)) for part in path_parts if part}
-    if _soldr_shims_requested(dict(os.environ)):
+    if _soldr_shims_requested(clud_env.snapshot()):
         filtered_parts = [
             part
             for part in path_parts
             if os.path.normcase(os.path.normpath(part)) != normalized_cargo_bin
         ]
         filtered_parts.append(str(bin_dir))
-        os.environ["PATH"] = os.pathsep.join(filtered_parts)
+        clud_env.set_value(EnvKey.PATH, os.pathsep.join(filtered_parts))
         return
     if normalized_cargo_bin in normalized_parts:
         return
-    os.environ["PATH"] = (
-        str(bin_dir) if not current_path else str(bin_dir) + os.pathsep + current_path
+    clud_env.set_value(
+        EnvKey.PATH,
+        str(bin_dir) if not current_path else str(bin_dir) + os.pathsep + current_path,
     )
 
 
@@ -349,7 +352,7 @@ def suite_env() -> EnvDict:
 
 def clean_env() -> EnvDict:
     activate()
-    env = EnvDict(os.environ)
+    env = EnvDict(clud_env.snapshot())
     env.pop("VIRTUAL_ENV", None)
     env.setdefault("PYTHONUTF8", "1")
     if host_platform.host_system() == "Windows":

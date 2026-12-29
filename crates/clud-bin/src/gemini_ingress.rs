@@ -845,22 +845,53 @@ fn malformed_function_call_error() -> Value {
     })
 }
 
+/// Typed Gemini `finishReason` parsed at the stream/response boundary (STR-01).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum GeminiFinishReason {
+    #[default]
+    None,
+    Stop,
+    MaxTokens,
+    MalformedFunctionCall,
+    Refusal,
+}
+
+impl GeminiFinishReason {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "" => Self::None,
+            "MAX_TOKENS" => Self::MaxTokens,
+            "MALFORMED_FUNCTION_CALL" => Self::MalformedFunctionCall,
+            "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "SPII" | "BLOCKLIST"
+            | "IMAGE_SAFETY" | "MALFORMED_RESPONSE" => Self::Refusal,
+            _ => Self::Stop,
+        }
+    }
+
+    fn is_malformed_function_call(self, saw_tool_call: bool) -> bool {
+        self == Self::MalformedFunctionCall && !saw_tool_call
+    }
+
+    fn to_anthropic_stop_reason(self, saw_tool_call: bool) -> &'static str {
+        if saw_tool_call {
+            return "tool_use";
+        }
+        match self {
+            Self::MaxTokens => "max_tokens",
+            Self::Refusal => "refusal",
+            Self::None | Self::Stop | Self::MalformedFunctionCall => "end_turn",
+        }
+    }
+}
+
 fn is_malformed_function_call(finish_reason: &str, saw_tool_call: bool) -> bool {
-    finish_reason == "MALFORMED_FUNCTION_CALL" && !saw_tool_call
+    GeminiFinishReason::parse(finish_reason).is_malformed_function_call(saw_tool_call)
 }
 
 /// Gemini `finishReason` -> Anthropic `stop_reason`, upstream's table. A tool
 /// call wins over any finish reason because the caller still has to run it.
 pub fn stop_reason(finish_reason: &str, saw_tool_call: bool) -> &'static str {
-    if saw_tool_call {
-        return "tool_use";
-    }
-    match finish_reason {
-        "MAX_TOKENS" => "max_tokens",
-        "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "SPII" | "BLOCKLIST" | "IMAGE_SAFETY"
-        | "MALFORMED_RESPONSE" => "refusal",
-        _ => "end_turn",
-    }
+    GeminiFinishReason::parse(finish_reason).to_anthropic_stop_reason(saw_tool_call)
 }
 
 /// Token accounting from one `usageMetadata` object. Gemini counts the cached
@@ -1046,10 +1077,14 @@ pub fn translate_generate_content_response(
 /// Which block the stream currently has open. Gemini chunks do not tell us when
 /// a block ends, so the translator tracks it the way upstream's state machine
 /// does: a part of a different kind closes the previous block first.
-const BLOCK_NONE: u8 = 0;
-const BLOCK_TEXT: u8 = 1;
-const BLOCK_THINKING: u8 = 2;
-const BLOCK_TOOL: u8 = 3;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ActiveBlock {
+    #[default]
+    None,
+    Text,
+    Thinking,
+    Tool,
+}
 
 /// Stateful translator for the streaming half: feed it the upstream SSE lines,
 /// get Anthropic `message_start` / `content_block_*` / `message_delta` /
@@ -1062,11 +1097,11 @@ pub struct GeminiStreamTranslator {
     model: String,
     message_id: String,
     index: u64,
-    block: u8,
+    block: ActiveBlock,
     started: bool,
     finished: bool,
     saw_tool_call: bool,
-    finish_reason: String,
+    finish_reason: GeminiFinishReason,
     usage: GeminiUsage,
     tool_counter: u64,
 }
@@ -1078,11 +1113,11 @@ impl GeminiStreamTranslator {
             model: model.into(),
             message_id: "msg_gemini".to_string(),
             index: 0,
-            block: BLOCK_NONE,
+            block: ActiveBlock::None,
             started: false,
             finished: false,
             saw_tool_call: false,
-            finish_reason: String::new(),
+            finish_reason: GeminiFinishReason::None,
             usage: GeminiUsage::default(),
             tool_counter: 0,
         }
@@ -1136,7 +1171,10 @@ impl GeminiStreamTranslator {
             return Vec::new();
         }
         let mut output = Vec::new();
-        if is_malformed_function_call(&self.finish_reason, self.saw_tool_call) {
+        if self
+            .finish_reason
+            .is_malformed_function_call(self.saw_tool_call)
+        {
             output.push(malformed_function_call_error());
             self.finished = true;
             return output;
@@ -1145,7 +1183,7 @@ impl GeminiStreamTranslator {
         output.push(json!({
             "type": "message_delta",
             "delta": {
-                "stop_reason": stop_reason(&self.finish_reason, self.saw_tool_call),
+                "stop_reason": self.finish_reason.to_anthropic_stop_reason(self.saw_tool_call),
                 "stop_sequence": null,
             },
             "usage": self.usage.to_json(),
@@ -1188,7 +1226,7 @@ impl GeminiStreamTranslator {
             }
         }
         if let Some(reason) = finish_reason(chunk) {
-            self.finish_reason = reason.to_string();
+            self.finish_reason = GeminiFinishReason::parse(reason);
             output.extend(self.finish());
         }
         output
@@ -1217,7 +1255,7 @@ impl GeminiStreamTranslator {
         self.started = true;
     }
 
-    fn start_block(&mut self, kind: u8, block: Value, output: &mut Vec<Value>) {
+    fn start_block(&mut self, kind: ActiveBlock, block: Value, output: &mut Vec<Value>) {
         self.close_block(output);
         output.push(json!({
             "type": "content_block_start",
@@ -1228,16 +1266,20 @@ impl GeminiStreamTranslator {
     }
 
     fn close_block(&mut self, output: &mut Vec<Value>) {
-        if self.block != BLOCK_NONE {
+        if self.block != ActiveBlock::None {
             output.push(json!({ "type": "content_block_stop", "index": self.index }));
             self.index += 1;
-            self.block = BLOCK_NONE;
+            self.block = ActiveBlock::None;
         }
     }
 
     fn push_text(&mut self, piece: &str, output: &mut Vec<Value>) {
-        if self.block != BLOCK_TEXT {
-            self.start_block(BLOCK_TEXT, json!({ "type": "text", "text": "" }), output);
+        if self.block != ActiveBlock::Text {
+            self.start_block(
+                ActiveBlock::Text,
+                json!({ "type": "text", "text": "" }),
+                output,
+            );
         }
         output.push(json!({
             "type": "content_block_delta",
@@ -1247,9 +1289,9 @@ impl GeminiStreamTranslator {
     }
 
     fn push_thinking(&mut self, piece: &str, output: &mut Vec<Value>) {
-        if self.block != BLOCK_THINKING {
+        if self.block != ActiveBlock::Thinking {
             self.start_block(
-                BLOCK_THINKING,
+                ActiveBlock::Thinking,
                 json!({ "type": "thinking", "thinking": "" }),
                 output,
             );
@@ -1271,7 +1313,7 @@ impl GeminiStreamTranslator {
             .get("input")
             .filter(|input| input.as_object().is_some_and(|object| !object.is_empty()))
             .cloned();
-        self.start_block(BLOCK_TOOL, block, output);
+        self.start_block(ActiveBlock::Tool, block, output);
         if let Some(arguments) = arguments {
             output.push(json!({
                 "type": "content_block_delta",

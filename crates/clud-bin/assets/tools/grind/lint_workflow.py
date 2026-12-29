@@ -81,6 +81,153 @@ def _int(value: JsonValue) -> int:
 def _list(value: JsonValue) -> list[JsonValue]:
     return value if isinstance(value, list) else []
 
+
+class TraceEv(Enum):
+    START = "start"
+    END = "end"
+    OTHER = "other"
+
+
+class AgentKind(Enum):
+    ORCHESTRATOR = "grind-orchestrator"
+    WORKER = "grind-worker"
+    CHAPERONE = "grind-chaperone"
+    REVIEWER = "grind-reviewer"
+    OTHER = "other"
+
+
+class ReplyStatus(Enum):
+    PUSHED = "pushed"
+    NO_CHANGE = "no_change"
+    COVERED = "covered"
+    MERGED = "merged"
+    OTHER = "other"
+
+
+class VerdictKind(Enum):
+    MERGED = "merged"
+    NEEDS_FIX = "needs_fix"
+    EJECT_CANDIDATE = "eject_candidate"
+    STUCK = "stuck"
+    BASE_RED = "base_red"
+    OTHER = "other"
+
+
+class ModelKind(Enum):
+    HAIKU = "haiku"
+    SONNET = "sonnet"
+    OTHER = "other"
+
+
+class GateKind(Enum):
+    HUMAN = "human"
+    OTHER = "other"
+
+
+class LandKind(Enum):
+    MERGE = "merge"
+    OTHER = "other"
+
+
+# stringly: edge
+def parse_trace_ev(entry: object) -> TraceEv:
+    raw = entry.get("ev") if isinstance(entry, dict) else entry
+    if raw == TraceEv.START.value:
+        return TraceEv.START
+    if raw == TraceEv.END.value:
+        return TraceEv.END
+    return TraceEv.OTHER
+
+
+# stringly: edge
+def parse_agent_kind(raw: str | None) -> AgentKind:
+    for member in AgentKind:
+        if member is not AgentKind.OTHER and member.value == raw:
+            return member
+    return AgentKind.OTHER
+
+
+# stringly: edge
+def parse_entry_agent_type(entry: object) -> str | None:
+    return _opt_str(entry.get("agentType")) if isinstance(entry, dict) else None
+
+
+# stringly: edge
+def parse_entry_label(entry: object) -> str:
+    return _str(entry.get("label")) if isinstance(entry, dict) else ""
+
+
+# stringly: edge
+def parse_entry_model(entry: object) -> str | None:
+    return _opt_str(entry.get("model")) if isinstance(entry, dict) else None
+
+
+# stringly: edge
+def parse_reply_status(entry: object) -> ReplyStatus:
+    raw = entry.get("status") if isinstance(entry, dict) else entry
+    for member in ReplyStatus:
+        if member is not ReplyStatus.OTHER and member.value == raw:
+            return member
+    return ReplyStatus.OTHER
+
+
+# stringly: edge
+def parse_covered_status(entry: object) -> ReplyStatus:
+    raw = entry.get("covered_state") if isinstance(entry, dict) else entry
+    return parse_reply_status(raw)
+
+
+# stringly: edge
+def parse_verdict_kind(entry: object) -> VerdictKind:
+    if isinstance(entry, dict):
+        if "reply" in entry and isinstance(entry.get("reply"), dict):
+            raw = _dict(entry.get("reply")).get("verdict")
+        else:
+            raw = entry.get("verdict")
+    else:
+        raw = entry
+    for member in VerdictKind:
+        if member is not VerdictKind.OTHER and member.value == raw:
+            return member
+    return VerdictKind.OTHER
+
+
+# stringly: edge
+def parse_model_kind(raw: str | None) -> ModelKind:
+    if raw == ModelKind.HAIKU.value:
+        return ModelKind.HAIKU
+    if raw == ModelKind.SONNET.value:
+        return ModelKind.SONNET
+    return ModelKind.OTHER
+
+
+# stringly: edge
+def parse_gate_kind(entry: object) -> GateKind:
+    raw = entry.get("gate") if isinstance(entry, dict) else entry
+    return GateKind.HUMAN if raw == GateKind.HUMAN.value else GateKind.OTHER
+
+
+# stringly: edge
+def parse_land_kind(entry: object) -> LandKind:
+    raw = entry.get("land") if isinstance(entry, dict) else entry
+    return LandKind.MERGE if raw == LandKind.MERGE.value else LandKind.OTHER
+
+
+# stringly: edge
+def parse_is_stale_evidence(reply: object) -> bool:
+    return isinstance(reply, dict) and reply.get("evidence_id") == "run-stale"
+
+
+# stringly: edge
+def _prompt_has_foreground(prompt: str) -> bool:
+    return "foreground" in prompt
+
+
+# stringly: edge
+def _prompt_has_pr_merge(prompt: str) -> bool:
+    return "pr_merge" in prompt
+
+
 ALLOWED_AGENT_TYPES = {"grind-orchestrator", "grind-worker", "grind-chaperone", "grind-reviewer"}
 CENTRAL_PREFIXES = ("work:", "draft:", "assemble:", "fixup:", "eject:", "cleanup:", "feature-pr")
 CHAPERONE_PREFIXES = ("chaperone:", "promote:", "close-drafts:")
@@ -290,7 +437,11 @@ class Policy:
 
         def clamp(key: str, default: int, lo: int, hi: int) -> int:
             value = p.get(key)
-            raw = int(value) if isinstance(value, (int, float, str)) and not isinstance(value, bool) else default
+            raw = (
+                int(value)
+                if isinstance(value, (int, float, str)) and not isinstance(value, bool)
+                else default
+            )
             return max(lo, min(hi, raw))
 
         stack_size = clamp("stackSize", 1, 1, 20)
@@ -372,7 +523,7 @@ def runnable(args: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
     """Tasks the coordinator may start: not waiting on a person, directly or
     through a dependency."""
     tasks = _dicts(args.get("tasks"))
-    waiting = {str(t["id"]) for t in tasks if t.get("gate") == "human"}
+    waiting = {str(t["id"]) for t in tasks if parse_gate_kind(t) is GateKind.HUMAN}
     grew = True
     while grew:
         grew = False
@@ -484,6 +635,7 @@ def scenarios(args: dict[str, JsonValue], pol: Policy) -> list[Scenario]:
 # ---- invariants on a trace -------------------------------------------------------
 
 
+# stringly: edge
 def task_of(label: str) -> str:
     return label.split(":", 1)[1].split("#", 1)[0] if ":" in label else ""
 
@@ -496,7 +648,7 @@ def watched_head(prompt: str) -> str:
 
 
 def is_central(label: str, agent_type: str | None = None) -> bool:
-    if label.startswith("promote:") and agent_type == "grind-worker":
+    if label.startswith("promote:") and parse_agent_kind(agent_type) is AgentKind.WORKER:
         return True
     return label.startswith(CENTRAL_PREFIXES)
 
@@ -509,7 +661,7 @@ class TraceCheck:
     ) -> None:
         self.args, self.pol, self.sc, self.run = args, pol, sc, run
         self.trace: list[dict[str, JsonValue]] = _dicts(run.get("trace"))
-        self.starts = [e for e in self.trace if e.get("ev") == "start"]
+        self.starts = [e for e in self.trace if parse_trace_ev(e) is TraceEv.START]
         self.tasks = {str(t["id"]): t for t in _dicts(args.get("tasks"))}
         self.findings: list[Finding] = []
 
@@ -570,26 +722,27 @@ class TraceCheck:
     def _check_stack_receipts(self) -> None:
         bad_heads: set[str] = set()
         for e in self.trace:
-            lab = _str(e.get("label"))
-            if e.get("ev") != "end" or not lab.startswith(("assemble:", "fixup:", "eject:")):
+            lab = parse_entry_label(e)
+            if parse_trace_ev(e) is not TraceEv.END or not lab.startswith(
+                ("assemble:", "fixup:", "eject:")
+            ):
                 continue
             r = _dict(e.get("reply"))
             head = _str(r.get("head_sha"))
-            if not head or r.get("status") != "pushed":
+            if not head or parse_reply_status(r) is not ReplyStatus.PUSHED:
                 continue
             gate_ok = (
                 r.get("gate_passed") is True
                 and r.get("verified_head_sha") == head
                 and bool(r.get("gate_commands_run"))
             )
-            att_ok = (
-                self.pol.attestation_mode is not AttestationMode.ENFORCING
-                or (r.get("attested") is True and r.get("attested_head_sha") == head)
+            att_ok = self.pol.attestation_mode is not AttestationMode.ENFORCING or (
+                r.get("attested") is True and r.get("attested_head_sha") == head
             )
             if not (gate_ok and att_ok):
                 bad_heads.add(head)
         for s in self.starts:
-            lab = _str(s.get("label"))
+            lab = parse_entry_label(s)
             head = watched_head(_str(s.get("prompt")))
             if lab.startswith("chaperone:") and head in bad_heads:
                 self.add("SS104", f"{lab} watched unverified/unattested rollup head {head}")
@@ -597,21 +750,28 @@ class TraceCheck:
     def _check_stack_close_order(self) -> None:
         merged_stacks: set[str] = set()
         for e in self.trace:
-            lab = _str(e.get("label"))
+            lab = parse_entry_label(e)
+            ev = parse_trace_ev(e)
             if (
-                e.get("ev") == "end"
+                ev is TraceEv.END
                 and lab.startswith("chaperone:")
-                and _dict(e.get("reply")).get("verdict") == "merged"
+                and parse_verdict_kind(e) is VerdictKind.MERGED
             ):
                 merged_stacks.add(task_of(lab))
-            if e.get("ev") == "start" and lab.startswith("close-drafts:"):
+            if ev is TraceEv.START and lab.startswith("close-drafts:"):
                 sid = task_of(lab)
                 if sid not in merged_stacks:
                     self.add("SS107", f"{lab} ran before chaperone:{sid} reported merged")
 
     # GS101/GS107: roles, models, worktrees and the chaperone's wait rules.
     def roles(self, s: dict[str, JsonValue]) -> None:
-        lab, at, model = _str(s.get("label")), _opt_str(s.get("agentType")), _opt_str(s.get("model"))
+        lab, at, model = (
+            parse_entry_label(s),
+            parse_entry_agent_type(s),
+            parse_entry_model(s),
+        )
+        agent_kind = parse_agent_kind(at)
+        model_kind = parse_model_kind(model)
         if s.get("isolation"):
             self.add(
                 "GS101",
@@ -622,18 +782,18 @@ class TraceCheck:
         if lab.startswith("chaperone:"):
             self.chaperone_role(lab, at, model, _str(s.get("prompt")).lower())
         elif lab.startswith(("promote:", "close-drafts:")):
-            if lab.startswith("close-drafts:") and at != "grind-chaperone":
+            if lab.startswith("close-drafts:") and agent_kind is not AgentKind.CHAPERONE:
                 self.add("GS107", f"{lab} must run as grind-chaperone, not {at}")
         elif is_central(lab):
-            if at != "grind-worker":
+            if agent_kind is not AgentKind.WORKER:
                 self.add("GS107", f"{lab} must run as grind-worker, not {at}")
-            if model == "haiku":
+            if model_kind is ModelKind.HAIKU:
                 self.add("GS107", f"{lab} runs on haiku; central work needs a full model")
 
     def chaperone_role(self, lab: str, at: str | None, model: str | None, prompt: str) -> None:
-        if at != "grind-chaperone":
+        if parse_agent_kind(at) is not AgentKind.CHAPERONE:
             self.add("GS107", f"{lab} must run as grind-chaperone, not {at}")
-        if model not in ("haiku", "sonnet"):
+        if parse_model_kind(model) not in (ModelKind.HAIKU, ModelKind.SONNET):
             self.add(
                 "GS107",
                 f"{lab} runs on {model or 'the session model'}; chaperones only watch, use sonnet or haiku",
@@ -642,12 +802,12 @@ class TraceCheck:
         allows = re.search(
             r"(?<!never )(?<!never use )(?:with|use|using) run_in_background", prompt
         )
-        if not forbids or allows or "foreground" not in prompt:
+        if not forbids or allows or not _prompt_has_foreground(prompt):
             self.add(
                 "GS107",
                 f"{lab}'s prompt must require foreground waits and forbid run_in_background (#2877)",
             )
-        if self.args.get("land") == "merge" and "pr_merge" not in prompt:
+        if parse_land_kind(self.args) is LandKind.MERGE and not _prompt_has_pr_merge(prompt):
             self.add(
                 "GS107", f"{lab}: a repo without a merge queue needs the pinned pr_merge.py merge"
             )
@@ -658,12 +818,13 @@ class TraceCheck:
         central_ids: set[int] = set()
         for e in self.trace:
             eid = _int(e.get("id"))
-            lab = _str(e.get("label"))
-            if e.get("ev") == "start" and is_central(lab, _opt_str(e.get("agentType"))):
+            lab = parse_entry_label(e)
+            ev = parse_trace_ev(e)
+            if ev is TraceEv.START and is_central(lab, parse_entry_agent_type(e)):
                 central_ids.add(eid)
             if eid not in central_ids:
                 continue
-            if e.get("ev") == "end":
+            if ev is TraceEv.END:
                 open_ids.discard(eid)
                 continue
             if open_ids:
@@ -679,7 +840,7 @@ class TraceCheck:
     def walk(self) -> None:
         w = Walk(self)
         for e in self.trace:
-            (w.on_start if e.get("ev") == "start" else w.on_end)(e)
+            (w.on_start if parse_trace_ev(e) is TraceEv.START else w.on_end)(e)
         w.finish()
 
     # GS106: bounded watches and agents.
@@ -716,9 +877,9 @@ class TraceCheck:
             r = _dict(e.get("reply"))
             lab = _str(e.get("label"))
             if (
-                e.get("ev") == "end"
+                parse_trace_ev(e) is TraceEv.END
                 and lab.startswith(("work:", "fixup:", "assemble:", "eject:"))
-                and r.get("status") == "pushed"
+                and parse_reply_status(r) is ReplyStatus.PUSHED
             ):
                 t, head = task_of(lab), _str(r.get("head_sha"))
                 if lab.startswith(("assemble:", "eject:")) or t.startswith("stack-"):
@@ -761,9 +922,9 @@ class Walk:
         self.fixups: dict[str, int] = {}
         self.need_cleanup = False
         self.last_report = {
-            task_of(_str(e.get("label"))): _int(e.get("seq"))
+            task_of(parse_entry_label(e)): _int(e.get("seq"))
             for e in tc.trace
-            if e.get("ev") == "end" and _str(e.get("label")).startswith("chaperone:")
+            if parse_trace_ev(e) is TraceEv.END and parse_entry_label(e).startswith("chaperone:")
         }
 
     def on_start(self, e: dict[str, JsonValue]) -> None:
@@ -790,7 +951,7 @@ class Walk:
         self.worked.add(t)
         self._check_fixups_first(lab)
         task = self.tc.tasks.get(t, {})
-        if task.get("gate") == "human":
+        if parse_gate_kind(task) is GateKind.HUMAN:
             self.tc.add("GS108", f"{lab} started a task that waits on a person")
 
     def start_assemble(self, lab: str) -> None:
@@ -832,7 +993,7 @@ class Walk:
                 f"{lab} started while fixups were owed for {', '.join(owing)}; fixups go first",
             )
         task = self.tc.tasks.get(t, {})
-        if task.get("gate") == "human":
+        if parse_gate_kind(task) is GateKind.HUMAN:
             self.tc.add("GS108", f"{lab} started a task that waits on a person")
         for d in map(str, _list(task.get("after"))):
             if d not in self.merged:
@@ -862,13 +1023,14 @@ class Walk:
         if is_central(lab) and r.get("checkout_clean") is False:
             self.need_cleanup = True
         if lab.startswith(("work:", "assemble:")):
-            if r.get("status") == "pushed":
+            status = parse_reply_status(r)
+            if status is ReplyStatus.PUSHED:
                 if lab.startswith("work:") or (
                     r.get("gate_passed") is True and r.get("verified_head_sha") == r.get("head_sha")
                 ):
                     self.pushed.add(t)
-            elif r.get("status") == "no_change" or (
-                r.get("status") == "covered" and r.get("covered_state") == "merged"
+            elif status is ReplyStatus.NO_CHANGE or (
+                status is ReplyStatus.COVERED and parse_covered_status(r) is ReplyStatus.MERGED
             ):
                 self.merged.add(t)
         if lab.startswith("chaperone:"):
@@ -876,13 +1038,17 @@ class Walk:
 
     def report(self, t: str, r: dict[str, JsonValue], seq: int) -> None:
         v = r.get("verdict")
+        verdict = parse_verdict_kind(v)
         # Settled once its final report is back: a terminal verdict, or the
         # coordinator stopped watching (watch budget spent, left in the queue).
         if v in TERMINAL or self.last_report.get(t) == seq:
             self.settled.add(t)
-        if v == "merged":
+        if verdict is VerdictKind.MERGED:
             self.merged.add(t)
-        if v not in ("needs_fix", "eject_candidate") or r.get("evidence_id") == "run-stale":
+        if verdict not in (
+            VerdictKind.NEEDS_FIX,
+            VerdictKind.EJECT_CANDIDATE,
+        ) or parse_is_stale_evidence(r):
             return
         key = f"{r.get('problem') or v}@{r.get('head_sha')}"
         if key in self.fixed.get(t, set()):
@@ -939,9 +1105,7 @@ def simulate(
     return json.loads(out[-1])
 
 
-def lint(
-    script: Path, args: dict[str, JsonValue], only: list[str] | None = None
-) -> LintOutcome:
+def lint(script: Path, args: dict[str, JsonValue], only: list[str] | None = None) -> LintOutcome:
     src = script.read_text(encoding="utf-8")
     findings = static_findings(src)
     pol = Policy.of(args)

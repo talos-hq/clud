@@ -506,32 +506,52 @@ fn parse_asset(value: &Value, version: &str) -> Result<ResolvedAsset, String> {
 }
 
 fn valid_filename(suffix: &str, os: Os, arch: Arch, flavor: Flavor, media: MediaType) -> bool {
-    let cpu = match arch {
-        Arch::X86_64 => "x86_64",
-        Arch::Aarch64 => "aarch64",
+    use crate::target_triple::{
+        Arch as TripleArch, Env as TripleEnv, Os as TripleOs, TargetTriple,
+    };
+
+    let triple_arch = match arch {
+        Arch::X86_64 => TripleArch::X86_64,
+        Arch::Aarch64 => TripleArch::Aarch64,
     };
     match media {
-        MediaType::Direct => match (os, flavor) {
-            (Os::Windows, Flavor::Native) => suffix == format!("{cpu}-pc-windows-msvc.exe"),
-            (Os::Darwin, Flavor::Native) => suffix == format!("{cpu}-apple-darwin"),
-            (Os::Linux, Flavor::Gnu) => suffix == format!("{cpu}-unknown-linux-gnu"),
-            (Os::Linux, Flavor::StaticMusl) => suffix == format!("{cpu}-unknown-linux-musl"),
-            _ => false,
-        },
-        MediaType::Wheel => match (os, arch, flavor) {
-            (Os::Windows, Arch::X86_64, Flavor::Native) => suffix == "py3-none-win_amd64.whl",
-            (Os::Windows, Arch::Aarch64, Flavor::Native) => suffix == "py3-none-win_arm64.whl",
-            (Os::Darwin, Arch::X86_64, Flavor::Native) => {
-                suffix == "py3-none-macosx_10_15_x86_64.whl"
+        MediaType::Direct => {
+            let Some((triple_os, triple_env)) = (match (os, flavor) {
+                (Os::Windows, Flavor::Native) => Some((TripleOs::Windows, TripleEnv::Msvc)),
+                (Os::Darwin, Flavor::Native) => Some((TripleOs::MacOs, TripleEnv::None)),
+                (Os::Linux, Flavor::Gnu) => Some((TripleOs::Linux, TripleEnv::Gnu)),
+                (Os::Linux, Flavor::StaticMusl) => Some((TripleOs::Linux, TripleEnv::Musl)),
+                _ => None,
+            }) else {
+                return false;
+            };
+            let triple = TargetTriple {
+                arch: triple_arch,
+                os: triple_os,
+                env: triple_env,
+            };
+            suffix == format!("{triple}{}", triple.exe_suffix())
+        }
+        MediaType::Wheel => {
+            let cpu = match arch {
+                Arch::X86_64 => "x86_64",
+                Arch::Aarch64 => "aarch64",
+            };
+            match (os, arch, flavor) {
+                (Os::Windows, Arch::X86_64, Flavor::Native) => suffix == "py3-none-win_amd64.whl",
+                (Os::Windows, Arch::Aarch64, Flavor::Native) => suffix == "py3-none-win_arm64.whl",
+                (Os::Darwin, Arch::X86_64, Flavor::Native) => {
+                    suffix == "py3-none-macosx_10_15_x86_64.whl"
+                }
+                (Os::Darwin, Arch::Aarch64, Flavor::Native) => {
+                    suffix == "py3-none-macosx_11_0_arm64.whl"
+                }
+                (Os::Linux, _, Flavor::Gnu) => {
+                    suffix == format!("py3-none-manylinux_2_17_{cpu}.manylinux2014_{cpu}.whl")
+                }
+                _ => false,
             }
-            (Os::Darwin, Arch::Aarch64, Flavor::Native) => {
-                suffix == "py3-none-macosx_11_0_arm64.whl"
-            }
-            (Os::Linux, _, Flavor::Gnu) => {
-                suffix == format!("py3-none-manylinux_2_17_{cpu}.manylinux2014_{cpu}.whl")
-            }
-            _ => false,
-        },
+        }
     }
 }
 

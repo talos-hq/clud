@@ -33,6 +33,8 @@ from ci.workflow_plan_dsl import (
     parse_needs_json,
     write_typed_plan,
 )
+from src.clud import _env as clud_env
+from src.clud._env import EnvKey
 
 
 class ReleaseGateStage(Enum):
@@ -640,13 +642,13 @@ def _matrix_output(needs: NeedsMap, key: str) -> str:
 def _cmd_plan(out_path: str | None) -> int:
     plan = compute_release_plan(
         ReleasePlanInput(
-            candidate_sha=os.environ["CANDIDATE_SHA"],
-            release_tag=os.environ["RELEASE_TAG"],
-            version=os.environ["RELEASE_VERSION"],
+            candidate_sha=clud_env.require(EnvKey.CANDIDATE_SHA),
+            release_tag=clud_env.require(EnvKey.RELEASE_TAG),
+            version=clud_env.require(EnvKey.RELEASE_VERSION),
             artifact_run=os.environ["ARTIFACT_RUN"],
-            github_sha=os.environ.get("GITHUB_SHA", ""),
-            notarize_only=_parse_bool(os.environ.get("NOTARIZE_ONLY", "false")),
-            resume_run_id=os.environ.get("RESUME_RUN_ID", ""),
+            github_sha=clud_env.get(EnvKey.GITHUB_SHA, ""),
+            notarize_only=_parse_bool(clud_env.get(EnvKey.NOTARIZE_ONLY, "false")),
+            resume_run_id=clud_env.get(EnvKey.RESUME_RUN_ID, ""),
             forge_pool_labels=os.environ.get("FORGE_POOL_LABELS", ""),
             pool_mode=PoolMode.from_wire(os.environ.get("CLUD_LINUX_X64_POOL_MODE", "")),
             is_fork=_parse_bool(os.environ.get("IS_FORK", "false")),
@@ -690,7 +692,7 @@ def main(argv: list[str] | None = None) -> int:
     gate_cmd = sub.add_parser("gate", help="evaluate a Stage-1 release gate")
     gate_cmd.add_argument("--stage", required=True, choices=[s.value for s in ReleaseGateStage])
     args = parser.parse_args(argv)
-    out_path = os.environ.get("GITHUB_OUTPUT")
+    out_path = clud_env.get(EnvKey.GITHUB_OUTPUT)
     if args.command == "plan":
         return _cmd_plan(out_path)
     return _cmd_gate(parse_release_gate_stage(args.stage), out_path)

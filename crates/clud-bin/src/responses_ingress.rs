@@ -1253,18 +1253,41 @@ impl ResponseEnvelope {
     }
 }
 
+/// Typed Anthropic `stop_reason` parsed at the Responses stream boundary (STR-01).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ResponsesStopReason {
+    #[default]
+    None,
+    MaxTokens,
+    Refusal,
+    Other,
+}
+
+impl ResponsesStopReason {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" => Self::None,
+            "max_tokens" | "model_context_window_exceeded" => Self::MaxTokens,
+            "refusal" => Self::Refusal,
+            _ => Self::Other,
+        }
+    }
+
+    fn incomplete_details(self) -> Option<Value> {
+        match self {
+            Self::MaxTokens => Some(json!({ "reason": "max_output_tokens" })),
+            // A safety refusal stops the turn with a normal 200; Responses clients
+            // treat `content_filter` as a retryable refusal, not a finished answer.
+            Self::Refusal => Some(json!({ "reason": "content_filter" })),
+            Self::None | Self::Other => None,
+        }
+    }
+}
+
 /// Upstream's mapping from an Anthropic stop reason to Responses'
 /// `incomplete_details`, plus whether the response is incomplete at all.
 fn incomplete_details(stop_reason: &str) -> Option<Value> {
-    match stop_reason.trim().to_ascii_lowercase().as_str() {
-        "max_tokens" | "model_context_window_exceeded" => {
-            Some(json!({ "reason": "max_output_tokens" }))
-        }
-        // A safety refusal stops the turn with a normal 200; Responses clients
-        // treat `content_filter` as a retryable refusal, not a finished answer.
-        "refusal" => Some(json!({ "reason": "content_filter" })),
-        _ => None,
-    }
+    ResponsesStopReason::parse(stop_reason).incomplete_details()
 }
 
 fn item_id(prefix: &str, block: &Map<String, Value>) -> String {
@@ -1553,7 +1576,7 @@ pub struct ResponsesStreamTranslator {
     output_index: u32,
     open: std::collections::BTreeMap<u64, OpenItem>,
     indexes: std::collections::BTreeMap<String, u32>,
-    stop_reason: String,
+    stop_reason: ResponsesStopReason,
     usage: ResponsesUsage,
     terminal: bool,
 }
@@ -1567,7 +1590,7 @@ impl ResponsesStreamTranslator {
             output_index: 0,
             open: std::collections::BTreeMap::new(),
             indexes: std::collections::BTreeMap::new(),
-            stop_reason: String::new(),
+            stop_reason: ResponsesStopReason::None,
             usage: ResponsesUsage::default(),
             terminal: false,
         }
@@ -1889,14 +1912,14 @@ impl ResponsesStreamTranslator {
             .and_then(|delta| delta.get("stop_reason"))
             .and_then(Value::as_str)
         {
-            self.stop_reason = reason.to_string();
+            self.stop_reason = ResponsesStopReason::parse(reason);
         }
         self.usage.merge(event.get("usage"));
     }
 
     fn terminal_event(&mut self) -> Vec<Value> {
         self.terminal = true;
-        let details = incomplete_details(&self.stop_reason);
+        let details = self.stop_reason.incomplete_details();
         let (kind, status) = if details.is_some() {
             ("response.incomplete", "incomplete")
         } else {

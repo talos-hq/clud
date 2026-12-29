@@ -759,7 +759,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     // the one command that would repair it.
     // Settings authority is checked after payload decoding, before this
     // switch can bypass command policy. It never authorizes a settings write.
-    let owner_bypass = allow_all_cmds(std::env::var(ALLOW_ALL_CMDS_ENV).ok().as_deref());
+    let owner_bypass = allow_all_cmds(crate::env::EnvKey::CludAllowAllCmds.var().ok().as_deref());
 
     // Resolved before anything else can fail, because the gate's entire value
     // is that a hook which cannot read or parse its input still *denies*. Each
@@ -1016,7 +1016,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
             payload.tool_input.as_ref(),
             || block_bad_cmd_loop_stop::read_transcript(payload.transcript_path.as_deref()),
             block_bad_cmd_loop_stop::non_claude_route(
-                std::env::var("CLUD_ROUTE_CONTEXT").ok().as_deref(),
+                crate::env::EnvKey::CludRouteContext.var().ok().as_deref(),
             ),
         ) {
             append_log(&format!("LOOP-STOP-BLOCKED: {reason}"));
@@ -1033,7 +1033,8 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         if let Some(reason) = block_bad_cmd_grind_caps::agent_spawn_reason(
             &payload.tool_name,
             payload.tool_input.as_ref(),
-            std::env::var(block_bad_cmd_grind_caps::ALLOW_GRIND_AGENTS_ENV)
+            crate::env::EnvKey::CludAllowGrindAgents
+                .var()
                 .ok()
                 .as_deref(),
         ) {
@@ -1156,7 +1157,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     }
 
     if event == PRE_TOOL_USE_EVENT && rm_identity_applies_to_tool(&payload.tool_name) {
-        let path = std::env::var("PATH").unwrap_or_default();
+        let path = crate::env::EnvKey::Path.var().unwrap_or_default();
         if let Err(reason) = block_bad_cmd_rm_identity::check(&payload.command, &path) {
             append_log(&rm_identity_denial_log_line(&payload.tool_name, &reason));
             emit_hook_stdout(deny_json(&reason));
@@ -1170,7 +1171,8 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     let effective_command = deletion_rewrite.as_deref().unwrap_or(&payload.command);
 
     if event == PRE_TOOL_USE_EVENT
-        && std::env::var("CLUD_CHECKOUT_CLAIM_OVERRIDE")
+        && crate::env::EnvKey::CludCheckoutClaimOverride
+            .var()
             .ok()
             .as_deref()
             != Some("1")
@@ -1196,7 +1198,8 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         }
     }
 
-    let allow_hybrid_uv_run = std::env::var("CLUD_UV_RUST_ALLOW_ALL").ok().as_deref() == Some("1");
+    let allow_hybrid_uv_run =
+        crate::env::EnvKey::CludUvRustAllowAll.var().ok().as_deref() == Some("1");
     // zackees/clud#532: the repo-root lookup below shells out to `git`, so
     // it's gated on a cheap substring check — this hook fires on every
     // single Bash tool call, and the vast majority never mention `clone` or
@@ -1840,7 +1843,8 @@ fn git_segment_target(
 }
 
 fn checkout_claim_denial(payload: &HookPayloadView, target: &Path) -> Option<String> {
-    if std::env::var("CLUD_CHECKOUT_CLAIM_OVERRIDE")
+    if crate::env::EnvKey::CludCheckoutClaimOverride
+        .var()
         .ok()
         .as_deref()
         == Some("1")
@@ -1855,7 +1859,8 @@ fn checkout_claim_denial(payload: &HookPayloadView, target: &Path) -> Option<Str
             return None;
         }
     };
-    let session = std::env::var("CLUD_CHECKOUT_SESSION_ID")
+    let session = crate::env::EnvKey::CludCheckoutSessionId
+        .var()
         .ok()
         .or_else(|| payload.session_id.clone());
     match crate::daemon::claimed_by_other(&state_dir, target, session.as_deref()) {
@@ -1903,7 +1908,7 @@ fn refuse_unverifiable_payload(
     raw: &str,
     what: &str,
 ) -> Option<i32> {
-    if allow_all_cmds(std::env::var(ALLOW_ALL_CMDS_ENV).ok().as_deref())
+    if allow_all_cmds(crate::env::EnvKey::CludAllowAllCmds.var().ok().as_deref())
         || crate::runner::unsafe_mode_enabled()
     {
         return None;
@@ -2001,8 +2006,8 @@ pub const CODEX_STRICT_HYGIENE_ENV: &str = "CLUD_CODEX_STRICT_HYGIENE";
 /// `codex` sessions launched outside `clud`.
 fn is_codex_session() -> bool {
     is_codex_session_from_env(
-        std::env::var(HARNESS_ENV).ok().as_deref(),
-        std::env::var_os("CLAUDE_PROJECT_DIR").as_deref(),
+        crate::env::EnvKey::CludHarness.var().ok().as_deref(),
+        crate::env::EnvKey::ClaudeProjectDir.get_os().as_deref(),
     )
 }
 
@@ -2020,7 +2025,7 @@ pub(crate) fn is_codex_session_from_env(
 /// non-blocking soft hygiene advisories (#3275), so minimal test harnesses
 /// without `CLAUDE_PROJECT_DIR` keep their existing Claude behavior.
 pub(crate) fn is_explicit_codex_hook(raw_payload: &Value, tool_name: &str) -> bool {
-    if let Ok(harness) = std::env::var(HARNESS_ENV) {
+    if let Ok(harness) = crate::env::EnvKey::CludHarness.var() {
         let trimmed = harness.trim();
         if !trimmed.is_empty() {
             return trimmed.eq_ignore_ascii_case("codex");
@@ -2052,7 +2057,11 @@ pub(crate) fn is_explicit_codex_hook(raw_payload: &Value, tool_name: &str) -> bo
 
 fn codex_advisory_hygiene(raw_payload: &Value, tool_name: &str) -> bool {
     is_explicit_codex_hook(raw_payload, tool_name)
-        && std::env::var(CODEX_STRICT_HYGIENE_ENV).ok().as_deref() != Some("1")
+        && crate::env::EnvKey::CludCodexStrictHygiene
+            .var()
+            .ok()
+            .as_deref()
+            != Some("1")
 }
 
 pub(crate) fn codex_without_project_dir(project_dir: Option<&std::ffi::OsStr>) -> bool {
@@ -2128,7 +2137,7 @@ fn serves_declared_hooks(invocation: &HookInvocation) -> bool {
         // unambiguously the dispatch path for its event.
         return true;
     }
-    std::env::var_os(crate::clud_hooks_compile::DISPATCH_ENV).is_none()
+    !crate::env::EnvKey::CludHookDispatch.is_set()
 }
 
 struct DeclaredHookDenial {
@@ -2187,7 +2196,7 @@ fn declared_hook_denial(
     let repo_root = crate::clud_hooks_run::resolve_root(&payload.cwd)?;
     let config =
         crate::repo_clud_config::discover_effective_clud_config(&repo_root).unwrap_or_default();
-    let env_roots = std::env::var(crate::clud_hook_roots::HOOK_ROOTS_ENV).ok();
+    let env_roots = crate::env::EnvKey::CludHookRoots.var().ok();
     let roots = crate::clud_hook_roots::HookRoots::resolve(
         &repo_root,
         &config.hook_roots.children,
@@ -2359,7 +2368,7 @@ fn block_cd_denial(
     // off to an unregistered directory is not.
     let roots = match &repo_root {
         Some(root) => {
-            let env_roots = std::env::var(crate::clud_hook_roots::HOOK_ROOTS_ENV).ok();
+            let env_roots = crate::env::EnvKey::CludHookRoots.var().ok();
             crate::clud_hook_roots::HookRoots::resolve(
                 root,
                 &config.hook_roots.children,
@@ -2654,7 +2663,8 @@ pub fn forbidden_reason(
     cwd: Option<&Path>,
     bad_commands: &[BadCommandRule],
 ) -> Option<String> {
-    let allow_hybrid_uv_run = std::env::var("CLUD_UV_RUST_ALLOW_ALL").ok().as_deref() == Some("1");
+    let allow_hybrid_uv_run =
+        crate::env::EnvKey::CludUvRustAllowAll.var().ok().as_deref() == Some("1");
     evaluate_command(command_text, cwd, allow_hybrid_uv_run, bad_commands).reason
 }
 
@@ -2925,7 +2935,7 @@ fn script_level_reason(
     {
         return Some(reason);
     }
-    let shim_active = std::env::var(crate::shim_registry::GH_ACTIVE_KEY).as_deref() == Ok("1");
+    let shim_active = crate::env::EnvKey::CludGhShimActive.var().as_deref() == Ok("1");
     if context.pr_wait_fail_fast_enabled {
         if let Some(reason) = blocking_pr_wait_reason(script, shim_active) {
             return Some(reason);
@@ -4411,7 +4421,7 @@ impl OverrideOutcome {
 /// environment (never the command text — see the module-level
 /// `BAD_CMD_OVERRIDE_ENV` doc comment).
 fn classify_override(rule_id: &str) -> OverrideOutcome {
-    let Ok(raw) = std::env::var(BAD_CMD_OVERRIDE_ENV) else {
+    let Ok(raw) = crate::env::EnvKey::CludBadCmdOverride.var() else {
         return OverrideOutcome::NotAttempted;
     };
     let Some((override_id, reason)) = raw.split_once(':') else {
@@ -4485,7 +4495,7 @@ fn log_override_attempt(rule_id: &str, outcome: &OverrideOutcome) {
     // The session id is best-effort: the hook runs as its own process and may
     // not have one. Absent is better than a fabricated value in an audit
     // record.
-    if let Ok(session_id) = std::env::var("CLUD_SESSION_ID") {
+    if let Ok(session_id) = crate::env::EnvKey::CludSessionId.var() {
         if !session_id.is_empty() {
             event["session_id"] = serde_json::Value::String(session_id);
         }

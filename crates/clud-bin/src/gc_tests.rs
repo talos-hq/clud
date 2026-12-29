@@ -45,7 +45,7 @@ fn created(session: &str, path: &str, kind: CreatedKind, at: i64) -> CreatedEntr
         session_id: session.to_string(),
         path: path.to_string(),
         kind,
-        role: "agent".to_string(),
+        role: "agent".into(),
         created_unix: at,
         dev: Some(1),
         ino: Some(2),

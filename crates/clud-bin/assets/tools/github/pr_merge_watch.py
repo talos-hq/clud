@@ -221,6 +221,193 @@ class WatchExit(IntEnum):
     EJECTED = 13
 
 
+class EnvKey(Enum):
+    """Typed environment keys read by standalone pr_merge_watch.py (ENV-01..06)."""
+
+    CLUD_GH_BACKEND = "CLUD_GH_BACKEND"
+    CLUD_GH_READ_BROKER = "CLUD_GH_READ_BROKER"
+    CLUD_GH_SHIM_TARGET = "CLUD_GH_SHIM_TARGET"
+    CLUD_PR_MERGE_WATCH_DRY_RUN = "CLUD_PR_MERGE_WATCH_DRY_RUN"
+    CLUD_PR_MERGE_WATCH_LEGACY = "CLUD_PR_MERGE_WATCH_LEGACY"
+    CLUD_PR_MERGE_WATCH_NO_BRANCH_CLEANUP = "CLUD_PR_MERGE_WATCH_NO_BRANCH_CLEANUP"
+    GH_HOST = "GH_HOST"
+
+
+class GhBackend(Enum):
+    GHD = "ghd"
+    DEFAULT = "default"
+
+
+class CheckBucket(Enum):
+    PASS = "pass"
+    FAIL = "fail"
+    CANCEL = "cancel"
+    SKIPPING = "skipping"
+    SKIP = "skip"
+    PENDING = "pending"
+
+
+class CheckRunStatus(Enum):
+    COMPLETED = "completed"
+    QUEUED = "queued"
+    IN_PROGRESS = "in_progress"
+    PENDING = "pending"
+    CANCELLED = "cancelled"
+    OTHER = "other"
+
+
+class CheckConclusion(Enum):
+    SUCCESS = "success"
+    NEUTRAL = "neutral"
+    SKIPPED = "skipped"
+    CANCELLED = "cancelled"
+    ACTION_REQUIRED = "action_required"
+    STALE = "stale"
+    STARTUP_FAILURE = "startup_failure"
+    OTHER = "other"
+
+
+class WorkflowEvent(Enum):
+    MERGE_GROUP = "merge_group"
+    OTHER = "other"
+
+
+class CommitStatusState(Enum):
+    SUCCESS = "success"
+    PENDING = "pending"
+    EXPECTED = "expected"
+    OTHER = "other"
+
+
+# stringly: edge
+def _env_get(key: EnvKey, default: str = "") -> str:
+    return os.environ.get(key.value, default)
+
+
+# stringly: edge
+def _env_is_one(key: EnvKey) -> bool:
+    raw = os.environ.get(key.value)
+    if raw is None:
+        return False
+    try:
+        from clud._env import flag_value
+    except ImportError:
+        return raw.strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }  # env-flag-ok: standalone PEP 723 tool fallback mirroring clud._env
+    return flag_value(raw)
+
+
+# stringly: edge
+def _gh_backend() -> GhBackend:
+    return (
+        GhBackend.GHD
+        if _env_get(EnvKey.CLUD_GH_BACKEND) == GhBackend.GHD.value
+        else GhBackend.DEFAULT
+    )
+
+
+# stringly: edge
+def _is_github_com_host() -> bool:
+    return _env_get(EnvKey.GH_HOST).lower() in {"", "github.com"}
+
+
+# stringly: edge
+def _parse_bucket(raw: str) -> CheckBucket:
+    lowered = raw.lower()
+    for member in CheckBucket:
+        if member is not CheckBucket.PENDING and member.value == lowered:
+            return member
+    return CheckBucket.PENDING
+
+
+# stringly: edge
+def parse_check_status(item: object) -> CheckRunStatus:
+    raw = item.get("status") if isinstance(item, dict) else item
+    lowered = _lower(raw)
+    for member in CheckRunStatus:
+        if member is not CheckRunStatus.OTHER and member.value == lowered:
+            return member
+    return CheckRunStatus.OTHER
+
+
+# stringly: edge
+def parse_raw_status_text(item: object) -> str:
+    return _lower(item.get("status")) if isinstance(item, dict) else _lower(item)
+
+
+# stringly: edge
+def parse_conclusion(item: object) -> CheckConclusion:
+    raw = item.get("conclusion") if isinstance(item, dict) else item
+    lowered = _lower(raw)
+    for member in CheckConclusion:
+        if member is not CheckConclusion.OTHER and member.value == lowered:
+            return member
+    return CheckConclusion.OTHER
+
+
+# stringly: edge
+def parse_workflow_event(item: object) -> WorkflowEvent:
+    raw = item.get("event") if isinstance(item, dict) else item
+    return (
+        WorkflowEvent.MERGE_GROUP if raw == WorkflowEvent.MERGE_GROUP.value else WorkflowEvent.OTHER
+    )
+
+
+# stringly: edge
+def parse_run_head_sha(item: object) -> str:
+    return str(item.get("head_sha") or "") if isinstance(item, dict) else ""
+
+
+# stringly: edge
+def parse_commit_status_state(raw: object) -> CommitStatusState:
+    lowered = _lower(raw)
+    for member in CommitStatusState:
+        if member is not CommitStatusState.OTHER and member.value == lowered:
+            return member
+    return CommitStatusState.OTHER
+
+
+@dataclass(frozen=True)
+class LegacyCommitStatus:
+    """Typed boundary view of one GitHub legacy commit status object (DCT)."""
+
+    status_id: int
+    context: str
+    state: CommitStatusState
+    wire_text: str
+    target_url: str | None
+
+
+def parse_commit_status(raw: object) -> LegacyCommitStatus | None:
+    if not isinstance(raw, dict):
+        return None
+    context = raw.get("context")
+    if not isinstance(context, str):
+        return None
+    wire_text = _lower(raw.get("state"))
+    target_url = raw.get("target_url")
+    return LegacyCommitStatus(
+        status_id=_as_int(raw.get("id")) or 0,
+        context=context,
+        state=parse_commit_status_state(wire_text),
+        wire_text=wire_text,
+        target_url=target_url if isinstance(target_url, str) and target_url else None,
+    )
+
+
+@dataclass(frozen=True)
+class HeadBranchView:
+    """Typed boundary view of PR head-branch cleanup metadata (DCT)."""
+
+    head_ref_name: str
+    delete_branch_on_merge: bool | None
+    ref_sha: str | None
+
+
 EXIT_GREEN = WatchExit.GREEN
 EXIT_REQUIRED_FAIL = WatchExit.REQUIRED_FAIL
 EXIT_REVIEW_ACTIVITY = 2
@@ -375,9 +562,7 @@ class WatchLog:
 # `^error` and `^thread .*? panicked` can never match a real log — which is
 # how a pytest failure fell through to the transient-network pattern and was
 # reported to the caller as "network/transient".
-LOG_LINE_PREFIX = re.compile(
-    r"^(?:[^\t]*\t[^\t]*\t)?\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?"
-)
+LOG_LINE_PREFIX = re.compile(r"^(?:[^\t]*\t[^\t]*\t)?\d{4}-\d{2}-\d{2}T[\d:.]+Z\s?")
 
 # GitHub's workflow-command annotations. `##[error]` is how a step reports the
 # thing that actually failed it -- `##[error]failing Rust harnesses:
@@ -586,31 +771,17 @@ def gh(*args: str, check: bool = False, timeout: float | None = None) -> GhResul
     return GhResult(res.returncode, stdout, stderr)
 
 
-def _env_flag(value: str | None) -> bool:
-    if value is None:
-        return False
-    try:
-        from clud._env import flag_value
-    except ImportError:
-        return value.strip().lower() in {"1", "true", "yes", "on"}  # env-flag-ok: standalone PEP 723 tool fallback mirroring clud._env
-    return flag_value(value)
-
-
 def broker_reads() -> bool:
     """Whether this process's `gh api` GETs go through the clud session
     read broker (#1743), which revalidates them by ETag for every reader."""
-    return _env_flag(os.environ.get("CLUD_GH_READ_BROKER")) and bool(
-        os.environ.get("CLUD_GH_SHIM_TARGET")
-    )
+    return _env_is_one(EnvKey.CLUD_GH_READ_BROKER) and bool(_env_get(EnvKey.CLUD_GH_SHIM_TARGET))
 
 
 def ghd_reads() -> bool:
     """Whether this session routes `gh` through ghd (`gh.backend: "ghd"`,
     #2352), which shares REST reads across concurrent watchers (#2368). A
     per-process `If-None-Match`/`-i` read would defeat that sharing."""
-    return os.environ.get("CLUD_GH_BACKEND") == "ghd" and bool(
-        os.environ.get("CLUD_GH_SHIM_TARGET")
-    )
+    return _gh_backend() is GhBackend.GHD and bool(_env_get(EnvKey.CLUD_GH_SHIM_TARGET))
 
 
 def shared_reads() -> bool:
@@ -703,8 +874,11 @@ def _parse_json(r: GhResult) -> object | None:
 def gh_json(*args: str) -> object | None:
     """Run gh and parse stdout as JSON; return None on any failure. A plain
     REST GET (`gh_json("api", path)`) is sent conditionally ([`api_get`])."""
-    if len(args) == 2 and args[0] == "api" and not args[1].startswith("-") and (
-        args[1] != "graphql"
+    if (
+        len(args) == 2
+        and args[0] == "api"
+        and not args[1].startswith("-")
+        and (args[1] != "graphql")
     ):
         return api_get(args[1])
     return _parse_json(gh(*args))
@@ -885,12 +1059,12 @@ def check_counts(checks: list[CheckRow]) -> CheckCounts:
         {"total": len(checks), "pending": 0, "failed": 0, "succeeded": 0, "skipped": 0}
     )
     for check in checks:
-        bucket = check.bucket.lower()
-        if bucket == "pass":
+        bucket = _parse_bucket(check.bucket)
+        if bucket is CheckBucket.PASS:
             counts["succeeded"] += 1
-        elif bucket in {"fail", "cancel"}:
+        elif bucket in (CheckBucket.FAIL, CheckBucket.CANCEL):
             counts["failed"] += 1
-        elif bucket in {"skipping", "skip"}:
+        elif bucket in (CheckBucket.SKIPPING, CheckBucket.SKIP):
             counts["skipped"] += 1
         else:
             counts["pending"] += 1
@@ -938,9 +1112,7 @@ class CheckJudgment:
             JudgmentState.SUPERSEDED: "pass",
             JudgmentState.PENDING: "pending",
         }.get(self.state, "fail")
-        return CheckRow(
-            self.name, bucket, CheckRowState.from_wire(self.conclusion), self.link
-        )
+        return CheckRow(self.name, bucket, CheckRowState.from_wire(self.conclusion), self.link)
 
 
 @dataclass
@@ -981,20 +1153,22 @@ def _workflow_key(run: dict) -> str:
 
 
 def _is_cancelled(check: dict) -> bool:
-    return _lower(check.get("status")) == "completed" and _lower(check.get("conclusion")) == (
-        "cancelled"
+    return (
+        parse_check_status(check) is CheckRunStatus.COMPLETED
+        and parse_conclusion(check) is CheckConclusion.CANCELLED
     )
 
 
 def _step_ran(step: object) -> bool:
     if not isinstance(step, dict):
         return False
-    status = _lower(step.get("status"))
-    if status and status != "queued":
+    raw_status = parse_raw_status_text(step)
+    if raw_status and parse_check_status(raw_status) is not CheckRunStatus.QUEUED:
         return True
     return bool(_lower(step.get("conclusion")) or step.get("started_at") or step.get("startedAt"))
 
 
+# stringly: edge
 def is_zero_step_cancelled_job(item: dict) -> bool:
     """True when GitHub cancelled a job before any step ran (#3008).
 
@@ -1075,8 +1249,9 @@ def _find_zero_step_cancelled_ids(verdict: Verdict, repo: str) -> set[int]:
 
 
 def _is_skipped(check: dict) -> bool:
-    return _lower(check.get("status")) == "completed" and _lower(check.get("conclusion")) == (
-        "skipped"
+    return (
+        parse_check_status(check) is CheckRunStatus.COMPLETED
+        and parse_conclusion(check) is CheckConclusion.SKIPPED
     )
 
 
@@ -1084,8 +1259,8 @@ def _run_succeeded(run: dict | None) -> bool:
     """The workflow run finished, and GitHub concluded it `success`."""
     return (
         run is not None
-        and _lower(run.get("status")) == "completed"
-        and _lower(run.get("conclusion")) == "success"
+        and parse_check_status(run) is CheckRunStatus.COMPLETED
+        and parse_conclusion(run) is CheckConclusion.SUCCESS
     )
 
 
@@ -1141,7 +1316,7 @@ def _pass_is_superseded(check: dict, run: dict | None, head_runs: list[dict]) ->
     """
     if run is None:
         return False
-    if _lower(run.get("status")) != "completed" and _from_older_attempt(check, run):
+    if parse_check_status(run) is not CheckRunStatus.COMPLETED and _from_older_attempt(check, run):
         return True
     key = _workflow_key(run)
     own = _run_order(run)
@@ -1149,7 +1324,7 @@ def _pass_is_superseded(check: dict, run: dict | None, head_runs: list[dict]) ->
         r["id"] != run["id"]
         and _workflow_key(r) == key
         and _run_order(r) > own
-        and _lower(r.get("status")) != "completed"
+        and parse_check_status(r) is not CheckRunStatus.COMPLETED
         for r in head_runs
     )
 
@@ -1220,7 +1395,10 @@ def judge_check_runs(  # noqa: C901
             runs_by_suite[suite] = run
 
     def on_head(run: dict) -> bool:
-        if run.get("head_sha") != head_sha or run.get("event") == "merge_group":
+        if (
+            parse_run_head_sha(run) != head_sha
+            or parse_workflow_event(run) is WorkflowEvent.MERGE_GROUP
+        ):
             return False
         branch = run.get("head_branch")
         return not (head_branch and branch and branch != head_branch)
@@ -1249,7 +1427,7 @@ def judge_check_runs(  # noqa: C901
             return None
         return (
             JudgmentState.PENDING
-            if any(_lower(r.get("status")) != "completed" for r in found)
+            if any(parse_check_status(r) is not CheckRunStatus.COMPLETED for r in found)
             else JudgmentState.SUPERSEDED
         )
 
@@ -1313,19 +1491,21 @@ def judge_check_runs(  # noqa: C901
         live = [e for e in entries if e.run is None or e.run["id"] not in superseded_runs]
         effective = _effective(live or entries)
         check, run = effective.check, effective.run
-        status = _lower(check.get("status"))
+        status = parse_raw_status_text(check)
+        status_kind = parse_check_status(status)
         conclusion = _lower(check.get("conclusion"))
+        conclusion_kind = parse_conclusion(conclusion)
         run_id = _as_int(run.get("id")) if run is not None else None
         cancelled = False
-        if status != "completed":
+        if status_kind is not CheckRunStatus.COMPLETED:
             state = JudgmentState.PENDING
         elif conclusion in PASSING_CONCLUSIONS:
             state = JudgmentState.PASS
-        elif conclusion == "action_required":
+        elif conclusion_kind is CheckConclusion.ACTION_REQUIRED:
             state = JudgmentState.APPROVAL_REQUIRED
-        elif conclusion == "stale":
+        elif conclusion_kind is CheckConclusion.STALE:
             state = JudgmentState.STALE
-        elif conclusion == "cancelled":
+        elif conclusion_kind is CheckConclusion.CANCELLED:
             check_id = _as_int(check.get("id"))
             if is_zero_step_cancelled_job(check) or (
                 ignored_check_run_ids is not None
@@ -1336,7 +1516,7 @@ def judge_check_runs(  # noqa: C901
                 notes.append(f"{name} ({key}) was cancelled by GitHub with 0 steps run; ignored")
             else:
                 cancelled = True
-                if run is not None and _lower(run.get("status")) != "completed":
+                if run is not None and parse_check_status(run) is not CheckRunStatus.COMPLETED:
                     state = JudgmentState.PENDING  # its own run is re-running
                 else:
                     replaced = resolve_replaced(key, run_id) if run_id is not None else None
@@ -1349,20 +1529,28 @@ def judge_check_runs(  # noqa: C901
             # `needs:` a cancelled one) is the cancellation's, not the code's:
             # a replacement run supersedes it. So does one in a run that is
             # still being cancelled, while it reads in_progress (#1710).
-            if run is not None and run_id is not None and (
-                _lower(run.get("conclusion")) == "cancelled"
-                or (
-                    _lower(run.get("status")) != "completed"
-                    and run_id in runs_with_cancelled_check
+            if (
+                run is not None
+                and run_id is not None
+                and (
+                    parse_conclusion(run) is CheckConclusion.CANCELLED
+                    or (
+                        parse_check_status(run) is not CheckRunStatus.COMPLETED
+                        and run_id in runs_with_cancelled_check
+                    )
                 )
             ):
                 state = resolve_replaced(key, run_id) or state
             # A run's own conclusion can read `failure` before it settles on
             # `cancelled` (#2059): while a sibling of its workflow is still
             # live, a failure in a run a cancellation reached waits on it.
-            elif run_id is not None and run_id in runs_with_cancelled_check and any(
-                not _is_cancelled(s) and _lower(s.get("status")) != "completed"
-                for s in siblings(key, run_id)
+            elif (
+                run_id is not None
+                and run_id in runs_with_cancelled_check
+                and any(
+                    not _is_cancelled(s) and parse_check_status(s) is not CheckRunStatus.COMPLETED
+                    for s in siblings(key, run_id)
+                )
             ):
                 state = JudgmentState.PENDING
         if state is JudgmentState.PASS and _pass_is_superseded(check, run, head_runs):
@@ -1378,19 +1566,22 @@ def judge_check_runs(  # noqa: C901
                 run_id=run_id,
                 link=raw_link if isinstance(raw_link, str) and raw_link else None,
                 required=is_required(name),
-                workflow_broken=conclusion == "startup_failure",
+                workflow_broken=conclusion_kind is CheckConclusion.STARTUP_FAILURE,
                 cancelled=cancelled,
                 run_attempt=_as_int(run.get("run_attempt")) if run is not None else None,
-                run_status=RunStatus.from_wire(run.get("status")) if run is not None else RunStatus.NONE,
+                run_status=RunStatus.from_wire(run.get("status"))
+                if run is not None
+                else RunStatus.NONE,
             )
         )
 
     # Run-level results that produce no check runs at all.
     for run in head_runs:
-        if _lower(run.get("status")) != "completed":
+        if parse_check_status(run) is not CheckRunStatus.COMPLETED:
             continue
         conclusion = _lower(run.get("conclusion"))
-        if conclusion not in {"startup_failure", "action_required"}:
+        run_conclusion = parse_conclusion(conclusion)
+        if run_conclusion not in (CheckConclusion.STARTUP_FAILURE, CheckConclusion.ACTION_REQUIRED):
             continue
         key = _workflow_key(run)
         if newer_runs(key, run["id"]) or any(j.run_id == run["id"] for j in judgments):
@@ -1401,7 +1592,7 @@ def judge_check_runs(  # noqa: C901
                 workflow=key,
                 state=(
                     JudgmentState.FAIL
-                    if conclusion == "startup_failure"
+                    if run_conclusion is CheckConclusion.STARTUP_FAILURE
                     else JudgmentState.APPROVAL_REQUIRED
                 ),
                 conclusion=conclusion,
@@ -1409,38 +1600,38 @@ def judge_check_runs(  # noqa: C901
                 run_id=run["id"],
                 link=run.get("html_url") or None,
                 required=True,
-                workflow_broken=conclusion == "startup_failure",
+                workflow_broken=run_conclusion is CheckConclusion.STARTUP_FAILURE,
             )
         )
 
     # Legacy commit statuses: newest per context (highest id when present).
     seen_contexts: set[str] = set()
-    for status_item in sorted(
-        (s for s in statuses or [] if isinstance(s, dict)),
-        key=lambda s: -(_as_int(s.get("id")) or 0),
-    ):
-        context = status_item.get("context")
-        if not isinstance(context, str) or context in seen_contexts:
+    parsed_statuses = [
+        item
+        for raw_status in (statuses or [])
+        if (item := parse_commit_status(raw_status)) is not None
+    ]
+    for status_item in sorted(parsed_statuses, key=lambda s: -s.status_id):
+        if status_item.context in seen_contexts:
             continue
-        seen_contexts.add(context)
-        raw = _lower(status_item.get("state"))
+        seen_contexts.add(status_item.context)
         status_state = (
             JudgmentState.PASS
-            if raw == "success"
+            if status_item.state is CommitStatusState.SUCCESS
             else JudgmentState.PENDING
-            if raw in {"pending", "expected"}
+            if status_item.state in (CommitStatusState.PENDING, CommitStatusState.EXPECTED)
             else JudgmentState.FAIL
         )
         judgments.append(
             CheckJudgment(
-                name=context,
+                name=status_item.context,
                 workflow="status",
                 state=status_state,
-                conclusion=raw,
+                conclusion=status_item.wire_text,
                 check_run_id=None,
                 run_id=None,
-                link=status_item.get("target_url") or None,
-                required=is_required(context),
+                link=status_item.target_url,
+                required=is_required(status_item.context),
             )
         )
 
@@ -1449,7 +1640,7 @@ def judge_check_runs(  # noqa: C901
         reported = {j.name for j in judgments}
         missing = sorted(required - reported)
     all_runs_done = bool(head_runs) and all(
-        _lower(r.get("status")) == "completed" for r in head_runs
+        parse_check_status(r) is CheckRunStatus.COMPLETED for r in head_runs
     )
 
     req = [j for j in judgments if j.required]
@@ -1462,8 +1653,7 @@ def judge_check_runs(  # noqa: C901
     failing = [
         j
         for j in req
-        if j.state is JudgmentState.FAIL
-        and not (j.cancelled and j.run_id in real_failure_runs)
+        if j.state is JudgmentState.FAIL and not (j.cancelled and j.run_id in real_failure_runs)
     ]
     advisory = [
         j
@@ -1495,15 +1685,23 @@ def judge_check_runs(  # noqa: C901
         # A completed workflow is not evidence that any checks registered on
         # this head. Let the watcher keep waiting within its deadline (#2677).
         verdict_state = VerdictState.PENDING
-    elif not any(j.state is JudgmentState.PASS and j.conclusion != "skipped" for j in req):
+    elif not any(
+        j.state is JudgmentState.PASS
+        and parse_conclusion(j.conclusion) is not CheckConclusion.SKIPPED
+        for j in req
+    ):
         # Skips alone prove nothing ran on this head (#1639): the aggregate
         # may not exist yet because it `needs:` still-queued jobs.
         verdict_state = VerdictState.PENDING
-    elif required and require_re is None and any(
-        j.conclusion == "skipped"
-        and not _run_succeeded(runs_by_id.get(j.run_id) if j.run_id is not None else None)
-        for j in req
-        if j.name in required
+    elif (
+        required
+        and require_re is None
+        and any(
+            parse_conclusion(j.conclusion) is CheckConclusion.SKIPPED
+            and not _run_succeeded(runs_by_id.get(j.run_id) if j.run_id is not None else None)
+            for j in req
+            if j.name in required
+        )
     ):
         # A protected gate (`CI OK`) that skipped is no verdict, unless the run
         # that skipped it finished green: a tier that skips a protected job
@@ -1534,13 +1732,14 @@ def paginate(path: str, key: str) -> list[dict] | None:
     return items
 
 
-def _is_head_workflow_run(
-    run: object, head_sha: str, head_branch: str | None = None
-) -> bool:
+def _is_head_workflow_run(run: object, head_sha: str, head_branch: str | None = None) -> bool:
     """True when `run` is a non-merge-group Actions run on `head_sha`."""
     if not isinstance(run, dict):
         return False
-    if run.get("head_sha") != head_sha or run.get("event") == "merge_group":
+    if (
+        parse_run_head_sha(run) != head_sha
+        or parse_workflow_event(run) is WorkflowEvent.MERGE_GROUP
+    ):
         return False
     branch = run.get("head_branch")
     return not (head_branch and branch and branch != head_branch)
@@ -1738,7 +1937,12 @@ def fetch_failure_log_explained(
         reasons.append(_log_failure_reason("job log", res))
     if run_id:
         res = gh(
-            "run", "view", run_id, "--repo", repo, "--log-failed",
+            "run",
+            "view",
+            run_id,
+            "--repo",
+            repo,
+            "--log-failed",
             timeout=LOG_PROBE_TIMEOUT_SEC,
         )
         if res.ok and res.stdout.strip():
@@ -1816,9 +2020,7 @@ def first_error_line(sample: str) -> str:
     return ""
 
 
-def classify_failure(
-    repo: str, run_id: str | None, job_id: str | None
-) -> FailureClassification:
+def classify_failure(repo: str, run_id: str | None, job_id: str | None) -> FailureClassification:
     """Read the failing job's log and classify the first error.
 
     Returns (first_error_line, classifier_label).
@@ -2051,7 +2253,10 @@ def _rollup_check(node: dict) -> CheckRow | None:
         else:
             bucket = "fail"
         return CheckRow(
-            name, bucket, CheckRowState.from_wire(conclusion or status), node.get("detailsUrl") or None
+            name,
+            bucket,
+            CheckRowState.from_wire(conclusion or status),
+            node.get("detailsUrl") or None,
         )
     if kind == "StatusContext":
         name = str(node.get("context", ""))
@@ -2063,9 +2268,7 @@ def _rollup_check(node: dict) -> CheckRow | None:
             if state in {"PENDING", "EXPECTED"}
             else "fail"
         )
-        return CheckRow(
-            name, bucket, CheckRowState.from_wire(state), node.get("targetUrl") or None
-        )
+        return CheckRow(name, bucket, CheckRowState.from_wire(state), node.get("targetUrl") or None)
     return None
 
 
@@ -2552,7 +2755,11 @@ def coderabbit_gate_note(
     return None
 
 
-_YAML_FALSE = {"false", "no", "off"}  # env-flag-ok: YAML boolean literals for .coderabbit.yaml, not env var
+_YAML_FALSE = {
+    "false",
+    "no",
+    "off",
+}  # env-flag-ok: YAML boolean literals for .coderabbit.yaml, not env var
 
 
 def coderabbit_config_disables_auto_review(text: str) -> bool:
@@ -2787,7 +2994,9 @@ def cancel_pr_runs(  # noqa: C901
             cancel = gh("api", "-X", "POST", f"repos/{repo_arg}/actions/runs/{rid}/cancel")
             _report_cancel(rid, cancel, opts, log, "runs")
         elif opts.mode is CancelMode.JOBS:
-            jobs_resp = gh_json("api", f"repos/{repo_arg}/actions/runs/{rid}/jobs?per_page=100")  # ci-lint: allow GHAPI-001 on exit only: the jobs of a run being cancelled
+            jobs_resp = gh_json(
+                "api", f"repos/{repo_arg}/actions/runs/{rid}/jobs?per_page=100"
+            )  # ci-lint: allow GHAPI-001 on exit only: the jobs of a run being cancelled
             if not isinstance(jobs_resp, dict):
                 if log:
                     log.emit(
@@ -2970,9 +3179,7 @@ def _resolve_origin_repo() -> str | None:
 # ---------- main poll loop ----------------------------------------------------
 
 
-def resolve_pr_selector(
-    selector: str | None, repo: str | None
-) -> PrUrlRef | SelectorError:
+def resolve_pr_selector(selector: str | None, repo: str | None) -> PrUrlRef | SelectorError:
     """(`owner/name`, PR number) for a PR selector, or (exit code, why).
 
     The selector is what `gh pr checks` accepts: a number, a branch, a PR URL,
@@ -3092,8 +3299,7 @@ def fetch_workflow_presence(repo: str, ref: str) -> bool | None:
     if not isinstance(entries, list):
         return None
     return any(
-        isinstance(e, dict) and str(e.get("name", "")).endswith((".yml", ".yaml"))
-        for e in entries
+        isinstance(e, dict) and str(e.get("name", "")).endswith((".yml", ".yaml")) for e in entries
     )
 
 
@@ -3128,9 +3334,7 @@ def _branch_glob(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(out) + r"\Z")
 
 
-def branch_filter_matches(
-    branches: list[str] | None, ignore: list[str] | None, base: str
-) -> bool:
+def branch_filter_matches(branches: list[str] | None, ignore: list[str] | None, base: str) -> bool:
     """Does a `pull_request` filter admit a PR into `base`?
 
     `branches` patterns apply in order, a `!` pattern excluding what earlier
@@ -3744,7 +3948,9 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
         return EXIT_GITHUB_UNREACHABLE
     # Initial snapshot — bail fast if the PR isn't open. A failed fetch is
     # GitHub being unreachable, never "closed" (#1418).
-    for attempt in range(1, MAX_CONSECUTIVE_API_FAILURES + 1):  # ci-lint: allow GHAPI-001 bounded retry: at most MAX_CONSECUTIVE_API_FAILURES (3) tries for the first snapshot
+    for attempt in range(
+        1, MAX_CONSECUTIVE_API_FAILURES + 1
+    ):  # ci-lint: allow GHAPI-001 bounded retry: at most MAX_CONSECUTIVE_API_FAILURES (3) tries for the first snapshot
         snapshot = PRSnapshot.fetch(pr, repo)
         if snapshot is not None:
             break
@@ -3929,9 +4135,13 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
                 for s in ci_statuses
                 if not (isinstance(s, dict) and _is_coderabbit_context(s.get("context")))
             ]
-            has_ci = bool(other_checks) or bool(other_statuses) or (
-                gate.head_checks is not None
-                and bool(gate.head_checks.check_runs or gate.head_checks.workflow_runs)
+            has_ci = (
+                bool(other_checks)
+                or bool(other_statuses)
+                or (
+                    gate.head_checks is not None
+                    and bool(gate.head_checks.check_runs or gate.head_checks.workflow_runs)
+                )
             )
             if has_ci:
                 checks, ci_statuses = other_checks, other_statuses
@@ -3941,9 +4151,13 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
         # checks do report here, so only a fully empty head is idle.
         idle = not gate.checks
         if gate.head_checks is not None:
-            idle = idle and not gate.head_checks.statuses and not any(
-                _is_head_workflow_run(r, snapshot.head_sha, snapshot.head_ref or None)
-                for r in gate.head_checks.workflow_runs
+            idle = (
+                idle
+                and not gate.head_checks.statuses
+                and not any(
+                    _is_head_workflow_run(r, snapshot.head_sha, snapshot.head_ref or None)
+                    for r in gate.head_checks.workflow_runs
+                )
             )
         if not idle:
             idle_since = None
@@ -3952,8 +4166,9 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
         grace_elapsed = idle_since is not None and poll_started - idle_since >= no_checks_grace
         if gate.head_checks is not None:
             if max_queued is not None:
-                _exit_if_queued_too_long(gate.head_checks, snapshot, repo_for_protection,
-                                         max_queued, log)
+                _exit_if_queued_too_long(
+                    gate.head_checks, snapshot, repo_for_protection, max_queued, log
+                )
             verdict = judge_check_runs(
                 gate.head_checks.check_runs,
                 gate.head_checks.workflow_runs,
@@ -3965,7 +4180,11 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
                 runs_grace_elapsed=grace_elapsed,
                 ignored_check_run_ids=ignored_cancelled_ids,
             )
-            if verdict.state is VerdictState.FAIL and verdict.cancellation_derived and repo_for_protection:
+            if (
+                verdict.state is VerdictState.FAIL
+                and verdict.cancellation_derived
+                and repo_for_protection
+            ):
                 newly_ignored = _find_zero_step_cancelled_ids(verdict, repo_for_protection)
                 if newly_ignored:
                     ignored_cancelled_ids.update(newly_ignored)
@@ -4073,16 +4292,11 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
             if (
                 probe.state is not CodeRabbitProbeState.DETECTED
                 and gate.coderabbit is not None
-                and (
-                    gate.coderabbit.actionable
-                    or gate.coderabbit.state is CodeRabbitState.SKIPPED
-                )
+                and (gate.coderabbit.actionable or gate.coderabbit.state is CodeRabbitState.SKIPPED)
             ):
                 # Current-PR bot output is direct presence evidence even if
                 # the historical five-PR sample degraded.
-                probe = CodeRabbitProbe(
-                    CodeRabbitProbeState.DETECTED, probe.sampled_merged_prs
-                )
+                probe = CodeRabbitProbe(CodeRabbitProbeState.DETECTED, probe.sampled_merged_prs)
             if log:
                 log.emit(
                     "coderabbit",
@@ -4093,9 +4307,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
                 )
             if probe.state is not CodeRabbitProbeState.DEGRADED:
                 coderabbit_probe_complete = True
-                review_state.coderabbit_enabled = (
-                    probe.state is CodeRabbitProbeState.DETECTED
-                )
+                review_state.coderabbit_enabled = probe.state is CodeRabbitProbeState.DETECTED
 
         observation = gate.coderabbit if review_state.coderabbit_enabled else None
         if review_state.update_prefetched(gate.human_review_ids, observation, log):
@@ -4173,8 +4385,8 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
                     confirm_head = snapshot.head_sha
                     waiting_green = WaitingGreen(failing, counts)
                 elif coderabbit_note is None:
-                    wait_state = "pending" if status is not None else (
-                        "absent" if read_ok else "unreadable"
+                    wait_state = (
+                        "pending" if status is not None else ("absent" if read_ok else "unreadable")
                     )
                     if wait_state != last_wait_state:
                         print(
@@ -4377,9 +4589,7 @@ def _exit_no_checks(
     6); otherwise nothing gates the merge but `mergeStateStatus` (exit 8)."""
     if required or require_re is not None:
         missing = (
-            sorted(required)
-            if required and require_re is None
-            else [require_re.pattern]  # type: ignore[union-attr]
+            sorted(required) if required and require_re is None else [require_re.pattern]  # type: ignore[union-attr]
         )
         print(f"NEVER-REPORTED  {', '.join(missing)}: required, but no check runs ({reason})")
         if log:
@@ -4454,9 +4664,7 @@ def _act_on_verdict(  # noqa: C901
         if log:
             log.emit("check_note", note=note)
     if verdict.state is VerdictState.APPROVAL_REQUIRED:
-        names = [
-            j.name for j in verdict.judgments if j.state is JudgmentState.APPROVAL_REQUIRED
-        ]
+        names = [j.name for j in verdict.judgments if j.state is JudgmentState.APPROVAL_REQUIRED]
         print(f"APPROVAL-REQUIRED  {', '.join(names)}: a maintainer must approve the run(s)")
         if log:
             log.emit("approval_required", checks=names)
@@ -4470,11 +4678,7 @@ def _act_on_verdict(  # noqa: C901
             log.emit("never_reported", checks=verdict.missing)
         _finish_exit(EXIT_NEVER_REPORTED, "never_reported", log)
     if verdict.state is VerdictState.STALE:
-        names = [
-            j.name
-            for j in verdict.judgments
-            if j.required and j.state is JudgmentState.STALE
-        ]
+        names = [j.name for j in verdict.judgments if j.required and j.state is JudgmentState.STALE]
         print(f"STALE  {', '.join(names)}: GitHub marked the check stale; re-run needed")
         if log:
             log.emit("stale", checks=names)
@@ -4561,9 +4765,7 @@ def _act_on_verdict(  # noqa: C901
 def _failure_run_is_fresh(j: CheckJudgment, repo: str) -> bool:
     """Only positive, fresh evidence permits acting on a failed attempt (#2512)."""
     stale_before = STALE_READS
-    run = gh_json(
-        "api", f"repos/{repo}/actions/runs/{j.run_id}"
-    )
+    run = gh_json("api", f"repos/{repo}/actions/runs/{j.run_id}")
     if not isinstance(run, dict) or _lower(run.get("status")) != "completed":
         return False
     attempt = _as_int(run.get("run_attempt"))
@@ -4774,22 +4976,30 @@ def _complete_queue_response(pr: dict) -> bool:
     if "autoMergeRequest" not in pr or "mergeQueueEntry" not in pr:
         return False
     auto = pr["autoMergeRequest"]
-    if (auto is not None
-            and (not isinstance(auto, dict) or not isinstance(auto.get("enabledAt"), str))):
+    if auto is not None and (
+        not isinstance(auto, dict) or not isinstance(auto.get("enabledAt"), str)
+    ):
         return False
     timeline = pr.get("timelineItems")
     if not isinstance(timeline, dict) or not isinstance(timeline.get("nodes"), list):
         return False
     nodes = timeline["nodes"]
-    if nodes and (not isinstance(nodes[-1], dict) or "reason" not in nodes[-1]
-                  or not isinstance(nodes[-1].get("createdAt"), str)):
+    if nodes and (
+        not isinstance(nodes[-1], dict)
+        or "reason" not in nodes[-1]
+        or not isinstance(nodes[-1].get("createdAt"), str)
+    ):
         return False
     entry = pr["mergeQueueEntry"]
     if entry is None:
         return True
-    if (not isinstance(entry, dict) or not isinstance(entry.get("state"), str)
-            or isinstance(entry.get("position"), bool)
-            or not isinstance(entry.get("position"), int) or "headCommit" not in entry):
+    if (
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("state"), str)
+        or isinstance(entry.get("position"), bool)
+        or not isinstance(entry.get("position"), int)
+        or "headCommit" not in entry
+    ):
         return False
     head = entry["headCommit"]
     return head is None or (isinstance(head, dict) and isinstance(head.get("oid"), str))
@@ -4798,8 +5008,16 @@ def _complete_queue_response(pr: dict) -> bool:
 def fetch_queue_state(repo: str, pr: int) -> QueueState | None:
     owner, _, name = repo.partition("/")
     data = gh_json(
-        "api", "graphql", "-f", f"query={MERGE_QUEUE_QUERY}",
-        "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr}",
+        "api",
+        "graphql",
+        "-f",
+        f"query={MERGE_QUEUE_QUERY}",
+        "-F",
+        f"owner={owner}",
+        "-F",
+        f"name={name}",
+        "-F",
+        f"number={pr}",
     )
     return parse_queue_state(data)
 
@@ -4832,7 +5050,8 @@ class QueueExit(NamedTuple):
 
 
 def failed_merge_group_job(
-    jobs_by_run: Sequence[MergeGroupRunJobs], required: set[str] | None,
+    jobs_by_run: Sequence[MergeGroupRunJobs],
+    required: set[str] | None,
 ) -> FailedMergeGroupJob | None:
     """The first required failed job on the queue's commit, with its run."""
     for run, jobs in jobs_by_run:
@@ -4861,7 +5080,9 @@ def merge_group_failure(
 def merge_group_cause(repo: str, run: dict, job: dict) -> str:
     """The ejecting job's first error line, so no follow-up log read is needed."""
     first_err, _label, unavailable = classify_failure_explained(
-        repo, _id_text(run.get("id")), _id_text(job.get("id")),
+        repo,
+        _id_text(run.get("id")),
+        _id_text(job.get("id")),
     )
     if first_err:
         return f"\n  first error: {first_err}"
@@ -4873,9 +5094,13 @@ def _id_text(value: object) -> str | None:
 
 
 def fetch_merge_group_jobs(
-    repo: str, sha: str, since: datetime | None = None,
+    repo: str,
+    sha: str,
+    since: datetime | None = None,
 ) -> list[MergeGroupRunJobs]:
-    data = gh_json("api", f"repos/{repo}/actions/runs?head_sha={sha}&event=merge_group&per_page=100")
+    data = gh_json(
+        "api", f"repos/{repo}/actions/runs?head_sha={sha}&event=merge_group&per_page=100"
+    )
     runs = data.get("workflow_runs") if isinstance(data, dict) else None
     result: list[MergeGroupRunJobs] = []
     for run in current_attempt_runs(runs if isinstance(runs, list) else [], since):
@@ -4922,8 +5147,11 @@ def _queue_verdict(q: QueueState, seen: MergeFollow) -> QueueExit | None:
     if q.state is PRState.CLOSED:
         return QueueExit(EXIT_PR_CLOSED, "closed")
     removed_now = q.removed_at is not None and q.removed_at >= seen.started
-    if (q.entry_state is None and (seen.enqueued or removed_now)
-            and (EXPLICIT_MERGE_WAIT or not q.auto_merge)):
+    if (
+        q.entry_state is None
+        and (seen.enqueued or removed_now)
+        and (EXPLICIT_MERGE_WAIT or not q.auto_merge)
+    ):
         reason = (q.removal_reason or "").strip()
         if removed_now and q.removed_at is not None and reason and reason.casefold() != "merged":
             candidate = RemovalCandidate(q.removed_at, reason)
@@ -4935,8 +5163,13 @@ def _queue_verdict(q: QueueState, seen: MergeFollow) -> QueueExit | None:
         # A missing entry or a "merged" removal is not an authoritative PR state.
         return None
     seen.removal_candidate = None
-    if (not EXPLICIT_MERGE_WAIT and q.entry_state is None and not q.auto_merge
-            and not seen.enqueued and seen.polls >= ENQUEUE_GRACE_POLLS):
+    if (
+        not EXPLICIT_MERGE_WAIT
+        and q.entry_state is None
+        and not q.auto_merge
+        and not seen.enqueued
+        and seen.polls >= ENQUEUE_GRACE_POLLS
+    ):
         return QueueExit(
             EXIT_NOT_ENQUEUED, "open, not in the merge queue and not set to auto-merge"
         )
@@ -4957,7 +5190,6 @@ def _merge_group_verdict(repo: str, q: QueueState, seen: MergeFollow) -> QueueEx
     run, job = (found.run, found.job) if found is not None else ({}, {})
     cause = merge_group_cause(repo, run, job)
     return QueueExit(EXIT_EJECTED, f"required merge-group check failed: {failed}{cause}")
-
 
 
 # ---- enqueueing a ready PR (--enqueue-when-ready) ----
@@ -5056,8 +5288,14 @@ def _required_check_problem(contexts: dict) -> ReadinessProblem | None:
 
 
 # mergeStateStatus -> distinct NOT-READY code; anything else is `not-clean`.
-_STATE_CODES = {"BLOCKED": "blocked", "DIRTY": "dirty", "BEHIND": "behind",
-                "UNSTABLE": "unstable", "UNKNOWN": "state-unknown", "HAS_HOOKS": "has-hooks"}
+_STATE_CODES = {
+    "BLOCKED": "blocked",
+    "DIRTY": "dirty",
+    "BEHIND": "behind",
+    "UNSTABLE": "unstable",
+    "UNKNOWN": "state-unknown",
+    "HAS_HOOKS": "has-hooks",
+}
 
 
 def judge_readiness(data: object) -> Readiness:
@@ -5079,8 +5317,14 @@ def judge_readiness(data: object) -> Readiness:
     problem = _required_check_problem((commit.get("statusCheckRollup") or {}).get("contexts") or {})
     if problem:
         return Readiness(False, problem.detail, problem.code, head_sha=str(head))
-    return Readiness(True, "ready", "ready", pr_id=str(pr.get("id") or ""), head_sha=str(head),
-                     base_ref=str(pr.get("baseRefName") or ""))
+    return Readiness(
+        True,
+        "ready",
+        "ready",
+        pr_id=str(pr.get("id") or ""),
+        head_sha=str(head),
+        base_ref=str(pr.get("baseRefName") or ""),
+    )
 
 
 def _pr_gate_problem(pr: dict) -> ReadinessProblem | None:
@@ -5102,8 +5346,16 @@ def _pr_gate_problem(pr: dict) -> ReadinessProblem | None:
 def fetch_readiness(repo: str, pr: int) -> Readiness:
     owner, _, name = repo.partition("/")
     data = gh_json(
-        "api", "graphql", "-f", f"query={READY_QUERY}",
-        "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"number={pr}",
+        "api",
+        "graphql",
+        "-f",
+        f"query={READY_QUERY}",
+        "-F",
+        f"owner={owner}",
+        "-F",
+        f"name={name}",
+        "-F",
+        f"number={pr}",
     )
     return judge_readiness(data)
 
@@ -5111,8 +5363,14 @@ def fetch_readiness(repo: str, pr: int) -> Readiness:
 def enqueue_pr(pr_id: str, head_sha: str) -> int | None:
     """Submit to the merge queue (no jump), pinned to the judged head; the position."""
     data = gh_json(
-        "api", "graphql", "-f", f"query={ENQUEUE_MUTATION}",
-        "-F", f"id={pr_id}", "-F", f"sha={head_sha}",
+        "api",
+        "graphql",
+        "-f",
+        f"query={ENQUEUE_MUTATION}",
+        "-F",
+        f"id={pr_id}",
+        "-F",
+        f"sha={head_sha}",
     )
     try:
         entry = data["data"]["enqueuePullRequest"]["mergeQueueEntry"]  # type: ignore[index]
@@ -5162,28 +5420,37 @@ def _drop_allows_requeue(pr: int, q: QueueState, seen: MergeFollow) -> bool:
         return False
     if is_timeout_drop(reason):
         if seen.refused != f"drop:{q.removed_at}":
-            print(f"DROPPED-TIMEOUT  #{pr} merge-group checks timed out ({reason}); "
-                  "not a PR failure, re-enqueueing")
+            print(
+                f"DROPPED-TIMEOUT  #{pr} merge-group checks timed out ({reason}); "
+                "not a PR failure, re-enqueueing"
+            )
             seen.refused = f"drop:{q.removed_at}"
         return True
     if seen.refused != f"drop:{q.removed_at}":
-        print(f"DROPPED  #{pr} removed from the merge queue: {reason or 'no reason'}; "
-              "a real failure, not re-enqueueing")
+        print(
+            f"DROPPED  #{pr} removed from the merge queue: {reason or 'no reason'}; "
+            "a real failure, not re-enqueueing"
+        )
         seen.refused = f"drop:{q.removed_at}"
     return False
 
 
 def _enqueue_step(repo: str, pr: int, q: QueueState, seen: MergeFollow) -> bool:
     """With --enqueue-when-ready / --land-when-ready, act on an open, unqueued PR."""
-    if not ((ENQUEUE_WHEN_READY or LAND_WHEN_READY) and q.state is PRState.OPEN
-            and q.entry_state is None):
+    if not (
+        (ENQUEUE_WHEN_READY or LAND_WHEN_READY)
+        and q.state is PRState.OPEN
+        and q.entry_state is None
+    ):
         return False
     if LAND_WHEN_READY:
         strategy = cached_strategy(repo, q.base_ref)
         if strategy is None:
             if seen.refused != "rulesets-unreadable":
-                print(f"NOT-READY rulesets-unreadable  #{pr} merge policy unknown; "
-                      "refusing to merge directly (could bypass a queue)")
+                print(
+                    f"NOT-READY rulesets-unreadable  #{pr} merge policy unknown; "
+                    "refusing to merge directly (could bypass a queue)"
+                )
                 seen.refused = "rulesets-unreadable"
             return False
         if strategy.kind is StrategyKind.DIRECT:
@@ -5198,6 +5465,7 @@ def _enqueue_step(repo: str, pr: int, q: QueueState, seen: MergeFollow) -> bool:
 
 
 # ---- landing a ready PR on either repo shape (--land-when-ready) ----
+
 
 # A repo whose base branch has a `merge_queue` ruleset rule must be landed
 # through the queue; a repo with none (zackees/robbiemann.com) has nothing that
@@ -5296,8 +5564,18 @@ def _queue_rulesets(repo: str, base: str, default_branch: str) -> list[str] | No
 def _queue_probe(repo: str, base: str) -> bool | None:
     """GitHub's own answer to "does `base` have a merge queue"; None if unreadable."""
     owner, _, name = repo.partition("/")
-    data = gh_json("api", "graphql", "-f", f"query={MERGE_QUEUE_PROBE}",
-                   "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"branch={base}")
+    data = gh_json(
+        "api",
+        "graphql",
+        "-f",
+        f"query={MERGE_QUEUE_PROBE}",
+        "-F",
+        f"owner={owner}",
+        "-F",
+        f"name={name}",
+        "-F",
+        f"branch={base}",
+    )
     try:
         repo_node = data["data"]["repository"]  # type: ignore[index]
     except (KeyError, TypeError):
@@ -5319,8 +5597,11 @@ def detect_strategy(repo: str, base: str) -> Strategy | None:
     if probe:
         # A queue the rulesets do not explain (classic protection): still a queue.
         return Strategy(StrategyKind.QUEUE, f"mergeQueue({base}) exists outside rulesets", info)
-    return Strategy(StrategyKind.DIRECT, f"no active ruleset on {base} has a merge_queue rule; "
-                              f"mergeQueue({base}) is null", info)
+    return Strategy(
+        StrategyKind.DIRECT,
+        f"no active ruleset on {base} has a merge_queue rule; mergeQueue({base}) is null",
+        info,
+    )
 
 
 def cached_strategy(repo: str, base: str) -> Strategy | None:
@@ -5334,18 +5615,25 @@ def cached_strategy(repo: str, base: str) -> Strategy | None:
     return _STRATEGY_CACHE[key]
 
 
-_METHOD_FLAGS = {"squash": "allow_squash_merge", "merge": "allow_merge_commit",
-                 "rebase": "allow_rebase_merge"}
+_METHOD_FLAGS = {
+    "squash": "allow_squash_merge",
+    "merge": "allow_merge_commit",
+    "rebase": "allow_rebase_merge",
+}
 
 
 def _history_uses_merge_commits(repo: str, base: str) -> bool:
     commits = gh_json("api", f"repos/{repo}/commits?sha={base}&per_page=20")
     return isinstance(commits, list) and any(
-        isinstance(c, dict) and len(c.get("parents") or []) > 1 for c in commits)
+        isinstance(c, dict) and len(c.get("parents") or []) > 1 for c in commits
+    )
 
 
 def choose_merge_method(
-    repo: str, base: str, info: dict, explicit: str | None,
+    repo: str,
+    base: str,
+    info: dict,
+    explicit: str | None,
 ) -> MergeMethodChoice:
     """Chosen merge method and explanation; method None means refuse."""
     allowed = [m for m, flag in _METHOD_FLAGS.items() if info.get(flag)]
@@ -5371,8 +5659,16 @@ def choose_merge_method(
 
 def merge_pr_direct(repo: str, pr: int, head_sha: str, method: str) -> str | None:
     """REST merge pinned to `head_sha` (GitHub rejects a moved head); the merge sha."""
-    data = gh_json("api", "--method", "PUT", f"repos/{repo}/pulls/{pr}/merge",
-                   "-f", f"sha={head_sha}", "-f", f"merge_method={method}")
+    data = gh_json(
+        "api",
+        "--method",
+        "PUT",
+        f"repos/{repo}/pulls/{pr}/merge",
+        "-f",
+        f"sha={head_sha}",
+        "-f",
+        f"merge_method={method}",
+    )
     if isinstance(data, dict) and data.get("merged") and isinstance(data.get("sha"), str):
         return data["sha"]
     return None
@@ -5412,14 +5708,22 @@ def _merge_rejected(repo: str, pr: int, seen: MergeFollow, validated: str) -> bo
     """One re-validation after GitHub refused the merge; report, never retry blindly."""
     again = fetch_readiness(repo, pr)
     if again.head_sha and again.head_sha != validated:
-        return _refuse(pr, seen, "head-moved",
-                       f"head moved {validated[:12]} -> {(again.head_sha or '?')[:12]} "
-                       "between validation and merge")
+        return _refuse(
+            pr,
+            seen,
+            "head-moved",
+            f"head moved {validated[:12]} -> {(again.head_sha or '?')[:12]} "
+            "between validation and merge",
+        )
     if not again.ready:
         return _refuse(pr, seen, again.code, f"merge rejected; re-validated: {again.reason}")
-    return _refuse(pr, seen, "merge-rejected",
-                   f"GitHub refused the merge ({LAST_GH_ERROR.strip()[:200] or 'no detail'}) "
-                   "though the PR re-validated ready; not retrying")
+    return _refuse(
+        pr,
+        seen,
+        "merge-rejected",
+        f"GitHub refused the merge ({LAST_GH_ERROR.strip()[:200] or 'no detail'}) "
+        "though the PR re-validated ready; not retrying",
+    )
 
 
 def fetch_merged_at(repo: str, pr: int) -> str | None:
@@ -5526,8 +5830,9 @@ RETIRE_LOCAL_COMMAND = '"$CLUD_EXE" gc branches --retire'
 ENABLE_DELETE_ON_MERGE = "gh api -X PATCH repos/{repo} -F delete_branch_on_merge=true"
 
 
-def head_branch_decision(view: dict, setting: object, ref_sha: str | None,
-                         stacked: list[int], keep: bool) -> HeadBranchDecision:
+def head_branch_decision(
+    view: dict, setting: object, ref_sha: str | None, stacked: list[int], keep: bool
+) -> HeadBranchDecision:
     """Pure: ("delete" | "keep" | "gone", reason) for a merged PR's head branch.
 
     Deletes only a same-repo head that still points at the merged head commit,
@@ -5567,32 +5872,63 @@ def after_merge_branch(repo: str, pr: int) -> None:
     """DD-230: once merged, delete the head branch on GitHub when the repo's
     own `delete_branch_on_merge` is off, and name the local cleanup. Best
     effort: it never changes the watch's exit code."""
-    if _env_flag(os.environ.get("CLUD_PR_MERGE_WATCH_NO_BRANCH_CLEANUP")):
+    if _env_is_one(EnvKey.CLUD_PR_MERGE_WATCH_NO_BRANCH_CLEANUP):
         return
     try:
-        view = gh_json("pr", "view", str(pr), "--repo", repo, "--json",
-                       "headRefName,headRefOid,isCrossRepository,labels")
+        view = gh_json(
+            "pr",
+            "view",
+            str(pr),
+            "--repo",
+            repo,
+            "--json",
+            "headRefName,headRefOid,isCrossRepository,labels",
+        )
         if not isinstance(view, dict) or not view.get("headRefName"):
             return
-        branch = view["headRefName"]
+        branch = str(view["headRefName"])
         info = gh_json("api", f"repos/{repo}")
         setting = info.get("delete_branch_on_merge") if isinstance(info, dict) else None
         ref = gh_json("api", f"repos/{repo}/git/ref/heads/{branch}")
         ref_sha = ((ref or {}).get("object") or {}).get("sha") if isinstance(ref, dict) else None
-        stacked_raw = gh_json("pr", "list", "--repo", repo, "--state", "open", "--base", branch,
-                              "--json", "number")  # ci-lint: allow GHAPI-001 once per merge, after the watch ended
+        branch_view = HeadBranchView(
+            head_ref_name=branch,
+            delete_branch_on_merge=setting if isinstance(setting, bool) else None,
+            ref_sha=ref_sha if isinstance(ref_sha, str) else None,
+        )
+        stacked_raw = gh_json(
+            "pr",
+            "list",
+            "--repo",
+            repo,
+            "--state",
+            "open",
+            "--base",
+            branch_view.head_ref_name,
+            "--json",
+            "number",
+        )  # ci-lint: allow GHAPI-001 once per merge, after the watch ended
         stacked = _stacked_pr_numbers(stacked_raw)
-        action, why = head_branch_decision(view, setting, ref_sha, stacked, KEEP_BRANCH)
+        action, why = head_branch_decision(
+            view, branch_view.delete_branch_on_merge, branch_view.ref_sha, stacked, KEEP_BRANCH
+        )
         if action == "delete":
             res = gh("api", "-X", "DELETE", f"repos/{repo}/git/refs/heads/{branch}")
-            action, why = ("deleted", why) if res.ok else ("keep", f"delete failed: "
-                                                            f"{res.stderr.strip()[:200]}")
+            action, why = (
+                ("deleted", why)
+                if res.ok
+                else ("keep", f"delete failed: {res.stderr.strip()[:200]}")
+            )
         print(f"HEAD-BRANCH  #{pr} {branch} {action}: {why}")
         if setting is False:
-            print(f"WARN  {repo} has delete_branch_on_merge off; every merged PR leaves its "
-                  f"branch. Enable it: {ENABLE_DELETE_ON_MERGE.format(repo=repo)}")
-        print(f"RETIRE-LOCAL  #{pr} in the checkout holding {branch}, run "
-              f"{RETIRE_LOCAL_COMMAND} (switches back to the default branch, deletes it)")
+            print(
+                f"WARN  {repo} has delete_branch_on_merge off; every merged PR leaves its "
+                f"branch. Enable it: {ENABLE_DELETE_ON_MERGE.format(repo=repo)}"
+            )
+        print(
+            f"RETIRE-LOCAL  #{pr} in the checkout holding {branch}, run "
+            f"{RETIRE_LOCAL_COMMAND} (switches back to the default branch, deletes it)"
+        )
     except Exception as exc:  # best effort: never changes the verdict
         print(f"HEAD-BRANCH  #{pr} not handled: {exc}")
 
@@ -5675,7 +6011,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     merge_mode = p.add_mutually_exclusive_group()
     merge_mode.add_argument(
-        "--until", choices=["merged"], default=None,
+        "--until",
+        choices=["merged"],
+        default=None,
         help="wait for the PR to merge, reporting queue changes (#2141)",
     )
     merge_mode.add_argument(
@@ -5701,18 +6039,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "Unreadable rulesets refuse; auto-merge is never relied on",
     )
     p.add_argument(
-        "--merge-method", choices=["squash", "merge", "rebase"], default=None,
+        "--merge-method",
+        choices=["squash", "merge", "rebase"],
+        default=None,
         help="direct strategy only: force this method (refused if the repo disallows it); "
         "default squash when allowed, else the only allowed method, else history convention",
     )
     p.add_argument(
-        "--keep-branch", action="store_true",
+        "--keep-branch",
+        action="store_true",
         help="after a merge, leave the head branch on GitHub (default: delete it when the "
         "repo's delete_branch_on_merge is off and it still points at the merged head; a "
         "keep-branch label on the PR does the same)",
     )
     p.add_argument(
-        "--max-enqueues", type=int, default=3,
+        "--max-enqueues",
+        type=int,
+        default=3,
         help="cap on enqueuePullRequest calls per watch with --enqueue-when-ready (default 3)",
     )
     p.add_argument(
@@ -5835,7 +6178,9 @@ def _resolve_cancel_options(ns: argparse.Namespace) -> CancelOptions:
         parts.add("fail")
     return CancelOptions(
         on=parts,
-        mode=CancelMode.NONE if (ns.no_cancel or not parts) else CancelMode.from_wire(ns.cancel_mode),
+        mode=CancelMode.NONE
+        if (ns.no_cancel or not parts)
+        else CancelMode.from_wire(ns.cancel_mode),
         timeout=ns.cancel_timeout,
         require=ns.require_cancel,
         dry_run=ns.dry_run_cancel,
@@ -5880,9 +6225,9 @@ _GHD_FALLBACK = {
 def _ghd_eligible(ns: argparse.Namespace, opts: CancelOptions) -> bool:
     # Explicit legacy policies are only implemented by the bundled watcher.
     return (
-        os.environ.get("CLUD_GH_BACKEND") == "ghd"
-        and os.environ.get("GH_HOST", "").lower() in {"", "github.com"}
-        and not _env_flag(os.environ.get("CLUD_PR_MERGE_WATCH_LEGACY"))
+        _gh_backend() is GhBackend.GHD
+        and _is_github_com_host()
+        and not _env_is_one(EnvKey.CLUD_PR_MERGE_WATCH_LEGACY)
         and not ns.legacy
         and ns.merge_wait
         and not any((ns.until, ns.land_when_ready, ns.enqueue_when_ready, opts.on))
@@ -5898,7 +6243,10 @@ def _ghd_eligible(ns: argparse.Namespace, opts: CancelOptions) -> bool:
 def _ghd_supported(executable: str, log: WatchLog, deadline: float) -> bool:
     try:
         probe = RunningProcess.run(
-            [executable, "--version"], capture_output=True, stderr=PIPE, text=True,
+            [executable, "--version"],
+            capture_output=True,
+            stderr=PIPE,
+            text=True,
             timeout=min(2.0, max(0.001, deadline - time.monotonic())),
         )
     except (OSError, RuntimeError, TimeoutError, TimeoutExpired):
@@ -5955,7 +6303,10 @@ def _ghd_watch(repo: str, pr: int, deadline: float, log: WatchLog) -> WatchExit 
     try:
         result = RunningProcess.run(
             [executable, "pr-wait", f"{repo}#{pr}", "--timeout", str(seconds)],
-            capture_output=True, stderr=PIPE, text=True, timeout=min(remaining, seconds + 30),
+            capture_output=True,
+            stderr=PIPE,
+            text=True,
+            timeout=min(remaining, seconds + 30),
         )
     except (TimeoutError, TimeoutExpired):
         if seconds < remaining:
@@ -5985,7 +6336,7 @@ def main(argv: list[str] | None = None) -> int:
     repo, pr_number = first, second
     log = WatchLog.create(pr_number, repo)
     # Honor an env override for testing.
-    if _env_flag(os.environ.get("CLUD_PR_MERGE_WATCH_DRY_RUN")):
+    if _env_is_one(EnvKey.CLUD_PR_MERGE_WATCH_DRY_RUN):
         print(
             f"DRY-RUN pr={pr_number} repo={repo} "
             f"timeout={ns.timeout} "
