@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import functools
 import hashlib
 import http.server
 import json
@@ -39,6 +40,26 @@ def clud_binary() -> Path:
     if not path.is_file():
         pytest.skip("compiled clud bundle is unavailable")
     return path
+
+
+def _file_sha256_digest(path: Path) -> bytes:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(256 * 1024):
+            digest.update(chunk)
+    return digest.digest()
+
+
+@functools.lru_cache(maxsize=4)
+def _cached_sha256_digest(path_str: str, size: int, mtime_ns: int) -> bytes:
+    del size, mtime_ns
+    return _file_sha256_digest(Path(path_str))
+
+
+def _clud_binary_sha256() -> bytes:
+    binary = clud_binary()
+    stat = binary.stat()
+    return _cached_sha256_digest(str(binary), stat.st_size, stat.st_mtime_ns)
 
 
 def required_shell(name: str) -> str:
@@ -290,7 +311,7 @@ def test_upgrade_replaces_uv_launcher_and_preserves_package_target(tmp_path: Pat
     # uv/debug installs may exceed the published-asset limit due to symbols.
     with target.open("r+b") as executable:
         executable.truncate(max(target.stat().st_size, 256 * 1024 * 1024 + 1))
-    original = hashlib.sha256(target.read_bytes()).digest()
+    original = _file_sha256_digest(target)
     cached = target.with_name("cached-clud")
     os.link(target, cached)
     destination = home / ".local/bin/clud"
@@ -305,12 +326,9 @@ def test_upgrade_replaces_uv_launcher_and_preserves_package_target(tmp_path: Pat
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     assert not destination.is_symlink()
-    assert (
-        hashlib.sha256(destination.read_bytes()).digest()
-        == hashlib.sha256(clud_binary().read_bytes()).digest()
-    )
-    assert hashlib.sha256(target.read_bytes()).digest() == original
-    assert hashlib.sha256(cached.read_bytes()).digest() == original
+    assert _file_sha256_digest(destination) == _clud_binary_sha256()
+    assert _file_sha256_digest(target) == original
+    assert cached.samefile(target)
     assert not destination.with_suffix(".clud-backup").exists()
 
 
@@ -337,10 +355,7 @@ def test_install_only_preserves_profiles_and_reports_activation(tmp_path: Path) 
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     destination = home / ".local" / "bin" / "clud"
     assert destination.is_file()
-    assert (
-        hashlib.sha256(destination.read_bytes()).digest()
-        == hashlib.sha256(clud_binary().read_bytes()).digest()
-    )
+    assert _file_sha256_digest(destination) == _clud_binary_sha256()
     for path, content in profiles.items():
         assert path.read_bytes() == content
         assert path.stat().st_mode & 0o777 == 0o400
@@ -370,10 +385,7 @@ def test_install_only_preserves_windows_user_path(installer_target) -> None:
         except FileNotFoundError:
             after = None
         assert after == before
-    assert (
-        hashlib.sha256(destination.read_bytes()).digest()
-        == hashlib.sha256(clud_binary().read_bytes()).digest()
-    )
+    assert _file_sha256_digest(destination) == _clud_binary_sha256()
     assert b"activation required" in result.stderr.lower()
     assert b"verified fresh name-based lookup" not in result.stderr
 
@@ -402,10 +414,7 @@ def test_installer_json_reports_committed_state(installer_target, flags, status,
     report = installer_json(result, status, 0, True)
     assert report["activation_verified"] is verified
     assert Path(report["destination"]).resolve() == destination.resolve()
-    assert (
-        hashlib.sha256(destination.read_bytes()).digest()
-        == hashlib.sha256(clud_binary().read_bytes()).digest()
-    )
+    assert _file_sha256_digest(destination) == _clud_binary_sha256()
     version = run_process([str(clud_binary()), "--version"], capture_output=True, check=True)
     assert report["version"] == version.stdout.decode().strip().split()[-1]
 
@@ -445,10 +454,7 @@ def test_explicit_current_installs_verified_copy_offline(installer_target) -> No
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
     assert destination.is_file(), result.stderr.decode(errors="replace")
-    assert (
-        hashlib.sha256(destination.read_bytes()).digest()
-        == hashlib.sha256(clud_binary().read_bytes()).digest()
-    )
+    assert _file_sha256_digest(destination) == _clud_binary_sha256()
     repeat = run_process(
         [str(clud_binary()), "--installer", "--install-current", "--yes"],
         env=env,
@@ -457,7 +463,7 @@ def test_explicit_current_installs_verified_copy_offline(installer_target) -> No
         check=False,
     )
     assert repeat.returncode == 0, repeat.stderr.decode(errors="replace")
-    assert destination.read_bytes() == clud_binary().read_bytes()
+    assert _file_sha256_digest(destination) == _clud_binary_sha256()
     assert not list(destination.parent.glob(".clud-install-*"))
     assert not destination.with_suffix(".clud-backup").exists()
     installed_lokr_path(env, destination)
@@ -516,7 +522,7 @@ def test_interrupted_commit_restores_backup_before_reinstall(installer_target) -
         command, env=env, capture_output=True, timeout=INSTALL_STALL_BUDGET_SECONDS, check=False
     )
     assert recovered.returncode == 0, recovered.stderr.decode(errors="replace")
-    assert destination.read_bytes() == clud_binary().read_bytes()
+    assert _file_sha256_digest(destination) == _clud_binary_sha256()
     assert not backup.exists()
 
 
@@ -668,13 +674,11 @@ def _host_os_arch() -> _HostPlatform:
 
 
 def _hash_file_sha256(path: Path) -> _FileDigest:
-    digest = hashlib.sha256()
-    size = 0
-    with path.open("rb") as handle:
-        while chunk := handle.read(256 * 1024):
-            digest.update(chunk)
-            size += len(chunk)
-    return _FileDigest(sha256=digest.hexdigest(), size_bytes=size)
+    stat = path.stat()
+    return _FileDigest(
+        sha256=_cached_sha256_digest(str(path), stat.st_size, stat.st_mtime_ns).hex(),
+        size_bytes=stat.st_size,
+    )
 
 
 def _catalog_row(
@@ -798,7 +802,9 @@ def _loopback_installer_fixture(binary: Path, older_version: str):
             return
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     try:
         port = server.server_address[1]
@@ -895,7 +901,7 @@ def test_running_windows_target_remains_valid(installer_target) -> None:
         check=False,
     )
     assert destination.is_file(), first.stderr.decode(errors="replace")
-    before = hashlib.sha256(destination.read_bytes()).digest()
+    before = _file_sha256_digest(destination)
     running = run_process(
         [str(destination), "--installer", "--install-current", "--yes"],
         env=env,
@@ -905,7 +911,7 @@ def test_running_windows_target_remains_valid(installer_target) -> None:
     )
     assert running.returncode == 1, running.stderr.decode(errors="replace")
     assert destination.is_file()
-    assert hashlib.sha256(destination.read_bytes()).digest() == before
+    assert _file_sha256_digest(destination) == before
     assert not destination.with_suffix(".clud-backup").exists()
 
 

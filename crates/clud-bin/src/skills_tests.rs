@@ -2628,3 +2628,76 @@ fn clud_ci_sentinel_skill_installs_across_claude_codex_and_antigravity() {
         assert!(report.skipped_existing.contains(&"clud-ci-sentinel"));
     }
 }
+
+/// Issue #3636: drift guard ensuring `clud-hermes-install` scrubs every env var
+/// injected by `SessionProxy::environment()` (except `TERM`) and carries the
+/// OS-tier snippet fixes (dynamic macOS DMG lookup, `uv pip install`, remote
+/// Win7 `install.ps1` fetch).
+#[test]
+fn hermes_install_skill_scrubs_every_remote_proxy_injected_env_var() {
+    let dir = TemporaryDirectory::new().unwrap();
+    let mut proxy = crate::remote_connect::proxy::SessionProxy::new(
+        "https://clud.bot",
+        "ct_ephemeral_session_bearer_only_123456",
+        "gpt-6.3-astra",
+    )
+    .unwrap();
+    proxy.set_bridge("http://127.0.0.1:41234").unwrap();
+
+    let env = proxy.environment(Vec::new(), dir.path());
+    assert!(
+        env.iter()
+            .any(|(k, _)| k == "CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+        "test model must exercise CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+    );
+    assert!(
+        env.iter()
+            .any(|(k, _)| k == "CLAUDE_CODE_MAX_CONTEXT_TOKENS"),
+        "test model must exercise CLAUDE_CODE_MAX_CONTEXT_TOKENS"
+    );
+
+    let skill = bundled_skill_md("clud-hermes-install");
+    for (key, _) in &env {
+        if key == "TERM" {
+            continue;
+        }
+        assert!(
+            skill.contains(key.as_str()),
+            "clud-hermes-install/SKILL.md must scrub remote-proxy env var {key}"
+        );
+    }
+
+    for needle in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "OPENCODE_CONFIG_DIR",
+        "OPENCODE_CONFIG_CONTENT",
+        "latest-mac.yml",
+        "uv pip install",
+        "raw.githubusercontent.com/talos-hq/hermes-slim/main/slim/install.ps1",
+    ] {
+        assert!(
+            skill.contains(needle),
+            "clud-hermes-install/SKILL.md missing required #3636 fix: {needle:?}"
+        );
+    }
+}
+
+/// Issue #3636: `install_selected_under` must filter out remote-only skills
+/// so `HarnessCapability::RemoteSession` assets cannot leak into local overlays.
+#[test]
+fn install_selected_under_excludes_remote_only_skills() {
+    let dir = TemporaryDirectory::new().unwrap();
+
+    let remote = install_selected_under(dir.path(), &["clud-hermes-install"]).unwrap();
+    assert!(remote.installed.is_empty());
+    assert!(remote.refreshed.is_empty());
+    assert!(remote.skipped_existing.is_empty());
+    assert!(!dir.path().join("skills/clud-hermes-install").exists());
+
+    let local = install_selected_under(dir.path(), &["clud-mcp"]).unwrap();
+    assert_eq!(local.installed, vec!["clud-mcp"]);
+    assert!(dir.path().join("skills/clud-mcp/SKILL.md").is_file());
+}

@@ -19,16 +19,24 @@ pub struct EchoGuard {
     original: Option<libc::termios>,
 }
 
-impl Drop for EchoGuard {
-    fn drop(&mut self) {
+impl EchoGuard {
+    fn restore_with(&mut self, background_ctty: impl FnOnce(libc::c_int) -> bool) {
         if let Some(original) = self.original.take() {
-            // SAFETY: `fd` was a terminal when `original` was read from it by
-            // a successful `tcgetattr`; restoring cannot fail in a way a retry
-            // would fix.
-            unsafe {
-                libc::tcsetattr(self.fd, libc::TCSANOW, &original);
+            if !background_ctty(self.fd) {
+                // SAFETY: `fd` was a terminal when `original` was read from it by
+                // a successful `tcgetattr`; restoring cannot fail in a way a retry
+                // would fix.
+                unsafe {
+                    libc::tcsetattr(self.fd, libc::TCSANOW, &original);
+                }
             }
         }
+    }
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        self.restore_with(is_background_ctty);
     }
 }
 
@@ -43,16 +51,18 @@ pub fn flush_stdin() {
     flush_input_on(io::stdin().as_raw_fd());
 }
 
+fn is_background_pgrp(fg: libc::pid_t, pgrp: libc::pid_t) -> bool {
+    fg > 0 && fg != pgrp
+}
+
 /// Whether `fd` is our controlling terminal while we are in a background
-/// process group. Calling `tcflush` on it would stop the whole process group
-/// with `SIGTTOU` (for instance when a test runner runs under a PTY wrapper).
+/// process group. Calling `tcflush` or `tcsetattr` on it would stop the whole
+/// process group with `SIGTTOU` (for instance when a test runner runs under a
+/// PTY wrapper).
 fn is_background_ctty(fd: libc::c_int) -> bool {
     // SAFETY: `tcgetpgrp` and `getpgrp` take plain integers and have no
     // preconditions; a non-controlling fd returns -1.
-    unsafe {
-        let fg = libc::tcgetpgrp(fd);
-        fg > 0 && fg != libc::getpgrp()
-    }
+    unsafe { is_background_pgrp(libc::tcgetpgrp(fd), libc::getpgrp()) }
 }
 
 fn flush_input_on(fd: libc::c_int) {
@@ -66,7 +76,15 @@ fn flush_input_on(fd: libc::c_int) {
     }
 }
 
-fn suppress_echo_on(fd: libc::c_int) -> io::Result<EchoGuard> {
+fn suppress_echo_on_with(
+    fd: libc::c_int,
+    background_ctty: impl FnOnce(libc::c_int) -> bool,
+) -> io::Result<EchoGuard> {
+    if background_ctty(fd) {
+        return Err(io::Error::other(
+            "cannot suppress terminal echo in a background process group",
+        ));
+    }
     // SAFETY: a zeroed `termios` is a valid buffer for `tcgetattr` to fill.
     let mut term: libc::termios = unsafe { std::mem::zeroed() };
     // SAFETY: `term` is a valid out-pointer.
@@ -84,6 +102,10 @@ fn suppress_echo_on(fd: libc::c_int) -> io::Result<EchoGuard> {
         fd,
         original: Some(original),
     })
+}
+
+fn suppress_echo_on(fd: libc::c_int) -> io::Result<EchoGuard> {
+    suppress_echo_on_with(fd, is_background_ctty)
 }
 
 #[cfg(test)]
@@ -162,6 +184,42 @@ mod tests {
         let guard = suppress_echo_on(file.as_raw_fd()).unwrap();
         assert!(guard.original.is_none());
         flush_input_on(file.as_raw_fd());
+    }
+
+    #[test]
+    fn background_pgrp_detection_matches_posix_rules() {
+        assert!(!is_background_pgrp(-1, 42));
+        assert!(!is_background_pgrp(0, 42));
+        assert!(!is_background_pgrp(42, 42));
+        assert!(is_background_pgrp(99, 42));
+    }
+
+    #[test]
+    fn background_ctty_refuses_suppress_echo_without_modifying_pty() {
+        let pty = open_pty();
+        let before = local_flags(pty.slave);
+        let err = suppress_echo_on_with(pty.slave, |_| true)
+            .err()
+            .expect("background process group must refuse echo suppression");
+        assert!(
+            err.to_string().contains("background process group"),
+            "{err}"
+        );
+        assert_eq!(local_flags(pty.slave), before);
+    }
+
+    #[test]
+    fn background_ctty_skips_restore_on_drop() {
+        let pty = open_pty();
+        let mut guard = suppress_echo_on(pty.slave).unwrap();
+        assert_eq!(local_flags(pty.slave) & libc::ECHO, 0);
+        guard.restore_with(|_| true);
+        assert_eq!(
+            local_flags(pty.slave) & libc::ECHO,
+            0,
+            "background restore must skip tcsetattr to avoid SIGTTOU"
+        );
+        assert!(guard.original.is_none());
     }
 
     /// #3039: uncommitted bytes typed into a watch-only terminal before a

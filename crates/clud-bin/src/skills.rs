@@ -788,6 +788,8 @@ fn install_explicit_invocation_policies(
 
 /// Install a named subset of [`BUNDLED_SKILLS`] into `<root>/skills/` (used by
 /// session-scoped overlays such as Antigravity's `--add-dir` overlay).
+/// Remote-only skills ([`HarnessCapability::RemoteSession`]) are always
+/// excluded so they cannot leak into local overlays.
 pub(crate) fn install_selected_under(
     root: &Path,
     names: &[&str],
@@ -798,7 +800,7 @@ pub(crate) fn install_selected_under(
     let selected: Vec<BundledSkill> = BUNDLED_SKILLS
         .iter()
         .copied()
-        .filter(|skill| names.contains(&skill.name))
+        .filter(|skill| !skill.is_remote_only() && names.contains(&skill.name))
         .collect();
     install_to(&root.join("skills"), &selected)
 }

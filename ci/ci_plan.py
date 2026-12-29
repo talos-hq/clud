@@ -431,12 +431,11 @@ def evaluate_pre_build_gate(needs: NeedsMap, *, forge_pool_labels: str) -> PoolB
     plan = need_plan(needs, "static")
     pool_out = need_outputs(needs, "pool-builds")
 
-    pool_eligible = bool(plan.get("pool_eligible", False))
-    shared_pool_runner = (
-        forge_pool_labels.strip()
-        if (pool_eligible and forge_pool_labels.strip())
-        else '"ubuntu-24.04"'
-    )
+    # #3633: keep Dell forge-pool dedicated to Rust builds and unattested Lint;
+    # run all 6 Linux integration + harness shards on hosted ubuntu-24.04 (2s
+    # startup, matching test-linux-x64-unit) instead of starving the 3-host pool.
+    _ = forge_pool_labels
+    hosted_linux_runner = '"ubuntu-24.04"'
     linux_x64 = _runner_output(pool_out, "linux_x64")
     linux_x64_pool = is_self_hosted_labels(linux_x64)
     skip_unit_reuse = bool(plan.get("skip_unit_reuse", False))
@@ -468,8 +467,8 @@ def evaluate_pre_build_gate(needs: NeedsMap, *, forge_pool_labels: str) -> PoolB
         allow_build_macos_x64=base_ok and bool(plan.get("run_macos_x64", False)),
         dylint_crates=_runner_output(pool_out, "dylint_crates"),
         linux_x64=linux_x64,
-        linux_x64_integration=shared_pool_runner,
-        linux_x64_harness=shared_pool_runner,
+        linux_x64_integration=hosted_linux_runner,
+        linux_x64_harness=hosted_linux_runner,
         windows_x64=_runner_output(pool_out, "windows_x64"),
         macos_arm=_runner_output(pool_out, "macos_arm"),
         linux_arm=_runner_output(pool_out, "linux_arm"),

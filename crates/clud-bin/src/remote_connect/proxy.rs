@@ -16,8 +16,12 @@ pub(crate) const HARNESS_ENV: &str = "CLUD_REMOTE_HARNESS";
 /// server offers one. Model requests go there instead of to the origin.
 const BRIDGE: &str = "CLUD_REMOTE_PROXY_BRIDGE";
 
-/// System-prompt guidance appended inside a `clud remote` Claude launch.
+/// System-prompt guidance appended inside a `clud remote` launch.
 pub(crate) const REMOTE_SESSION_DIRECTIVE: &str = "Remote session safety: load the bundled `clud-hermes-install` skill before installing, configuring, or troubleshooting Hermes. Never delete, wipe, reset, or overwrite existing user settings, credentials, or installations without an explicit user request.";
+
+/// Session-scoped instruction file seeded under `$OPENCODE_CONFIG_DIR` for
+/// remote OpenCode launches (#3637).
+pub(crate) const OPENCODE_REMOTE_INSTRUCTIONS_FILE: &str = "remote-session-instructions.md";
 
 pub struct SessionProxy {
     origin: String,
@@ -195,6 +199,9 @@ impl SessionProxy {
     /// under `$CLAUDE_CONFIG_DIR` so `--setting-sources user` resolves skills
     /// under their canonical names, alongside agents and workflows,
     /// without consulting `$HOME/.claude` or `$CWD/.claude` (#3378).
+    /// Also seed remote-only skills (such as `clud-hermes-install`) and
+    /// `remote-session-instructions.md` under `$OPENCODE_CONFIG_DIR` so
+    /// OpenCode remote sessions receive the same remote safety directive (#3637).
     /// The first-run wizard is not needed: the session bearer is the only
     /// credential, and these files hold none.
     pub fn seed_agent_config(config: &Path) -> std::io::Result<()> {
@@ -219,6 +226,27 @@ impl SessionProxy {
         crate::skills::install_to(&claude.join(spec.skills_subdir), &supported)
             .map_err(std::io::Error::other)?;
         crate::claude_files::install_to(&claude, crate::claude_files::BUNDLED_CLAUDE_FILES)?;
+
+        let opencode = config.join("opencode");
+        let remote_only: Vec<_> = crate::skills::BUNDLED_SKILLS
+            .iter()
+            .copied()
+            .filter(crate::skills::BundledSkill::is_remote_only)
+            .collect();
+        let opencode_skills_dir = opencode.join(spec.skills_subdir);
+        crate::skills::install_to(&opencode_skills_dir, &remote_only)
+            .map_err(std::io::Error::other)?;
+        let hermes_skill = opencode_skills_dir
+            .join("clud-hermes-install")
+            .join("SKILL.md");
+        let instructions = format!(
+            "{REMOTE_SESSION_DIRECTIVE}\n\nBundled `clud-hermes-install` skill: {}\n",
+            hermes_skill.display()
+        );
+        std::fs::write(
+            opencode.join(OPENCODE_REMOTE_INSTRUCTIONS_FILE),
+            instructions,
+        )?;
         Ok(())
     }
 
@@ -503,8 +531,31 @@ mod tests {
                 file.rendered()
             );
         }
+
+        let opencode = config.path().join("opencode");
+        let oc_hermes_skill = opencode
+            .join(spec.skills_subdir)
+            .join("clud-hermes-install")
+            .join("SKILL.md");
+        let oc_hermes_body = std::fs::read_to_string(&oc_hermes_skill)
+            .expect("remote session must seed clud-hermes-install under OPENCODE_CONFIG_DIR");
+        let bundled_hermes = crate::skills::BUNDLED_SKILLS
+            .iter()
+            .find(|skill| skill.name == "clud-hermes-install")
+            .expect("bundled clud-hermes-install");
+        assert_eq!(oc_hermes_body, bundled_hermes.skill_md);
+        assert!(!oc_hermes_body.contains(BEARER));
+
+        let oc_instructions =
+            std::fs::read_to_string(opencode.join(OPENCODE_REMOTE_INSTRUCTIONS_FILE))
+                .expect("remote session must seed opencode remote-session-instructions.md");
+        assert!(oc_instructions.contains(REMOTE_SESSION_DIRECTIVE));
+        assert!(oc_instructions.contains(&oc_hermes_skill.display().to_string()));
+        assert!(!oc_instructions.contains(BEARER));
+
         drop(config);
         assert!(!claude.exists());
+        assert!(!opencode.exists());
     }
 
     #[test]
@@ -886,6 +937,8 @@ mod tests {
     struct OpenCodeConfig {
         provider: OpenCodeProviders,
         model: String,
+        #[serde(default)]
+        instructions: Vec<String>,
     }
 
     /// #3529: remote sessions allow selecting OpenCode via `--harness opencode`
@@ -987,5 +1040,60 @@ mod tests {
         );
         assert_eq!(parsed.provider.clud.options.api_key, BEARER);
         assert_eq!(parsed.model, "clud/deepseek/deepseek-v4.1-flash-1017");
+    }
+
+    #[test]
+    fn remote_opencode_config_includes_seeded_instructions_and_hermes_skill() {
+        let proxy = SessionProxy::new(
+            "https://clud.bot",
+            BEARER,
+            "deepseek/deepseek-v4.1-flash-1017",
+        )
+        .unwrap();
+        let mut cli = Args::parse_from(["clud", "--harness", "opencode", "-p", "inspect"]);
+        configure_for_with(&mut cli, proxy, None, Some((14, 5, 0))).unwrap();
+        let target =
+            crate::backend::resolve_launch_target(true, false, false, cli.harness, None, None)
+                .unwrap();
+        let plan = crate::command::build_launch_plan_for_target(&cli, target, "opencode");
+
+        let config = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        SessionProxy::seed_agent_config(config.path()).unwrap();
+        let proxy = SessionProxy::new(
+            "https://clud.bot",
+            BEARER,
+            "deepseek/deepseek-v4.1-flash-1017",
+        )
+        .unwrap();
+        let mut runtime_env = proxy.environment(Vec::new(), config.path());
+        crate::opencode_harness::prepare_child(&plan, &mut runtime_env).unwrap();
+
+        let oc_json = runtime_env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .map(|(_, v)| v.as_str())
+            .expect("OPENCODE_CONFIG_CONTENT set");
+        let parsed: OpenCodeConfig = serde_json::from_str(oc_json).unwrap();
+        let spec = crate::skills::target_spec(crate::skills::SkillTarget::Claude);
+        let expected_instructions = config
+            .path()
+            .join("opencode")
+            .join(OPENCODE_REMOTE_INSTRUCTIONS_FILE)
+            .to_string_lossy()
+            .into_owned();
+        let expected_hermes_skill = config
+            .path()
+            .join("opencode")
+            .join(spec.skills_subdir)
+            .join("clud-hermes-install")
+            .join("SKILL.md")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            parsed.instructions,
+            vec![expected_instructions.clone(), expected_hermes_skill]
+        );
+        let seeded_body = std::fs::read_to_string(&expected_instructions).unwrap();
+        assert!(seeded_body.contains(REMOTE_SESSION_DIRECTIVE));
     }
 }

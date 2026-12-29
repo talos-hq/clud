@@ -41,8 +41,12 @@ Unset these harness/proxy variables in the child command whenever `CLUD_REMOTE_P
 - `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`
 - `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`, `ANTHROPIC_DEFAULT_HAIKU_MODEL`
 - `CLAUDE_CODE_SUBAGENT_MODEL`, `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
-- `CLAUDE_CONFIG_DIR`, `ANTHROPIC_CONFIG_DIR`, `CODEX_HOME`
+- `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`
+- `CLAUDE_CONFIG_DIR`, `ANTHROPIC_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG_CONTENT`
+- `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`
 - `CLUD_REMOTE_PROXY_ORIGIN`, `CLUD_REMOTE_PROXY_TOKEN`, `CLUD_REMOTE_PROXY_MODEL`, `CLUD_REMOTE_PROXY_BRIDGE`
+
+**Why scrubbing `XDG_*` is critical:** `clud remote` points `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` into an ephemeral temp directory that is deleted when the remote session exits. Leaving `XDG_*` un-scrubbed causes `uv` caches/tools and Electron `hermes desktop` state to be written into that temp directory and lost as soon as `clud remote` disconnects.
 
 ### Unix (Linux / macOS)
 
@@ -55,7 +59,9 @@ setsid gnome-terminal --window --title="Hermes Setup" -- bash -lc '
     ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_BASE_URL \
     ANTHROPIC_MODEL ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL \
     CLAUDE_CODE_SUBAGENT_MODEL CLAUDE_CODE_MAX_CONTEXT_TOKENS CLAUDE_CODE_AUTO_COMPACT_WINDOW \
-    CLAUDE_CONFIG_DIR ANTHROPIC_CONFIG_DIR CODEX_HOME \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY \
+    CLAUDE_CONFIG_DIR ANTHROPIC_CONFIG_DIR CODEX_HOME OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT \
+    XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_CACHE_HOME \
     CLUD_REMOTE_PROXY_ORIGIN CLUD_REMOTE_PROXY_TOKEN CLUD_REMOTE_PROXY_MODEL CLUD_REMOTE_PROXY_BRIDGE
   export PATH="$HOME/.local/bin:$PATH"
   hermes setup
@@ -68,7 +74,11 @@ For headless checks (`hermes doctor`, `hermes desktop`), wrap with `env -u ...` 
 
 ### Windows (PowerShell)
 
-Clear those variables inside the child PowerShell script block (`Remove-Item Env:OPENAI_API_KEY, Env:OPENAI_BASE_URL, ... -ErrorAction SilentlyContinue`) before invoking `install.ps1`, `hermes setup`, or `hermes desktop`.
+Clear every variable in the list above inside the child PowerShell script block before invoking `install.ps1`, `hermes setup`, or `hermes desktop`:
+
+```powershell
+Remove-Item Env:OPENAI_API_KEY, Env:OPENAI_BASE_URL, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_MODEL, Env:ANTHROPIC_DEFAULT_OPUS_MODEL, Env:ANTHROPIC_DEFAULT_SONNET_MODEL, Env:ANTHROPIC_DEFAULT_HAIKU_MODEL, Env:CLAUDE_CODE_SUBAGENT_MODEL, Env:CLAUDE_CODE_MAX_CONTEXT_TOKENS, Env:CLAUDE_CODE_AUTO_COMPACT_WINDOW, Env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, Env:CLAUDE_CODE_USE_BEDROCK, Env:CLAUDE_CODE_USE_VERTEX, Env:CLAUDE_CODE_USE_FOUNDRY, Env:CLAUDE_CONFIG_DIR, Env:ANTHROPIC_CONFIG_DIR, Env:CODEX_HOME, Env:OPENCODE_CONFIG_DIR, Env:OPENCODE_CONFIG_CONTENT, Env:XDG_CONFIG_HOME, Env:XDG_DATA_HOME, Env:XDG_STATE_HOME, Env:XDG_CACHE_HOME, Env:CLUD_REMOTE_PROXY_ORIGIN, Env:CLUD_REMOTE_PROXY_TOKEN, Env:CLUD_REMOTE_PROXY_MODEL, Env:CLUD_REMOTE_PROXY_BRIDGE -ErrorAction SilentlyContinue
+```
 
 ## Platform-Tiered Installation Matrix
 
@@ -76,7 +86,7 @@ Always **check what is already installed first** (`which hermes` / `Get-Command 
 
 ### Windows
 
-On Windows, always launch installers and Hermes commands from a **non-elevated** PowerShell session (Hermes refuses interactive TUI/desktop sessions from an Administrator shell) after scrubbing `clud remote` proxy environment variables (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`, `CLUD_REMOTE_PROXY_*`). Check for an existing install first (`Get-Command hermes -All -ErrorAction SilentlyContinue`, `%LOCALAPPDATA%\hermes`, `%LOCALAPPDATA%\hermes-slim`) and never delete or overwrite existing user settings.
+On Windows, always launch installers and Hermes commands from a **non-elevated** PowerShell session (Hermes refuses interactive TUI/desktop sessions from an Administrator shell) after scrubbing the full `clud remote` proxy/isolation variable list above (`OPENAI_*`, `ANTHROPIC_*`, `CLAUDE_CODE_*`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG_CONTENT`, `XDG_*`, `CLUD_REMOTE_PROXY_*`). Check for an existing install first (`Get-Command hermes -All -ErrorAction SilentlyContinue`, `%LOCALAPPDATA%\hermes`, `%LOCALAPPDATA%\hermes-slim`) and never delete or overwrite existing user settings.
 
 #### 1. Detect the Windows OS Tier First
 
@@ -123,7 +133,7 @@ New-Object PSObject -Property @{
 
 - **Primary (Nous Research native PowerShell CLI installer)**: Run non-elevated with the full remote-proxy variable list above scrubbed:
   ```powershell
-  Remove-Item Env:OPENAI_API_KEY, Env:OPENAI_BASE_URL, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_MODEL, Env:ANTHROPIC_DEFAULT_OPUS_MODEL, Env:ANTHROPIC_DEFAULT_SONNET_MODEL, Env:ANTHROPIC_DEFAULT_HAIKU_MODEL, Env:CLAUDE_CODE_SUBAGENT_MODEL, Env:CLAUDE_CODE_MAX_CONTEXT_TOKENS, Env:CLAUDE_CODE_AUTO_COMPACT_WINDOW, Env:CLAUDE_CONFIG_DIR, Env:ANTHROPIC_CONFIG_DIR, Env:CODEX_HOME, Env:CLUD_REMOTE_PROXY_ORIGIN, Env:CLUD_REMOTE_PROXY_TOKEN, Env:CLUD_REMOTE_PROXY_MODEL, Env:CLUD_REMOTE_PROXY_BRIDGE -ErrorAction SilentlyContinue
+  Remove-Item Env:OPENAI_API_KEY, Env:OPENAI_BASE_URL, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_MODEL, Env:ANTHROPIC_DEFAULT_OPUS_MODEL, Env:ANTHROPIC_DEFAULT_SONNET_MODEL, Env:ANTHROPIC_DEFAULT_HAIKU_MODEL, Env:CLAUDE_CODE_SUBAGENT_MODEL, Env:CLAUDE_CODE_MAX_CONTEXT_TOKENS, Env:CLAUDE_CODE_AUTO_COMPACT_WINDOW, Env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, Env:CLAUDE_CODE_USE_BEDROCK, Env:CLAUDE_CODE_USE_VERTEX, Env:CLAUDE_CODE_USE_FOUNDRY, Env:CLAUDE_CONFIG_DIR, Env:ANTHROPIC_CONFIG_DIR, Env:CODEX_HOME, Env:OPENCODE_CONFIG_DIR, Env:OPENCODE_CONFIG_CONTENT, Env:XDG_CONFIG_HOME, Env:XDG_DATA_HOME, Env:XDG_STATE_HOME, Env:XDG_CACHE_HOME, Env:CLUD_REMOTE_PROXY_ORIGIN, Env:CLUD_REMOTE_PROXY_TOKEN, Env:CLUD_REMOTE_PROXY_MODEL, Env:CLUD_REMOTE_PROXY_BRIDGE -ErrorAction SilentlyContinue
   iex (irm https://hermes-agent.nousresearch.com/install.ps1)
   ```
   Pass installer flags (e.g. `-NonInteractive`) via a scriptblock: `& ([scriptblock]::Create((irm https://hermes-agent.nousresearch.com/install.ps1))) -NonInteractive`.
@@ -137,12 +147,14 @@ New-Object PSObject -Property @{
 
 - **Why upstream Hermes fails on Windows 7**: Stock Python 3.14, `uv`, Node 26, PortableGit/MSYS2, stock Rust PyO3 wheels, and ConPTY import Windows 8+/10+ APIs (`GetSystemTimePreciseAsFileTime`, `CreateFile2`, `WaitOnAddress`, `CreatePseudoConsole`, and missing `api-ms-win-core-path-l1-1-0.dll` exports).
 - **Primary path (`talos-hq/hermes-slim` Windows 7 SP1 x64 candidate)**:
-  - Install from the `win32-x64-win7-candidate` `.zip` release asset using the signed `Hermes-Setup.exe` bootstrapper or `slim/install.ps1`.
+  - Install from the `win32-x64-win7-candidate` `.zip` release asset using the signed `Hermes-Setup.exe` bootstrapper (from `https://github.com/talos-hq/hermes-slim/releases/latest`) or by downloading `slim/install.ps1`.
   - `slim/install.ps1` detects `Major == 6 && Minor == 1`, enables TLS 1.2, selects `win32-x64-win7-candidate`, and extracts the `.zip` via `.NET` `[IO.Compression.ZipFile]::ExtractToDirectory` because Windows 7 lacks inbox `tar.exe`:
     ```powershell
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    Remove-Item Env:OPENAI_API_KEY, Env:OPENAI_BASE_URL, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_MODEL, Env:ANTHROPIC_DEFAULT_OPUS_MODEL, Env:ANTHROPIC_DEFAULT_SONNET_MODEL, Env:ANTHROPIC_DEFAULT_HAIKU_MODEL, Env:CLAUDE_CODE_SUBAGENT_MODEL, Env:CLAUDE_CODE_MAX_CONTEXT_TOKENS, Env:CLAUDE_CODE_AUTO_COMPACT_WINDOW, Env:CLAUDE_CONFIG_DIR, Env:ANTHROPIC_CONFIG_DIR, Env:CODEX_HOME, Env:CLUD_REMOTE_PROXY_ORIGIN, Env:CLUD_REMOTE_PROXY_TOKEN, Env:CLUD_REMOTE_PROXY_MODEL, Env:CLUD_REMOTE_PROXY_BRIDGE -ErrorAction SilentlyContinue
-    powershell -ExecutionPolicy Bypass -File .\slim\install.ps1
+    Remove-Item Env:OPENAI_API_KEY, Env:OPENAI_BASE_URL, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_MODEL, Env:ANTHROPIC_DEFAULT_OPUS_MODEL, Env:ANTHROPIC_DEFAULT_SONNET_MODEL, Env:ANTHROPIC_DEFAULT_HAIKU_MODEL, Env:CLAUDE_CODE_SUBAGENT_MODEL, Env:CLAUDE_CODE_MAX_CONTEXT_TOKENS, Env:CLAUDE_CODE_AUTO_COMPACT_WINDOW, Env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, Env:CLAUDE_CODE_USE_BEDROCK, Env:CLAUDE_CODE_USE_VERTEX, Env:CLAUDE_CODE_USE_FOUNDRY, Env:CLAUDE_CONFIG_DIR, Env:ANTHROPIC_CONFIG_DIR, Env:CODEX_HOME, Env:OPENCODE_CONFIG_DIR, Env:OPENCODE_CONFIG_CONTENT, Env:XDG_CONFIG_HOME, Env:XDG_DATA_HOME, Env:XDG_STATE_HOME, Env:XDG_CACHE_HOME, Env:CLUD_REMOTE_PROXY_ORIGIN, Env:CLUD_REMOTE_PROXY_TOKEN, Env:CLUD_REMOTE_PROXY_MODEL, Env:CLUD_REMOTE_PROXY_BRIDGE -ErrorAction SilentlyContinue
+    $installer = Join-Path $env:TEMP "hermes-slim-install.ps1"
+    (New-Object Net.WebClient).DownloadFile("https://raw.githubusercontent.com/talos-hq/hermes-slim/main/slim/install.ps1", $installer)
+    powershell -ExecutionPolicy Bypass -File $installer
     ```
 - **Dependency-swap path for older Windows 7 systems**: If retrofitting an existing Hermes install on Windows 7 (back up the existing install and `$HERMES_HOME` first), swap in the Win7-built components from `talos-hq/hermes-slim`:
   - `PythonVista`-patched CPython `3.14.9` runtime (`python.exe` / `python314.dll`) plus the `api-ms-win-core-path-l1-1-0.dll` shim alongside `python314.dll`. <!-- python-name-lint: allow -->
@@ -158,7 +170,7 @@ New-Object PSObject -Property @{
 Open a new non-elevated PowerShell terminal, scrub any `clud remote` proxy variables, and run:
 
 ```powershell
-Remove-Item Env:OPENAI_API_KEY, Env:OPENAI_BASE_URL, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_MODEL, Env:ANTHROPIC_DEFAULT_OPUS_MODEL, Env:ANTHROPIC_DEFAULT_SONNET_MODEL, Env:ANTHROPIC_DEFAULT_HAIKU_MODEL, Env:CLAUDE_CODE_SUBAGENT_MODEL, Env:CLAUDE_CODE_MAX_CONTEXT_TOKENS, Env:CLAUDE_CODE_AUTO_COMPACT_WINDOW, Env:CLAUDE_CONFIG_DIR, Env:ANTHROPIC_CONFIG_DIR, Env:CODEX_HOME, Env:CLUD_REMOTE_PROXY_ORIGIN, Env:CLUD_REMOTE_PROXY_TOKEN, Env:CLUD_REMOTE_PROXY_MODEL, Env:CLUD_REMOTE_PROXY_BRIDGE -ErrorAction SilentlyContinue
+Remove-Item Env:OPENAI_API_KEY, Env:OPENAI_BASE_URL, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_MODEL, Env:ANTHROPIC_DEFAULT_OPUS_MODEL, Env:ANTHROPIC_DEFAULT_SONNET_MODEL, Env:ANTHROPIC_DEFAULT_HAIKU_MODEL, Env:CLAUDE_CODE_SUBAGENT_MODEL, Env:CLAUDE_CODE_MAX_CONTEXT_TOKENS, Env:CLAUDE_CODE_AUTO_COMPACT_WINDOW, Env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, Env:CLAUDE_CODE_USE_BEDROCK, Env:CLAUDE_CODE_USE_VERTEX, Env:CLAUDE_CODE_USE_FOUNDRY, Env:CLAUDE_CONFIG_DIR, Env:ANTHROPIC_CONFIG_DIR, Env:CODEX_HOME, Env:OPENCODE_CONFIG_DIR, Env:OPENCODE_CONFIG_CONTENT, Env:XDG_CONFIG_HOME, Env:XDG_DATA_HOME, Env:XDG_STATE_HOME, Env:XDG_CACHE_HOME, Env:CLUD_REMOTE_PROXY_ORIGIN, Env:CLUD_REMOTE_PROXY_TOKEN, Env:CLUD_REMOTE_PROXY_MODEL, Env:CLUD_REMOTE_PROXY_BRIDGE -ErrorAction SilentlyContinue
 Get-Command hermes -All
 hermes --version
 hermes doctor
@@ -186,9 +198,11 @@ printf 'macOS=%s uname=%s real_arch=%s\n' "$OS_VER" "$UNAME_ARCH" "$REAL_ARCH"
 
 #### 2. Tier 1 — Modern Apple Silicon macOS (macOS 13 Ventura+, `arm64`) — All-in-One Bundled Package (Fastest)
 
-- **Primary (GUI + CLI all-in-one, signed & notarized, zero compilation):** install Nous Research's official **`HermesBundled-*-mac-arm64.dmg`** from `https://hermes-assets.nousresearch.com/releases/darwin/stable/` (or the latest `NousResearch/hermes-agent` release table, e.g., `HermesBundled-1.1.2-mac-arm64.dmg`), which pre-bundles all dependencies:
+- **Primary (GUI + CLI all-in-one, signed & notarized, zero compilation):** install Nous Research's official **`HermesBundled-*-mac-arm64.dmg`** by resolving the current version from `https://hermes-assets.nousresearch.com/releases/darwin/stable/latest-mac.yml` (or the latest `NousResearch/hermes-agent` release table, e.g., `HermesBundled-<ver>-mac-arm64.dmg`), which pre-bundles all dependencies:
   ```bash
-  DMG_URL="https://hermes-assets.nousresearch.com/releases/darwin/stable/HermesBundled-1.1.2-mac-arm64.dmg"
+  BASE_URL="https://hermes-assets.nousresearch.com/releases/darwin/stable"
+  VER="$(curl -fsSL "$BASE_URL/latest-mac.yml" | awk -F': ' '/^version:/ {gsub(/["'\''[:space:]]/, "", $2); print $2; exit}')"
+  DMG_URL="${BASE_URL}/HermesBundled-${VER}-mac-arm64.dmg"
   DMG_PATH="/tmp/$(basename "$DMG_URL")"
   curl -fsSL "$DMG_URL" -o "$DMG_PATH"
   MOUNT_DIR="$(hdiutil attach "$DMG_PATH" -nobrowse -readonly | awk '/\/Volumes\// {print substr($0, index($0, "/Volumes/"))}' | tail -1)"
@@ -231,11 +245,11 @@ Upstream `NousResearch/hermes-agent` does not support Mac OS X (`10.x`) or macOS
    - **Check the macOS `minos=11.0` boundary on 10.15 Catalina:** `hermes-slim` `darwin-x64` binaries (`python-build-standalone`, `macosx_11_0_x86_64` wheels, and bundled Node 26) target `minos=11.0`. Probe the staged Python, `cryptography` import, and Node. If `dyld` rejects `11.0`-targeted Mach-Os (or Node 26) on Catalina `10.15`, substitute a Catalina-compatible runtime — notably **Node `20.19.0`** (`https://nodejs.org/dist/v20.19.0/node-v20.19.0-darwin-x64.tar.gz`, Mach-O `minos=10.15.0`, the last Catalina-compatible LTS; SHA-256 `a8554af97d6491fdbdabe63d3a1cfb9571228d25a3ad9aed2df856facb131b20`, extracted into `~/.hermes-slim/frankenstein-node`) and a `10.15`-compatible Python if needed — while still pulling compatible wheels/packages from `hermes-slim` and `https://github.com/hermes-slim/wheels/releases/tag/latest`.
 3. **Overlay upstream `NousResearch/hermes-agent` app code onto the prebuilt dependencies:**
    - Check out the target `NousResearch/hermes-agent` ref into `~/.hermes-slim/frankenstein-app` (separate from `~/.hermes`).
-   - Install only missing/pure-Python requirements using `--no-deps` and `--find-links "$HOME/.hermes-slim/frankenstein-wheels"` (keeping prebuilt native extensions intact and avoiding Rust/OpenSSL source builds):
+   - Note that `hermes-slim` strips `pip` and `ensurepip` from its bundled Python, so `"$HS_PY" -m pip` is not available. Either rely directly on the `PYTHONPATH="$HOME/.hermes-slim/frankenstein-app:$SITE_PKGS"` overlay in `~/.local/bin/hermes` below, or install only missing/pure-Python requirements with `uv pip` using `--no-deps` and `--find-links "$HOME/.hermes-slim/frankenstein-wheels"` (keeping prebuilt native extensions intact and avoiding Rust/OpenSSL source builds):
      ```bash
      HS_PY="$HOME/.hermes-slim/current/python/bin/python"
      # Point HS_PY at your Catalina-compatible Python if dyld rejected the 11.0-targeted interpreter.
-     "$HS_PY" -m pip install --no-deps --find-links "$HOME/.hermes-slim/frankenstein-wheels" -e "$HOME/.hermes-slim/frankenstein-app"
+     uv pip install --python "$HS_PY" --no-deps --find-links "$HOME/.hermes-slim/frankenstein-wheels" -e "$HOME/.hermes-slim/frankenstein-app"
      ```
    - Wire `~/.local/bin/hermes` to launch the installed entrypoint via the pinned `$HS_PY` runtime, overlaid `PYTHONPATH`, and pinned Node (`20.19.0`) ahead of system `PATH`, and guard `hermes update` inside the wrapper so accidental self-updates cannot clobber the Frankenstein stack:
      ```bash
@@ -275,7 +289,9 @@ env -u OPENAI_API_KEY -u OPENAI_BASE_URL \
   -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL \
   -u ANTHROPIC_MODEL -u ANTHROPIC_DEFAULT_OPUS_MODEL -u ANTHROPIC_DEFAULT_SONNET_MODEL -u ANTHROPIC_DEFAULT_HAIKU_MODEL \
   -u CLAUDE_CODE_SUBAGENT_MODEL -u CLAUDE_CODE_MAX_CONTEXT_TOKENS -u CLAUDE_CODE_AUTO_COMPACT_WINDOW \
-  -u CLAUDE_CONFIG_DIR -u ANTHROPIC_CONFIG_DIR -u CODEX_HOME \
+  -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY \
+  -u CLAUDE_CONFIG_DIR -u ANTHROPIC_CONFIG_DIR -u CODEX_HOME -u OPENCODE_CONFIG_DIR -u OPENCODE_CONFIG_CONTENT \
+  -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME \
   -u CLUD_REMOTE_PROXY_ORIGIN -u CLUD_REMOTE_PROXY_TOKEN \
   -u CLUD_REMOTE_PROXY_MODEL -u CLUD_REMOTE_PROXY_BRIDGE \
   hermes --version && \
@@ -283,7 +299,9 @@ env -u OPENAI_API_KEY -u OPENAI_BASE_URL \
   -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL \
   -u ANTHROPIC_MODEL -u ANTHROPIC_DEFAULT_OPUS_MODEL -u ANTHROPIC_DEFAULT_SONNET_MODEL -u ANTHROPIC_DEFAULT_HAIKU_MODEL \
   -u CLAUDE_CODE_SUBAGENT_MODEL -u CLAUDE_CODE_MAX_CONTEXT_TOKENS -u CLAUDE_CODE_AUTO_COMPACT_WINDOW \
-  -u CLAUDE_CONFIG_DIR -u ANTHROPIC_CONFIG_DIR -u CODEX_HOME \
+  -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC -u CLAUDE_CODE_USE_BEDROCK -u CLAUDE_CODE_USE_VERTEX -u CLAUDE_CODE_USE_FOUNDRY \
+  -u CLAUDE_CONFIG_DIR -u ANTHROPIC_CONFIG_DIR -u CODEX_HOME -u OPENCODE_CONFIG_DIR -u OPENCODE_CONFIG_CONTENT \
+  -u XDG_CONFIG_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME -u XDG_CACHE_HOME \
   -u CLUD_REMOTE_PROXY_ORIGIN -u CLUD_REMOTE_PROXY_TOKEN \
   -u CLUD_REMOTE_PROXY_MODEL -u CLUD_REMOTE_PROXY_BRIDGE \
   hermes doctor

@@ -554,8 +554,10 @@ and `key-request` with 409 `proxy_only`, and this client advertises only `proxy`
 and has no handler for control or PTY events. A server that does not echo the
 mode cannot ask for that consent, so the client stops rather than connect.
 
-On approval the client starts `clud --claude --safe` in the user's terminal, with
-the environment in [Ephemeral inference](#ephemeral-inference). `--safe` is required:
+On approval the client starts `clud --claude --safe` (or `--harness opencode`
+when `CLUD_REMOTE_HARNESS=opencode` or `--harness opencode` is selected, #3529)
+in the user's terminal, with the environment in [Ephemeral inference](#ephemeral-inference).
+`--safe` is required:
 every reply comes through the operator's server, so a tool call must stop at the
 user's own permission prompt. Even so, the server's replies can propose commands,
 so this mode still means trusting the operator. Ctrl+C then belongs to
@@ -583,10 +585,11 @@ back to a smaller unrecognized-model cap (#3141).
 The bearer is an ephemeral server capability, never an OpenRouter/provider key.
 The real OpenRouter credential remains on clud.bot.
 
-Claude and Codex configuration paths point into a session-owned temporary
-configuration directory; no credential is written there. It holds a seeded
-Claude `.claude.json` marking onboarding complete, an explicit empty
-`settings.json` (`{}`), and the remote-session Claude bundle
+Claude, Codex, and OpenCode (`OPENCODE_CONFIG_DIR` plus
+`XDG_{CONFIG,DATA,STATE,CACHE}_HOME`) configuration paths point into a
+session-owned temporary configuration directory; no credential is written there.
+For Claude it holds a seeded `.claude.json` marking onboarding complete, an
+explicit empty `settings.json` (`{}`), and the remote-session Claude bundle
 (`skills::supported_remote_skills(Claude)`, which includes remote-only skills
 gated by `HarnessCapability::RemoteSession` such as `clud-hermes-install` that
 are excluded from local homes) directly under
@@ -595,15 +598,24 @@ so `--setting-sources user` loads them under their canonical unqualified names
 (without `--plugin-dir` `<plugin>:<skill>` namespacing and without reading
 `$HOME/.claude` or project/local settings; #3378), and appends the remote
 session safety directive forbidding deletion or overwrite of existing user
-settings without an explicit user request. clud's launch-scope picker stays out of the
+settings without an explicit user request. For OpenCode,
+`SessionProxy::seed_agent_config` seeds the remote-only skills (including
+`clud-hermes-install/SKILL.md`) under `$OPENCODE_CONFIG_DIR/skills/` and writes
+`$OPENCODE_CONFIG_DIR/remote-session-instructions.md` carrying
+`REMOTE_SESSION_DIRECTIVE` and the seeded skill path; `opencode_harness::prepare_child`
+adds both files to `OPENCODE_CONFIG_CONTENT`'s `instructions` array (preserving
+any existing entries without duplicates) while pinning `provider.clud` to the
+session proxy bearer and omitting Claude-only `--setting-sources` (#3529, #3637).
+clud's launch-scope picker stays out of the
 way. Claude's per-folder trust check still appears: it is a safety decision, not
 a credential. A missing Claude Code still prompts to install it. A nested `clud -p`
 launch recognizes the private `CLUD_REMOTE_PROXY_ORIGIN`,
 `CLUD_REMOTE_PROXY_TOKEN` and `CLUD_REMOTE_PROXY_MODEL` environment context before
-credential-based provider selection. It uses the direct Claude wire protocol,
-bypasses local credential-store construction, restricts setting sources to the
-isolated `CLAUDE_CONFIG_DIR` (`--setting-sources user`), disables status-line
-settings discovery, and refuses alternate providers,
+credential-based provider selection. It uses the direct Claude wire protocol
+(with either the foreground Claude or OpenCode harness),
+bypasses local credential-store construction, restricts Claude setting sources to
+the isolated `CLAUDE_CONFIG_DIR` (`--setting-sources user`), disables status-line
+settings discovery, and refuses alternate providers/harnesses,
 background launches and explicit settings overrides. All normal launches still
 use the canonical LaunchPlan and runner. The remote route never falls back to a
 local provider if the proxy refuses a request.

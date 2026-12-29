@@ -15,6 +15,7 @@ import os
 import platform
 import tarfile
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,8 @@ import pytest
 
 from ci.ci_types import EnvDict
 from ci.platforms import IS_MACOS, IS_WINDOWS
+from src.clud import _env as clud_env
+from src.clud._env import EnvKey
 from tests import process
 from tests._timeouts import scaled
 from tests.integration._daemon_helpers import stop_daemon
@@ -134,15 +137,47 @@ def _run_installer(tmp_path: Path, env: dict[str, str], route: str) -> process.C
     )
 
 
+@pytest.fixture(scope="module")
+def daemon_state_dir(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    root = tmp_path_factory.mktemp("codex-installer-daemon")
+    daemon_home = root / "home"
+    daemon_home.mkdir()
+    state_dir = root / "state"
+    binary = Path(clud_env.get(EnvKey.CLUD_TEST_BINARY) or "/build/target/debug/clud")
+    env = clud_env.child_env(
+        values={
+            EnvKey.HOME: str(daemon_home),
+            EnvKey.CLUD_DAEMON_STATE_DIR: str(state_dir),
+            EnvKey.CLUD_DAEMON_TEST_MODE: "1",
+        }
+    )
+    if not IS_WINDOWS:
+        # Boot the shared daemon under a module-scoped HOME so per-test tmp_path
+        # cleanup does not delete the daemon's versioned image between cases.
+        started = process.run(
+            [str(binary), "daemon", "api-info", "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert started.returncode == 0, started.stdout + started.stderr
+    try:
+        yield state_dir
+    finally:
+        if not IS_WINDOWS and (state_dir / "daemon.json").is_file():
+            stop_daemon(binary, state_dir, env)
+
+
 @pytest.mark.parametrize("route", ["foreground", "daemon"])
 @pytest.mark.parametrize("prior", ["none", "stale", "complete"])
 @pytest.mark.skipif(IS_WINDOWS, reason="upstream install.sh supports macOS and Linux")
 def test_pinned_codex_installer_in_clud_child_environment(
-    tmp_path: Path, prior: str, route: str
+    tmp_path: Path, daemon_state_dir: Path, prior: str, route: str
 ) -> None:
     fixture = _fixture(tmp_path)
     home, env, temporary = fixture.home, fixture.env, fixture.temporary
-    state_dir = tmp_path / "daemon-state"
+    state_dir = daemon_state_dir if route == "daemon" else tmp_path / "daemon-state"
     env["CLUD_DAEMON_STATE_DIR"] = str(state_dir)
     env["CLUD_DAEMON_TEST_MODE"] = "1"
     standalone = home / ".codex" / "packages" / "standalone"
@@ -154,31 +189,26 @@ def test_pinned_codex_installer_in_clud_child_environment(
         (standalone / ".current.old").symlink_to("missing")
         bin_dir.mkdir(parents=True)
         (bin_dir / ".codex.old").symlink_to("missing")
-    try:
-        if prior == "complete":
-            first = _run_installer(tmp_path, env, route)
-            assert first.returncode == 0, f"stdout:\n{first.stdout}\nstderr:\n{first.stderr}"
+    if prior == "complete":
+        first = _run_installer(tmp_path, env, route)
+        assert first.returncode == 0, f"stdout:\n{first.stdout}\nstderr:\n{first.stderr}"
 
-        result = _run_installer(tmp_path, env, route)
-        assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
-        target = releases / f"{VERSION}-{TARGET}"
-        assert (standalone / "current").resolve() == target.resolve()
-        assert (bin_dir / "codex").resolve() == (target / "bin" / "codex").resolve()
-        assert not list(releases.glob(".staging.*"))
-        assert not list(standalone.glob(".current.*"))
-        assert not list(bin_dir.glob(".codex.*"))
-        # The daemon route reports the child's exit before the installer's EXIT trap
-        # is guaranteed to have finished removing its mktemp directory on a loaded
-        # runner, so wait on that observable condition up to a generous ceiling.
-        budget = scaled(30)
-        assert budget is not None
-        deadline = time.monotonic() + budget
+    result = _run_installer(tmp_path, env, route)
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    target = releases / f"{VERSION}-{TARGET}"
+    assert (standalone / "current").resolve() == target.resolve()
+    assert (bin_dir / "codex").resolve() == (target / "bin" / "codex").resolve()
+    assert not list(releases.glob(".staging.*"))
+    assert not list(standalone.glob(".current.*"))
+    assert not list(bin_dir.glob(".codex.*"))
+    # The daemon route reports the child's exit before the installer's EXIT trap
+    # is guaranteed to have finished removing its mktemp directory on a loaded
+    # runner, so wait on that observable condition up to a generous ceiling.
+    budget = scaled(30)
+    assert budget is not None
+    deadline = time.monotonic() + budget
+    left = list(temporary.iterdir())
+    while left and time.monotonic() < deadline:
+        time.sleep(0.1)
         left = list(temporary.iterdir())
-        while left and time.monotonic() < deadline:
-            time.sleep(0.1)
-            left = list(temporary.iterdir())
-        assert not left, f"installer left an mktemp directory {left}; stderr:\n{result.stderr}"
-    finally:
-        if route == "daemon":
-            binary = Path(os.environ.get("CLUD_TEST_BINARY", "/build/target/debug/clud"))
-            stop_daemon(binary, state_dir, env)
+    assert not left, f"installer left an mktemp directory {left}; stderr:\n{result.stderr}"

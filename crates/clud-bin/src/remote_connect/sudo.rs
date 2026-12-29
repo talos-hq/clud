@@ -142,12 +142,54 @@ impl Link {
     }
 }
 
+/// Guard held while terminal echo is suppressed during password entry.
+struct EchoLease {
+    _real: Option<EchoGuard>,
+    #[cfg(test)]
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl EchoLease {
+    fn real(guard: EchoGuard) -> Self {
+        Self {
+            _real: Some(guard),
+            #[cfg(test)]
+            on_drop: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn test(on_drop: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            _real: None,
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for EchoLease {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
+#[cfg(test)]
+struct TestEchoHooks {
+    suppress_echo: Box<dyn Fn() -> io::Result<EchoLease> + Send>,
+    flush_stdin: Box<dyn Fn() + Send>,
+}
+
 pub(super) struct Sudo {
     link: Option<Link>,
     phase: Phase,
     request: Option<String>,
     /// Held only while the password is being typed.
-    echo: Option<EchoGuard>,
+    echo: Option<EchoLease>,
+    #[cfg(test)]
+    test_echo: Option<TestEchoHooks>,
     user: String,
     /// Sanitized friendly name of the operator requesting/holding sudo.
     operator: String,
@@ -165,10 +207,35 @@ impl Sudo {
             phase: Phase::Idle,
             request: None,
             echo: None,
+            #[cfg(test)]
+            test_echo: None,
             user,
             operator: super::DEFAULT_OPERATOR.to_owned(),
             holding: false,
         }
+    }
+
+    #[cfg(test)]
+    fn with_test_echo(mut self, hooks: TestEchoHooks) -> Self {
+        self.test_echo = Some(hooks);
+        self
+    }
+
+    fn suppress_echo(&self) -> io::Result<EchoLease> {
+        #[cfg(test)]
+        if let Some(hooks) = &self.test_echo {
+            return (hooks.suppress_echo)();
+        }
+        console_echo::suppress_stdin_echo().map(EchoLease::real)
+    }
+
+    fn flush_stdin(&self) {
+        #[cfg(test)]
+        if let Some(hooks) = &self.test_echo {
+            (hooks.flush_stdin)();
+            return;
+        }
+        console_echo::flush_stdin();
     }
 
     /// A new PTY's leader connected.
@@ -277,7 +344,7 @@ impl Sudo {
 
     fn ask_password(&mut self, attempt: u8, console: &Console) -> Option<Value> {
         // No way to hide the typing means no password is asked for.
-        let Ok(guard) = console_echo::suppress_stdin_echo() else {
+        let Ok(guard) = self.suppress_echo() else {
             return Some(self.finish(
                 Wire::Unavailable,
                 "[clud] Cannot hide typing on this terminal; sudo was not enabled.",
@@ -345,7 +412,7 @@ impl Sudo {
             (Reply::NeedsPassword, Phase::Probing) => {
                 // Discard uncommitted local typing (e.g. `sudo` typed into a
                 // watch-only terminal) before asking `[y/N]` (#3039).
-                console_echo::flush_stdin();
+                self.flush_stdin();
                 let [first, second, question] = consent_lines(Some(&self.operator));
                 console.line(first);
                 console.line(second);
@@ -365,7 +432,7 @@ impl Sudo {
                 Some(self.event(Wire::Active(None)))
             }
             (Reply::Wrong, Phase::Validating(attempt)) if attempt < leader::MAX_ATTEMPTS => {
-                console_echo::flush_stdin();
+                self.flush_stdin();
                 console.line(format!(
                     "Sorry, that password was not accepted ({attempt} of {}).",
                     leader::MAX_ATTEMPTS

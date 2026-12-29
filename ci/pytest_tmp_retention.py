@@ -53,6 +53,8 @@ def _managed_basetemp(config: pytest.Config) -> Path | None:
 
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    if hasattr(session.config, "workerinput"):
+        return
     if exitstatus != 0:
         return
     basetemp = _managed_basetemp(session.config)
@@ -61,6 +63,8 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus: int, config: pytest.Config) -> None:
+    if hasattr(config, "workerinput"):
+        return
     if exitstatus == 0:
         return
     factory = getattr(config, "_tmp_path_factory", None)

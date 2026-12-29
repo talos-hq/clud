@@ -165,7 +165,13 @@ def read_kitty_paste_helper(paste_helper: Path | None) -> bytes:
 
 
 def add_kitty_bundle(
-    wheel: Path, bundle: Path, config: Path, target: str, paste_helper: Path | None = None
+    wheel: Path,
+    bundle: Path,
+    config: Path,
+    target: str,
+    paste_helper: Path | None = None,
+    *,
+    compresslevel: int | None = None,
 ) -> None:
     """Atomically add the Windows GUI bundle and regenerate wheel RECORD.
 
@@ -194,4 +200,4 @@ def add_kitty_bundle(
             return None
         return data
 
-    rewrite_wheel(wheel, drop_stale_bundle, add=added)
+    rewrite_wheel(wheel, drop_stale_bundle, add=added, compresslevel=compresslevel)
