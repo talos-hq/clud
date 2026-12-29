@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import json
 import socket
-import sys
 import time
 from pathlib import Path
 
@@ -37,10 +36,6 @@ from tests import process
 from tests._timeouts import scaled_float
 
 from ._daemon_helpers import copy_launcher, stop_daemon
-
-# Ensure the env-isolation helper from the registry-concurrency suite is
-# importable — its `_registry_env` does the right CLUD_SESSION_DB pinning.
-sys.path.insert(0, str(Path(__file__).parent))
 
 pytestmark = pytest.mark.integration
 

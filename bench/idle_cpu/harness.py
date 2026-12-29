@@ -144,6 +144,8 @@ def _start_daemon(clud_binary: Path, env: dict[str, str], state_dir: Path, workd
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
         check=False,
     )
@@ -174,6 +176,8 @@ def _launch_session(
         capture=True,
         stderr=PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     return LaunchedSession(process=proc, session_id=_read_session_id(proc))
 
@@ -334,6 +338,8 @@ def _head() -> str:
         cwd=ROOT,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=True,
         timeout=30,
     )

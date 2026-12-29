@@ -27,32 +27,37 @@ a blocking read — the same non-blocking-streaming rationale that clud's
 from __future__ import annotations
 
 import asyncio
-import codecs
-import hashlib
 import http.client
 import json
 import logging
 import os
-import re
 import secrets
 import shlex
-import shutil
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
 
 import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
-from mcp.server.session import ServerSession
 
+from clud import _mcp_helpers as _h
+from clud import _mcp_sessions as _sessions
 from clud import mcp_validate as v
+from clud._mcp_helpers import (
+    ApiDiscoveryResult as _ApiDiscoveryResult,
+)
+from clud._mcp_helpers import (
+    ApiResponse,
+    SessionError,
+    TurnWaitResult,
+)
+from clud._mcp_helpers import (
+    dump_payload as _dump,
+)
 from clud.backend_protocol import (
     AgentCard,
     AgentUpdate,
@@ -60,23 +65,16 @@ from clud.backend_protocol import (
     Backend,
     BoardPage,
     BoardPost,
-    CollectedEvents,
-    CreatedSession,
-    CreateSession,
     DaemonEndpoint,
-    EventPage,
     HttpMethod,
     InjectionKind,
     InjectionReply,
     InjectTurn,
-    RepoLocation,
-    SessionEvent,
     SessionRecord,
-    SubmittedTurn,
-    SubmitTurn,
-    TurnState,
-    UnreadableSession,
     WirePayload,
+)
+from clud.backend_protocol import (
+    SessionEvent as SessionEvent,
 )
 from clud.serve_mcp import GatewayManager
 
@@ -133,84 +131,7 @@ server = MCPServer(
 
 
 def _build_argv(prompt: str, backend: str, model: str, extra_flags: str) -> list[str]:
-    """Assemble the clud argv for a prompt run."""
-    argv = [os.environ.get("CLUD_BIN", "clud"), "-p", prompt]
-    try:
-        parsed_backend = Backend.from_wire(backend)
-    except ValueError:
-        parsed_backend = None
-    if parsed_backend is Backend.CODEX:
-        argv.append("--codex")
-    elif parsed_backend is Backend.CLAUDE:
-        argv.append("--claude")
-    elif parsed_backend is Backend.ANTIGRAVITY:
-        argv.append("--antigravity")
-    if model:
-        argv.extend(("--model", model))
-    if extra_flags:
-        argv.extend(shlex.split(extra_flags))
-    return argv
-
-
-def _resolve_cwd(raw: str, default: str) -> str:
-    """Expand ``~``/env vars and make a cwd absolute (relative to the bridge's cwd).
-
-    The daemon's ``/v1/sessions`` contract only accepts an absolute, existing
-    cwd, so a bare ``~`` or relative path must be normalised before it is sent.
-    """
-    value = (raw or "").strip()
-    if not value:
-        return default
-    value = os.path.expandvars(os.path.expanduser(value))
-    if not os.path.isabs(value):
-        value = os.path.join(os.getcwd(), value)
-    # Normalise separators, not just make it absolute. `~/work` and `rel/dir`
-    # expand to `C:\\Users\\x/work` on Windows -- a mixed-separator path that
-    # most APIs tolerate and no reader or comparison does. The docstring above
-    # already promised a normalised value.
-    return os.path.normpath(value)
-
-
-async def _stream_and_capture(proc: asyncio.subprocess.Process, ctx: Context) -> str:
-    """Pump stdout+stderr to the client and accumulate the full transcript."""
-    parts: list[str] = []
-    total = 0
-    log_count = 0
-
-    async def _pump(stream: asyncio.StreamReader | None, label: str) -> None:
-        nonlocal total, log_count
-        if stream is None:
-            return
-        # One incremental decoder and line carry per stream, so a character or
-        # line split across reads is not mangled (#1916).
-        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        carry = ""
-        logging = True
-        while True:
-            chunk = await stream.read(8192)
-            text = decoder.decode(chunk, final=not chunk)
-            if total < _RESULT_CHAR_CAP:
-                parts.append(text)
-                total += len(text)
-            carry += text
-            lines = carry.split("\n")
-            carry = "" if not chunk else lines.pop()
-            for line in lines:
-                # Stop forwarding logs at the cap or on a logging failure, but
-                # keep reading until EOF so the child's pipe never fills and
-                # blocks it (#1914).
-                if not logging or log_count >= _LOG_LINE_CAP or not line.strip():
-                    continue
-                log_count += 1
-                try:
-                    await ctx.info(f"[{label}] {line.rstrip()}")
-                except Exception:  # logging must never kill a run
-                    logging = False
-            if not chunk:
-                break
-
-    await asyncio.gather(_pump(proc.stdout, "stdout"), _pump(proc.stderr, "stderr"))
-    return "".join(parts)[:_RESULT_CHAR_CAP]
+    return _h.build_argv(os.environ.get("CLUD_BIN", "clud"), prompt, backend, model, extra_flags)
 
 
 @server.tool()
@@ -242,7 +163,7 @@ async def run(
         extra_flags: Optional space-separated extra clud flags to pass through.
     """
     clud_bin = os.environ.get("CLUD_BIN", "clud")
-    workdir = _resolve_cwd(cwd, "") if cwd else None
+    workdir = _h.resolve_cwd(cwd, "") if cwd else None
     rejected = v.first_error(
         v.check_prompt(prompt, "run"),
         v.check_backend(backend, "run"),
@@ -277,7 +198,12 @@ async def run(
         return f"error: failed to launch clud: {exc}"
 
     try:
-        output = await asyncio.wait_for(_stream_and_capture(proc, ctx), timeout=timeout)
+        output = await asyncio.wait_for(
+            _h.stream_and_capture(
+                proc, ctx, result_char_cap=_RESULT_CHAR_CAP, log_line_cap=_LOG_LINE_CAP
+            ),
+            timeout=timeout,
+        )
     except asyncio.TimeoutError:
         try:
             proc.kill()
@@ -332,37 +258,6 @@ _TERMINAL_SESSION_STATES = frozenset({"idle", "failed", "terminated"})
 #: Turn states that mean "this turn is over, for good or ill".
 
 
-class SessionError(RuntimeError):
-    """A session lifecycle call failed, carrying the handle when one exists."""
-
-    def __init__(self, message: str, session_id: str = "") -> None:
-        super().__init__(message)
-        self.session_id = session_id
-
-    def payload(self) -> WirePayload:
-        out = WirePayload({"error": str(self)})
-        if self.session_id:
-            out["session_id"] = self.session_id
-        return v.normalize(out)
-
-
-def _dump(payload: object) -> str:
-    """Serialize a tool result in the ``{ok, code, message, fix}`` shape."""
-    normalized: object = v.normalize(WirePayload(payload)) if isinstance(payload, dict) else payload
-    try:
-        return json.dumps(normalized, indent=2, default=str)
-    except (TypeError, ValueError):
-        return json.dumps({"error": "result was not JSON-serializable"})
-
-
-_SUPPORTED_API_VERSION = "v1"
-_VERSION_DIR_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)")
-
-
-class _ProtocolIncompatibleError(RuntimeError):
-    """The running daemon speaks an HTTP API version this bridge cannot drive."""
-
-
 def _clud_bin() -> str:
     return os.environ.get("CLUD_BIN", "clud")
 
@@ -375,249 +270,12 @@ def _daemon_state_dir() -> Path:
     return Path.home() / ".clud" / "state"
 
 
-def _is_daemon_version_skew(err_text: str) -> bool:
-    """Whether ``clud daemon api-info`` failed because the live daemon is newer."""
-    lowered = err_text.lower()
-    return "newer than this clud" in lowered or "cannot compare" in lowered
-
-
-def _is_antigravity_subcommand_error(err_text: str) -> bool:
-    """Whether ``clud daemon api-info`` failed on a saved Antigravity default."""
-    return "antigravity cannot be combined" in err_text.lower()
-
-
 _CLI_API_INFO_TIMEOUT = 30.0
 _CLI_DRY_RUN_TIMEOUT = 60.0
 
 
-class _ProcOutput(NamedTuple):
-    stdout: bytes
-    stderr: bytes
-
-
-async def _communicate_bounded(proc: asyncio.subprocess.Process, timeout: float) -> _ProcOutput:
-    """Run ``proc.communicate()`` with a hard timeout, killing and reaping on expiry."""
-    try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        return _ProcOutput(out, err)
-    except asyncio.TimeoutError:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
-        except asyncio.TimeoutError:
-            pass
-        raise
-
-
-@dataclass(frozen=True)
-class _ApiDiscoveryResult:
-    endpoint: DaemonEndpoint | None
-    error: str = ""
-
-
-@dataclass(frozen=True, order=True)
-class _SemverKey:
-    major: int
-    minor: int
-    patch: int
-
-
-@dataclass(frozen=True)
-class ApiResponse:
-    status: int
-    payload: object
-
-
-@dataclass(frozen=True)
-class _StartedTurn:
-    session_id: str
-    turn_id: str
-
-
-@dataclass(frozen=True)
-class TurnWaitResult:
-    record: SessionRecord
-    waited_s: float
-
-
-@dataclass(frozen=True)
-class _PolledSession:
-    session_id: str
-    record: SessionRecord | UnreadableSession
-
-
-@dataclass(frozen=True)
-class _WaitAnyResult:
-    records: tuple[_PolledSession, ...]
-    waited_s: float
-
-
-@dataclass(frozen=True)
-class _WaitAnyPartition:
-    sealed: tuple[str, ...]
-    still_running: tuple[WirePayload, ...]
-    unreadable: tuple[WirePayload, ...]
-
-
-@dataclass(frozen=True)
-class ResolvedStart:
-    endpoint: DaemonEndpoint
-    session_id: str
-    turn_id: str
-
-
-@dataclass(frozen=True)
-class _CursorState:
-    cursor: int
-    first_read_done: bool
-
-
-@dataclass(frozen=True)
-class _GitDirInfo:
-    worktree_root: Path
-    git_dir: Path
-
-
-@dataclass(frozen=True)
-class _StatusLocation:
-    parent: str | None
-    reported_cwd: str | None
-    probe_cwd: str
-
-
 async def _run_api_info_cli(clud_bin: str, *extra_args: str) -> _ApiDiscoveryResult:
-    """Invoke ``<clud_bin> [*extra_args] daemon api-info --json``."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            clud_bin,
-            *extra_args,
-            "daemon",
-            "api-info",
-            "--json",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except FileNotFoundError:
-        return _ApiDiscoveryResult(None, f"clud binary '{clud_bin}' not found")
-    try:
-        out, err = await _communicate_bounded(proc, _CLI_API_INFO_TIMEOUT)
-    except asyncio.TimeoutError:
-        return _ApiDiscoveryResult(
-            None, f"clud daemon api-info timed out after {int(_CLI_API_INFO_TIMEOUT)}s"
-        )
-    if proc.returncode != 0:
-        return _ApiDiscoveryResult(None, err.decode("utf-8", "replace").strip())
-    try:
-        return _ApiDiscoveryResult(DaemonEndpoint.from_discovery(json.loads(out)))
-    except (ValueError, UnicodeError) as exc:
-        raise RuntimeError(f"unexpected api-info payload: {exc}") from exc
-
-
-async def _discover_api_via_cli(clud_bin: str) -> _ApiDiscoveryResult:
-    """Run ``<clud_bin> daemon api-info --json``, retrying legacy Antigravity refusal."""
-    found = await _run_api_info_cli(clud_bin)
-    if found.endpoint is not None or not _is_antigravity_subcommand_error(found.error):
-        return found
-    retry = await _run_api_info_cli(clud_bin, "--harness", "default")
-    if retry.endpoint is not None:
-        return _ApiDiscoveryResult(retry.endpoint)
-    return _ApiDiscoveryResult(None, retry.error or found.error)
-
-
-# stringly: edge
-async def _probe_v1_health(endpoint: DaemonEndpoint, daemon_version: str | None) -> bool:
-    """Verify the loopback daemon is alive, authenticated, and speaks ``/v1``."""
-    try:
-        resp = await _api(endpoint, HttpMethod.GET, "/v1/health")
-    except OSError:
-        return False
-    status, payload = resp.status, resp.payload
-    if status != 200 or not isinstance(payload, dict) or payload.get("status") != "ok":
-        return False
-    api_version = payload.get("api_version")
-    if api_version == _SUPPORTED_API_VERSION:
-        return True
-    if isinstance(api_version, str) and api_version:
-        version_note = f" (version {daemon_version})" if daemon_version else ""
-        raise _ProtocolIncompatibleError(
-            f"daemon at {endpoint.base_url}{version_note} serves API {api_version!r}, "
-            f"incompatible with this MCP bridge (requires '{_SUPPORTED_API_VERSION}'); "
-            "upgrade with `uv tool upgrade clud`"
-        )
-    return False
-
-
-async def _discover_api_from_state_dir() -> DaemonEndpoint | None:
-    """Read ``daemon.json`` directly and verify liveness + ``/v1`` compatibility."""
-    info_path = _daemon_state_dir() / "daemon.json"
-    try:
-        payload = json.loads(info_path.read_text(encoding="utf-8"))
-        info = DaemonEndpoint.from_daemon_info(payload)
-        endpoint, daemon_version = info.endpoint, info.version
-    except (OSError, ValueError):
-        return None
-    if await _probe_v1_health(endpoint, daemon_version):
-        return endpoint
-    return None
-
-
-def _version_dir_sort_key(name: str) -> _SemverKey:
-    match = _VERSION_DIR_RE.match(name)
-    if not match:
-        return _SemverKey(0, 0, 0)
-    return _SemverKey(int(match.group(1)), int(match.group(2)), int(match.group(3)))
-
-
-def _resolved_path_str(raw: str) -> str:
-    found = shutil.which(raw) or raw
-    try:
-        return str(Path(found).resolve())
-    except OSError:
-        return found
-
-
-def _candidate_clud_bins(exclude: str) -> list[str]:
-    """Installed ``clud`` executables to try when ``CLUD_BIN`` is unset."""
-    from clud.platforms import exe_name as platform_exe_name
-
-    exe_name = platform_exe_name("clud")
-    paths: list[Path] = []
-    versions_dir = _daemon_state_dir() / "versions"
-    if versions_dir.is_dir():
-        try:
-            entries = sorted(
-                (entry for entry in versions_dir.iterdir() if entry.is_dir()),
-                key=lambda entry: (_version_dir_sort_key(entry.name), entry.name),
-                reverse=True,
-            )
-            paths.extend(entry / "image" / exe_name for entry in entries)
-        except OSError:
-            pass
-    home = Path.home()
-    paths.extend((home / ".local" / "bin" / exe_name, home / ".cargo" / "bin" / exe_name))
-    seen = {_resolved_path_str(exclude)}
-    candidates: list[str] = []
-    for path in paths:
-        if not path.is_file():
-            continue
-        key = _resolved_path_str(str(path))
-        if key not in seen:
-            seen.add(key)
-            candidates.append(str(path))
-    return candidates
-
-
-def _allow_state_dir_fallback(cli_err: str, explicit_bin: bool, explicit_state_dir: bool) -> bool:
-    """Whether CLI failure may fall back to reading ``daemon.json`` directly."""
-    return (
-        _is_daemon_version_skew(cli_err)
-        or _is_antigravity_subcommand_error(cli_err)
-        or explicit_state_dir
-        or not explicit_bin
-    )
+    return await _h.run_api_info_cli(clud_bin, *extra_args, timeout=_CLI_API_INFO_TIMEOUT)
 
 
 async def _discover_api() -> DaemonEndpoint:
@@ -631,57 +289,31 @@ async def _discover_api() -> DaemonEndpoint:
     (``api_version == "v1"``) rather than failing or downgrading the daemon.
     """
     clud_bin = _clud_bin()
-    found = await _discover_api_via_cli(clud_bin)
+    found = await _sessions.discover_api_via_cli(_HOST, clud_bin)
     if found.endpoint is not None:
         return found.endpoint
     cli_err = found.error
     explicit_bin = bool(os.environ.get("CLUD_BIN", "").strip())
     explicit_state_dir = bool(os.environ.get("CLUD_DAEMON_STATE_DIR", "").strip())
-    if _allow_state_dir_fallback(cli_err, explicit_bin, explicit_state_dir):
-        direct = await _discover_api_from_state_dir()
+    if _h.allow_state_dir_fallback(cli_err, explicit_bin, explicit_state_dir):
+        direct = await _sessions.discover_api_from_state_dir(
+            _HOST,
+        )
         if direct is not None:
             return direct
     if not explicit_bin:
         for candidate in _candidate_clud_bins(clud_bin):
-            candidate_found = await _discover_api_via_cli(candidate)
+            candidate_found = await _sessions.discover_api_via_cli(_HOST, candidate)
             if candidate_found.endpoint is not None:
                 return candidate_found.endpoint
     raise RuntimeError(f"clud daemon api-info failed: {cli_err}")
 
 
-def _http_json(
-    endpoint: DaemonEndpoint,
-    method: HttpMethod,
-    path: str,
-    body=None,
-    headers: dict | None = None,
-) -> ApiResponse:
-    """Blocking JSON HTTP call against the loopback daemon API."""
-    req = urllib.request.Request(endpoint.base_url + path, method=method.to_wire())
-    req.add_header("Authorization", "Bearer " + endpoint.token)
-    for name, value in (headers or {}).items():
-        req.add_header(name, value)
-    data = None
-    if body is not None:
-        req.add_header("Content-Type", "application/json")
-        data = json.dumps(body).encode()
-    try:
-        with urllib.request.urlopen(req, data=data, timeout=_HTTP_TIMEOUT) as resp:
-            raw = resp.read().decode()
-            return ApiResponse(resp.status, json.loads(raw) if raw else None)
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode()
-        try:
-            return ApiResponse(exc.code, json.loads(raw))
-        except json.JSONDecodeError:
-            return ApiResponse(exc.code, {"error": raw})
-
-
 async def _api(
     endpoint: DaemonEndpoint, method: HttpMethod, path: str, body=None, headers=None
 ) -> ApiResponse:
-    """Off-loop wrapper around :func:`_http_json`."""
-    return await asyncio.to_thread(_http_json, endpoint, method, path, body, headers)
+    """Off-loop wrapper around :func:`_h.http_json`."""
+    return await asyncio.to_thread(_h.http_json, endpoint, method, path, body, headers)
 
 
 async def _board_api(
@@ -696,71 +328,10 @@ async def _board_api(
     try:
         return await _api(endpoint, method, path, body, headers)
     except Exception as exc:  # any transport failure must reach the caller as text
-        detail = _describe_exc(exc)
+        detail = _h.describe_exc(exc)
         return ApiResponse(
             0, {"error": f"daemon API unreachable: {endpoint.base_url}{path}: {detail}"}
         )
-
-
-def _describe_exc(exc: BaseException) -> str:
-    """``TypeName: message``; never empty even when ``str(exc)`` is."""
-    reason = getattr(exc, "reason", None)
-    text = str(reason if reason is not None else exc).strip()
-    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
-
-
-def _append_fragment(deduped: list[str], part: str) -> None:
-    if part and (not deduped or deduped[-1].strip() != part.strip()):
-        deduped.append(part)
-
-
-def _flush_deltas(deduped: list[str], pending: list[str]) -> None:
-    if not pending:
-        return
-    combined = "".join(pending)
-    pending.clear()
-    _append_fragment(deduped, combined)
-
-
-def _extract_text(events: tuple[SessionEvent, ...]) -> str:
-    """Best-effort plain-text answer assembled from normalised backend events."""
-    # A headless run's final `result` line echoes the last assistant message, so
-    # the raw concatenation duplicates the answer. Collapse adjacent identical
-    # blocks (whitespace-insensitive) without touching genuinely repeated prose
-    # that is separated by other text. For Antigravity, streamed `step_update`
-    # deltas supply mid-run partial text when a turn has no final
-    # `backend_result` yet.
-    turns_with_result = {
-        event.turn_id
-        for event in events
-        if event.result is not None and event.result.response is not None
-    }
-    deduped: list[str] = []
-    pending_deltas: list[str] = []
-    pending_turn: str | None = None
-    for event in events:
-        delta = None if event.turn_id in turns_with_result else event.antigravity_text_delta()
-        if delta is not None:
-            if pending_deltas and pending_turn != event.turn_id:
-                _flush_deltas(deduped, pending_deltas)
-            pending_turn = event.turn_id
-            pending_deltas.append(delta)
-            continue
-        _flush_deltas(deduped, pending_deltas)
-        for part in event.text_fragments():
-            _append_fragment(deduped, part)
-    _flush_deltas(deduped, pending_deltas)
-    return "\n".join(deduped).strip()
-
-
-def _elapsed_s(record: SessionRecord, turn_id: str = "") -> float:
-    """Seconds from session creation until the requested turn completes."""
-    if record.created_at_ms is None:
-        return 0.0
-    turn = record.turn(turn_id)
-    completed = turn.completed_at_ms if turn else None
-    end_ms = completed if completed is not None else time.time() * 1000
-    return max(0.0, (end_ms - record.created_at_ms) / 1000)
 
 
 #: Transport and wire-framing exceptions that daemon HTTP calls can raise on a
@@ -791,132 +362,6 @@ async def _session_record(endpoint: DaemonEndpoint, session_id: str) -> SessionR
         ) from exc
 
 
-async def _fetch_event_page(endpoint: DaemonEndpoint, session_id: str, cursor: int) -> EventPage:
-    try:
-        resp = await _api(
-            endpoint,
-            HttpMethod.GET,
-            f"/v1/sessions/{session_id}/events?after={cursor}&limit={_EVENT_PAGE_LIMIT}",
-        )
-    except _TRANSPORT_ERRORS as exc:
-        raise SessionError(f"event fetch transport error: {exc}", session_id=session_id) from exc
-    status, page = resp.status, resp.payload
-    if status != 200:
-        raise SessionError(f"event fetch failed ({status}): {page}", session_id=session_id)
-    try:
-        return EventPage.from_wire(page)
-    except ValueError as exc:
-        raise SessionError(f"invalid event page: {exc}", session_id=session_id) from exc
-
-
-async def _collect_events(
-    endpoint: DaemonEndpoint, session_id: str, after: int = 0, turn_id: str = ""
-) -> CollectedEvents:
-    """Page the cursor-addressable event log and assemble text for a turn.
-
-    Pages with `after=<cursor>` so a caller can continue from `next_cursor`
-    without re-reading (and without losing output to the daemon's bounded event
-    retention, which surfaces as `retention_gap`). Filters by `turn_id` before
-    enforcing `_RESULT_EVENT_CAP` so multi-turn sessions with >2048 earlier
-    events do not drop later turns' output (#3279).
-    """
-    cursor = max(0, int(after or 0))
-    selected_list: list[SessionEvent] = []
-    retention_gap = False
-    truncated = False
-    scanned = 0
-    while scanned < _MAX_SCAN_EVENTS:
-        parsed = await _fetch_event_page(endpoint, session_id, cursor)
-        page_events = parsed.events
-        if not page_events:
-            break
-        retention_gap = retention_gap or parsed.retention_gap
-        scanned += len(page_events)
-        matching = (
-            page_events if not turn_id else tuple(e for e in page_events if e.turn_id == turn_id)
-        )
-        remaining = _RESULT_EVENT_CAP - len(selected_list)
-        if len(matching) > remaining:
-            if remaining > 0:
-                taken = matching[:remaining]
-                selected_list.extend(taken)
-                last_seq = taken[-1].seq
-                cursor = (
-                    last_seq if last_seq is not None and last_seq > cursor else cursor + remaining
-                )
-            truncated = True
-            break
-        selected_list.extend(matching)
-        cursor = parsed.next_cursor if parsed.next_cursor is not None else cursor + len(page_events)
-        if len(page_events) < _EVENT_PAGE_LIMIT:
-            break
-    else:
-        truncated = True
-    selected = tuple(selected_list)
-    return CollectedEvents(selected, _extract_text(selected), cursor, retention_gap, truncated)
-
-
-async def _start_turn(
-    endpoint: DaemonEndpoint,
-    *,
-    prompt: str,
-    backend: str,
-    cwd: str,
-    model: str,
-    safe: bool,
-    name: str,
-    resume_session_id: str,
-) -> _StartedTurn:
-    """Create (or resume) a session and submit one turn; return its ids.
-
-    The turn POST is idempotent (`Idempotency-Key`), so a client retry after a
-    dropped response replays the same turn instead of starting a second run.
-    """
-    workdir = _resolve_cwd(cwd, os.getcwd())
-    if not os.path.isdir(workdir):
-        raise SessionError(f"cwd '{workdir}' is not a directory")
-
-    session_id = resume_session_id
-    if not session_id:
-        request = CreateSession(
-            backend=Backend(backend),
-            cwd=workdir,
-            safe=bool(safe),
-            name=name or None,
-            model=model or None,
-            board_parent=_board_identity() or None,
-        )
-        try:
-            create_resp = await _api(endpoint, HttpMethod.POST, "/v1/sessions", request.to_wire())
-        except _TRANSPORT_ERRORS as exc:
-            raise SessionError(f"create session transport error: {exc}") from exc
-        status, created = create_resp.status, create_resp.payload
-        try:
-            if status != 201:
-                raise ValueError("unexpected create status")
-            session_id = CreatedSession.from_wire(created).id
-        except ValueError as exc:
-            raise SessionError(f"create session failed ({status}): {created}") from exc
-
-    try:
-        turn_resp = await _api(
-            endpoint,
-            HttpMethod.POST,
-            f"/v1/sessions/{session_id}/turns",
-            SubmitTurn(prompt).to_wire(),
-            {"Idempotency-Key": uuid.uuid4().hex},
-        )
-    except _TRANSPORT_ERRORS as exc:
-        raise SessionError(f"submit turn transport error: {exc}", session_id=session_id) from exc
-    status, turn = turn_resp.status, turn_resp.payload
-    try:
-        if status not in (200, 202):
-            raise ValueError("unexpected submit status")
-        return _StartedTurn(session_id, SubmittedTurn.from_wire(turn).turn_id)
-    except ValueError as exc:
-        raise SessionError(f"submit turn failed ({status}): {turn}", session_id=session_id) from exc
-
-
 async def _wait_for_turn(
     endpoint: DaemonEndpoint, session_id: str, turn_id: str, wait_seconds: float
 ) -> TurnWaitResult:
@@ -937,367 +382,97 @@ async def _wait_for_turn(
         await asyncio.sleep(_WAIT_TICK_SECONDS)
 
 
-def _seal_message(record: SessionRecord, session_id: str, turn_id: str, text: str = "") -> str:
-    turn = record.turn(turn_id)
-    disposition = (turn.disposition if turn else None) or ""
-    exit_code = None
-    if disposition.startswith("exit_"):
-        try:
-            exit_code = int(disposition.removeprefix("exit_"))
-        except ValueError:
-            pass
-    created = turn.created_at_ms if turn else None
-    completed = turn.completed_at_ms if turn else None
-    if isinstance(created, int) and isinstance(completed, int):
-        elapsed_ms = max(0, completed - created)
-    else:
-        elapsed_ms = int(_elapsed_s(record, turn_id) * 1000)
-    first_line = text.splitlines()[0] if text else ""
-    turn_state = turn.state if turn else None
-    return json.dumps(
-        {
-            "kind": "clud.session.sealed",
-            "schema": 1,
-            "session_id": session_id,
-            "turn_id": turn_id,
-            "state": (
-                "idle" if turn_state in (TurnState.COMPLETED, TurnState.INTERRUPTED) else "failed"
-            ),
-            "exit_code": exit_code,
-            "summary": first_line[:400],
-            "elapsed_ms": elapsed_ms,
-        }
-    )
-
-
-async def _announce_seal(
-    session: ServerSession, endpoint: DaemonEndpoint, session_id: str, turn_id: str
-) -> None:
-    """Watch one submitted turn and make one delivery attempt when it seals."""
-    try:
-        with anyio.move_on_after(_SEAL_WATCH_SECONDS):
-            waited = await _wait_for_turn(endpoint, session_id, turn_id, _SEAL_WATCH_SECONDS)
-            record = waited.record
-            if record.turn_done(turn_id):
-                text = ""
-                try:
-                    collected = await _collect_events(
-                        endpoint, session_id, after=0, turn_id=turn_id
-                    )
-                    text = collected.text
-                except Exception:
-                    _logger.debug(
-                        "Seal watcher could not fetch events for %s/%s",
-                        session_id,
-                        turn_id,
-                        exc_info=True,
-                    )
-                await session.send_log_message(
-                    level="info",
-                    logger="clud.session",
-                    data=_seal_message(record, session_id, turn_id, text),
-                )
-    except (asyncio.CancelledError, Exception):
-        _logger.debug("Seal watcher stopped for %s/%s", session_id, turn_id, exc_info=True)
-
-
 _MAX_WAIT_ANY_SESSIONS = 16
 
 
-async def _gather_records(endpoint: DaemonEndpoint, session_ids: list[str]) -> list[_PolledSession]:
-    """Read a batch of session records concurrently, degrading per session.
+class _LiveBridgeHost:
+    async def api(self, endpoint, method, path, body=None, headers=None):
+        return await _api(endpoint, method, path, body, headers)
 
-    A child whose record cannot be read (killed, or the daemon restarted) is
-    reported with ``state: "unreadable"`` instead of failing the whole wait:
-    the supervisor still wants to hear about the *other* children.
-    """
-    results = await asyncio.gather(
-        *(_session_record(endpoint, session_id) for session_id in session_ids),
-        return_exceptions=True,
-    )
-    records: list[_PolledSession] = []
-    for session_id, result in zip(session_ids, results, strict=True):
-        if isinstance(result, BaseException):
-            records.append(_PolledSession(session_id, UnreadableSession(str(result))))
-        else:
-            records.append(_PolledSession(session_id, result))
-    return records
+    async def board_api(self, endpoint, method, path, body=None, headers=None):
+        return await _board_api(endpoint, method, path, body, headers)
 
+    async def discover_api(self):
+        return await _discover_api()
 
-async def _wait_for_any(
-    endpoint: DaemonEndpoint, session_ids: list[str], wait_seconds: float
-) -> _WaitAnyResult:
-    """Poll a set of sessions until ONE turn seals, or the budget runs out.
+    async def session_record(self, endpoint, session_id):
+        return await _session_record(endpoint, session_id)
 
-    The fan-out counterpart of :func:`_wait_for_turn`: the caller owns several
-    children, and the useful event is "any one of them finished". Never raises
-    for "not finished"; a set that is entirely unreadable returns immediately
-    (there is nothing left to learn by blocking on it).
-    """
-    started = time.monotonic()
-    deadline = started + max(0.0, float(wait_seconds or 0.0))
-    while True:
-        records = tuple(await _gather_records(endpoint, session_ids))
-        if any(
-            isinstance(item.record, SessionRecord) and item.record.turn_done() for item in records
-        ):
-            return _WaitAnyResult(records, time.monotonic() - started)
-        if all(isinstance(item.record, UnreadableSession) for item in records):
-            return _WaitAnyResult(records, time.monotonic() - started)
-        if time.monotonic() >= deadline:
-            return _WaitAnyResult(records, time.monotonic() - started)
-        await asyncio.sleep(_WAIT_TICK_SECONDS)
+    async def wait_for_turn(self, endpoint, session_id, turn_id, wait_seconds):
+        return await _wait_for_turn(endpoint, session_id, turn_id, wait_seconds)
 
+    def board_identity(self):
+        return _board_identity()
 
-def _wait_any_rows(records: tuple[_PolledSession, ...]) -> _WaitAnyPartition:
-    """Split a polled fan-out into sealed ids, still-running rows, and unreadable rows."""
-    sealed: list[str] = []
-    still: list[WirePayload] = []
-    unreadable: list[WirePayload] = []
-    for item in records:
-        session_id, record = item.session_id, item.record
-        if isinstance(record, UnreadableSession):
-            unreadable.append(WirePayload({"session_id": session_id, "error": record.error}))
-        elif record.turn_done():
-            sealed.append(session_id)
-        else:
-            still.append(
-                WirePayload(
-                    {
-                        "session_id": session_id,
-                        "state": record.state.to_wire(),
-                        "current_turn_id": record.current_turn_id,
-                        "elapsed_s": round(_elapsed_s(record), 1),
-                    }
-                )
-            )
-    return _WaitAnyPartition(tuple(sealed), tuple(still), tuple(unreadable))
+    def cursor_for(self, identity):
+        return _cursor_for(identity)
+
+    def wait_tick_seconds(self):
+        return _WAIT_TICK_SECONDS
+
+    def seal_watch_seconds(self):
+        return _SEAL_WATCH_SECONDS
+
+    def default_wait_seconds(self):
+        return _DEFAULT_WAIT_SECONDS
+
+    def event_page_limit(self):
+        return _EVENT_PAGE_LIMIT
+
+    def result_event_cap(self):
+        return _RESULT_EVENT_CAP
+
+    def max_scan_events(self):
+        return _MAX_SCAN_EVENTS
+
+    def board_long_poll_slice_seconds(self):
+        return _BOARD_LONG_POLL_SLICE_SECONDS
+
+    def daemon_state_dir(self):
+        return _daemon_state_dir()
+
+    async def run_api_info_cli(self, clud_bin, *extra_args):
+        return await _run_api_info_cli(clud_bin, *extra_args)
+
+    async def collect_events(self, endpoint, session_id, after=0, turn_id=""):
+        return await _collect_events(endpoint, session_id, after=after, turn_id=turn_id)
 
 
-async def _wait_any_payload(
-    endpoint: DaemonEndpoint,
-    records: tuple[_PolledSession, ...],
-    waited_s: float,
-    include_events: bool,
-) -> dict:
-    """Assemble the bounded fan-out wake payload.
-
-    Exactly one sealed session carries its collected ``text`` — the one that
-    woke the caller. Any *additional* session that sealed in the same tick is
-    named but not expanded, so the payload stays flat however wide the fan-out
-    is; the caller collects it with `session_result`.
-    """
-    partition = _wait_any_rows(records)
-    sealed = partition.sealed
-    still = list(partition.still_running)
-    unreadable = list(partition.unreadable)
-    payload: dict = {
-        "session_id": sealed[0] if sealed else "",
-        "done": bool(sealed),
-        "waited_s": round(waited_s, 1),
-        "sealed": [],
-        "still_running": still,
-        "unreadable": unreadable,
-    }
-    if sealed:
-        try:
-            first = await _result_payload(endpoint, sealed[0], include_events=include_events)
-        except SessionError as exc:
-            unreadable.append(WirePayload({"session_id": sealed[0], "error": str(exc)}))
-            payload["session_id"] = ""
-            payload["done"] = False
-        else:
-            payload["sealed"].append(
-                {
-                    key: first.get(key)
-                    for key in (
-                        "session_id",
-                        "turn_id",
-                        "state",
-                        "elapsed_s",
-                        "text",
-                        "next_cursor",
-                        "retention_gap",
-                        "truncated",
-                        "last_error",
-                    )
-                }
-                | {"expanded": True}
-            )
-    for session_id in sealed[1:]:
-        payload["sealed"].append(
-            {
-                "session_id": session_id,
-                "expanded": False,
-                "note": "collect with session_result(session_id=...)",
-            }
-        )
-    if not payload["done"]:
-        if still:
-            payload["next_wait_seconds"] = _DEFAULT_WAIT_SECONDS
-            payload["note"] = (
-                "NO CHILD FINISHED inside the budget. Re-arm with session_wait_any("
-                f"wait_seconds={_DEFAULT_WAIT_SECONDS}) and the same ids; do not fall "
-                "back to session_status polling and do not relaunch the work."
-            )
-        else:
-            payload["note"] = (
-                "NO CHILD COULD BE READ - these session ids are gone (killed, or the "
-                "daemon restarted). Drop them from the fan-out; do not relaunch the "
-                "work from here."
-            )
-    elif still:
-        payload["note"] = (
-            f"{len(still)} child(ren) still running. Call session_wait_any again with "
-            "the ids you have not collected yet (drop this one)."
-        )
-    return payload
+_HOST = _LiveBridgeHost()
+EventPage = _sessions.EventPage
+ResolvedStart = _h.ResolvedStart
+_resolve_cwd = _h.resolve_cwd
+_extract_text = _h.extract_text
+_git_facts = _h.git_facts
+_github_slug = _h.github_slug
 
 
-async def _snapshot(endpoint: DaemonEndpoint, session_id: str, turn_id: str = "") -> dict:
-    """State probe payload shared by status/result/wait."""
-    record = await _session_record(endpoint, session_id)
-    turn = record.turn(turn_id)
-    return {
-        "session_id": session_id,
-        "state": record.state.to_wire(),
-        "current_turn_id": record.current_turn_id,
-        "done": record.turn_done(turn_id),
-        "elapsed_s": round(_elapsed_s(record, turn_id), 1),
-        "turn": turn.to_summary() if turn else {},
-        "last_error": record.last_error,
-        "directives": [
-            entry.to_summary() for entry in record.injections if entry.visible_directive
-        ],
-        "_record": record,
-    }
-
-
-def _attach_antigravity_result(
-    payload: dict,
-    record: SessionRecord | None,
-    collected: CollectedEvents,
-    *,
-    turn_state: TurnState | None = None,
-    turn_disposition: str | None = None,
+async def _announce_seal(
+    session: _sessions.ServerSession, endpoint: DaemonEndpoint, session_id: str, turn_id: str
 ) -> None:
-    if not record or record.backend is not Backend.ANTIGRAVITY:
-        return
-    provider_result = next(
-        (event.result for event in reversed(collected.events) if event.result is not None),
-        None,
-    )
-    if provider_result:
-        if provider_result.has_conversation_id:
-            payload["conversation_id"] = provider_result.conversation_id
-        if provider_result.has_usage:
-            payload["usage"] = provider_result.usage
-    if turn_state is TurnState.FAILED:
-        payload["last_error"] = (
-            (provider_result.error if provider_result else None)
-            or payload.get("last_error")
-            or turn_disposition
-        )
+    await _sessions.announce_seal(_HOST, session, endpoint, session_id, turn_id, logger=_logger)
 
 
-async def _result_payload(
-    endpoint: DaemonEndpoint,
-    session_id: str,
-    *,
-    turn_id: str = "",
-    after: int = 0,
-    include_events: bool = False,
-    waited_s: float | None = None,
-) -> dict:
-    """Assemble the structured result for a session (safe to call mid-run)."""
-    snapshot = await _snapshot(endpoint, session_id, turn_id)
-    collected = await _collect_events(endpoint, session_id, after=after, turn_id=turn_id)
-    payload = {
-        "session_id": session_id,
-        "turn_id": turn_id or snapshot["turn"].get("id") or "",
-        "state": snapshot["state"],
-        "done": snapshot["done"],
-        "elapsed_s": snapshot["elapsed_s"],
-        "turn": snapshot["turn"],
-        "text": collected.text,
-        "next_cursor": collected.next_cursor,
-        "retention_gap": collected.retention_gap,
-        "truncated": collected.truncated,
-        "last_error": snapshot["last_error"],
-        "directives": snapshot["directives"],
-    }
-    if waited_s is not None:
-        payload["waited_s"] = round(waited_s, 1)
-    record_obj = snapshot.get("_record")
-    turn_record = record_obj.turn(turn_id) if record_obj is not None else None
-    _attach_antigravity_result(
-        payload,
-        record_obj,
-        collected,
-        turn_state=turn_record.state if turn_record is not None else None,
-        turn_disposition=payload["turn"].get("disposition"),
-    )
-    if include_events:
-        payload["events"] = collected.to_wire_events()
-    if not snapshot["done"]:
-        if waited_s is None:
-            payload["note"] = (
-                "STILL RUNNING - the turn has not sealed. Keep the session_id and "
-                "call session_wait to block on it (an unwaited probe only re-sends "
-                "this answer); do not relaunch the work."
-            )
-        else:
-            payload["next_wait_seconds"] = _DEFAULT_WAIT_SECONDS
-            payload["note"] = (
-                f"STILL RUNNING after a {round(waited_s, 1)} s wait - the budget ran "
-                "out, not the work. Re-arm with "
-                f"session_wait(wait_seconds={_DEFAULT_WAIT_SECONDS}) and repeat until "
-                "done: true; keep the session_id, do not relaunch, and do not poll "
-                "session_status/session_result between waits."
-            )
-    return payload
+async def _collect_events(
+    endpoint: DaemonEndpoint, session_id: str, after: int = 0, turn_id: str = ""
+):
+    return await _sessions.collect_events(_HOST, endpoint, session_id, after=after, turn_id=turn_id)
 
 
-async def _resolve_and_start(
-    prompt: str,
-    backend: str,
-    cwd: str,
-    model: str,
-    safe: bool,
-    name: str,
-    resume_session_id: str,
-    tool: str = "session_start",
-) -> ResolvedStart:
-    """Validate + discover + submit. Returns ResolvedStart(endpoint, session_id, turn_id).
+async def _resolve_and_start(*args, **kwargs) -> ResolvedStart:
+    return await _sessions.resolve_and_start(_HOST, *args, **kwargs)
 
-    Raises :class:`mcp_validate.ToolError` before any side effect on bad input.
-    """
-    resolved_cwd = _resolve_cwd(cwd, "") if cwd else ""
-    rejected = v.first_error(
-        v.check_prompt(prompt, tool),
-        v.check_backend(backend, tool),
-        v.check_goal_length(prompt),
-        v.check_model(model),
-        v.check_cwd(cwd, resolved_cwd),
-        v.check_session_id(resume_session_id, tool) if resume_session_id else None,
-    )
-    if rejected is not None:
-        raise rejected
-    try:
-        endpoint = await _discover_api()
-    except Exception as exc:  # discovery must never mask a usable handle
-        raise v.daemon_unavailable(exc) from exc
-    started = await _start_turn(
-        endpoint,
-        prompt=prompt,
-        backend=backend,
-        cwd=cwd,
-        model=model,
-        safe=safe,
-        name=name,
-        resume_session_id=resume_session_id,
-    )
-    return ResolvedStart(endpoint, started.session_id, started.turn_id)
+
+async def _peek_unread_board_hint(endpoint: DaemonEndpoint) -> WirePayload | None:
+    return await _sessions.peek_unread_board_hint(_HOST, endpoint)
+
+
+def _candidate_clud_bins(exclude: str) -> list[str]:
+    return _h.candidate_clud_bins(exclude, _daemon_state_dir())
+
+
+def _bound_first_read(page: BoardPage) -> WirePayload:
+    return _h.bound_first_read(page, _first_read_broadcast_cap())
 
 
 @server.tool()
@@ -1387,8 +562,8 @@ async def session_start(
 
     try:
         waited = await _wait_for_turn(endpoint, session_id, turn_id, wait_seconds)
-        payload = await _result_payload(
-            endpoint, session_id, turn_id=turn_id, waited_s=waited.waited_s
+        payload = await _sessions.result_payload(
+            _HOST, endpoint, session_id, turn_id=turn_id, waited_s=waited.waited_s
         )
     except SessionError as exc:
         return _dump(exc.payload())
@@ -1412,7 +587,7 @@ async def session_status(session_id: str, ctx: Context) -> str:
         return _dump(rejected.payload())
     try:
         endpoint = await _discover_api()
-        snapshot = await _snapshot(endpoint, session_id)
+        snapshot = await _sessions.snapshot(_HOST, endpoint, session_id)
     except SessionError as exc:
         return _dump(exc.payload())
     except Exception as exc:
@@ -1450,7 +625,8 @@ async def session_result(
         return _dump(rejected.payload())
     try:
         endpoint = await _discover_api()
-        payload = await _result_payload(
+        payload = await _sessions.result_payload(
+            _HOST,
             endpoint,
             session_id,
             turn_id=turn_id,
@@ -1503,7 +679,8 @@ async def session_wait(
     try:
         endpoint = await _discover_api()
         waited = await _wait_for_turn(endpoint, session_id, turn_id, wait_seconds)
-        payload = await _result_payload(
+        payload = await _sessions.result_payload(
+            _HOST,
             endpoint,
             session_id,
             turn_id=turn_id,
@@ -1511,7 +688,7 @@ async def session_wait(
             include_events=include_events,
             waited_s=waited.waited_s,
         )
-        board_unread = await _peek_unread_board_hint(endpoint)
+        board_unread = await _sessions.peek_unread_board_hint(_HOST, endpoint)
         if board_unread is not None:
             payload["board_unread"] = board_unread
     except SessionError as exc:
@@ -1579,11 +756,11 @@ async def session_wait_any(
     unique = list(dict.fromkeys(ids))
     try:
         endpoint = await _discover_api()
-        wait_any = await _wait_for_any(endpoint, unique, wait_seconds)
-        payload = await _wait_any_payload(
-            endpoint, wait_any.records, wait_any.waited_s, include_events
+        wait_any = await _sessions.wait_for_any(_HOST, endpoint, unique, wait_seconds)
+        payload = await _sessions.wait_any_payload(
+            _HOST, endpoint, wait_any.records, wait_any.waited_s, include_events
         )
-        board_unread = await _peek_unread_board_hint(endpoint)
+        board_unread = await _sessions.peek_unread_board_hint(_HOST, endpoint)
         if board_unread is not None:
             payload["board_unread"] = board_unread
     except SessionError as exc:
@@ -1615,12 +792,6 @@ async def session_kill(session_id: str, ctx: Context) -> str:
     if status != 200:
         return _dump({"error": f"kill failed ({status}): {payload}", "session_id": session_id})
     return _dump({"session_id": session_id, "status": "terminated"})
-
-
-def _default_client_msg_id(session_id: str, message: str) -> str:
-    """Stable id for one (session, message) pair, so a retried call dedupes."""
-    digest = hashlib.sha256(f"{session_id}\n{message}".encode()).hexdigest()[:16]
-    return f"mcp-{digest}"
 
 
 @server.tool()
@@ -1692,7 +863,7 @@ async def session_inject(
         )
     request = InjectTurn(
         message=message,
-        client_msg_id=client_msg_id or _default_client_msg_id(session_id, message),
+        client_msg_id=client_msg_id or _h.default_client_msg_id(session_id, message),
         interrupt=bool(interrupt),
         sender=_board_identity() or "mcp",
         kind=injection_kind,
@@ -1836,11 +1007,11 @@ def _is_sub(identity: str) -> bool:
     return identity != _board_identity()
 
 
-def _cursor_for(identity: str) -> _CursorState:
+def _cursor_for(identity: str) -> _h.CursorState:
     """Cursor and first-read state for ``identity``."""
     if _is_sub(identity):
-        return _CursorState(_sub_cursors.get(identity, 0), identity in _sub_first_read_done)
-    return _CursorState(_board_cursor, _board_first_read_done)
+        return _h.CursorState(_sub_cursors.get(identity, 0), identity in _sub_first_read_done)
+    return _h.CursorState(_board_cursor, _board_first_read_done)
 
 
 def _store_cursor(identity: str, cursor: int) -> None:
@@ -1851,91 +1022,6 @@ def _store_cursor(identity: str, cursor: int) -> None:
     else:
         _board_cursor = cursor
         _board_first_read_done = True
-
-
-def _github_slug(url: str) -> str:
-    """``owner/repo`` from an https or ssh GitHub remote URL, else ``""``."""
-    _, sep, rest = url.strip().partition("github.com")
-    if not sep:
-        return ""
-    rest = rest.lstrip(":/").rstrip("/")
-    rest = rest.removesuffix(".git")
-    parts = rest.split("/")
-    return rest if len(parts) == 2 and all(parts) else ""
-
-
-def _find_worktree_and_git_dir(cwd: str) -> _GitDirInfo | None:
-    """Worktree root and git_dir for the checkout containing ``cwd``."""
-    here = Path(cwd).resolve()
-    for root in (here, *here.parents):
-        dot_git = root / ".git"
-        if dot_git.is_dir():
-            return _GitDirInfo(root, dot_git)
-        if dot_git.is_file():
-            pointer = dot_git.read_text(encoding="utf-8").strip()
-            if not pointer.startswith("gitdir:"):
-                return None
-            target = pointer.removeprefix("gitdir:").strip()
-            if not target:
-                return None
-            return _GitDirInfo(root, (root / target).resolve())
-    return None
-
-
-def _origin_slug(config_text: str) -> str:
-    """GitHub slug of ``[remote "origin"]`` in a git config file's text."""
-    in_origin = False
-    for raw in config_text.splitlines():
-        line = raw.strip()
-        if line.startswith("["):
-            in_origin = line.replace(" ", "") == '[remote"origin"]'
-        elif in_origin and line.startswith("url"):
-            return _github_slug(line.partition("=")[2])
-    return ""
-
-
-def _git_facts(cwd: str) -> RepoLocation:
-    """``{"repo", "branch", "worktree"}`` for ``cwd``, read from ``.git`` files.
-
-    No git process: the bridge may not spawn one (``subprocess`` is banned)
-    and these facts are plain files. Missing facts are omitted.
-    """
-    branch = None
-    repo = None
-    worktree = None
-    try:
-        found = _find_worktree_and_git_dir(cwd)
-        if found is None:
-            return RepoLocation(repo, branch, worktree)
-        root, git_dir = found.worktree_root, found.git_dir
-        worktree = str(root)
-        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
-        if head.startswith("ref: refs/heads/"):
-            branch = head.removeprefix("ref: refs/heads/")
-        common = git_dir
-        if (git_dir / "commondir").is_file():
-            pointer = (git_dir / "commondir").read_text(encoding="utf-8").strip()
-            common = (git_dir / pointer).resolve()
-        slug = _origin_slug((common / "config").read_text(encoding="utf-8"))
-        if slug:
-            repo = slug
-    except OSError:
-        pass
-    return RepoLocation(repo, branch, worktree)
-
-
-async def _agent_card(endpoint: DaemonEndpoint, identity: str) -> AgentCard:
-    """The daemon's card for an identity, or an empty card."""
-    if not identity:
-        return AgentCard()
-    path = "/v1/board/agents/" + urllib.parse.quote(identity, safe="")
-    resp = await _board_api(endpoint, HttpMethod.GET, path)
-    if resp.status != 200:
-        return AgentCard()
-    try:
-        return AgentCard.from_wire(resp.payload)
-    except ValueError:
-        return AgentCard()
 
 
 @server.tool()
@@ -1952,7 +1038,7 @@ async def board_whoami(agent_id: str = "") -> str:
     identity = _caller_identity(agent_id)
     try:
         endpoint = await _discover_api()
-        card = await _agent_card(endpoint, identity)
+        card = await _sessions.agent_card(_HOST, endpoint, identity)
     except Exception:
         card = AgentCard()
     out = {"id": identity, **card.to_summary()}
@@ -1961,67 +1047,21 @@ async def board_whoami(agent_id: str = "") -> str:
     return _dump(out)
 
 
-def _normalize_optional_cwd(cwd: str) -> str:
-    """Resolve a non-empty relative or ``~``-prefixed path against bridge cwd."""
-    cleaned = cwd.strip()
-    if not cleaned:
-        return ""
-    return _resolve_cwd(cleaned, os.getcwd())
-
-
 async def _resolve_status_location(
     endpoint: DaemonEndpoint, identity: str, cwd: str
-) -> _StatusLocation:
+) -> _h.StatusLocation:
     """Resolve ``(parent, reported_cwd, probe_cwd)`` for ``board_status``."""
-    reported_cwd = _normalize_optional_cwd(cwd) or None
+    reported_cwd = _h.normalize_optional_cwd(cwd) or None
     if _is_sub(identity):
-        existing = await _agent_card(endpoint, identity)
+        existing = await _sessions.agent_card(_HOST, endpoint, identity)
         parent = None if existing.parent else (_board_identity() or None)
         if not existing.cwd and not reported_cwd:
             reported_cwd = os.getcwd()
         probe_cwd = reported_cwd or existing.cwd or os.getcwd()
-        return _StatusLocation(parent, reported_cwd, probe_cwd)
+        return _h.StatusLocation(parent, reported_cwd, probe_cwd)
     reported_cwd = reported_cwd or os.getcwd()
     parent = os.environ.get("CLUD_BOARD_PARENT") or None
-    return _StatusLocation(parent, reported_cwd, reported_cwd)
-
-
-def _format_status_result(payload: object) -> str:
-    """Attach an actionable warning when other active agents share the worktree."""
-    if isinstance(payload, dict):
-        conflicts = payload.get("conflicts")
-        if isinstance(conflicts, list) and conflicts:
-            peers = [
-                c["id"] for c in conflicts if isinstance(c, dict) and isinstance(c.get("id"), str)
-            ]
-            if peers:
-                payload = {
-                    **payload,
-                    "warning": (
-                        f"active agent(s) already occupy this worktree: {', '.join(peers)}. "
-                        "Coordinate via board_post or work in a separate worktree before editing."
-                    ),
-                }
-    return _dump(payload)
-
-
-def _board_query(
-    *,
-    parent: str = "",
-    repo: str = "",
-    cwd: str = "",
-    active_only: bool = False,
-) -> str:
-    params: dict[str, str] = {}
-    if parent:
-        params["parent"] = parent
-    if repo:
-        params["repo"] = repo
-    if cwd:
-        params["cwd"] = _normalize_optional_cwd(cwd)
-    if active_only:
-        params["active_only"] = "true"
-    return ("?" + urllib.parse.urlencode(params)) if params else ""
+    return _h.StatusLocation(parent, reported_cwd, reported_cwd)
 
 
 @server.tool()
@@ -2061,7 +1101,7 @@ async def board_status(
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
     loc = await _resolve_status_location(endpoint, identity, cwd)
-    facts = _git_facts(loc.probe_cwd)
+    facts = _h.git_facts(loc.probe_cwd)
     lease_ttl_ms = int(lease_seconds * 1000) if lease_seconds > 0 else None
     update = AgentUpdate(
         identity,
@@ -2081,7 +1121,7 @@ async def board_status(
         active = bool(working_on.strip())
         _fallback_lease_claimed = active
         _fallback_lease_endpoint = endpoint if active else None
-    return _format_status_result(resp.payload)
+    return _h.format_status_result(resp.payload)
 
 
 @server.tool()
@@ -2104,13 +1144,13 @@ async def board_agents(
         endpoint = await _discover_api()
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
-    path = "/v1/board/agents" + _board_query(
+    path = "/v1/board/agents" + _h.board_query(
         parent=parent, repo=repo, cwd=cwd, active_only=active_only
     )
     resp = await _board_api(endpoint, HttpMethod.GET, path)
     if resp.status != 200 or not isinstance(resp.payload, dict):
         return _dump({"error": f"list failed ({resp.status}): {resp.payload}"})
-    return _dump_page(resp.payload)
+    return _h.dump_page(resp.payload)
 
 
 @server.tool()
@@ -2133,11 +1173,11 @@ async def board_repos(
         endpoint = await _discover_api()
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
-    path = "/v1/board/repos" + _board_query(repo=repo, cwd=cwd, active_only=active_only)
+    path = "/v1/board/repos" + _h.board_query(repo=repo, cwd=cwd, active_only=active_only)
     resp = await _board_api(endpoint, HttpMethod.GET, path)
     if resp.status != 200 or not isinstance(resp.payload, dict):
         return _dump({"error": f"repos list failed ({resp.status}): {resp.payload}"})
-    return _dump_page(resp.payload)
+    return _h.dump_page(resp.payload)
 
 
 @server.tool()
@@ -2174,181 +1214,12 @@ def _first_read_broadcast_cap() -> int:
         return -1
 
 
-@dataclass(frozen=True)
-class _BoardPollResult:
-    page: BoardPage | None
-    error: WirePayload | None
-
-
-@dataclass(frozen=True)
-class _CodexExtract:
-    section: object
-    families: object
-
-
-def _bound_first_read(page: BoardPage) -> WirePayload:
-    """Keep direct messages and cap initial broadcast replay."""
-    limited = page.with_broadcast_limit(_first_read_broadcast_cap())
-    page, skipped = limited.page, limited.skipped
-    if not skipped:
-        return page.wire
-    return WirePayload(
-        {
-            **page.wire,
-            "skipped_broadcasts": skipped,
-            "note": (
-                f"{skipped} older broadcast message(s) withheld from this first read; "
-                "they are still on the board. Call board_read(after=0) to replay the "
-                "whole backlog."
-            ),
-        }
-    )
-
-
-def _dump_page(payload: dict) -> str:
-    """Serialize a board page without indentation.
-
-    Board pages are parsed, not read: the pretty-printed form of a measured
-    39-message page cost 27,359 bytes against 24,579 compact (10.2%), and the
-    page is re-sent on every later request of the session.
-    """
-    try:
-        return json.dumps(v.normalize(WirePayload(payload)), separators=(",", ":"), default=str)
-    except (TypeError, ValueError):
-        return json.dumps({"error": "result was not JSON-serializable"})
-
-
 _BOARD_LONG_POLL_SLICE_SECONDS = 15.0
 
 
 def _board_wait_budget(wait_seconds: int) -> float:
     """Seconds this call may block: ``wait_seconds`` capped for the client."""
     return min(float(wait_seconds), float(BOARD_MAX_WAIT_SECONDS))
-
-
-async def _peek_unread_board_hint(endpoint: DaemonEndpoint) -> WirePayload | None:
-    """Non-destructive unread direct-mail hint piggybacked on wait results (#2955)."""
-    identity = _board_identity()
-    if not identity:
-        return None
-    stored_cursor = _cursor_for(identity).cursor
-    query = urllib.parse.urlencode(
-        {
-            "to": identity,
-            "direct_only": "true",
-            "dedup_direct": "true",
-            "peek": "true",
-            "limit": 8,
-            "after": stored_cursor,
-        }
-    )
-    try:
-        resp = await _board_api(endpoint, HttpMethod.GET, f"/v1/board/messages?{query}")
-    except Exception:
-        return None
-    if resp.status != 200 or not isinstance(resp.payload, dict):
-        return None
-    raw_messages = resp.payload.get("messages")
-    if not isinstance(raw_messages, list):
-        return None
-    # Filter client-side as well so an older daemon that ignores `direct_only`
-    # never triggers false-positive unread hints from broadcasts.
-    messages = [m for m in raw_messages if isinstance(m, dict) and m.get("to") == identity]
-    if not messages:
-        return None
-    senders = list(dict.fromkeys(str(m.get("from") or "unknown") for m in messages))
-    latest_cursor = max(
-        (int(m["cursor"]) for m in messages if isinstance(m.get("cursor"), int)),
-        default=stored_cursor,
-    )
-    return WirePayload(
-        {
-            "count": len(messages),
-            "senders": senders,
-            "latest_cursor": latest_cursor,
-            "note": (
-                f"{len(messages)} unread direct board message(s) waiting for `{identity}`; "
-                "call `board_read` to read them."
-            ),
-        }
-    )
-
-
-async def _board_read_poll(
-    endpoint: DaemonEndpoint,
-    identity: str,
-    cursor: int,
-    *,
-    dedup_direct: bool,
-    budget: float,
-) -> _BoardPollResult:
-    """Read (and optionally long-poll) `/v1/board/messages` via daemon `wait_ms`."""
-    started = time.monotonic()
-    attempt = 0
-    while True:
-        remaining = max(0.0, budget - (time.monotonic() - started)) if budget else 0.0
-        if attempt > 0 and remaining < 0.001:
-            empty = BoardPage(
-                wire=WirePayload({"messages": [], "next_cursor": cursor}),
-                messages=(),
-                next_cursor=cursor,
-            )
-            return _BoardPollResult(empty, None)
-        wait_ms = (
-            max(1, int(min(remaining, _BOARD_LONG_POLL_SLICE_SECONDS) * 1000))
-            if remaining >= 0.001
-            else 0
-        )
-        params = WirePayload({"to": identity})
-        if dedup_direct:
-            params["dedup_direct"] = "true"
-        if wait_ms > 0:
-            params["wait_ms"] = wait_ms
-        params["after"] = cursor
-        req_started = time.monotonic()
-        resp = await _board_api(
-            endpoint, HttpMethod.GET, f"/v1/board/messages?{urllib.parse.urlencode(params)}"
-        )
-        if resp.status != 200:
-            return _BoardPollResult(
-                None, WirePayload({"error": f"read failed ({resp.status}): {resp.payload}"})
-            )
-        try:
-            page = BoardPage.from_wire(resp.payload, cursor)
-        except ValueError as exc:
-            return _BoardPollResult(None, WirePayload({"error": f"invalid board page: {exc}"}))
-        attempt += 1
-        elapsed = time.monotonic() - started
-        if page.messages or not budget or elapsed >= budget or (budget - elapsed) < 0.001:
-            return _BoardPollResult(page, None)
-        # Fallback for older daemons or unit-test fakes that ignore `wait_ms`:
-        # sleep one tick so we never busy-spin.
-        if wait_ms > 0 and (time.monotonic() - req_started) < min(0.25, wait_ms / 2000.0):
-            await asyncio.sleep(min(_WAIT_TICK_SECONDS, max(0.0, budget - elapsed)))
-
-
-def _format_empty_board_read(
-    payload: WirePayload, waited_s: float, budget: float, capped: bool
-) -> WirePayload:
-    """Annotate an empty `board_read` page with wait/re-arm guidance."""
-    note = f"nothing on the board; waited {waited_s:.0f}s. " + (
-        "Call board_read with wait_seconds instead of polling again: "
-        f"wait_seconds={int(budget)} blocks until a message arrives."
-        if budget
-        else "If you are polling, call board_read(wait_seconds="
-        f"{BOARD_POLL_REARM_SECONDS}) so one call covers the wait."
-    )
-    out = WirePayload(
-        {
-            **payload,
-            "waited_s": waited_s,
-            "next_wait_seconds": BOARD_POLL_REARM_SECONDS if not budget else int(budget),
-            "note": note,
-        }
-    )
-    if capped:
-        out["wait_seconds_capped_to"] = int(budget)
-    return out
 
 
 @server.tool()
@@ -2388,8 +1259,8 @@ async def board_read(after: int = -1, wait_seconds: int = 0, agent_id: str = "")
     budget = _board_wait_budget(wait_seconds)
     capped = budget < float(wait_seconds)
     started = time.monotonic()
-    poll = await _board_read_poll(
-        endpoint, identity, cursor, dedup_direct=(after < 0), budget=budget
+    poll = await _sessions.board_read_poll(
+        _HOST, endpoint, identity, cursor, dedup_direct=(after < 0), budget=budget
     )
     page, err = poll.page, poll.error
     if err is not None or page is None:
@@ -2398,10 +1269,10 @@ async def board_read(after: int = -1, wait_seconds: int = 0, agent_id: str = "")
     _store_cursor(identity, page.next_cursor)
     waited_s = round(time.monotonic() - started, 1)
     if not page.messages:
-        payload = _format_empty_board_read(payload, waited_s, budget, capped)
+        payload = _h.format_empty_board_read(payload, waited_s, budget, capped)
     elif waited_s >= _WAIT_TICK_SECONDS:
         payload = {**payload, "waited_s": waited_s}
-    return _dump_page(payload)
+    return _h.dump_page(payload)
 
 
 @server.tool()
@@ -2447,7 +1318,7 @@ async def dry_run(
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        out, err = await _communicate_bounded(proc, _CLI_DRY_RUN_TIMEOUT)
+        out, err = await _h.communicate_bounded(proc, _CLI_DRY_RUN_TIMEOUT)
     except asyncio.TimeoutError:
         return _dump({"error": f"clud --dry-run timed out after {int(_CLI_DRY_RUN_TIMEOUT)}s"})
     raw = out.decode("utf-8", "replace")
@@ -2514,16 +1385,18 @@ async def run_json(
         collected = await _collect_events(endpoint, session_id, turn_id=turn_id)
     except (SessionError, v.ToolError) as exc:
         return _dump(exc.payload())
-    result = {
-        "session_id": session_id,
-        "turn_id": turn_id,
-        "state": record.state.to_wire(),
-        "text": collected.text,
-        "events": collected.to_wire_events(),
-        "truncated": collected.truncated,
-    }
+    result = WirePayload(
+        {
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "state": record.state.to_wire(),
+            "text": collected.text,
+            "events": collected.to_wire_events(),
+            "truncated": collected.truncated,
+        }
+    )
     turn = record.turn(turn_id)
-    _attach_antigravity_result(
+    _sessions.attach_antigravity_result(
         result,
         record,
         collected,
@@ -2531,139 +1404,6 @@ async def run_json(
         turn_disposition=turn.disposition if turn else None,
     )
     return json.dumps(result, indent=2)
-
-
-def _merge_str_map(target: dict[str, str], raw: object) -> None:
-    if not isinstance(raw, dict):
-        return
-    for key, val in raw.items():
-        if isinstance(key, str) and isinstance(val, str):
-            target[key] = val
-
-
-_BUNDLED_CODEX_CHECKED_AT = "2026-12-15T00:00:00Z"
-_CODEX_FAMILY_DEFAULT_EFFORTS: dict[str, str] = {
-    "astra": "medium",
-    "sol": "low",
-    "terra": "medium",
-    "luna": "medium",
-}
-
-
-def _extract_manifest_codex(doc: WirePayload) -> _CodexExtract:
-    checked_at = doc.get("checked_at")
-    if not isinstance(checked_at, str) or checked_at < _BUNDLED_CODEX_CHECKED_AT:
-        return _CodexExtract(None, None)
-    defaults = doc.get("defaults")
-    codex_default = defaults.get("codex") if isinstance(defaults, dict) else None
-    return _CodexExtract(codex_default, doc.get("families"))
-
-
-def _extract_server_settings_codex(doc: WirePayload) -> _CodexExtract:
-    sections = doc.get("sections")
-    if not isinstance(sections, dict):
-        return _CodexExtract(None, None)
-    codex = sections.get("codex")
-    if not isinstance(codex, dict):
-        return _CodexExtract(None, None)
-    return _CodexExtract(codex, codex.get("families"))
-
-
-def _apply_codex_cache(
-    path: Path,
-    *,
-    extract_section,
-    model_key: str,
-    effort_key: str,
-    source_name: str,
-    state: WirePayload,
-    families: dict[str, str],
-) -> None:
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    if not isinstance(doc, dict):
-        return
-    extracted = extract_section(WirePayload(doc))
-    section, fam_map = extracted.section, extracted.families
-    _merge_str_map(families, fam_map)
-    if not isinstance(section, dict):
-        return
-    model = section.get(model_key)
-    if isinstance(model, str) and model:
-        state["default_model"] = model
-        state["source"] = source_name
-    effort = section.get(effort_key)
-    if isinstance(effort, str) and effort:
-        state["default_effort"] = effort
-
-
-def _cached_codex_models_fallback() -> WirePayload:
-    """Read server-updated Codex models from clud's local caches when talking to an older daemon."""
-    home = Path.home()
-    families: dict[str, str] = {
-        "astra": "gpt-6.3-astra",
-        "sol": "gpt-6.2-sol",
-        "terra": "gpt-6.1-terra",
-        "luna": "gpt-6-luna",
-    }
-    state = WirePayload(
-        {
-            "default_model": "gpt-6.3-astra",
-            "default_effort": "medium",
-            "source": "built_in",
-        }
-    )
-    # Apply Pages manifest first, then server-settings.json on top so live
-    # server-settings overrides from `main` take precedence over stale Pages.
-    _apply_codex_cache(
-        home / ".clud" / "cache" / "models" / "manifest.json",
-        extract_section=_extract_manifest_codex,
-        model_key="model",
-        effort_key="effort",
-        source_name="published_cache",
-        state=state,
-        families=families,
-    )
-    _apply_codex_cache(
-        home / ".clud" / "cache" / "server-settings" / "server-settings.json",
-        extract_section=_extract_server_settings_codex,
-        model_key="default_model",
-        effort_key="default_effort",
-        source_name="server_settings_cache",
-        state=state,
-        families=families,
-    )
-    default_model = str(state["default_model"])
-    default_effort = str(state["default_effort"])
-    source = str(state["source"])
-    models = [
-        {
-            "id": wire_id,
-            "cli_id": f"codex-{family}",
-            "discovery_id": f"clud-claude-codex-{family}",
-            "default": wire_id == default_model,
-            "default_effort": (
-                default_effort
-                if wire_id == default_model
-                else _CODEX_FAMILY_DEFAULT_EFFORTS.get(family, "medium")
-            ),
-            "source": source,
-        }
-        for family, wire_id in families.items()
-    ]
-    return WirePayload(
-        {
-            "codex": {
-                "default_model": default_model,
-                "default_effort": default_effort,
-                "default_source": source,
-                "families": families,
-                "models": models,
-            }
-        }
-    )
 
 
 @server.tool()
@@ -2698,7 +1438,7 @@ async def list_models(backend: str = "") -> str:
     except Exception:
         payload = None
     if payload is None:
-        payload = _cached_codex_models_fallback()
+        payload = _h.cached_codex_models_fallback()
     if filter_backend:
         if filter_backend in payload:
             return _dump({filter_backend: payload[filter_backend]})

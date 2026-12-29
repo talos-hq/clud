@@ -254,7 +254,7 @@ def cargo_argv(subcommand: list[str], target: str, strategy: str) -> list[str]:
 
 def run(argv: list[str], env: dict[str, str]) -> int:
     command = _run_argv(argv)
-    print(f"+ {' '.join(command)}", flush=True)
+    print(f"+ {shlex.join(command)}", flush=True)
     with _linux_memory_limit():
         return process.run(command, cwd=ROOT, env=env, timeout=3600).returncode
 
@@ -792,7 +792,7 @@ def prepare_toolchain_locally(
     with tempfile.TemporaryDirectory(prefix="clud-xbuild-prepare-") as tmp:
         env_file = Path(tmp) / "github.env"
         command = [soldr, "prepare", "--target", target, "--github-env", str(env_file)]
-        print(f"+ {' '.join(command)}", flush=True)
+        print(f"+ {shlex.join(command)}", flush=True)
         result = process.run(command, cwd=ROOT, env=dict(env), check=False, timeout=1800)
         if result.returncode != 0:
             raise SystemExit(

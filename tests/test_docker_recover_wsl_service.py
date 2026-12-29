@@ -14,6 +14,7 @@ state we diagnosed must refuse.
 from __future__ import annotations
 
 import importlib.util
+import shlex
 import sys
 from pathlib import Path
 
@@ -167,7 +168,7 @@ def test_the_elevated_command_is_scoped_to_kill_and_start(mod):
     comment saying we won't.
     """
     argv = mod.elevated_restart_command(4242, running_process=r"C:\bin\running-process.exe")
-    joined = " ".join(argv)
+    joined = shlex.join(argv)
 
     assert r"--terminate-tree 4242" in joined
     assert r"C:\bin\running-process.exe" in joined

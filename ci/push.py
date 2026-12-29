@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -221,7 +222,7 @@ def _out(argv: Sequence[str], *, timeout: int | float = 60) -> CommandOutput:
 def _step(
     argv: Sequence[str], *, env: Mapping[str, str] | None = None, timeout: int | float = 1800
 ) -> int:
-    print(f"./push: $ {' '.join(argv)}", flush=True)
+    print(f"./push: $ {shlex.join(argv)}", flush=True)
     return process.run(
         list(argv),
         cwd=ROOT,
@@ -347,7 +348,7 @@ def _execute_steps(
 ) -> int:
     for step in steps:
         if dry_run:
-            print(f"./push: would run {step.name}: {' '.join(step.argv)}")
+            print(f"./push: would run {step.name}: {shlex.join(step.argv)}")
             continue
         if step.name == "pr":
             res = _out(["gh", "pr", "view", branch, "--json", "url", "-q", ".url"])

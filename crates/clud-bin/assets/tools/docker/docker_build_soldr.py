@@ -50,6 +50,7 @@ import argparse
 import hashlib
 import os
 import platform
+import shlex
 import shutil
 import sys
 import time
@@ -433,7 +434,7 @@ def _prune_buildkit_cache(threshold_hours: float, *, force: bool) -> None:
     args = buildx_prune_args(threshold_hours, force=force)
     if not force:
         sys.stdout.write(
-            f"buildkit: would run `docker {' '.join(args)}` "
+            f"buildkit: would run `docker {shlex.join(args)}` "
             f"(clud namespace only; other builders untouched)\n"
         )
         return
@@ -736,6 +737,8 @@ def cmd_doctor(_path: Path | None = None) -> int:
             ["docker", "version", "--format", "{{.Server.Version}}"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=30,
         )
@@ -762,6 +765,8 @@ def cmd_doctor(_path: Path | None = None) -> int:
                 ["docker", "run", "--rm", "alpine:3", "date", "+%s"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=True,
                 timeout=20,
             )

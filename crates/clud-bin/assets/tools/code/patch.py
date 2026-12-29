@@ -114,7 +114,13 @@ def parse(text: str) -> list[Block]:
 def git_root(cwd: Path) -> Path | None:
     try:
         res = RunningProcess.run(
-            ["git", "rev-parse", "--show-toplevel"], cwd=cwd, stdout=PIPE, stderr=PIPE, timeout=30
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=cwd,
+            stdout=PIPE,
+            stderr=PIPE,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
         )
     except (OSError, TimeoutExpired):
         return None
@@ -127,7 +133,14 @@ def facts_file() -> Path | None:
     if not exe or not os.environ.get("CLAUDE_CODE_SESSION_ID"):
         return None
     try:
-        res = RunningProcess.run([exe, "grind-facts", "path"], stdout=PIPE, stderr=PIPE, timeout=30)
+        res = RunningProcess.run(
+            [exe, "grind-facts", "path"],
+            stdout=PIPE,
+            stderr=PIPE,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
     except (OSError, TimeoutExpired):
         return None
     out = (res.stdout or "").strip()

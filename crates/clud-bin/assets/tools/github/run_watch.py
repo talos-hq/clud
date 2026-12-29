@@ -45,13 +45,117 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 import time
 from dataclasses import dataclass
+from enum import Enum
 from typing import NamedTuple, TypeAlias
 from urllib.parse import urlparse
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
+
+
+class RunStatus(Enum):
+    QUEUED = "queued"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    WAITING = "waiting"
+    PENDING = "pending"
+    REQUESTED = "requested"
+    OTHER = "other"
+
+
+class ConclusionKind(Enum):
+    SUCCESS = "success"
+    NEUTRAL = "neutral"
+    SKIPPED = "skipped"
+    FAILURE = "failure"
+    CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
+    STARTUP_FAILURE = "startup_failure"
+    ACTION_REQUIRED = "action_required"
+    STALE = "stale"
+    OTHER = "other"
+
+
+class EvalState(Enum):
+    FAILED = "failed"
+    PENDING = "pending"
+    SUCCESS = "success"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+_VALID_RUN_STATUSES = frozenset(
+    {
+        RunStatus.QUEUED,
+        RunStatus.IN_PROGRESS,
+        RunStatus.COMPLETED,
+        RunStatus.WAITING,
+        RunStatus.PENDING,
+        RunStatus.REQUESTED,
+    }
+)
+_FAILED_CONCLUSIONS = frozenset(
+    {
+        ConclusionKind.FAILURE,
+        ConclusionKind.CANCELLED,
+        ConclusionKind.TIMED_OUT,
+        ConclusionKind.STARTUP_FAILURE,
+        ConclusionKind.ACTION_REQUIRED,
+        ConclusionKind.STALE,
+    }
+)
+_GREEN_CONCLUSIONS = frozenset(
+    {ConclusionKind.SUCCESS, ConclusionKind.NEUTRAL, ConclusionKind.SKIPPED}
+)
+_KNOWN_CONCLUSIONS = _FAILED_CONCLUSIONS | _GREEN_CONCLUSIONS
+
+
+# pyrighter: edge
+def parse_run_status(item: object) -> RunStatus:
+    raw = item.get("status") if isinstance(item, dict) else item
+    if not isinstance(raw, str):
+        return RunStatus.OTHER
+    lowered = raw.lower()
+    for member in RunStatus:
+        if member is not RunStatus.OTHER and member.value == lowered:
+            return member
+    return RunStatus.OTHER
+
+
+# pyrighter: edge
+def parse_conclusion_kind(item: object) -> ConclusionKind:
+    raw = item.get("conclusion") if isinstance(item, dict) else item
+    if not isinstance(raw, str):
+        return ConclusionKind.OTHER
+    for member in ConclusionKind:
+        if member is not ConclusionKind.OTHER and member.value == raw:
+            return member
+    return ConclusionKind.OTHER
+
+
+# pyrighter: edge  # stringly: edge
+def _parse_run_attempt(data: object) -> int | None:
+    if not isinstance(data, dict):
+        return None
+    val = data.get("run_attempt") if "run_attempt" in data else data.get("attempt")
+    return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def parse_eval_state(raw: str) -> EvalState:
+    if raw == "failed":
+        return EvalState.FAILED
+    if raw == "success":
+        return EvalState.SUCCESS
+    return EvalState.PENDING
+
+
+def parse_is_github_com(hostname: str) -> bool:
+    return hostname == "github.com"
 
 JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
@@ -137,10 +241,16 @@ def gh(*args: str) -> GhOutput:
     try:
         # stderr=PIPE: running-process merges stderr into stdout otherwise (#1175).
         res = RunningProcess.run(
-            ["gh", *args], capture_output=True, stderr=PIPE, text=True, timeout=timeout
+            ["gh", *args],
+            capture_output=True,
+            stderr=PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
         )
     except (TimeoutError, TimeoutExpired):
-        return GhOutput(124, "", f"gh {' '.join(args)} timed out after {timeout:g}s")
+        return GhOutput(124, "", f"gh {shlex.join(args)} timed out after {timeout:g}s")
     except OSError as exc:
         return GhOutput(127, "", f"could not start gh: {exc}")
     return GhOutput(res.returncode, res.stdout or "", res.stderr or "")
@@ -150,16 +260,20 @@ def _step_ran(step: object) -> bool:
     if not isinstance(step, dict):
         return False
     status = str(step.get("status") or "").lower()
-    if status and status != "queued":
+    if status and parse_run_status(status) is not RunStatus.QUEUED:
         return True
     return bool(
         str(step.get("conclusion") or "").lower() or step.get("started_at") or step.get("startedAt")
     )
 
 
+# stringly: edge
 def is_zero_step_cancelled(job: dict) -> bool:
     """True when GitHub cancelled a job before any step ran (#3008)."""
-    if job.get("status") != "completed" or (job.get("conclusion") or "") != "cancelled":
+    if (
+        parse_run_status(job.get("status")) is not RunStatus.COMPLETED
+        or parse_conclusion_kind(job.get("conclusion") or "") is not ConclusionKind.CANCELLED
+    ):
         return False
     if "steps" in job:
         steps = job.get("steps")
@@ -175,8 +289,8 @@ def is_zero_step_cancelled(job: dict) -> bool:
 
 def is_failed_job(job: dict) -> bool:
     return (
-        job.get("status") == "completed"
-        and (job.get("conclusion") or "") in FAILED
+        parse_run_status(job) is RunStatus.COMPLETED
+        and parse_conclusion_kind(job) in _FAILED_CONCLUSIONS
         and not is_zero_step_cancelled(job)
     )
 
@@ -194,19 +308,20 @@ def evaluate(run: dict, *, wait_complete: bool = False) -> RunEvaluation:
     jobs = run.get("jobs") or []
     failed = [job for job in jobs if is_failed_job(job)]
     if not wait_complete and failed:
-        return RunEvaluation("failed", failed)
-    if run.get("status") != "completed":
-        return RunEvaluation("pending", [])
+        return RunEvaluation(EvalState.FAILED.to_wire(), failed)
+    if parse_run_status(run) is not RunStatus.COMPLETED:
+        return RunEvaluation(EvalState.PENDING.to_wire(), [])
     if failed:
-        return RunEvaluation("failed", failed)
+        return RunEvaluation(EvalState.FAILED.to_wire(), failed)
     conclusion = run.get("conclusion")
     if not isinstance(conclusion, str):
-        return RunEvaluation("pending", [])
-    if conclusion in FAILED:
-        return RunEvaluation("failed", [])
-    if conclusion in {"success", "neutral", "skipped"}:
-        return RunEvaluation("success", [])
-    return RunEvaluation("pending", [])
+        return RunEvaluation(EvalState.PENDING.to_wire(), [])
+    kind = parse_conclusion_kind(conclusion)
+    if kind in _FAILED_CONCLUSIONS:
+        return RunEvaluation(EvalState.FAILED.to_wire(), [])
+    if kind in _GREEN_CONCLUSIONS:
+        return RunEvaluation(EvalState.SUCCESS.to_wire(), [])
+    return RunEvaluation(EvalState.PENDING.to_wire(), [])
 
 
 def render_jobs(jobs: list[dict]) -> str:
@@ -394,6 +509,7 @@ def _decode_api_response(
     return data
 
 
+# stringly: edge
 def _env_flag(value: str | None) -> bool:
     if value is None:
         return False
@@ -434,7 +550,7 @@ def run_metadata(run_id: int, repo: str | None) -> dict | None:
     if not isinstance(data, dict):
         return None
     conclusion = data.get("conclusion")
-    attempt = data.get("run_attempt") if "run_attempt" in data else data.get("attempt")
+    attempt = _parse_run_attempt(data)
     normalized = {
         "status": data.get("status"),
         "conclusion": "" if conclusion is None else conclusion,
@@ -456,11 +572,9 @@ def valid_job(job: object, seen: set[int]) -> bool:
     status = job.get("status")
     if not isinstance(status, str):
         return False
-    if status == "completed":
+    if parse_run_status(status) is RunStatus.COMPLETED:
         conclusion = job.get("conclusion")
-        if not isinstance(conclusion, str) or conclusion not in (
-            FAILED | {"success", "neutral", "skipped"}
-        ):
+        if not isinstance(conclusion, str) or parse_conclusion_kind(conclusion) not in _KNOWN_CONCLUSIONS:
             return False
     seen.add(job_id)
     return True
@@ -534,7 +648,7 @@ def resolve_repo() -> str | None:
             hostname = f"{hostname}:{parsed_url.port}"
     except (json.JSONDecodeError, KeyError, TypeError, ValueError):
         return None
-    return owner_repo if hostname == "github.com" else f"{hostname}/{owner_repo}"
+    return owner_repo if parse_is_github_com(hostname) else f"{hostname}/{owner_repo}"
 
 
 def fetch(run_id: int, repo: str | None, *, wait_complete: bool = False) -> dict | None:
@@ -545,10 +659,10 @@ def fetch(run_id: int, repo: str | None, *, wait_complete: bool = False) -> dict
     run = run_metadata(run_id, repo)
     if not run or not isinstance(run.get("attempt"), int) or run["attempt"] < 1:
         return None
-    valid_statuses = {"queued", "in_progress", "completed", "waiting", "pending", "requested"}
-    if not isinstance(run.get("status"), str) or run["status"] not in valid_statuses:
+    run_status = parse_run_status(run)
+    if run_status not in _VALID_RUN_STATUSES:
         return None
-    if wait_complete and run["status"] != "completed":
+    if wait_complete and run_status is not RunStatus.COMPLETED:
         run["jobs"] = []
         return run
     pages = job_pages(repo, run_id, run["attempt"], wait_complete=wait_complete)
@@ -560,18 +674,20 @@ def fetch(run_id: int, repo: str | None, *, wait_complete: bool = False) -> dict
         )
         return None
     after = run_metadata(run_id, repo)
+    after_status = parse_run_status(after) if after else RunStatus.OTHER
     if (
         not after
         or after.get("attempt") != run["attempt"]
-        or not isinstance(after.get("status"), str)
-        or after["status"] not in valid_statuses
+        or after_status not in _VALID_RUN_STATUSES
     ):
         return None
     confirmed_failure = not wait_complete and any(is_failed_job(job) for job in jobs)
     if not confirmed_failure:
         if any(after.get(key) != run.get(key) for key in ("status", "conclusion")):
             return None
-        if after["status"] == "completed" and any(job["status"] != "completed" for job in jobs):
+        if after_status is RunStatus.COMPLETED and any(
+            parse_run_status(job) is not RunStatus.COMPLETED for job in jobs
+        ):
             return None
     after["jobs"] = jobs
     return after
@@ -586,12 +702,13 @@ def report_terminal(
     wait_complete: bool = False,
 ) -> int | None:
     """Report a conclusive snapshot, optionally cancelling a failed active run."""
-    state, failed = evaluate(run, wait_complete=wait_complete)
-    if state == "pending":
+    state_wire, failed = evaluate(run, wait_complete=wait_complete)
+    state = parse_eval_state(state_wire)
+    if state is EvalState.PENDING:
         return None
     print(f"run {run_id} ({run.get('event', '?')}) {run.get('url', '')}")
     print(render_jobs(run.get("jobs") or []))
-    if state == "success":
+    if state is EvalState.SUCCESS:
         print(f"GREEN  run {run_id} succeeded")
         return EXIT_OK
     reason = (
@@ -602,7 +719,7 @@ def report_terminal(
     print(f"RED    run {run_id}: {reason}; inspect run URL")
     for job in failed[:MAX_FAILED_REPORTS]:
         report_failed_job(job, repo)
-    if cancel_requested and run.get("status") != "completed":
+    if cancel_requested and parse_run_status(run) is not RunStatus.COMPLETED:
         cancel_extra = ["--repo", repo] if repo else []
         code, _, err = gh("run", "cancel", str(run_id), *cancel_extra)
         if code == 0:

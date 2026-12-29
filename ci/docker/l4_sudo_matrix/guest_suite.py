@@ -21,7 +21,93 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
+
+
+class AccountKind(Enum):
+    ALICE = "alice"
+    ROOT = "root"
+    OTHER = "other"
+
+
+class LokrReplyKind(Enum):
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    DOWNGRADED = "downgraded"
+    OTHER = "other"
+
+
+class SudoGrantStatus(Enum):
+    ACTIVE = "active"
+    INACTIVE = "inactive"
+
+
+@dataclass(frozen=True)
+class LokrRecord:
+    submits: int
+    open_account: AccountKind
+    reply_kinds: tuple[LokrReplyKind, ...]
+
+
+def parse_account_kind(raw: object) -> AccountKind:
+    if raw == "alice":
+        return AccountKind.ALICE
+    if raw == "root":
+        return AccountKind.ROOT
+    return AccountKind.OTHER
+
+
+def parse_lokr_reply_kind(raw: object) -> LokrReplyKind:
+    if raw == "accepted":
+        return LokrReplyKind.ACCEPTED
+    if raw == "rejected":
+        return LokrReplyKind.REJECTED
+    if raw == "downgraded":
+        return LokrReplyKind.DOWNGRADED
+    return LokrReplyKind.OTHER
+
+
+def parse_uid(stdout: str) -> int | None:
+    text = stdout.strip()
+    return int(text) if text.isdigit() else None
+
+
+def parse_sudo_grant_status(stdout: str) -> SudoGrantStatus:
+    return SudoGrantStatus.ACTIVE if "active" in stdout.lower() else SudoGrantStatus.INACTIVE
+
+
+def parse_forgot_confirmed(stdout: str) -> bool:
+    return "forgot" in stdout.lower()
+
+
+def parse_is_sudo_rs(text: str) -> bool:
+    return "sudo-rs" in text.lower()
+
+
+def parse_has_targetpw(line: str) -> bool:
+    return "targetpw" in line
+
+
+# pyrighter: edge
+def parse_lokr_record(raw: object) -> LokrRecord:
+    if not isinstance(raw, dict):
+        return LokrRecord(submits=0, open_account=AccountKind.OTHER, reply_kinds=())
+    submits_raw = raw.get("submits", 0)
+    submits = submits_raw if isinstance(submits_raw, int) else 0
+    open_msg = raw.get("open")
+    account = (
+        parse_account_kind(open_msg.get("account"))
+        if isinstance(open_msg, dict)
+        else AccountKind.OTHER
+    )
+    replies = raw.get("replies")
+    reply_kinds = (
+        tuple(parse_lokr_reply_kind(r.get("type")) for r in replies if isinstance(r, dict))
+        if isinstance(replies, list)
+        else ()
+    )
+    return LokrRecord(submits=submits, open_account=account, reply_kinds=reply_kinds)
 
 
 @dataclass(frozen=True)
@@ -204,7 +290,7 @@ def run_cmd(
 
 def set_sudoers(lines: list[str], *, allow_targetpw: bool = False) -> None:
     effective = list(lines)
-    if not allow_targetpw and not any("targetpw" in line for line in effective):
+    if not allow_targetpw and not any(parse_has_targetpw(line) for line in effective):
         # openSUSE Tumbleweed ships `Defaults targetpw` in /usr/etc/sudoers.
         # Disable it for user-password scenarios; targetpw has its own test.
         if Path("/usr/etc/sudoers").is_file():
@@ -221,7 +307,7 @@ def sudo_version_info() -> SudoVersion:
     text = (res.stdout + "\n" + res.stderr).strip()
     return SudoVersion(
         version_line=text.splitlines()[0] if text else f"exit={res.returncode}",
-        is_sudo_rs="sudo-rs" in text.lower(),
+        is_sudo_rs=parse_is_sudo_rs(text),
     )
 
 
@@ -264,11 +350,16 @@ def clear_state(state_dir: Path, answers: list[str]) -> None:
     run_cmd(["sudo", "-k"], as_user="alice")
 
 
-def load_lokr_records(state_dir: Path) -> list[dict]:
+# pyrighter: edge
+def load_lokr_records(state_dir: Path) -> list[LokrRecord]:
     path = state_dir / "lokr.jsonl"
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    return [
+        parse_lokr_record(json.loads(line))
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line
+    ]
 
 
 def check_correct_and_prompt_parse(state_dir: Path, lokr_path: Path) -> None:
@@ -282,12 +373,12 @@ def check_correct_and_prompt_parse(state_dir: Path, lokr_path: Path) -> None:
     assert res.returncode == 0, (
         f"correct password failed: code={res.returncode} out={res.stdout!r} err={res.stderr!r}"
     )
-    assert res.stdout.strip() == "0", res.stdout
+    assert parse_uid(res.stdout) == 0, res.stdout
     records = load_lokr_records(state_dir)
     assert len(records) == 1, records
-    assert records[0]["submits"] == 1
-    assert records[0]["open"]["account"] == "alice", records[0]["open"]
-    assert any(r.get("type") == "accepted" for r in records[0]["replies"]), records
+    assert records[0].submits == 1
+    assert records[0].open_account is AccountKind.ALICE, records[0]
+    assert LokrReplyKind.ACCEPTED in records[0].reply_kinds, records
 
 
 def check_wrong_then_right_and_three_wrong(state_dir: Path, lokr_path: Path) -> None:
@@ -302,13 +393,13 @@ def check_wrong_then_right_and_three_wrong(state_dir: Path, lokr_path: Path) -> 
     assert res.returncode == 0, (
         f"wrong-then-right failed: {res.returncode} {res.stdout!r} {res.stderr!r}"
     )
-    assert res.stdout.strip() == "0", f"wrong-then-right out: {res.stdout!r}"
+    assert parse_uid(res.stdout) == 0, f"wrong-then-right out: {res.stdout!r}"
     records = load_lokr_records(state_dir)
     assert len(records) == 1, records
-    assert records[0]["submits"] == 2, records
-    types = [r.get("type") for r in records[0]["replies"]]
-    assert "rejected" in types, types
-    assert "accepted" in types, types
+    assert records[0].submits == 2, records
+    types = records[0].reply_kinds
+    assert LokrReplyKind.REJECTED in types, types
+    assert LokrReplyKind.ACCEPTED in types, types
 
     reset_faillock()
     clear_state(state_dir, ["bad-1|once", "bad-2|once", "bad-3|once"])
@@ -318,10 +409,10 @@ def check_wrong_then_right_and_three_wrong(state_dir: Path, lokr_path: Path) -> 
         as_user="alice",
     )
     assert res.returncode != 0, f"3 wrong unexpectedly succeeded: {res.returncode} {res.stdout!r}"
-    assert res.stdout.strip() != "0", f"3 wrong unexpectedly ran as root: {res.stdout!r}"
+    assert parse_uid(res.stdout) != 0, f"3 wrong unexpectedly ran as root: {res.stdout!r}"
     records = load_lokr_records(state_dir)
     assert len(records) == 1, records
-    assert records[0]["submits"] == 3, records
+    assert records[0].submits == 3, records
     reset_faillock()
 
 
@@ -343,10 +434,10 @@ def check_timestamp_timeout_zero(state_dir: Path, lokr_path: Path) -> None:
         assert res.returncode == 0, (
             f"timeout=0 failed: {res.returncode} {res.stdout!r} {res.stderr!r}"
         )
-        assert res.stdout.strip() == "0", f"timeout=0 out: {res.stdout!r}"
+        assert parse_uid(res.stdout) == 0, f"timeout=0 out: {res.stdout!r}"
         records = load_lokr_records(state_dir)
         assert len(records) == 1
-        assert any(r.get("type") == "downgraded" for r in records[0]["replies"]), records
+        assert LokrReplyKind.DOWNGRADED in records[0].reply_kinds, records
     finally:
         _stop_holder(holder)
         set_sudoers([])
@@ -364,10 +455,10 @@ def check_targetpw_and_requiretty(state_dir: Path, lokr_path: Path, is_sudo_rs: 
         assert res.returncode == 0, (
             f"targetpw failed: {res.returncode} {res.stdout!r} {res.stderr!r}"
         )
-        assert res.stdout.strip() == "0", f"targetpw out: {res.stdout!r}"
+        assert parse_uid(res.stdout) == 0, f"targetpw out: {res.stdout!r}"
         records = load_lokr_records(state_dir)
         assert records, records
-        assert records[0]["open"]["account"] == "root", records
+        assert records[0].open_account is AccountKind.ROOT, records
 
     set_sudoers(["Defaults requiretty"])
     clear_state(state_dir, [f"{ALICE_PASS}|once"])
@@ -379,7 +470,7 @@ def check_targetpw_and_requiretty(state_dir: Path, lokr_path: Path, is_sudo_rs: 
     )
     if not is_sudo_rs:
         assert res.returncode != 0, f"requiretty should refuse without tty: {res.returncode}"
-        assert res.stdout.strip() != "0", f"requiretty ran as root: {res.stdout!r}"
+        assert parse_uid(res.stdout) != 0, f"requiretty ran as root: {res.stdout!r}"
     set_sudoers([])
 
 
@@ -395,10 +486,10 @@ def check_faillock_two_wrong_one_right(state_dir: Path, lokr_path: Path) -> None
     assert res.returncode == 0, (
         f"2-wrong-1-right failed: {res.returncode} {res.stdout!r} {res.stderr!r}"
     )
-    assert res.stdout.strip() == "0", f"2-wrong-1-right out: {res.stdout!r}"
+    assert parse_uid(res.stdout) == 0, f"2-wrong-1-right out: {res.stdout!r}"
     records = load_lokr_records(state_dir)
     assert len(records) == 1, records
-    assert records[0]["submits"] == 3, records
+    assert records[0].submits == 3, records
     reset_faillock()
 
 
@@ -438,25 +529,25 @@ def check_session_grant_forget_expiry_and_exit(
         clear_state(state_dir, [f"{ALICE_PASS}|session"])
         r1 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env, as_user="alice")
         assert r1.returncode == 0, f"grant 1 failed: {r1.returncode} {r1.stdout!r} {r1.stderr!r}"
-        assert r1.stdout.strip() == "0", r1.stdout
+        assert parse_uid(r1.stdout) == 0, r1.stdout
 
         # Second command reuses leader grant with ZERO prompts.
         r2 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env, as_user="alice")
         assert r2.returncode == 0, f"grant 2 failed: {r2.returncode} {r2.stdout!r} {r2.stderr!r}"
-        assert r2.stdout.strip() == "0", r2.stdout
+        assert parse_uid(r2.stdout) == 0, r2.stdout
         assert len(load_lokr_records(state_dir)) == 1
 
         # --status reports active grant (and global scope on classic sudo).
         rs = run_cmd([str(CLUD_BIN), "sudo", "--status"], env=env, as_user="alice")
         assert rs.returncode == 0, rs.stdout
-        assert "active" in rs.stdout.lower(), rs.stdout
+        assert parse_sudo_grant_status(rs.stdout) is SudoGrantStatus.ACTIVE, rs.stdout
         if not is_sudo_rs:
             assert "all of your processes" in rs.stdout, rs.stdout
 
         # --forget revokes immediately.
         rf = run_cmd([str(CLUD_BIN), "sudo", "--forget"], env=env, as_user="alice")
         assert rf.returncode == 0, rf.stdout
-        assert "forgot" in rf.stdout.lower(), rf.stdout
+        assert parse_forgot_confirmed(rf.stdout), rf.stdout
     finally:
         _stop_holder(holder)
         set_sudoers([])
@@ -478,13 +569,13 @@ def check_session_grant_forget_expiry_and_exit(
         assert r1.returncode == 0, (
             f"expiry setup failed: {r1.returncode} {r1.stdout!r} {r1.stderr!r}"
         )
-        assert r1.stdout.strip() == "0", r1.stdout
+        assert parse_uid(r1.stdout) == 0, r1.stdout
         time.sleep(4.0)
         r2 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env2, as_user="alice")
         assert r2.returncode == 0, (
             f"post-expiry failed: {r2.returncode} {r2.stdout!r} {r2.stderr!r}"
         )
-        assert r2.stdout.strip() == "0", r2.stdout
+        assert parse_uid(r2.stdout) == 0, r2.stdout
         assert len(load_lokr_records(state_dir)) == 2
     finally:
         _stop_holder(holder2)
@@ -503,18 +594,18 @@ def check_session_grant_forget_expiry_and_exit(
     clear_state(state_dir, [f"{ALICE_PASS}|session", f"{ALICE_PASS}|once"])
     r1 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env3, as_user="alice")
     assert r1.returncode == 0, f"exit setup failed: {r1.returncode} {r1.stdout!r} {r1.stderr!r}"
-    assert r1.stdout.strip() == "0", r1.stdout
+    assert parse_uid(r1.stdout) == 0, r1.stdout
     _stop_holder(holder3)
     # Leader checks CLUD_SESSION_PID every SESSION_POLL (5s); wait up to 8s.
     poll_deadline = time.monotonic() + 8.0
     while time.monotonic() < poll_deadline:
         st_out = run_cmd([str(CLUD_BIN), "sudo", "--status"], env=env3, as_user="alice").stdout
-        if "active" not in st_out.lower():
+        if parse_sudo_grant_status(st_out) is not SudoGrantStatus.ACTIVE:
             break
         time.sleep(0.5)
     r2 = run_cmd([str(CLUD_BIN), "sudo", "--", "id", "-u"], env=env3, as_user="alice")
     assert r2.returncode == 0, f"post-exit failed: {r2.returncode} {r2.stdout!r} {r2.stderr!r}"
-    assert r2.stdout.strip() == "0", r2.stdout
+    assert parse_uid(r2.stdout) == 0, r2.stdout
     assert len(load_lokr_records(state_dir)) == 2, load_lokr_records(state_dir)
 
 

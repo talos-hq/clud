@@ -38,6 +38,7 @@ import datetime
 import json
 import random
 import re
+import shlex
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -186,7 +187,7 @@ def recorded_calls(
         sub = subcommand(argv)
         if line.get("session_id") != owner or sub is None or sub not in command:
             continue
-        if SECRET.search(" ".join(argv)):
+        if SECRET.search(shlex.join(argv)):
             continue
         calls.append({"tool": line["tool"], "argv": list(argv)})
     return calls

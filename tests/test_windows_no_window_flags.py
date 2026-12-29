@@ -15,20 +15,9 @@ no-op-but-with-a-key) gets caught at the cheapest layer.
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 from ci.platforms import IS_WINDOWS
 from tests import process
-
-# `tests/conftest.py` has no sibling `tests/__init__.py`, so pytest puts
-# `tests/` on `sys.path` automatically; this import is a backstop in case
-# the test is collected via a different mechanism.
-_TESTS_DIR = Path(__file__).resolve().parent
-if str(_TESTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_TESTS_DIR))
-
-from _subprocess_helpers import (  # type: ignore[import-not-found]  # noqa: E402
+from tests._subprocess_helpers import (
     CREATE_NEW_PROCESS_GROUP,
     CREATE_NO_WINDOW,
     add_windows_create_no_window,

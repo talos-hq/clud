@@ -143,8 +143,14 @@ if os.environ.get("GH_WATCH_CONTROLLED_SESSION") == "1":
 
 def actual_watchdog_result():
     """Exercise clud's real resumable-tool wrapper with a local blocked uv fixture."""
-    sys.path.insert(0, str(ROOT))
-    from tests import process
+    proc_spec = importlib.util.spec_from_file_location(
+        "gh_watch_harness_tests_process", ROOT / "tests" / "process.py"
+    )
+    assert proc_spec is not None
+    assert proc_spec.loader is not None
+    process: Any = importlib.util.module_from_spec(proc_spec)
+    sys.modules[proc_spec.name] = process
+    proc_spec.loader.exec_module(process)
 
     fake_bin = Path.cwd() / "watchdog-bin"
     fake_bin.mkdir()
