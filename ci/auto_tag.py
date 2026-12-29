@@ -161,8 +161,8 @@ def handoff(version: str, sha: str) -> dict | None:
 
 
 def reconcile(event: dict, sha: str) -> dict | None:
-    from clud import _env as clud_env
-    from clud._env import EnvKey
+    from src.clud import _env as clud_env
+    from src.clud._env import EnvKey
 
     if (
         os.environ.get("GITHUB_EVENT_NAME") != "push"

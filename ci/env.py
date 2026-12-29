@@ -12,8 +12,8 @@ import tomllib
 from ci import platforms as host_platform
 from ci import process
 from ci.ci_types import EnvDict
-from clud import _env as clud_env
-from clud._env import EnvKey
+from src.clud import _env as clud_env
+from src.clud._env import EnvKey
 
 
 def cargo_home() -> Path:

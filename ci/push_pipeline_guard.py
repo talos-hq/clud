@@ -23,7 +23,7 @@ from enum import Enum
 from pathlib import Path
 
 from ci import pipeline_health, process
-from clud import _env as clud_env
+from src.clud import _env as clud_env
 
 GUARD_TIMEOUT_SECS = 5.0
 EXIT_ALLOW = 0

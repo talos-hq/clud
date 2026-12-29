@@ -38,13 +38,6 @@ from typing import Any, TypeAlias, cast
 
 from running_process import PIPE, STDOUT, RunningProcess, TimeoutExpired
 
-_REPO_SRC = str(Path(__file__).resolve().parents[2] / "src")
-if _REPO_SRC not in sys.path:
-    sys.path.insert(0, _REPO_SRC)
-
-from clud import _env as clud_env  # noqa: E402
-from clud._env import EnvKey  # noqa: E402
-
 JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 CHUNK_SIZE = 64 * 1024
@@ -193,7 +186,15 @@ def _default_daemon_url() -> str | None:
     )
 
 
+# stringly: edge
 def _default_use_oidc() -> bool:
+    try:
+        from clud import _env as clud_env
+        from clud._env import EnvKey
+    except ImportError:
+        raw = os.environ.get("FORGE_ARTIFACT_USE_OIDC", "")
+        on = {"1", "true", "yes", "on"}  # env-flag-ok: standalone CI script fallback mirroring clud._env
+        return raw.strip().lower() in on
     return clud_env.flag(EnvKey.FORGE_ARTIFACT_USE_OIDC)
 
 

@@ -12,8 +12,8 @@ import pytest
 from running_process import RunningProcess
 
 from ci import env_access_ratchet, env_flag_boundary, gen_env_keys_py, xbuild
-from clud import _env as clud_env
-from clud._env_keys import EnvKey
+from src.clud import _env as clud_env
+from src.clud._env_keys import EnvKey
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

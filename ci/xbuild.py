@@ -774,8 +774,8 @@ def prepare_toolchain_locally(
     soldr is on PATH or in the repo `.venv` (the preflight then explains
     what is missing).
     """
-    from clud import _env as clud_env
-    from clud._env import EnvKey
+    from src.clud import _env as clud_env
+    from src.clud._env import EnvKey
 
     if env is None:
         env = os.environ
@@ -837,8 +837,8 @@ def cross_toolchain_preflight(target: str) -> str | None:
     Returns an explanation, or `None` when there is nothing to warn about.
     """
     # CI prepares the toolchain in a prior step, so its env is already right.
-    from clud import _env as clud_env
-    from clud._env import EnvKey
+    from src.clud import _env as clud_env
+    from src.clud._env import EnvKey
 
     if clud_env.foreign_flag(EnvKey.GITHUB_ACTIONS):
         return None

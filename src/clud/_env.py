@@ -16,7 +16,7 @@ import os
 from collections.abc import Iterable, Mapping
 from typing import TypeVar, overload
 
-from clud._env_keys import EnvKey
+from ._env_keys import EnvKey
 
 _T = TypeVar("_T")
 
