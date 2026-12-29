@@ -8,6 +8,7 @@ what it refuses.
 from __future__ import annotations
 
 import pathlib
+import shlex
 import sys
 from collections.abc import Sequence
 
@@ -17,7 +18,7 @@ from ci import push
 
 
 def _argv(steps: list[push.Step]) -> list[str]:
-    return [" ".join(s.argv) for s in steps]
+    return [shlex.join(s.argv) for s in steps]
 
 
 def test_default_plan_attests_host_lanes_pushes_and_opens_a_pr() -> None:

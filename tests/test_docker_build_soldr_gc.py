@@ -11,6 +11,7 @@ here without a live Docker daemon. Mirrors the importlib load pattern in
 from __future__ import annotations
 
 import importlib.util
+import shlex
 import sys
 from pathlib import Path
 
@@ -128,7 +129,7 @@ def test_created_at_parse_and_label_line(mod):
 
 def test_label_args_identify_managed_resource(mod, tmp_path):
     args = mod._label_args(tmp_path, "container")
-    joined = " ".join(args)
+    joined = shlex.join(args)
     assert "com.clud.docker-build.managed=true" in joined
     assert "com.clud.docker-build.role=container" in joined
     assert "com.clud.docker-build.stack=soldr" in joined

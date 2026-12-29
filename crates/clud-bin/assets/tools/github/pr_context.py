@@ -32,11 +32,104 @@ import shlex
 import stat
 import sys
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
+
+
+class SectionKind(Enum):
+    OVERVIEW = "overview"
+    BODY = "body"
+    REVIEWS = "reviews"
+    COMMENTS = "comments"
+    REVIEW_COMMENTS = "review-comments"
+    CHECKS = "checks"
+    REVIEW_ITEM = "review_item"
+    COMMENT_ITEM = "comment_item"
+    INVALID = "invalid"
+
+
+class CheckOutcome(Enum):
+    SUCCESS = "success"
+    NEUTRAL = "neutral"
+    SKIPPED = "skipped"
+    OTHER = "other"
+
+
+class HostPlatform(Enum):
+    DARWIN = "darwin"
+    WINDOWS = "windows"
+    POSIX = "posix"
+
+
+_GREEN_CHECK_OUTCOMES = frozenset(
+    {CheckOutcome.SUCCESS, CheckOutcome.NEUTRAL, CheckOutcome.SKIPPED}
+)
+
+
+def parse_host_platform() -> HostPlatform:
+    if sys.platform == "darwin":
+        return HostPlatform.DARWIN
+    if os.name == "nt":
+        return HostPlatform.WINDOWS
+    return HostPlatform.POSIX
+
+
+def parse_is_https(scheme: str) -> bool:
+    return scheme == "https"
+
+
+def parse_is_github_com(hostname: str) -> bool:
+    return hostname.lower() == "github.com"
+
+
+def parse_is_unknown_timestamp(ts: str) -> bool:
+    return ts == "unknown"
+
+
+def parse_check_outcome(raw: str) -> CheckOutcome:
+    if raw == "success":
+        return CheckOutcome.SUCCESS
+    if raw == "neutral":
+        return CheckOutcome.NEUTRAL
+    if raw == "skipped":
+        return CheckOutcome.SKIPPED
+    return CheckOutcome.OTHER
+
+
+@dataclass(frozen=True)
+class ParsedSection:
+    kind: SectionKind
+    item_id: int | None = None
+
+
+# pyrighter: edge
+def parse_pull_updated_at(pull: object) -> str:
+    return timestamp(pull.get("updated_at") if isinstance(pull, dict) else None)
+
+
+def parse_section(raw: str) -> ParsedSection:
+    if raw == "overview":
+        return ParsedSection(SectionKind.OVERVIEW)
+    if raw == "body":
+        return ParsedSection(SectionKind.BODY)
+    if raw == "reviews":
+        return ParsedSection(SectionKind.REVIEWS)
+    if raw == "comments":
+        return ParsedSection(SectionKind.COMMENTS)
+    if raw == "review-comments":
+        return ParsedSection(SectionKind.REVIEW_COMMENTS)
+    if raw == "checks":
+        return ParsedSection(SectionKind.CHECKS)
+    if raw.startswith("review:") and raw[7:].isdigit():
+        return ParsedSection(SectionKind.REVIEW_ITEM, int(raw[7:]))
+    if raw.startswith("comment:") and raw[8:].isdigit():
+        return ParsedSection(SectionKind.COMMENT_ITEM, int(raw[8:]))
+    return ParsedSection(SectionKind.INVALID)
 
 MAX_OUTPUT = 8192
 MAX_SNAPSHOT = 32 * 1024 * 1024
@@ -93,7 +186,7 @@ def quote_path(path: Path, windows: bool | None = None) -> str:
     value = str(path)
     safe_display_path(path)
     if windows is None:
-        windows = os.name == "nt"
+        windows = parse_host_platform() is HostPlatform.WINDOWS
     if windows:
         if any(c in value for c in '%!"&|<>^$`'):
             raise ValueError("artifact path contains unsupported Windows shell characters")
@@ -111,9 +204,10 @@ def check_ancestor(info) -> None:
 
 
 def artifact_root() -> Path:
-    if sys.platform == "darwin":
+    platform = parse_host_platform()
+    if platform is HostPlatform.DARWIN:
         raise ValueError("macOS artifact ACL verification is not available yet")
-    if os.name == "nt":
+    if platform is HostPlatform.WINDOWS:
         raise ValueError("Windows artifact privacy verification is not available yet")
     root = Path(os.environ.get("CLUD_TOOL_OUTPUT_DIR") or Path.home() / ".clud/tmp/tool-output")
     safe_display_path(root)
@@ -184,10 +278,10 @@ def valid_pull_identity(pull, repo, number, hostname):
     if not isinstance(url, str) or len(url) > 1000:
         return False
     parsed = urlsplit(url)
-    expected_host = "api.github.com" if hostname.lower() == "github.com" else hostname.lower()
+    expected_host = "api.github.com" if parse_is_github_com(hostname) else hostname.lower()
     endpoint = f"/repos/{repo}/pulls/{number}"
     return (
-        parsed.scheme == "https"
+        parse_is_https(parsed.scheme)
         and parsed.netloc.lower() == expected_host
         and parsed.path.lower() in (endpoint.lower(), "/api/v3" + endpoint.lower())
         and not parsed.query
@@ -203,7 +297,7 @@ def validate_pull(pull, repo, number, hostname):
         or not valid_pull_identity(pull, repo, number, hostname)
     ):
         raise ValueError("GitHub did not return the requested pull request")
-    if timestamp(pull.get("updated_at")) == "unknown":
+    if parse_is_unknown_timestamp(parse_pull_updated_at(pull)):
         raise ValueError("pull request update timestamp is unavailable")
     sha = (pull.get("head") or {}).get("sha")
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
@@ -306,7 +400,7 @@ def attribution(record):
         url = None
     if url is not None:
         parsed = urlsplit(url)
-        if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+        if not parse_is_https(parsed.scheme) or not parsed.netloc or parsed.username or parsed.password:
             url = None
     return {"author": author_of(record), "url": url}
 
@@ -330,7 +424,7 @@ def check_summary(checks):
     for check in checks:
         state = check_state(check)
         counts[state] = counts.get(state, 0) + 1
-        if state not in ("success", "neutral", "skipped"):
+        if parse_check_outcome(state) not in _GREEN_CHECK_OUTCOMES:
             name = check.get("name")
             if isinstance(name, str) and 0 < len(name) <= 120 and len(failing) < MAX_FAILING_CHECKS:
                 failing.append({"name": name, "state": state})
@@ -370,6 +464,9 @@ def render_items(key, records, offset, limit, fields):
 def render_text(base, text, section, offset, limit):
     if offset > len(text):
         raise ValueError("text cursor is past the snapshot")
+    parsed_section = parse_section(section)
+    is_overview = parsed_section.kind is SectionKind.OVERVIEW
+    cont_section = "body" if is_overview else section
     low, high = 0, len(text) - offset
     while low < high:
         mid = (low + high + 1) // 2
@@ -377,7 +474,7 @@ def render_text(base, text, section, offset, limit):
             **base,
             "text": text[offset : offset + mid],
             "remaining_characters": len(text) - offset - mid,
-            "continuation": f"{'body' if section == 'overview' else section} offset {offset + mid}",
+            "continuation": f"{cont_section} offset {offset + mid}",
         }
         if len(_encoded(trial).encode()) + 1 <= limit:
             low = mid
@@ -389,8 +486,8 @@ def render_text(base, text, section, offset, limit):
     base["text"] = text[offset:end]
     base["remaining_characters"] = len(text) - end
     if end < len(text):
-        base["continuation"] = f"{'body' if section == 'overview' else section} offset {end}"
-    elif section != "overview":
+        base["continuation"] = f"{cont_section} offset {end}"
+    elif not is_overview:
         base["continuation"] = None
     result = _encoded(base)
     if len(result.encode()) + 1 > limit:
@@ -449,7 +546,9 @@ def render_snapshot(snapshot, section="overview", offset=0, limit=MAX_OUTPUT):
         raise ValueError("insufficient output budget or negative offset")
     pull = snapshot["pull"]
     reviews = snapshot["reviews"]
-    if section == "overview":
+    parsed_section = parse_section(section)
+    section_kind, item_id = parsed_section.kind, parsed_section.item_id
+    if section_kind is SectionKind.OVERVIEW:
         base = {
             "number": pull.get("number"),
             "title": str(pull.get("title") or "").encode("utf-8")[:120].decode("utf-8", "ignore"),
@@ -473,21 +572,21 @@ def render_snapshot(snapshot, section="overview", offset=0, limit=MAX_OUTPUT):
             "sections": SECTIONS,
         }
         text = str(pull.get("body") or "")
-    elif section == "body":
+    elif section_kind is SectionKind.BODY:
         base = {"section": "body"}
         text = str(pull.get("body") or "")
-    elif section == "reviews":
+    elif section_kind is SectionKind.REVIEWS:
         return render_items("reviews", reviews, offset, limit, review_item)
-    elif section == "comments":
+    elif section_kind is SectionKind.COMMENTS:
         return render_items("comments", snapshot["comments"], offset, limit, comment_item)
-    elif section == "review-comments":
+    elif section_kind is SectionKind.REVIEW_COMMENTS:
         return render_items(
             "review-comments", snapshot["review_comments"], offset, limit, thread_item
         )
-    elif section == "checks":
+    elif section_kind is SectionKind.CHECKS:
         return render_items("checks", snapshot["checks"], offset, limit, check_item)
-    elif section.startswith("review:") and section[7:].isdigit():
-        review = find_by_id(reviews, int(section[7:]), "review")
+    elif section_kind is SectionKind.REVIEW_ITEM and item_id is not None:
+        review = find_by_id(reviews, item_id, "review")
         base = {
             "section": section,
             "id": review.get("id"),
@@ -496,8 +595,8 @@ def render_snapshot(snapshot, section="overview", offset=0, limit=MAX_OUTPUT):
             **attribution(review),
         }
         text = str(review.get("body") or "")
-    elif section.startswith("comment:") and section[8:].isdigit():
-        comment = find_by_id(snapshot["comments"], int(section[8:]), "comment")
+    elif section_kind is SectionKind.COMMENT_ITEM and item_id is not None:
+        comment = find_by_id(snapshot["comments"], item_id, "comment")
         base = {
             "section": section,
             "id": comment.get("id"),

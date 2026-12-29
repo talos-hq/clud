@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -101,7 +102,7 @@ def test_rust_lane_matches_the_hosted_lint_job() -> None:
     assert steps[0].argv == EXPECTED_LINT_ARGV
     assert steps[0].dylint_guard
     lint_job = CI_YML.split("\n  lint:\n", 1)[1].split("\n  # ---", 1)[0]
-    assert " ".join(EXPECTED_LINT_ARGV) in lint_job
+    assert shlex.join(EXPECTED_LINT_ARGV) in lint_job
     assert f"dylint-toolchain: {attest.DYLINT_TOOLCHAIN}" in lint_job
     assert "SOLDR_DYLINT_TOOLCHAIN:" not in lint_job
     assert 'SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS: "1"' in lint_job
@@ -116,12 +117,12 @@ def test_rust_lane_formats_the_dylint_crates_the_hosted_job_formats() -> None:
     """`dylints/*` is outside the workspace, so `soldr lint`'s fmt never sees it."""
     lint_job = _hosted_lint_job()
     add, *fmt = attest.lanes()["rust"][1:]
-    assert " ".join(add.argv) in lint_job
+    assert shlex.join(add.argv) in lint_job
     assert "for manifest in dylints/*/Cargo.toml; do" in lint_job
     assert {step.cwd for step in fmt} == {f"dylints/{name}" for name in attest.dylint_libraries()}
     for step in fmt:
-        assert " ".join(step.argv) == "soldr lint rust --check --host-only --only fmt"
-        assert " ".join(step.argv) in lint_job
+        assert shlex.join(step.argv) == "soldr lint rust --check --host-only --only fmt"
+        assert shlex.join(step.argv) in lint_job
         # Each crate's rust-toolchain.toml picks the nightly.
         assert "RUSTUP_TOOLCHAIN" in step.unset
 

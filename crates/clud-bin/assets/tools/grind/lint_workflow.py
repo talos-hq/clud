@@ -1091,6 +1091,8 @@ def simulate(
             stdout=PIPE,
             stderr=PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=SIM_TIMEOUT_S,
             check=False,
         )

@@ -131,108 +131,174 @@ class _StackEntry:
     item: Item
 
 
+class SourceLang(Enum):
+    RUST = "rust"
+    PYTHON = "python"
+    JAVASCRIPT = "javascript"
+    TYPESCRIPT = "typescript"
+    TSX = "tsx"
+    C = "c"
+    CPP = "cpp"
+    MARKDOWN = "markdown"
+
+
+class TsNodeKind(Enum):
+    IDENTIFIER = "identifier"
+    FIELD_IDENTIFIER = "field_identifier"
+    QUALIFIED_IDENTIFIER = "qualified_identifier"
+    DESTRUCTOR_NAME = "destructor_name"
+    OPERATOR_NAME = "operator_name"
+    ATTRIBUTE_ITEM = "attribute_item"
+    IMPL_ITEM = "impl_item"
+    FUNCTION_DEFINITION = "function_definition"
+    LEXICAL_DECLARATION = "lexical_declaration"
+    VARIABLE_DECLARATION = "variable_declaration"
+    ARROW_FUNCTION = "arrow_function"
+    FUNCTION_EXPRESSION = "function_expression"
+    FUNCTION = "function"
+    DECORATED_DEFINITION = "decorated_definition"
+    OTHER = "other"
+
+
+_DECLARATOR_KINDS = frozenset(
+    {
+        TsNodeKind.IDENTIFIER,
+        TsNodeKind.FIELD_IDENTIFIER,
+        TsNodeKind.QUALIFIED_IDENTIFIER,
+        TsNodeKind.DESTRUCTOR_NAME,
+        TsNodeKind.OPERATOR_NAME,
+    }
+)
+_VAR_DECL_KINDS = frozenset({TsNodeKind.LEXICAL_DECLARATION, TsNodeKind.VARIABLE_DECLARATION})
+_FN_EXPR_KINDS = frozenset(
+    {TsNodeKind.ARROW_FUNCTION, TsNodeKind.FUNCTION_EXPRESSION, TsNodeKind.FUNCTION}
+)
+_C_FAMILY = frozenset({SourceLang.C, SourceLang.CPP})
+_JS_FAMILY = frozenset({SourceLang.JAVASCRIPT, SourceLang.TYPESCRIPT, SourceLang.TSX})
+
+
+def parse_source_lang(raw: SourceLang | str) -> SourceLang:
+    if isinstance(raw, SourceLang):
+        return raw
+    for member in SourceLang:
+        if member.value == raw:
+            return member
+    return SourceLang.CPP
+
+
+def parse_ts_node_kind(raw: str) -> TsNodeKind:
+    for member in TsNodeKind:
+        if member is not TsNodeKind.OTHER and member.value == raw:
+            return member
+    return TsNodeKind.OTHER
+
+
 # Node type -> outline kind, per language.
-class KindMap(dict[str, str]):
+class KindMap(dict[str, OutlineKind]):
     """Tree-sitter node type -> outline kind map for one language."""
 
 
-KINDS: dict[str, KindMap] = {
-    "rust": KindMap(
+KINDS: dict[SourceLang, KindMap] = {
+    SourceLang.RUST: KindMap(
         {
-            "function_item": "fn",
-            "function_signature_item": "fn",
-            "struct_item": "struct",
-            "enum_item": "enum",
-            "union_item": "union",
-            "trait_item": "trait",
-            "impl_item": "impl",
-            "mod_item": "mod",
-            "macro_definition": "macro",
-            "const_item": "const",
-            "static_item": "static",
-            "type_item": "type",
+            "function_item": OutlineKind.FN,
+            "function_signature_item": OutlineKind.FN,
+            "struct_item": OutlineKind.STRUCT,
+            "enum_item": OutlineKind.ENUM,
+            "union_item": OutlineKind.UNION,
+            "trait_item": OutlineKind.TRAIT,
+            "impl_item": OutlineKind.IMPL,
+            "mod_item": OutlineKind.MOD,
+            "macro_definition": OutlineKind.MACRO,
+            "const_item": OutlineKind.CONST,
+            "static_item": OutlineKind.STATIC,
+            "type_item": OutlineKind.TYPE,
         }
     ),
-    "python": KindMap({"function_definition": "def", "class_definition": "class"}),
-    "javascript": KindMap(
+    SourceLang.PYTHON: KindMap(
+        {"function_definition": OutlineKind.DEF, "class_definition": OutlineKind.CLASS}
+    ),
+    SourceLang.JAVASCRIPT: KindMap(
         {
-            "function_declaration": "function",
-            "generator_function_declaration": "function",
-            "class_declaration": "class",
-            "method_definition": "method",
+            "function_declaration": OutlineKind.FUNCTION,
+            "generator_function_declaration": OutlineKind.FUNCTION,
+            "class_declaration": OutlineKind.CLASS,
+            "method_definition": OutlineKind.METHOD,
         }
     ),
-    "c": KindMap(
+    SourceLang.C: KindMap(
         {
-            "function_definition": "fn",
-            "struct_specifier": "struct",
-            "enum_specifier": "enum",
-            "union_specifier": "union",
+            "function_definition": OutlineKind.FN,
+            "struct_specifier": OutlineKind.STRUCT,
+            "enum_specifier": OutlineKind.ENUM,
+            "union_specifier": OutlineKind.UNION,
         }
     ),
 }
-KINDS["typescript"] = KindMap(
+KINDS[SourceLang.TYPESCRIPT] = KindMap(
     {
-        **KINDS["javascript"],
-        "interface_declaration": "interface",
-        "type_alias_declaration": "type",
-        "enum_declaration": "enum",
-        "abstract_class_declaration": "class",
-        "module": "namespace",
-        "internal_module": "namespace",
+        **KINDS[SourceLang.JAVASCRIPT],
+        "interface_declaration": OutlineKind.INTERFACE,
+        "type_alias_declaration": OutlineKind.TYPE,
+        "enum_declaration": OutlineKind.ENUM,
+        "abstract_class_declaration": OutlineKind.CLASS,
+        "module": OutlineKind.NAMESPACE,
+        "internal_module": OutlineKind.NAMESPACE,
     }
 )
-KINDS["cpp"] = KindMap(
+KINDS[SourceLang.CPP] = KindMap(
     {
-        **KINDS["c"],
-        "class_specifier": "class",
-        "namespace_definition": "namespace",
+        **KINDS[SourceLang.C],
+        "class_specifier": OutlineKind.CLASS,
+        "namespace_definition": OutlineKind.NAMESPACE,
     }
 )
 
-SUFFIXES = {
-    ".rs": "rust",
-    ".py": "python",
-    ".pyi": "python",
-    ".js": "javascript",
-    ".mjs": "javascript",
-    ".cjs": "javascript",
-    ".jsx": "javascript",
-    ".ts": "typescript",
-    ".mts": "typescript",
-    ".cts": "typescript",
-    ".tsx": "tsx",
-    ".c": "c",
-    ".h": "cpp",
-    ".cc": "cpp",
-    ".cpp": "cpp",
-    ".cxx": "cpp",
-    ".hpp": "cpp",
-    ".hh": "cpp",
-    ".md": "markdown",
-    ".markdown": "markdown",
+SUFFIXES: dict[str, SourceLang] = {
+    ".rs": SourceLang.RUST,
+    ".py": SourceLang.PYTHON,
+    ".pyi": SourceLang.PYTHON,
+    ".js": SourceLang.JAVASCRIPT,
+    ".mjs": SourceLang.JAVASCRIPT,
+    ".cjs": SourceLang.JAVASCRIPT,
+    ".jsx": SourceLang.JAVASCRIPT,
+    ".ts": SourceLang.TYPESCRIPT,
+    ".mts": SourceLang.TYPESCRIPT,
+    ".cts": SourceLang.TYPESCRIPT,
+    ".tsx": SourceLang.TSX,
+    ".c": SourceLang.C,
+    ".h": SourceLang.CPP,
+    ".cc": SourceLang.CPP,
+    ".cpp": SourceLang.CPP,
+    ".cxx": SourceLang.CPP,
+    ".hpp": SourceLang.CPP,
+    ".hh": SourceLang.CPP,
+    ".md": SourceLang.MARKDOWN,
+    ".markdown": SourceLang.MARKDOWN,
 }
 
 
-def language(name: str) -> Language:
+def language(name: SourceLang | str) -> Language:
     from tree_sitter import Language
-    if name == "rust":
+
+    lang = parse_source_lang(name)
+    if lang is SourceLang.RUST:
         import tree_sitter_rust as mod
 
         return Language(mod.language())
-    if name == "python":
+    if lang is SourceLang.PYTHON:
         import tree_sitter_python as mod
 
         return Language(mod.language())
-    if name == "javascript":
+    if lang is SourceLang.JAVASCRIPT:
         import tree_sitter_javascript as mod
 
         return Language(mod.language())
-    if name in ("typescript", "tsx"):
+    if lang in (SourceLang.TYPESCRIPT, SourceLang.TSX):
         import tree_sitter_typescript as mod
 
-        return Language(mod.language_tsx() if name == "tsx" else mod.language_typescript())
-    if name == "c":
+        return Language(mod.language_tsx() if lang is SourceLang.TSX else mod.language_typescript())
+    if lang is SourceLang.C:
         import tree_sitter_c as mod
 
         return Language(mod.language())
@@ -248,7 +314,7 @@ def text(node: Node | None) -> str:
 def declarator_name(node: Node | None) -> str:
     """The identifier at the bottom of a C/C++ declarator chain."""
     while node is not None:
-        if node.type in ("identifier", "field_identifier", "qualified_identifier", "destructor_name", "operator_name"):
+        if parse_ts_node_kind(node.type) in _DECLARATOR_KINDS:
             return text(node)
         node = node.child_by_field_name("declarator")
     return ""
@@ -256,56 +322,66 @@ def declarator_name(node: Node | None) -> str:
 
 def is_rust_test(node: Node) -> bool:
     prev = node.prev_named_sibling
-    while prev is not None and prev.type == "attribute_item":
+    while prev is not None and parse_ts_node_kind(prev.type) is TsNodeKind.ATTRIBUTE_ITEM:
         if re.fullmatch(r"#\[(\w+::)*test\]", text(prev).replace(" ", "")):
             return True
         prev = prev.prev_named_sibling
     return False
 
 
-def name_of(node: Node, lang: str) -> str:
-    if node.type == "impl_item":
+def name_of(node: Node, lang: SourceLang) -> str:
+    node_kind = parse_ts_node_kind(node.type)
+    if node_kind is TsNodeKind.IMPL_ITEM:
         kind = text(node.child_by_field_name("type"))
         trait = text(node.child_by_field_name("trait"))
         return f"{trait} for {kind}" if trait else kind
-    if node.type == "function_definition" and lang in ("c", "cpp"):
+    if node_kind is TsNodeKind.FUNCTION_DEFINITION and lang in _C_FAMILY:
         return declarator_name(node.child_by_field_name("declarator"))
     return text(node.child_by_field_name("name"))
 
 
 def arrow_binding(node: Node) -> str | None:
     """`const f = () => …` / `= function …`: the bound name, else None."""
-    if node.type not in ("lexical_declaration", "variable_declaration"):
+    if parse_ts_node_kind(node.type) not in _VAR_DECL_KINDS:
         return None
     for decl in node.named_children:
         value = decl.child_by_field_name("value")
-        if value is not None and value.type in ("arrow_function", "function_expression", "function"):
+        if value is not None and parse_ts_node_kind(value.type) in _FN_EXPR_KINDS:
             return text(decl.child_by_field_name("name"))
     return None
 
 
-def walk(node: Node, lang: str, kinds: dict[str, str]) -> list[Item]:
+def walk(node: Node, lang: SourceLang, kinds: KindMap) -> list[Item]:
     items: list[Item] = []
     for child in node.named_children:
-        kind = kinds.get(child.type)
+        kind: OutlineKind | None = kinds.get(child.type)
         name = None
         if kind is not None:
             name = name_of(child, lang)
             # A struct/enum reference (`struct foo x;`) has no body: not a definition.
-            if lang in ("c", "cpp") and child.type.endswith("_specifier") and child.child_by_field_name("body") is None:
+            if (
+                lang in _C_FAMILY
+                and child.type.endswith("_specifier")
+                and child.child_by_field_name("body") is None
+            ):
                 kind = None
-            elif lang == "rust" and kind == "fn" and is_rust_test(child):
-                kind = "test"
-        elif lang in ("javascript", "typescript", "tsx"):
+            elif lang is SourceLang.RUST and kind is OutlineKind.FN and is_rust_test(child):
+                kind = OutlineKind.TEST
+        elif lang in _JS_FAMILY:
             name = arrow_binding(child)
-            kind = "function" if name else None
+            kind = OutlineKind.FUNCTION if name else None
         if kind is None:
             items.extend(walk(child, lang, kinds))
             continue
         # Python decorators belong to the definition's range.
-        outer = child.parent if child.parent is not None and child.parent.type == "decorated_definition" else child
+        outer = (
+            child.parent
+            if child.parent is not None
+            and parse_ts_node_kind(child.parent.type) is TsNodeKind.DECORATED_DEFINITION
+            else child
+        )
         item = Item(
-            OutlineKind.from_wire(kind),
+            kind,
             name or "<anonymous>",
             outer.start_point[0] + 1,
             outer.end_point[0] + 1,
@@ -351,12 +427,12 @@ def outline(path: Path) -> list[Item]:
     if lang is None:
         raise ValueError(f"unsupported file type: {path.suffix or path.name}")
     source = path.read_bytes()
-    if lang == "markdown":
+    if lang is SourceLang.MARKDOWN:
         return markdown(source.decode("utf-8", errors="replace"))
     from tree_sitter import Parser
 
     tree = Parser(language(lang)).parse(source)
-    kinds = KINDS["typescript" if lang == "tsx" else lang]
+    kinds = KINDS[SourceLang.TYPESCRIPT if lang is SourceLang.TSX else lang]
     return walk(tree.root_node, lang, kinds)
 
 

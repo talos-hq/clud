@@ -2,21 +2,31 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
-TOOL_DIR = (
-    Path(__file__).resolve().parents[1] / "crates" / "clud-bin" / "assets" / "tools" / "github"
+TOOL_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "crates"
+    / "clud-bin"
+    / "assets"
+    / "tools"
+    / "github"
+    / "run_watch.py"
 )
 
 
-def _load():
-    if str(TOOL_DIR) not in sys.path:
-        sys.path.insert(0, str(TOOL_DIR))
-    import run_watch  # pyright: ignore[reportMissingImports]
-
-    return run_watch
+def _load() -> Any:
+    spec = importlib.util.spec_from_file_location("clud_test_run_watch", TOOL_PATH)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 run_watch = _load()

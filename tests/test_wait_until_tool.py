@@ -8,8 +8,10 @@ a schedule, plus the pure helpers.
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
+from typing import Any
 
 from running_process import PIPE, RunningProcess
 
@@ -24,12 +26,27 @@ TOOL = (
 )
 
 
+def _load_until() -> Any:
+    spec = importlib.util.spec_from_file_location("clud_test_wait_until", TOOL)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+until = _load_until()
+
+
 def run(args: list[str], timeout: float = 30.0):
     return RunningProcess.run(
         [sys.executable, str(TOOL), *args],
         capture_output=True,
         stderr=PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
     )
 
@@ -48,9 +65,6 @@ def steady_script() -> str:
 
 
 def test_output_is_bounded_with_an_explicit_marker() -> None:
-    sys.path.insert(0, str(TOOL.parent))
-    import until  # pyright: ignore[reportMissingImports]
-
     text = "x" * 500
     bounded = until.bounded(text, 100)
     assert bounded.startswith("x" * 100)
@@ -59,9 +73,6 @@ def test_output_is_bounded_with_an_explicit_marker() -> None:
 
 
 def test_digest_changes_with_content() -> None:
-    sys.path.insert(0, str(TOOL.parent))
-    import until  # pyright: ignore[reportMissingImports]
-
     assert until.digest("a") != until.digest("b")
     assert until.digest("a") == until.digest("a")
 

@@ -29,6 +29,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import sys
 import time
@@ -290,7 +291,7 @@ def run_in_terminal(argv: list[str], env: dict[str, str], timeout: float | None 
                 break
         else:
             print(
-                f"::error::{' '.join(argv)} did not finish within "
+                f"::error::{shlex.join(argv)} did not finish within "
                 f"{effective_timeout:.0f}s inside the pseudo-terminal",
                 file=sys.stderr,
             )

@@ -58,6 +58,8 @@ def scan(
         capture_output=True,
         stderr=PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
         env=clean_env(state_dir, extra),
     )

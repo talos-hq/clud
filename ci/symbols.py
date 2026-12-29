@@ -34,6 +34,7 @@ reports.
 from __future__ import annotations
 
 import argparse
+import shlex
 import shutil
 import sys
 import tarfile
@@ -106,7 +107,7 @@ def _run(argv: list[str], *, timeout: int | float = 300) -> None:
     result = process.run(argv, capture_output=True, text=True, check=False, timeout=timeout)
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip()
-        raise RuntimeError(f"{' '.join(argv)} failed: {detail}")
+        raise RuntimeError(f"{shlex.join(argv)} failed: {detail}")
 
 
 def split_elf_debug(binary: Path, tools: ElfTools) -> Path:

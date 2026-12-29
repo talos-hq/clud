@@ -13,13 +13,9 @@ import pytest
 pytest.importorskip("mcp")
 pytest.importorskip("anyio")
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "src") not in sys.path:
-    sys.path.insert(0, str(ROOT / "src"))
-
-from clud import mcp_server  # noqa: E402
-from clud.backend_protocol import WirePayload  # noqa: E402
-from clud.serve_mcp import _STDERR_TAIL_LIMIT, GatewayManager  # noqa: E402
+from clud import mcp_server
+from clud.backend_protocol import WirePayload
+from clud.serve_mcp import _STDERR_TAIL_LIMIT, GatewayManager
 
 
 class _FakeCtx:

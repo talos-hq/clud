@@ -263,7 +263,15 @@ def read_events(base: Path) -> list[dict]:
 
 def run(argv: list[str], timeout: int = 60) -> RunOutput:
     try:
-        res = RunningProcess.run(argv, capture_output=True, stderr=PIPE, text=True, timeout=timeout)
+        res = RunningProcess.run(
+            argv,
+            capture_output=True,
+            stderr=PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
     except (OSError, TimeoutError, TimeoutExpired) as exc:
         return RunOutput(124, "", f"{argv[0]}: {exc}")
     return RunOutput(res.returncode, res.stdout or "", res.stderr or "")

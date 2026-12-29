@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -52,7 +53,7 @@ def smoke(wheel: Path) -> int:
                 str(wheel),
             ],
         ):
-            print(f"+ {' '.join(argv)}", flush=True)
+            print(f"+ {shlex.join(argv)}", flush=True)
             if process.run(argv, check=False, timeout=300).returncode != 0:
                 return 1
         rc = verify_installed_scripts(env=dict(os.environ), scripts_dir=venv_scripts_dir(venv))

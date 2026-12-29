@@ -152,6 +152,8 @@ def main(argv: list[str] | None = None) -> int:
             [binary, *language, "transcribe", str(args.file)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             stdout=PIPE,
             stderr=PIPE,
             timeout=TIMEOUT,

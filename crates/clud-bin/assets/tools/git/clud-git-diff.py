@@ -82,6 +82,8 @@ def get_diff(rev_left: str, rev_right: str) -> str:
         ["git", "diff", "--no-color", f"{rev_left}..{rev_right}"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=60,
     )

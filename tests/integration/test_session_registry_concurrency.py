@@ -122,6 +122,8 @@ class TestConcurrentLaunchesNoWarning:
                 r = _launch_clud(clud_binary, env, sleep_ms=400)
                 with lock:
                     results.append(r)
+            except KeyboardInterrupt:
+                raise
             except BaseException as e:  # surface any failure to the test thread
                 with lock:
                     errors.append(e)
@@ -209,6 +211,8 @@ class TestCapActuallyRefuses:
                     timeout=45,
                 )
                 first_result_box.append(r)
+            except KeyboardInterrupt:
+                raise
             except BaseException as error:
                 first_error_box.append(error)
 

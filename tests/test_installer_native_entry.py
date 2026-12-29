@@ -933,7 +933,7 @@ def _spawn_posix_pty(argv: list[str], env: dict[str, str]) -> _SpawnedPosixPty:
             if slave > 2:
                 os.close(slave)
             os.execve(argv[0], argv, env)
-        except BaseException:
+        except Exception:
             os._exit(127)
     os.close(slave)
     return _SpawnedPosixPty(pid=pid, master=master, original=original)

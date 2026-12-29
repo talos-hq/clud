@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import sys
 from dataclasses import dataclass
 
@@ -87,14 +88,20 @@ def gh(*args: str, check: bool = False, timeout: float | None = GH_TIMEOUT) -> G
     try:
         # stderr=PIPE: running-process merges stderr into stdout otherwise (#1175).
         res = RunningProcess.run(
-            ["gh", *args], capture_output=True, stderr=PIPE, text=True, timeout=timeout
+            ["gh", *args],
+            capture_output=True,
+            stderr=PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
         )
     except (TimeoutError, TimeoutExpired):
-        return GhResult(124, "", f"gh {' '.join(args)} timed out after {timeout}s")
+        return GhResult(124, "", f"gh {shlex.join(args)} timed out after {timeout}s")
     stdout = res.stdout or ""
     stderr = res.stderr or ""
     if check and res.returncode != 0:
-        raise RuntimeError(f"gh {' '.join(args)} failed: {stderr.strip()}")
+        raise RuntimeError(f"gh {shlex.join(args)} failed: {stderr.strip()}")
     return GhResult(res.returncode, stdout, stderr)
 
 
@@ -102,7 +109,7 @@ def _gh_checked(*args: str) -> str:
     r = gh(*args)
     if not r.ok:
         raise GhError(
-            f"gh {' '.join(args)} failed (exit {r.exit_code}): {(r.stderr or '').strip()}"
+            f"gh {shlex.join(args)} failed (exit {r.exit_code}): {(r.stderr or '').strip()}"
         )
     return r.stdout or ""
 
@@ -233,6 +240,8 @@ def _git_origin_url() -> str | None:
             capture_output=True,
             stderr=PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=GH_TIMEOUT,
         )
     except (OSError, TimeoutError, TimeoutExpired):

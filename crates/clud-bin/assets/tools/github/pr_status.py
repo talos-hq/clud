@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import sys
 from dataclasses import dataclass
 from typing import NamedTuple, TypeAlias
@@ -81,10 +82,16 @@ def gh(*args: str) -> GhOutput:
     try:
         # stderr=PIPE: running-process merges stderr into stdout otherwise (#1175).
         res = RunningProcess.run(
-            ["gh", *args], capture_output=True, stderr=PIPE, text=True, timeout=GH_TIMEOUT
+            ["gh", *args],
+            capture_output=True,
+            stderr=PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GH_TIMEOUT,
         )
     except (TimeoutError, TimeoutExpired):
-        return GhOutput(124, "", f"gh {' '.join(args)} timed out after {GH_TIMEOUT:g}s")
+        return GhOutput(124, "", f"gh {shlex.join(args)} timed out after {GH_TIMEOUT:g}s")
     except OSError as exc:
         return GhOutput(127, "", f"could not start gh: {exc}")
     return GhOutput(res.returncode, res.stdout or "", res.stderr or "")
@@ -100,6 +107,8 @@ def resolve_repo(explicit: str | None) -> str | None:
             capture_output=True,
             stderr=PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=GH_TIMEOUT,
         )
     except (TimeoutExpired, TimeoutError, OSError):

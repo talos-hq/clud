@@ -498,7 +498,7 @@ def _fault_key(argv: list[str]) -> str:
         if _api_endpoint(argv) == "graphql":
             return "api graphql"
         return "api " + _api_method(argv)
-    return " ".join(argv[:2])
+    return shlex.join(argv[:2])
 
 
 def _fault_detail(argv: list[str]) -> str:
@@ -506,7 +506,7 @@ def _fault_detail(argv: list[str]) -> str:
     if argv[:1] == ["api"]:
         endpoint = _api_endpoint(argv)
         return "" if endpoint == "graphql" else endpoint.strip("/")
-    return " ".join(argv[2:])
+    return shlex.join(argv[2:])
 
 
 def _fault(state: dict, argv: list[str]) -> dict | None:

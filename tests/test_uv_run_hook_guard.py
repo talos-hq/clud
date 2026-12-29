@@ -18,32 +18,41 @@ for.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 # Tier 1 (#2356): conftest's session_rm_path copies the built clud-shim onto PATH.
 pytestmark = pytest.mark.daemon
 
-TOOL_DIR = (
-    Path(__file__).resolve().parents[1] / "crates" / "clud-bin" / "assets" / "tools" / "hooks"
+TOOL_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "crates"
+    / "clud-bin"
+    / "assets"
+    / "tools"
+    / "hooks"
+    / "uv_run_hook_guard.py"
 )
 
 
-def _load_guard():
+def _load_guard() -> Any:
     """Import the bundled tool from the assets tree.
 
     It is an asset, not a package module, so it is reached by path -- and by
-    the real installed file rather than a copy, which could drift. The import
-    sits inside a function so the module's import block stays sorted.
+    the real installed file rather than a copy, which could drift.
     """
-    if str(TOOL_DIR) not in sys.path:
-        sys.path.insert(0, str(TOOL_DIR))
-    import uv_run_hook_guard  # pyright: ignore[reportMissingImports]
-
-    return uv_run_hook_guard
+    spec = importlib.util.spec_from_file_location("clud_test_uv_run_hook_guard", TOOL_PATH)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 guard = _load_guard()
