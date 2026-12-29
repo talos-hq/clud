@@ -48,7 +48,7 @@ gates:
   rust/aarch64-apple-darwin/dylint: {lane: rust}
   rust/x86_64-apple-darwin/clippy: {lane: rust}
   rust/x86_64-apple-darwin/dylint: {lane: rust}
-  python/all/basedpyright: {lane: py-static}
+  python/all/pyrighter: {lane: py-static}
   python/all/ruff-check: {lane: py-static}
   python/all/ruff-format: {lane: py-static}
   general/all/shellcheck: {lane: py-static}   # GATE-021
@@ -68,7 +68,7 @@ jobs:
     - rust/aarch64-apple-darwin/dylint
     - rust/x86_64-apple-darwin/clippy
     - rust/x86_64-apple-darwin/dylint
-    - python/all/basedpyright
+    - python/all/pyrighter
     - python/all/ruff-check
     - python/all/ruff-format
     - general/all/shellcheck

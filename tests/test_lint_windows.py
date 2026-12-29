@@ -110,11 +110,11 @@ def test_every_mode_runs_the_tools_through_soldr_lint(
     assert direct == [
         [
             "-m",
-            "basedpyright",
+            "pyrighter",
             "--threads",
             str(lint.basedpyright_threads()),
             "--baselinemode",
-            "discard",
+            "lock",
         ],
         [".github/scripts/lint_stringly.py"],
     ]
@@ -128,7 +128,7 @@ def test_ruff_and_shellcheck_are_pinned_once_in_the_soldr_lint_table() -> None:
     assert re.fullmatch(r"\d+\.\d+\.\d+", table["python"]["ruff"]["version"])
     assert re.fullmatch(r"[\d.]+", table["shell"]["version"])
     assert table["shell"]["severity"] == "info"
-    # basedpyright needs `.venv`; ci/lint.py runs it (DD-257).
+    # pyrighter needs `.venv`; ci/lint.py runs it (DD-257).
     assert table["python"]["basedpyright"] == {"mode": "off"}
     assert "paths" not in table["python"], "C901 covers every tracked Python file"
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")

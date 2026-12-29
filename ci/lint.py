@@ -1,5 +1,5 @@
 # pyright: strict
-"""Lint orchestrator for clud: basedpyright, stringly/py-lint ratchets, repo guards,
+"""Lint orchestrator for clud: pyrighter, stringly/py-lint ratchets, repo guards,
 and `soldr lint` for Ruff, shellcheck, rustfmt, Clippy and Dylint."""
 
 from __future__ import annotations
@@ -206,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     `--static-only` skips Clippy and Dylint. `--attested-rustfmt` drops rustfmt
     from such a run, for the `py-static` lane whose sibling `rust` lane covers
     it. `--within-soldr-lint` means one `soldr lint` runs every tool step, so
-    only basedpyright, Python policy ratchets, and the repo guards are left.
+    only pyrighter, Python policy ratchets, and the repo guards are left.
 
     `bash lint` (local, no flags) runs everything.
     """
@@ -225,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     # Ordered cheapest-first (GEN-036) so the common failure reds out soonest:
-    # Ruff and shellcheck (~2s), basedpyright (parallel --threads), Python
+    # Ruff and shellcheck (~2s), pyrighter (parallel --threads), Python
     # stringly/PY-002..005 ratchets, repo source greps, and only then a compile.
     if static_only and soldr and not within_soldr_lint:
         fmt = "--attested-rustfmt" not in argv
@@ -236,11 +236,11 @@ def main(argv: list[str] | None = None) -> int:
             [
                 sys.executable,
                 "-m",
-                "basedpyright",  # ci-lint: allow GEN-039 needs .venv
+                "pyrighter",  # ci-lint: allow GEN-039 needs .venv
                 "--threads",
                 str(basedpyright_threads()),
                 "--baselinemode",
-                "discard",
+                "lock",
             ]
         )
         != 0
