@@ -251,14 +251,14 @@ jobs:
             --max-age-hours 12
             --required-job 'Lint'
             --required-job 'Build linux-x64 / x86_64-unknown-linux-gnu'
+            --required-job 'Test linux-x64 (unit) (py1of3) / x86_64-unknown-linux-gnu unit'
+            --required-job 'Test linux-x64 (unit) (py2of3) / x86_64-unknown-linux-gnu unit'
+            --required-job 'Test linux-x64 (unit) (py3of3) / x86_64-unknown-linux-gnu unit'
             --required-job 'CI OK'
           )
           if [ "$DELL_POOL" != "true" ]; then
             args+=(
               --required-job 'Test linux-x64 (unit) (rust) / x86_64-unknown-linux-gnu unit'
-              --required-job 'Test linux-x64 (unit) (py1of3) / x86_64-unknown-linux-gnu unit'
-              --required-job 'Test linux-x64 (unit) (py2of3) / x86_64-unknown-linux-gnu unit'
-              --required-job 'Test linux-x64 (unit) (py3of3) / x86_64-unknown-linux-gnu unit'
             )
           fi
           PYTHONPATH=.ci-lint python -m ci_lint reuse-check "${args[@]}"
@@ -714,6 +714,7 @@ jobs:
       PYTHONDONTWRITEBYTECODE: "1"
     outputs:
       plan: ${{ steps.gate.outputs.plan }}
+      unit_shards: ${{ steps.gate.outputs.unit_shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -735,7 +736,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [rust, py1of3, py2of3, py3of3]
+        shard: ${{ fromJSON(needs.post-linux-build-gate.outputs.unit_shards) }}
     uses: ./.github/workflows/_run-tests.yml
     permissions:
       contents: read
@@ -1144,7 +1145,7 @@ jobs:
             echo '### Default-branch verified reuse'
             printf '\nReuse: %s\n\nWould reuse: %s\n\nReason: %s\n\nPR: %s\n\nProving run: %s\n\nTree: %s\n' "$REUSE" "$WOULD_REUSE" "$REASON" "$PR" "$RUN_URL" "$TREE"
             if [ "$REUSE" = "true" ]; then
-              echo 'Validation jobs were skipped; Lint and Build linux-x64 still ran as cache writers.'
+              echo 'Validation jobs and duplicate non-full Lint were reused from merge_group; Build linux-x64 still ran as cache writer.'
             else
               echo 'No job was skipped; every selected job ran in full.'
             fi

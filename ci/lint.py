@@ -16,6 +16,63 @@ import tomllib
 from ci import process
 
 ROOT = Path(__file__).resolve().parent.parent
+FP_CACHE_FILE = ROOT / ".cache" / "soldr-lint-fp.json"
+FP_EXCLUDES: tuple[str, ...] = (
+    ".cache",
+    ".git",
+    "target",
+    "target.soldr-*",
+    ".venv",
+    "venv",
+    ".ruff_cache",
+    ".pytest_cache",
+    "__pycache__",
+    ".ci-build",
+    ".ci-lint",
+    "dist",
+    "dist-debuginfo",
+    ".clud",
+    ".tmp",
+    ".tmplog",
+    "logs",
+    ".extern-repos",
+    "dylints/clud_dylints/target",
+)
+
+
+def _fp_base_cmd(zccache: str, cache_file: Path = FP_CACHE_FILE) -> list[str]:
+    return [zccache, "fp", "--cache-file", str(cache_file)]
+
+
+def fp_check(cache_file: Path = FP_CACHE_FILE, root: Path = ROOT) -> int | None:
+    """Return 1 on cache hit (skip), 0 on miss (run), or None if zccache is unavailable."""
+    zccache = shutil.which("zccache")
+    if zccache is None:
+        return None
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [*_fp_base_cmd(zccache, cache_file), "check", "--root", str(root)]
+    for pattern in FP_EXCLUDES:
+        cmd.extend(["--exclude", pattern])
+    result = process.run(cmd, cwd=root, capture_output=True, text=True, timeout=30)
+    if result.returncode in (0, 1):
+        return result.returncode
+    return None
+
+
+def fp_mark(success: bool, cache_file: Path = FP_CACHE_FILE, root: Path = ROOT) -> None:
+    """Record the lint outcome in the client-side `zccache fp` cache."""
+    zccache = shutil.which("zccache")
+    if zccache is None:
+        return
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    action = "mark-success" if success else "mark-failure"
+    process.run(
+        [*_fp_base_cmd(zccache, cache_file), action],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
 
 
 def basedpyright_threads(cpu_count: int | None = None) -> int:
@@ -200,30 +257,14 @@ def _run_repo_guards() -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run the lint suite.
-
-    `--static-only` skips Clippy and Dylint. `--attested-rustfmt` drops rustfmt
-    from such a run, for the `py-static` lane whose sibling `rust` lane covers
-    it. `--within-soldr-lint` means one `soldr lint` runs every tool step, so
-    only pyrighter, Python policy ratchets, and the repo guards are left.
-
-    `bash lint` (local, no flags) runs everything.
-    """
-    argv = list(sys.argv[1:] if argv is None else argv)
-    static_only = "--static-only" in argv
-    host_only = "--host-only" in argv
-    within_soldr_lint = "--within-soldr-lint" in argv
-
-    from ci.env import activate, soldr_path
-
-    activate()
-
-    soldr = soldr_path()
-    if soldr is None and not (static_only and within_soldr_lint):
-        print("lint: install soldr (./install) to run the linters", file=sys.stderr)
-        return 1
-
+def _run_lint_steps(
+    argv: list[str],
+    soldr: str | None,
+    *,
+    static_only: bool,
+    host_only: bool,
+    within_soldr_lint: bool,
+) -> int:
     # Ordered cheapest-first (GEN-036) so the common failure reds out soonest:
     # Ruff and shellcheck (~2s), pyrighter (parallel --threads), Python
     # stringly/PY-002..005 ratchets, repo source greps, and only then a compile.
@@ -255,6 +296,53 @@ def main(argv: list[str] | None = None) -> int:
     if static_only or soldr is None:
         return 0
     return 1 if run_soldr_lint(rust_lint_argv(soldr, host_only)) != 0 else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the lint suite.
+
+    `--static-only` skips Clippy and Dylint. `--attested-rustfmt` drops rustfmt
+    from such a run, for the `py-static` lane whose sibling `rust` lane covers
+    it. `--within-soldr-lint` means one `soldr lint` runs every tool step, so
+    only pyrighter, Python policy ratchets, and the repo guards are left.
+    `--no-cache` bypasses client-side `zccache fp` fingerprint caching.
+
+    `bash lint` (local, no flags) runs everything.
+    """
+    argv = list(sys.argv[1:] if argv is None else argv)
+    static_only = "--static-only" in argv
+    host_only = "--host-only" in argv
+    within_soldr_lint = "--within-soldr-lint" in argv
+    no_cache = "--no-cache" in argv
+
+    from ci.env import activate, soldr_path
+
+    activate()
+
+    soldr = soldr_path()
+    if soldr is None and not (static_only and within_soldr_lint):
+        print("lint: install soldr (./install) to run the linters", file=sys.stderr)
+        return 1
+
+    use_fp = (not no_cache) and (not static_only) and (not host_only) and (not within_soldr_lint)
+    fp_active = False
+    if use_fp:
+        fp_status = fp_check()
+        if fp_status == 1:
+            print("lint: up to date (zccache fp cache hit)", flush=True)
+            return 0
+        fp_active = fp_status == 0
+
+    rc = _run_lint_steps(
+        argv,
+        soldr,
+        static_only=static_only,
+        host_only=host_only,
+        within_soldr_lint=within_soldr_lint,
+    )
+    if fp_active:
+        fp_mark(success=(rc == 0))
+    return rc
 
 
 # Cargo.toml's `[workspace.metadata.soldr.lint] extra` runs `bash lint

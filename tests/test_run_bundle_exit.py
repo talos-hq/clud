@@ -368,6 +368,27 @@ def test_run_harnesses_reports_log_and_exit_when_no_failed_line_was_printed(
     assert log_path.name in captured.err
 
 
+def test_run_harnesses_passes_quiet_flag_to_libtest(tmp_path: Path, monkeypatch) -> None:
+    """CMP-06 (#3602): pass `--quiet` to Rust libtest harnesses to cut CI log volume."""
+    monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
+    bundle = tmp_path / "bundle"
+    tests_dir = bundle / "tests"
+    tests_dir.mkdir(parents=True)
+    args_file = tmp_path / "argv.json"
+    _make_fake_harness(
+        tests_dir / "clud-quiet1234",
+        (
+            "import json, sys\n"
+            f"open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+            "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n"
+        ),
+    )
+
+    rc = run_bundle.run_harnesses(bundle, {}, os.environ.copy())
+    assert rc == 0
+    assert "--quiet" in json.loads(args_file.read_text(encoding="utf-8"))
+
+
 def test_run_pytest_scales_timeout_and_faulthandler_with_timeout_scale(monkeypatch) -> None:
     """CLUD_TEST_TIMEOUT_SCALE>1 must scale pytest-timeout and faulthandler_timeout too."""
     captured: list[list[str]] = []

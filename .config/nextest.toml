@@ -1,0 +1,20 @@
+# cargo-nextest configuration for clud (#3602, CMP-05).
+#
+# Compact CI profile: suppresses per-test PASS lines (>85% log volume reduction)
+# while keeping failures immediate and surfacing slow tests in the final summary,
+# and emits JUnit XML for structured post-run inspection.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 2, grace-period = "15s" }
+
+[profile.ci]
+fail-fast = false
+status-level = "fail"
+final-status-level = "slow"
+failure-output = "immediate-final"
+success-output = "never"
+
+[profile.ci.junit]
+path = "junit-ci.xml"
+report-name = "clud-ci"
+store-success-output = false
+store-failure-output = true

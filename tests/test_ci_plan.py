@@ -124,26 +124,50 @@ def test_ci_plan_attested_skip_lint_and_main_push_flags() -> None:
         )
     )
     assert main_push.skip_unit_reuse is True
+    assert main_push.skip_lint_reuse is True
+    assert main_push.run_lint is False
+    assert main_push.run_lint_pool is False
+    assert main_push.run_build_linux_x64 is True
     assert main_push.run_cache_maint is True
     assert main_push.run_auto_tag is True
     assert main_push.run_release_drift_alarm is True
     assert main_push.run_queue_cache_janitor is True
 
-    # On Dell pool, unit reuse is never used because unit runs inline in build-linux-x64.
+    # On Dell pool, verified reuse ALSO skips duplicate non-full Lint and unit tests (#3602).
     main_dell = compute_ci_plan(
         _plan_input(event_name="push", ref="refs/heads/main", reuse=True, dell_pool=True)
     )
-    assert main_dell.skip_unit_reuse is False
+    assert main_dell.skip_unit_reuse is True
+    assert main_dell.skip_lint_reuse is True
+    assert main_dell.run_lint is False
+    assert main_dell.run_build_linux_x64 is True
 
-    # Candidate release call disables main-only maintenance/tagging/alarm/janitor.
+    # Full mode on main push never skips Lint via reuse.
+    main_full = compute_ci_plan(
+        _plan_input(
+            mode=CiMode.FULL,
+            event_name="push",
+            ref="refs/heads/main",
+            reuse=True,
+            dell_pool=True,
+        )
+    )
+    assert main_full.skip_lint_reuse is False
+    assert main_full.run_lint is True
+
+    # Candidate release call disables main-only maintenance/tagging/alarm/janitor and reuse skips.
     release_call = compute_ci_plan(
         _plan_input(
             mode=CiMode.FULL,
             event_name="push",
             ref="refs/heads/main",
             candidate_sha="b" * 40,
+            reuse=True,
         )
     )
+    assert release_call.skip_unit_reuse is False
+    assert release_call.skip_lint_reuse is False
+    assert release_call.run_lint is True
     assert release_call.run_cache_maint is False
     assert release_call.run_auto_tag is False
     assert release_call.run_release_drift_alarm is False
@@ -254,7 +278,8 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
     assert pre_build.linux_x64_pool is False
     assert pre_build.run_hosted_linux_x64_unit is True
 
-    # Dell pool runs unit tests inline and skips hosted unit shards
+    # Dell pool runs ONLY fast Rust unit tests inline and offloads sharded Python unit
+    # tests (py1of3..py3of3) to hosted ubuntu-24.04 concurrently (#3602).
     pre_build_dell = evaluate_pre_build_gate(
         {
             "static": {"result": "success", "outputs": {"plan": plan_json}},
@@ -268,7 +293,7 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
     )
     assert pre_build_dell.linux_x64_pool is True
     assert pre_build_dell.run_inline_unit_tests is True
-    assert pre_build_dell.run_hosted_linux_x64_unit is False
+    assert pre_build_dell.run_hosted_linux_x64_unit is True
     assert pre_build_dell.publish_linux_x64_bundle is True
 
     post_linux = evaluate_post_linux_build_gate(
@@ -281,9 +306,23 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
             "build-linux-x64": {"result": "success"},
         }
     )
-    assert post_linux.allow_unit is False
+    assert post_linux.allow_unit is True
+    assert post_linux.unit_shards == ("py1of3", "py2of3", "py3of3")
     assert post_linux.allow_integration is True
     assert post_linux.allow_harness is True
+
+    post_linux_hosted = evaluate_post_linux_build_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": plan_json}},
+            "pre-build-gate": {
+                "result": "success",
+                "outputs": {"plan": serialize_typed_plan(pre_build)},
+            },
+            "build-linux-x64": {"result": "success"},
+        }
+    )
+    assert post_linux_hosted.allow_unit is True
+    assert post_linux_hosted.unit_shards == ("rust", "py1of3", "py2of3", "py3of3")
 
     post_macos = evaluate_post_macos_arm_gate(
         {
@@ -303,8 +342,68 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
         }
     )
     req = set(gate_plan["required_jobs"])  # type: ignore[arg-type]
-    assert "test-linux-x64-unit" not in req
+    assert "test-linux-x64-unit" in req
     assert {"lint", "dylint-crates", "build-linux-x64", "test-macos-arm", "test-macos-x64"} <= req
+
+    # Verified reuse on Dell main push skips both inline Rust and hosted Python unit shards.
+    reused_plan_json = serialize_typed_plan(
+        compute_ci_plan(
+            _plan_input(
+                event_name="push",
+                ref="refs/heads/main",
+                reuse=True,
+                dell_pool=True,
+            )
+        )
+    )
+    pre_build_dell_reused = evaluate_pre_build_gate(
+        {
+            "static": {"result": "success", "outputs": {"plan": reused_plan_json}},
+            "cache-maint": {"result": "skipped"},
+            "pool-builds": {
+                "result": "success",
+                "outputs": {"linux_x64": '["self-hosted","forge-pool"]'},
+            },
+        },
+        forge_pool_labels='["self-hosted","forge-pool"]',
+    )
+    assert pre_build_dell_reused.run_inline_unit_tests is False
+    assert pre_build_dell_reused.run_hosted_linux_x64_unit is False
+    assert pre_build_dell_reused.publish_linux_x64_bundle is False
+    reuse_doc = {
+        "reuse": True,
+        "event_name": "push",
+        "sha": "a" * 40,
+        "jobs": [
+            {"name": "Build linux-x64 / x86_64-unknown-linux-gnu", "conclusion": "success"},
+            {
+                "name": "Test linux-x64 (unit) (py1of3) / x86_64-unknown-linux-gnu unit",
+                "conclusion": "success",
+            },
+            {
+                "name": "Test linux-x64 (unit) (py2of3) / x86_64-unknown-linux-gnu unit",
+                "conclusion": "success",
+            },
+            {
+                "name": "Test linux-x64 (unit) (py3of3) / x86_64-unknown-linux-gnu unit",
+                "conclusion": "success",
+            },
+        ],
+    }
+    reused_gate_plan = compute_ci_ok_gate_plan(
+        {
+            "static": {"result": "success", "outputs": {"plan": reused_plan_json}},
+            "pre-build-gate": {
+                "result": "success",
+                "outputs": {"plan": serialize_typed_plan(pre_build_dell_reused)},
+            },
+        },
+        reuse_doc=reuse_doc,
+        push_sha="a" * 40,
+    )
+    reused_required = reused_gate_plan["required_jobs"]
+    assert isinstance(reused_required, list)
+    assert "test-linux-x64-unit" not in set(reused_required)
 
     ci_ok = compute_ci_ok_plan(
         {"static": {"result": "success", "outputs": {"plan": plan_json}}}, verified=True

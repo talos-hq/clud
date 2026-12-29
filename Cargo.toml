@@ -135,6 +135,17 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.cpufeatures]
 opt-level = 3
+# Hot runtime dependencies (#3602, CMP-04): compiled with opt-level = 2 in dev
+# and test (`[profile.test]` inherits `[profile.dev]`) so SQLite, gzip/deflate,
+# regex, and tree-sitter parsing stay fast during debug and test runs.
+[profile.dev.package.rusqlite]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.regex]
+opt-level = 2
+[profile.dev.package.tree-sitter]
+opt-level = 2
 
 [profile.release]
 # REL-009 (forge-ci/ci.yml#573, #2995): every release ships its debug info as
