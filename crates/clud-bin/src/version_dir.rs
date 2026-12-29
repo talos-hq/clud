@@ -112,9 +112,24 @@ fn hash_file(path: &Path) -> io::Result<String> {
         .collect())
 }
 
-/// The image's hash, memoized by path, size and mtime so a launch reads a
-/// large binary only once per build (soldr#2521 memoizes the same way).
+/// Unmemoized build identity for `path`: prefers the ELF `.note.gnu.build-id`
+/// note (`< 0.5 ms`, reads only the ELF header and `PT_NOTE`) and falls back
+/// to full-file BLAKE3 for non-ELF binaries and synthetic test fixtures.
+fn unmemoized_image_id(path: &Path) -> io::Result<String> {
+    if let Some(build_id) = crate::build_id::read_elf_build_id(path) {
+        return Ok(build_id);
+    }
+    hash_file(path)
+}
+
+/// The image's identity: prefers the ELF `.note.gnu.build-id` note when present
+/// (`< 0.5 ms`, no full-binary scan) and falls back to BLAKE3 memoized by path,
+/// size, and mtime so a launch reads a large non-ELF binary only once per build
+/// (soldr#2521 memoizes the same way).
 fn image_hash(root: &Path, source: &Path) -> io::Result<String> {
+    if let Some(build_id) = crate::build_id::read_elf_build_id(source) {
+        return Ok(build_id);
+    }
     let meta = fs::metadata(source)?;
     let modified = meta
         .modified()?
@@ -185,7 +200,7 @@ pub(crate) fn verified_image(home: &Path, image: &Path, version: &str) -> bool {
             return false;
         }
     }
-    let Ok(hash) = hash_file(image) else {
+    let Ok(hash) = unmemoized_image_id(image) else {
         return false;
     };
     let expected = VersionDir {
@@ -257,6 +272,39 @@ fn hold_lease(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Recognize `source` when it is already a pinned `image/clud` under `root`
+/// for `version`, so a daemon launched from its pinned image does not re-hash
+/// or re-copy itself when registering its build directory.
+fn already_pinned_dir(root: &Path, source: &Path, version: &str) -> Option<VersionDir> {
+    let root_canon = fs::canonicalize(root).ok()?;
+    let source_canon = fs::canonicalize(source).ok()?;
+    let expected_exe = crate::shim_registry::file_name("clud");
+    if source_canon.file_name().and_then(|n| n.to_str()) != Some(expected_exe.as_str()) {
+        return None;
+    }
+    let image_dir = source_canon.parent()?;
+    if image_dir.file_name().and_then(|n| n.to_str()) != Some("image") {
+        return None;
+    }
+    let dir_root = image_dir.parent()?;
+    if dir_root.parent()? != root_canon {
+        return None;
+    }
+    let name = dir_root.file_name()?.to_str()?;
+    let prefix = format!("v{version}-");
+    let suffix = name.strip_prefix(&prefix)?;
+    if suffix.is_empty()
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    Some(VersionDir {
+        root: root.join(name),
+    })
+}
+
 /// Create (or reuse) `source`'s directory, pin its image, stamp the ledger,
 /// take a lease and run the periodic GC. All of it under the root lock, so a
 /// sweep can never remove a directory between its lookup and its lease.
@@ -268,10 +316,15 @@ pub fn place(home: &Path, source: &Path) -> io::Result<VersionDir> {
         &lock,
         crate::sync::Deadline::after(std::time::Duration::from_secs(15)),
     )?;
-    let dir = locate(home, source)?;
-    fs::create_dir_all(dir.image().parent().unwrap_or(&dir.root))?;
-    // Never a symlink: the image must survive the install being replaced.
-    alias_link::install_alias_with(source, &dir.image(), &[Method::Hardlink, Method::Copy])?;
+    let (dir, already_pinned) = match already_pinned_dir(&root, source, env!("CARGO_PKG_VERSION")) {
+        Some(dir) => (dir, true),
+        None => (locate(home, source)?, false),
+    };
+    if !already_pinned {
+        fs::create_dir_all(dir.image().parent().unwrap_or(&dir.root))?;
+        // Never a symlink: the image must survive the install being replaced.
+        alias_link::install_alias_with(source, &dir.image(), &[Method::Hardlink, Method::Copy])?;
+    }
     let now = now_seconds();
     write_last_used(&dir.root, now)?;
     hold_lease(&dir.root)?;

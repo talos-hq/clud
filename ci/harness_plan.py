@@ -21,6 +21,9 @@ from pathlib import Path
 SPLIT_HARNESS = "integration"
 #: Its category whose tests drive a real PTY (`tests/integration/pty/`).
 TERMINAL_CATEGORY = "pty"
+#: Categories that inspect or sweep host-wide process state and must stay
+#: serialized in their own phase, never overlapping sibling categories (#1726).
+SERIAL_CATEGORIES: frozenset[str] = frozenset({"reaper"})
 #: Budget for one process's exact-name filters, well under Windows' 32767-char
 #: command line.
 MAX_FILTER_CHARS = 8000
@@ -80,3 +83,19 @@ def split_runs(names: list[str]) -> list[HarnessRun]:
         else:
             runs.extend(HarnessRun(category, batch, False) for batch in _batches(members))
     return runs
+
+
+def partition_runs(runs: list[HarnessRun]) -> tuple[list[HarnessRun], list[HarnessRun]]:
+    """Split runs into `(concurrent, serial)` phases for POSIX execution (#3567).
+
+    Non-reaper categories (`api`, `cli`, `diagnostics`, `signals`, and each
+    per-test `pty` process) share no host-wide state and overlap safely in a
+    bounded worker pool. Non-terminal category batches are ordered largest-first
+    ahead of individual `pty` runs so long categories like `cli` start at t=0.
+    Categories in `SERIAL_CATEGORIES` (`reaper`) stay isolated in their own
+    serial phase after the concurrent pool finishes.
+    """
+    concurrent = [run for run in runs if run.category not in SERIAL_CATEGORIES]
+    serial = [run for run in runs if run.category in SERIAL_CATEGORIES]
+    concurrent.sort(key=lambda run: (run.terminal, -len(run.tests)))
+    return concurrent, serial

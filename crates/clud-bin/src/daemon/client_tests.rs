@@ -684,3 +684,52 @@ fn an_image_that_cannot_start_falls_back_to_the_install() {
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }
+
+#[test]
+fn daemon_test_mode_skips_version_dir_pinning_while_production_pins() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let home = tmp.path().join("home");
+    let exe = tmp
+        .path()
+        .join("bin")
+        .join(crate::shim_registry::file_name("clud"));
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, b"fake clud binary").unwrap();
+
+    // Test mode launches current_exe() directly with zero version-dir copy.
+    assert_eq!(resolve_daemon_spawn_image(&exe, true, Some(&home)), None);
+    assert!(
+        !home.join(crate::version_dir::ROOT_SUBDIR).exists(),
+        "CLUD_DAEMON_TEST_MODE=1 must not populate ~/.clud/state/versions"
+    );
+
+    // Production mode retains full DD-204 pinning.
+    let pinned = resolve_daemon_spawn_image(&exe, false, Some(&home))
+        .expect("production mode must pin the clud executable");
+    assert!(pinned.starts_with(home.join(crate::version_dir::ROOT_SUBDIR)));
+    assert_eq!(fs::read(&pinned).unwrap(), b"fake clud binary");
+}
+
+#[test]
+fn await_daemon_startup_uses_adaptive_poll_schedule() {
+    use std::cell::RefCell;
+
+    let sleeps = RefCell::new(Vec::new());
+    let result = super::await_daemon_startup(
+        || sleeps.borrow().len() >= 6,
+        || Duration::ZERO,
+        |step| sleeps.borrow_mut().push(step),
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        *sleeps.borrow(),
+        vec![
+            Duration::from_millis(2),
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            Duration::from_millis(25),
+            Duration::from_millis(25),
+            Duration::from_millis(25),
+        ]
+    );
+}

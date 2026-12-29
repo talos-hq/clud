@@ -100,7 +100,9 @@ fn symlink(source: &Path, staging: &Path) -> io::Result<()> {
 }
 
 fn copy(source: &Path, staging: &Path) -> io::Result<()> {
-    std::fs::copy(source, staging)?;
+    if crate::platform::alias_link::try_reflink(source, staging).is_err() {
+        std::fs::copy(source, staging)?;
+    }
     crate::platform::shim_fs::set_mode(staging, 0o755)?;
     // Freshness compares size and mtime, so the copy carries the source's.
     if let Ok(modified) = std::fs::metadata(source).and_then(|meta| meta.modified()) {
@@ -226,6 +228,13 @@ mod tests {
         if let Some(mode) = crate::platform::shim_fs::mode_bits(&fs::metadata(&target).unwrap()) {
             assert_eq!(mode & 0o111, 0o111);
         }
+        // No staging leftovers remain whether reflink succeeded or fell back to byte copy.
+        let leftover_temps: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_temps.is_empty(), "{leftover_temps:?}");
     }
 
     #[test]

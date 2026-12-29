@@ -14,3 +14,11 @@ pub fn symlink(source: &Path, staging: &Path) -> io::Result<()> {
 pub fn same_file(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
     false
 }
+
+/// CoW reflink copy is not available on Windows; callers fall back to byte copy.
+pub fn try_reflink(_source: &Path, _staging: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "reflink copy is not supported on Windows",
+    ))
+}

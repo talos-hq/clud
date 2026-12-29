@@ -367,3 +367,120 @@ fn a_service_name_obeys_the_frozen_rule() {
         Some("clud-v2-8-58-0123456789abcdef")
     );
 }
+
+/// Construct a minimal valid 64-bit little-endian ELF file carrying one
+/// `PT_NOTE` segment with a `GNU` `NT_GNU_BUILD_ID` note plus trailing bytes.
+fn minimal_elf_with_build_id(build_id: &[u8], trailing: &[u8]) -> Vec<u8> {
+    let mut note = Vec::new();
+    note.extend(4u32.to_le_bytes()); // n_namesz = "GNU\0"
+    note.extend((build_id.len() as u32).to_le_bytes()); // n_descsz
+    note.extend(3u32.to_le_bytes()); // NT_GNU_BUILD_ID
+    note.extend(b"GNU\0");
+    note.extend(build_id);
+    while note.len() % 4 != 0 {
+        note.push(0);
+    }
+
+    let ehdr_size = 64u64;
+    let phdr_size = 56u64;
+    let note_offset = ehdr_size + phdr_size;
+    let note_size = note.len() as u64;
+
+    let mut elf = vec![0u8; (ehdr_size + phdr_size) as usize];
+    elf[..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    elf[0x20..0x28].copy_from_slice(&ehdr_size.to_le_bytes()); // e_phoff
+    elf[0x36..0x38].copy_from_slice(&(phdr_size as u16).to_le_bytes()); // e_phentsize
+    elf[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+
+    let ph = ehdr_size as usize;
+    elf[ph..ph + 4].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
+    elf[ph + 8..ph + 16].copy_from_slice(&note_offset.to_le_bytes()); // p_offset
+    elf[ph + 32..ph + 40].copy_from_slice(&note_size.to_le_bytes()); // p_filesz
+    elf.extend_from_slice(&note);
+    elf.extend_from_slice(trailing);
+    elf
+}
+
+#[test]
+fn elf_build_id_drives_locate_place_and_verified_image_without_full_body_hash() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let home = tmp.path().join("home");
+    let version = env!("CARGO_PKG_VERSION");
+    let build_id = [
+        0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+        0xef,
+    ];
+    let elf_bytes = minimal_elf_with_build_id(&build_id, b"initial body payload");
+    let source = build(tmp.path(), "elf", &elf_bytes);
+    crate::platform::self_install::make_executable(&source).unwrap();
+
+    let dir = locate(&home, &source).unwrap();
+    assert_eq!(
+        dir.root.file_name().unwrap().to_string_lossy(),
+        dir_name(version, "deadbeefcafebabe0123456789abcdef")
+    );
+    // Trailing payload changes do not change the ELF build-id directory, proving
+    // locate() read PT_NOTE rather than hashing the full binary body.
+    let updated_body = minimal_elf_with_build_id(&build_id, b"different trailing bytes");
+    let source_same_id = build(tmp.path(), "elf2", &updated_body);
+    assert_eq!(locate(&home, &source_same_id).unwrap(), dir);
+
+    let placed = place(&home, &source).unwrap();
+    assert_eq!(placed, dir);
+    assert!(verified_image(&home, &placed.image(), version));
+
+    // Replacing the pinned image with a different ELF build-id or non-ELF bytes
+    // invalidates verified_image().
+    let other_id = minimal_elf_with_build_id(&[0x11; 16], b"other");
+    fs::write(placed.image(), &other_id).unwrap();
+    assert!(!verified_image(&home, &placed.image(), version));
+
+    fs::write(placed.image(), b"plain non-elf bytes").unwrap();
+    assert!(!verified_image(&home, &placed.image(), version));
+}
+
+#[test]
+fn place_short_circuits_when_source_is_already_the_pinned_image() {
+    let tmp = TemporaryDirectory::new().unwrap();
+    let home = tmp.path().join("home");
+    let source = build(tmp.path(), "a", b"non-elf pinned body");
+    let dir = place(&home, &source).unwrap();
+    let image = dir.image();
+
+    // Remove the BLAKE3 memo dir; any call to locate() would recreate it.
+    let memo_dir = home.join(ROOT_SUBDIR).join(HASH_MEMO_DIR);
+    let _ = fs::remove_dir_all(&memo_dir);
+    let before_id = crate::platform::file_identity::file_identity(&image);
+
+    let again = place(&home, &image).unwrap();
+    assert_eq!(again, dir);
+    assert!(
+        !memo_dir.exists(),
+        "place() on an already-pinned image must not re-hash or recreate the memo"
+    );
+    assert_eq!(
+        crate::platform::file_identity::file_identity(&image),
+        before_id,
+        "place() on an already-pinned image must not re-copy the executable"
+    );
+
+    // A pinned image from a different release version must NOT short-circuit.
+    let old_image = home
+        .join(ROOT_SUBDIR)
+        .join("v0.0.1-0123456789abcdef")
+        .join("image")
+        .join(crate::shim_registry::file_name("clud"));
+    fs::create_dir_all(old_image.parent().unwrap()).unwrap();
+    fs::write(&old_image, b"other release body").unwrap();
+    let migrated = place(&home, &old_image).unwrap();
+    assert_ne!(migrated.image(), old_image);
+    assert!(migrated
+        .root
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with(&format!("v{}-", env!("CARGO_PKG_VERSION"))));
+}
