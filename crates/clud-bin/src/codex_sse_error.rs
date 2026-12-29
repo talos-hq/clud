@@ -84,6 +84,13 @@ struct ErrorFields {
     kind: Option<ErrorCode>,
 }
 
+/// Canonical client-facing message for terminal `context_length_exceeded`
+/// failures (#3596). Prefixes Anthropic's `"prompt is too long"` marker so
+/// Claude Code's reactive overflow detector and `transcript_report.py` classify
+/// it accurately while preserving `"context is too long"` for existing readers.
+pub(crate) const CONTEXT_LENGTH_EXCEEDED_MESSAGE: &str =
+    "prompt is too long: upstream rejected this request because its context is too long";
+
 /// Allowlisted classification of an error inside a successful HTTP stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InBandFailure {
@@ -124,7 +131,7 @@ impl InBandFailure {
 
     pub(crate) fn client_message(&self) -> &'static str {
         match self.category {
-            Category::ContextLength => "upstream rejected this request because its context is too long",
+            Category::ContextLength => CONTEXT_LENGTH_EXCEEDED_MESSAGE,
             Category::Policy if self.code == Some(ErrorCode::CyberPolicy) => {
                 "upstream rejected this request due to provider policy (cyber_policy); this is not retryable as-is -- rephrase or omit the flagged content, or switch providers with --claude"
             }

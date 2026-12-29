@@ -9511,12 +9511,12 @@ fn an_in_band_400_after_a_successful_turn_is_redacted_and_classified() {
         })
         .expect("in-band failure event");
     assert_eq!(status, 200);
+    // #3596: the failing post-compaction retry sent 1 compaction item + 1
+    // repaired user message (not the stale pre-compaction replay).
+    assert_eq!(shape.input_count, 2);
     assert_eq!(
         shape.input_kinds,
-        std::collections::BTreeMap::from([
-            (InputKind::Message, 2),
-            (InputKind::FunctionCallOutput, 1),
-        ])
+        std::collections::BTreeMap::from([(InputKind::Compaction, 1), (InputKind::Message, 1),])
     );
     assert!(shape.has_reasoning);
     for forbidden in [secret, tool_output, upstream_secret, "Authorization"] {
@@ -11745,6 +11745,22 @@ fn assert_in_band_compact_404_log(text: &str, secrets: &[&str]) {
         )),
         "expected triggering in_band_upstream_failure sharing bridge_request_id={request_id}: {text}"
     );
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::ContextRecovery {
+                ref trace,
+                ref conversation_scope,
+                report,
+            } if trace.bridge_request_id == request_id
+                && conversation_scope == "main"
+                && report.outcome == crate::codex_pipeline::ContextRecoveryOutcome::CompactFailed
+                && report.history_items_before > 0
+                && report.compact_items_after == 0
+                && report.retry_input_count == 0
+        )),
+        "expected context_recovery(compact_failed) sharing bridge_request_id={request_id}: {text}"
+    );
 }
 
 #[test]
@@ -11994,4 +12010,417 @@ fn http_400_context_length_exceeded_with_compact_404_503_and_malformed_returns_4
         1,
         r#""kind":"compact_malformed""#,
     );
+}
+
+#[derive(serde::Deserialize)]
+struct AnthropicErrorEnvelope3596 {
+    #[serde(rename = "type")]
+    envelope_type: String,
+    error: AnthropicErrorDetail3596,
+}
+
+#[derive(serde::Deserialize)]
+struct AnthropicErrorDetail3596 {
+    #[serde(rename = "type")]
+    error_type: String,
+    message: String,
+}
+
+fn assert_context_length_400_contract(response: &str, label: &str, secret: &str) {
+    assert_eq!(status(response), 400, "{label}: {response}");
+    let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+    assert!(
+        headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("x-should-retry: false")),
+        "{label}: missing x-should-retry: false in headers:\n{headers}"
+    );
+    let parsed: AnthropicErrorEnvelope3596 = serde_json::from_str(body)
+        .unwrap_or_else(|err| panic!("{label}: bad JSON ({err}): {body}"));
+    assert_eq!(parsed.envelope_type, "error", "{label}: {body}");
+    assert_eq!(
+        parsed.error.error_type, "invalid_request_error",
+        "{label}: {body}"
+    );
+    assert!(
+        parsed.error.message.contains("prompt is too long"),
+        "{label}: missing 'prompt is too long': {}",
+        parsed.error.message
+    );
+    assert!(
+        parsed.error.message.contains("context is too long"),
+        "{label}: missing 'context is too long': {}",
+        parsed.error.message
+    );
+    assert!(
+        !parsed.error.message.contains(secret),
+        "{label}: leaked secret in message: {}",
+        parsed.error.message
+    );
+}
+
+#[test]
+fn context_length_exceeded_client_contract_for_in_band_and_http_400_streaming_and_non_streaming() {
+    let secret = "SECRET_CONTEXT_OVERFLOW_PROSE_3596";
+    let in_band_reply = response_with_events(&format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n\
+         event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"type\":\"invalid_request\",\"code\":\"context_length_exceeded\",\"message\":\"{secret}\"}},\"request_id\":\"req_inband_3596\"}}}}\n\n"
+    ));
+    let http_400_body = format!(
+        r#"{{"error":{{"type":"invalid_request","code":"context_length_exceeded","message":"{secret}"}}}}"#
+    );
+    let http_400_reply = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nx-request-id: req_http400_3596\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{http_400_body}",
+        http_400_body.len()
+    )
+    .into_bytes();
+
+    for (label, reply, stream) in [
+        ("in-band-streaming", in_band_reply.clone(), true),
+        ("in-band-non-streaming", in_band_reply, false),
+        ("http400-streaming", http_400_reply.clone(), true),
+        ("http400-non-streaming", http_400_reply, false),
+    ] {
+        let upstream = FakeResponses::start_with_response(Some(reply));
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let log_path = tmp.path().join("bridge.jsonl");
+        let mut bridge =
+            BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+        let body = format!(
+            r#"{{"model":"claude-x","messages":[{{"role":"user","content":"single oversized turn"}}],"stream":{stream}}}"#
+        );
+        let response = request(
+            bridge.socket_addr(),
+            &authorized("POST", "/v1/messages", bridge.bearer_token(), &body),
+        );
+        bridge.shutdown().unwrap();
+
+        assert_context_length_400_contract(&response, label, secret);
+        assert_eq!(
+            upstream
+                .requests()
+                .iter()
+                .filter(|r| r.starts_with("POST /v1/responses/compact HTTP/1.1"))
+                .count(),
+            0,
+            "{label}: single-turn empty history has no compactable prior prefix"
+        );
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!text.contains(secret), "{label}: log leaked secret: {text}");
+        let failures: Vec<_> = terminal_failures(&text).collect();
+        assert_eq!(failures.len(), 1, "{label}: {text}");
+        let req_id = failures[0].trace.bridge_request_id.as_str();
+        assert!(
+            text.lines().any(|line| matches!(
+                serde_json::from_str::<Event>(line).unwrap(),
+                Event::ContextRecovery {
+                    ref trace,
+                    report,
+                    ..
+                } if trace.bridge_request_id == req_id
+                    && report.outcome
+                        == crate::codex_pipeline::ContextRecoveryOutcome::SkippedEmptyPrefix
+                    && report.history_items_before == 0
+                    && report.compact_items_after == 0
+                    && report.retry_input_count == 0
+            )),
+            "{label}: expected skipped_empty_prefix context_recovery correlated by {req_id}: {text}"
+        );
+    }
+}
+
+#[test]
+fn empty_history_pre_output_context_failure_compacts_prior_prefix_and_retries_once() {
+    let upstream = FakeResponses::start_with_responses(vec![
+        Some(context_length_failure_response()),
+        Some(compact_success_response()),
+        Some(recovery_success_response()),
+        Some(recovery_success_response()),
+    ]);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let session = [("X-Claude-Code-Session-Id", "session-empty-history-3596")];
+
+    let replay = r#"{"model":"claude-x","messages":[{"role":"user","content":"turn-one"},{"role":"assistant","content":"reply-one"},{"role":"user","content":"turn-two"},{"role":"assistant","content":"reply-two"},{"role":"user","content":"pending-turn"}],"stream":true}"#;
+    let first = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            replay,
+            &session,
+        ),
+    );
+    assert_eq!(status(&first), 200, "{first}");
+    let body = decode_chunked_body(&first);
+    assert!(body.contains("recovered"), "{body}");
+    assert!(!body.contains("context is too long"), "{body}");
+
+    let follow_up = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            r#"{"model":"claude-x","messages":[{"role":"user","content":"turn-one"},{"role":"assistant","content":"reply-one"},{"role":"user","content":"turn-two"},{"role":"assistant","content":"reply-two"},{"role":"user","content":"pending-turn"},{"role":"assistant","content":"recovered"},{"role":"user","content":"after-recovery"}],"stream":true}"#,
+            &session,
+        ),
+    );
+    assert_eq!(status(&follow_up), 200, "{follow_up}");
+    bridge.shutdown().unwrap();
+
+    let requests = upstream.requests();
+    let compact_reqs: Vec<_> = requests
+        .iter()
+        .filter(|r| r.starts_with("POST /v1/responses/compact HTTP/1.1"))
+        .collect();
+    assert_eq!(compact_reqs.len(), 1, "{requests:#?}");
+    assert!(compact_reqs[0].contains("turn-one"), "{}", compact_reqs[0]);
+    assert!(compact_reqs[0].contains("reply-two"), "{}", compact_reqs[0]);
+    assert!(
+        !compact_reqs[0].contains("pending-turn"),
+        "pending suffix must not be compacted into prior prefix: {}",
+        compact_reqs[0]
+    );
+
+    let response_reqs: Vec<_> = requests
+        .iter()
+        .filter(|r| r.starts_with("POST /v1/responses HTTP/1.1"))
+        .collect();
+    assert_eq!(response_reqs.len(), 3, "{requests:#?}");
+    assert!(
+        response_reqs[1].contains("cmp_recovered"),
+        "retry must use installed compacted history: {}",
+        response_reqs[1]
+    );
+    assert!(
+        response_reqs[1].contains("pending-turn"),
+        "retry must preserve pending suffix: {}",
+        response_reqs[1]
+    );
+    assert!(
+        !response_reqs[1].contains("turn-one"),
+        "retry must not replay pre-compaction turns: {}",
+        response_reqs[1]
+    );
+    assert!(
+        response_reqs[2].contains("cmp_recovered"),
+        "subsequent turn must reuse installed compacted history: {}",
+        response_reqs[2]
+    );
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        !text.contains("turn-one") && !text.contains("pending-turn"),
+        "telemetry must contain counts and enums only, zero content: {text}"
+    );
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::ContextRecovery {
+                ref trace,
+                ref conversation_scope,
+                report,
+            } if !trace.bridge_request_id.is_empty()
+                && conversation_scope == "main"
+                && report.outcome
+                    == crate::codex_pipeline::ContextRecoveryOutcome::CompactedSucceeded
+                && report.history_items_before == 4
+                && report.compact_items_after == 1
+                && report.retry_input_count == 2
+        )),
+        "expected compacted_succeeded context_recovery event: {text}"
+    );
+}
+
+#[test]
+fn empty_history_pre_output_context_failure_with_trailing_tool_pair_backs_up_split_and_recovers() {
+    let upstream = FakeResponses::start_with_responses(vec![
+        Some(context_length_failure_response()),
+        Some(compact_success_response()),
+        Some(recovery_success_response()),
+    ]);
+    let mut bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+    let session = [("X-Claude-Code-Session-Id", "session-empty-tool-pair-3596")];
+    let replay = r#"{"model":"claude-x","messages":[{"role":"user","content":"old-user"},{"role":"assistant","content":"old-assistant"},{"role":"assistant","content":[{"type":"tool_use","id":"call_tail","name":"lookup","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_tail","content":"tail-output"}]}],"stream":true}"#;
+
+    let response = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            replay,
+            &session,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&response), 200, "{response}");
+    assert!(decode_chunked_body(&response).contains("recovered"));
+    let requests = upstream.requests();
+    let compact = requests
+        .iter()
+        .find(|r| r.starts_with("POST /v1/responses/compact HTTP/1.1"))
+        .expect("compact request");
+    assert!(compact.contains("old-user"), "{compact}");
+    assert!(!compact.contains("call_tail"), "{compact}");
+    let retry = requests
+        .iter()
+        .rfind(|r| r.starts_with("POST /v1/responses HTTP/1.1"))
+        .expect("retry request");
+    assert!(retry.contains("cmp_recovered"), "{retry}");
+    assert!(retry.contains("call_tail"), "{retry}");
+    assert!(retry.contains("tail-output"), "{retry}");
+}
+
+#[test]
+fn post_compaction_retry_failure_logs_actual_shape_and_blocks_recompaction_loop() {
+    let secret = "SECRET_RECOMPACT_PROSE_3596";
+    let failed_reply = response_with_events(&format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n\
+         event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"type\":\"invalid_request\",\"code\":\"context_length_exceeded\",\"message\":\"{secret}\"}},\"request_id\":\"req_retry_fail_3596\"}}}}\n\n"
+    ));
+    let upstream = FakeResponses::start_with_responses(vec![
+        Some(canonical_compaction_reply()),
+        Some(failed_reply.clone()),
+        Some(compact_success_response()),
+        Some(failed_reply.clone()),
+        Some(failed_reply.clone()),
+        // Turn 3 succeeds, adding new uncompacted turns; Turn 4 overflows and compacts again.
+        Some(canonical_compaction_reply()),
+        Some(failed_reply),
+        Some(compact_success_response()),
+        Some(recovery_success_response()),
+    ]);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let session = [("X-Claude-Code-Session-Id", "session-recompact-3596")];
+    let send = |body: &str| {
+        request(
+            bridge.socket_addr(),
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                bridge.bearer_token(),
+                body,
+                &session,
+            ),
+        )
+    };
+
+    let turn1 = send(PROBE_STREAM_BODY);
+    assert_eq!(status(&turn1), 200, "{turn1}");
+
+    let oversized = r#"{"model":"claude-x","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"bridged reply"},{"role":"user","content":"oversized-pending"}],"stream":true}"#;
+    let turn2 = send(oversized);
+    assert_context_length_400_contract(&turn2, "turn2-after-compact", secret);
+
+    let turn2_retry = send(oversized);
+    assert_context_length_400_contract(&turn2_retry, "turn2-identical-retry", secret);
+
+    // Subsequent successful turn clears the anti-recompaction guard.
+    let turn3 = send(
+        r#"{"model":"claude-x","messages":[{"role":"user","content":"smaller-turn"}],"stream":true}"#,
+    );
+    assert_eq!(status(&turn3), 200, "{turn3}");
+
+    let turn4 = send(
+        r#"{"model":"claude-x","messages":[{"role":"user","content":"smaller-turn"},{"role":"assistant","content":"bridged reply"},{"role":"user","content":"overflow-after-success"}],"stream":true}"#,
+    );
+    assert_eq!(status(&turn4), 200, "{turn4}");
+    assert!(decode_chunked_body(&turn4).contains("recovered"));
+    bridge.shutdown().unwrap();
+
+    let requests = upstream.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.starts_with("POST /v1/responses/compact HTTP/1.1"))
+            .count(),
+        2,
+        "one compact on turn2, zero on turn2_retry, then one on turn4 after turn3 succeeded: {requests:#?}"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.starts_with("POST /v1/responses HTTP/1.1"))
+            .count(),
+        7,
+        "turn1 + turn2(2) + turn2_retry(1) + turn3(1) + turn4(2): {requests:#?}"
+    );
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        !text.contains(secret) && !text.contains("oversized-pending"),
+        "telemetry must not leak secrets or user prompt text: {text}"
+    );
+    assert_recompaction_telemetry(&text);
+}
+
+fn assert_recompaction_telemetry(text: &str) {
+    use crate::codex_pipeline::{ContextRecoveryOutcome, InputKind};
+
+    let in_band: Vec<_> = text
+        .lines()
+        .filter_map(|line| match serde_json::from_str::<Event>(line).unwrap() {
+            Event::InBandUpstreamFailure {
+                bridge_request_id,
+                request_shape,
+                ..
+            } => Some((bridge_request_id, request_shape)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(in_band.len(), 2, "{text}");
+
+    let expected_compacted_kinds =
+        std::collections::BTreeMap::from([(InputKind::Compaction, 1), (InputKind::Message, 1)]);
+    assert_eq!(in_band[0].1.input_count, 2, "{:?}", in_band[0].1);
+    assert_eq!(in_band[0].1.input_kinds, expected_compacted_kinds);
+    assert_eq!(in_band[1].1.input_count, 2, "{:?}", in_band[1].1);
+    assert_eq!(in_band[1].1.input_kinds, expected_compacted_kinds);
+
+    let recoveries: Vec<_> = text
+        .lines()
+        .filter_map(|line| match serde_json::from_str::<Event>(line).unwrap() {
+            Event::ContextRecovery { trace, report, .. } => Some((trace.bridge_request_id, report)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recoveries.len(), 3, "{text}");
+
+    // Turn 2: compacted 3 items -> 1 item, retried with 2 items, retry failed.
+    assert_eq!(recoveries[0].0, in_band[0].0);
+    assert_eq!(
+        recoveries[0].1.outcome,
+        ContextRecoveryOutcome::CompactedRetryFailed
+    );
+    assert_eq!(recoveries[0].1.history_items_before, 3);
+    assert_eq!(recoveries[0].1.compact_items_after, 1);
+    assert_eq!(recoveries[0].1.retry_input_count, 2);
+
+    // Turn 2 identical retry: skipped already-compacted history without calling /compact.
+    assert_eq!(recoveries[1].0, in_band[1].0);
+    assert_eq!(
+        recoveries[1].1.outcome,
+        ContextRecoveryOutcome::SkippedAlreadyCompacted
+    );
+    assert_eq!(recoveries[1].1.history_items_before, 1);
+    assert_eq!(recoveries[1].1.compact_items_after, 0);
+    assert_eq!(recoveries[1].1.retry_input_count, 0);
+
+    // Turn 4: after turn 3 succeeded (history grew to 4 items), compaction succeeded.
+    assert_eq!(
+        recoveries[2].1.outcome,
+        ContextRecoveryOutcome::CompactedSucceeded
+    );
+    assert_eq!(recoveries[2].1.history_items_before, 4);
+    assert_eq!(recoveries[2].1.compact_items_after, 1);
+    assert_eq!(recoveries[2].1.retry_input_count, 2);
 }

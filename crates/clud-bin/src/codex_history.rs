@@ -374,6 +374,10 @@ pub struct ConversationHistory {
     route: Option<ConversationRoute>,
     reset_after_harness_compaction: bool,
     provider_compaction_len: Option<usize>,
+    /// Set when an in-pipeline compaction replacement immediately failed its
+    /// single bounded retry with `context_length_exceeded` (#3596). Cleared on
+    /// any subsequent successful turn, route switch, clear, or compaction reset.
+    compaction_retry_failed: bool,
     failed_turn: Option<FailedTurn>,
     proxy_replay_start: Option<ReplayAnchor>,
     /// Maps sanitized or provisional downstream `tool_use_id`s back to the
@@ -430,6 +434,7 @@ impl ConversationHistory {
             route: None,
             reset_after_harness_compaction: false,
             provider_compaction_len: None,
+            compaction_retry_failed: false,
             failed_turn: None,
             proxy_replay_start: None,
             sanitized_call_ids: HashMap::new(),
@@ -514,6 +519,7 @@ impl ConversationHistory {
         if let Some(len) = self.provider_compaction_len.take() {
             self.failed_turn = None;
             self.proxy_replay_start = None;
+            self.compaction_retry_failed = false;
             self.items.truncate(len);
             self.bytes = self.items.iter().map(|item| item.bytes).sum();
             self.advance_boundary_epoch();
@@ -525,6 +531,7 @@ impl ConversationHistory {
     fn clear_items(&mut self) {
         self.failed_turn = None;
         self.proxy_replay_start = None;
+        self.compaction_retry_failed = false;
         self.sanitized_call_ids.clear();
         self.items.clear();
         self.bytes = 0;
@@ -593,6 +600,14 @@ impl ConversationHistory {
         self.items.is_empty()
     }
 
+    pub(crate) fn compaction_retry_failed(&self) -> bool {
+        self.compaction_retry_failed
+    }
+
+    pub(crate) fn mark_compaction_retry_failed(&mut self) {
+        self.compaction_retry_failed = true;
+    }
+
     pub(crate) fn proxy_replay_start(&self) -> Option<ReplayAnchor> {
         self.proxy_replay_start
     }
@@ -600,6 +615,7 @@ impl ConversationHistory {
     /// The proxy answered this turn; its visible reply is real, not a synthetic
     /// failed-Codex assistant. Replay it on the next Codex continuation.
     pub(crate) fn record_proxy_turn(&mut self, anchor: ReplayAnchor, replay_end: usize) {
+        self.compaction_retry_failed = false;
         let preserve_existing = self
             .proxy_replay_start
             .is_some_and(|previous| previous == anchor || anchor.anchor_end < previous.anchor_end);
@@ -672,6 +688,7 @@ impl ConversationHistory {
         self.record_call_id_aliases(output);
         self.failed_turn = None;
         self.proxy_replay_start = None;
+        self.compaction_retry_failed = false;
         Ok(())
     }
 
@@ -683,6 +700,7 @@ impl ConversationHistory {
         self.sanitized_call_ids.clear();
         self.record_call_id_aliases(compact_output);
         self.provider_compaction_len = None;
+        self.compaction_retry_failed = false;
         self.advance_boundary_epoch();
         Ok(())
     }

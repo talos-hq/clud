@@ -125,6 +125,13 @@ pub(super) enum Event {
         conversation_scope: String,
         reason: Option<Reason>,
     },
+    ContextRecovery {
+        #[serde(flatten)]
+        trace: TraceFields,
+        conversation_scope: String,
+        #[serde(flatten)]
+        report: crate::codex_pipeline::ContextRecoveryReport,
+    },
     InBandUpstreamFailure {
         ts_ms: u64,
         upstream_status: u16,

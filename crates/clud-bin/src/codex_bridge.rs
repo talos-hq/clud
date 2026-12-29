@@ -3192,10 +3192,14 @@ fn build_pipeline(
         pipeline = pipeline.with_default_model(model);
     }
     if trace.log.is_some() {
-        let trace = trace.clone();
+        let trace_compact = trace.clone();
         let conversation_scope = conversation_key.scope();
         pipeline = pipeline.with_compact_failure_observer(move |error| {
-            record_compact_recovery_failed(&trace, conversation_scope, error);
+            record_compact_recovery_failed(&trace_compact, conversation_scope, error);
+        });
+        let trace_recovery = trace.clone();
+        pipeline = pipeline.with_context_recovery_observer(move |report| {
+            record_context_recovery(&trace_recovery, conversation_scope, report);
         });
     }
     Ok(pipeline)
@@ -4950,6 +4954,7 @@ fn pipeline_error_headers(error: &PipelineError) -> Vec<(String, String)> {
     // permanent client-request rejections.
     if error.is_generic_upstream_404()
         || error.is_terminal_account_failure()
+        || error.is_context_length_exceeded()
         || is_non_retryable_client_request_error(error)
     {
         headers.push(("x-should-retry".to_string(), "false".to_string()));
@@ -5272,6 +5277,26 @@ fn record_compact_recovery_failed(
     if let PipelineError::Upstream(UpstreamError::Status(failure)) = error {
         add_failure_fields(&mut event, failure);
     }
+    with_log(log, |log| log.record(event));
+}
+
+fn record_context_recovery(
+    trace: &RequestTrace,
+    conversation_scope: &'static str,
+    report: crate::codex_pipeline::ContextRecoveryReport,
+) {
+    let Some(log) = &trace.log else {
+        return;
+    };
+    let event = serde_json::json!(diagnostics::Record {
+        ts_ms: unix_ms(),
+        kind: "context_recovery",
+        event: diagnostics::Event::ContextRecovery {
+            trace: trace.fields(),
+            conversation_scope: conversation_scope.to_string(),
+            report,
+        },
+    });
     with_log(log, |log| log.record(event));
 }
 
