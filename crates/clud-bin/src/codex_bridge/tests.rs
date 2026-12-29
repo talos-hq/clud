@@ -15,6 +15,7 @@ fn a_response_survives_closing_with_an_unread_request_body() {
     assert_eq!(received, b"response");
 }
 
+mod exhausted_cooldown_http;
 mod failed_turn_http;
 mod redaction_http;
 mod route_history_http;
@@ -3398,12 +3399,32 @@ fn hardening_stream_outcomes() {
                 assert!(response.contains("selected Codex model"));
             }
             assert_eq!(upstream.requests().len(), 1);
-            assert_eq!(status(&send()), 200);
+            let follow_up = send();
+            if kind == ProviderKind::BillingError {
+                // #3589: an exhausted account arms the local cooldown fuse so
+                // an immediate retry short-circuits with 429 instead of hitting
+                // upstream again.
+                assert_eq!(status(&follow_up), 429, "{code}: {follow_up}");
+                assert_eq!(upstream.requests().len(), 1);
+            } else {
+                assert_eq!(status(&follow_up), 200, "{code}: {follow_up}");
+            }
             bridge.shutdown().unwrap();
             let text = std::fs::read_to_string(path).unwrap();
             assert!(!text.contains("canary"));
             let events: Vec<_> = terminal_failures(&text).collect();
-            assert_eq!(events.len(), 1, "{text}");
+            if kind == ProviderKind::BillingError {
+                assert_eq!(events.len(), 2, "{text}");
+                assert_eq!(events[1].trace.attempt, 0);
+                assert_eq!(events[1].downstream_status, 429);
+                assert_eq!(events[1].upstream_status, None);
+                assert_eq!(
+                    events[1].reason,
+                    Some(diagnostics::Reason::ExhaustedCooldown)
+                );
+            } else {
+                assert_eq!(events.len(), 1, "{text}");
+            }
             let event = &events[0];
             assert_eq!(event.upstream_status, Some(200));
             assert_eq!(event.downstream_status, expected);

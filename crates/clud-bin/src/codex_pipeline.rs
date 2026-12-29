@@ -386,6 +386,16 @@ impl PipelineError {
     }
 }
 
+/// Render the sanitized client-facing message for an exhausted account, with
+/// an optional humanized reset countdown (#774, #3589).
+pub(crate) fn quota_exhausted_message(resets_in: Option<Duration>) -> String {
+    let mut message = QUOTA_EXHAUSTED_MESSAGE.to_string();
+    if let Some(resets) = resets_in {
+        message.push_str(&format!("; retry in {}", humanize(resets)));
+    }
+    message
+}
+
 /// Render a duration the way a person reads a clock, not a counter.
 ///
 /// A quota reset is routinely days out, and `442242s` is a number a user has

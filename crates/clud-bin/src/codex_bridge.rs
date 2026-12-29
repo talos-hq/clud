@@ -24,6 +24,7 @@ use crate::sync::{self, Deadline, JoinError, Mutex, MutexGuard, WaitError};
 mod cache_notices;
 mod context_control;
 mod diagnostics;
+mod exhausted_cooldown;
 use diagnostics::{Operation, RequestTrace};
 mod proxy;
 mod socket;
@@ -487,6 +488,14 @@ pub struct BridgeConfig {
     /// [`MAX_RECORDED_MODEL_SUBSTITUTIONS`] so repeated turns do not repeat the
     /// same ambient line on every request.
     recorded_model_substitutions: Arc<Mutex<HashSet<(String, String)>>>,
+    /// Credential-scoped local exhaustion fuse for direct / non-probing Codex
+    /// routes (#3589). Fresh per [`BridgeHandle::start`] so cloned configs do
+    /// not share cooldown state.
+    exhausted_cooldown: exhausted_cooldown::SharedExhaustedCooldown,
+    #[cfg(test)]
+    exhausted_cooldown_override: Option<Duration>,
+    #[cfg(test)]
+    test_upstream_api_key: Option<Arc<Mutex<String>>>,
     #[cfg(test)]
     request_hold: Duration,
     #[cfg(test)]
@@ -523,6 +532,11 @@ impl Default for BridgeConfig {
             turn_requests: Arc::new(AtomicUsize::new(0)),
             auth_recheck: Arc::new(Mutex::new(None)),
             recorded_model_substitutions: Arc::new(Mutex::new(HashSet::new())),
+            exhausted_cooldown: exhausted_cooldown::new_shared(),
+            #[cfg(test)]
+            exhausted_cooldown_override: None,
+            #[cfg(test)]
+            test_upstream_api_key: None,
             #[cfg(test)]
             request_hold: Duration::ZERO,
             #[cfg(test)]
@@ -609,6 +623,18 @@ impl BridgeConfig {
     #[cfg(test)]
     fn with_test_upstream_url(mut self, url: Option<String>) -> Self {
         self.test_upstream_url = url;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_test_upstream_api_key(mut self, key: Arc<Mutex<String>>) -> Self {
+        self.test_upstream_api_key = Some(key);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_exhausted_cooldown_override(mut self, cooldown: Duration) -> Self {
+        self.exhausted_cooldown_override = Some(cooldown);
         self
     }
 
@@ -744,6 +770,7 @@ impl BridgeHandle {
         // A cloned configuration must not share per-listener state across bridges.
         config.standalone_upstreams = Arc::new(crate::serve_transport::SocketRegistry::default());
         config.recorded_model_substitutions = Arc::new(Mutex::new(HashSet::new()));
+        config.exhausted_cooldown = exhausted_cooldown::new_shared();
         // Resolve the bounded remote/local model checks before the listener is
         // handed to Claude. A first /v1/messages request must not spend its
         // short response deadline waiting for Codex app-server model/list.
@@ -3188,7 +3215,7 @@ fn codex_upstream_client(
 ) -> Result<UpstreamClient<ResolvedCredentials>, UpstreamError> {
     let mut credentials = match config.test_upstream_url.as_deref() {
         Some(base_url) => ResolvedCredentials::ApiKey(ApiKeyCredentials::new(
-            "clud-test-upstream-key",
+            test_upstream_key(config),
             Some(base_url.into()),
         )?),
         None => ResolvedCredentials::resolve_default()?,
@@ -3220,6 +3247,18 @@ fn codex_upstream_client(
         });
     }
     Ok(client)
+}
+
+fn test_upstream_key(config: &BridgeConfig) -> String {
+    #[cfg(test)]
+    if let Some(key) = &config.test_upstream_api_key {
+        if let Ok(guard) = lock_state(key) {
+            return guard.clone();
+        }
+    }
+    #[cfg(not(test))]
+    let _ = config;
+    "clud-test-upstream-key".to_string()
 }
 
 fn codex_redactor(config: &BridgeConfig) -> Option<&SharedSession> {
@@ -4150,6 +4189,13 @@ fn serve_messages(stream: &mut BridgeSocket, req: ServeMessagesRequest<'_>) -> P
             return ProxyOutcome::local(status);
         }
     };
+    if !probe {
+        if let Some(outcome) =
+            exhausted_cooldown::maybe_short_circuit(stream, config, &pipeline, &trace)
+        {
+            return outcome;
+        }
+    }
     let turn = MessagesTurn {
         config,
         shutdown,
@@ -4409,6 +4455,7 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
         }
         Ok(Some(Err(error))) => {
             log_continuation_invariant(&error, conversation_key, log);
+            exhausted_cooldown::note_failure(turn, &error);
             if writer.started() {
                 // Committed: the pipeline has already emitted a sanitized
                 // `error` event, so just close the body cleanly.
@@ -4421,28 +4468,7 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
                 let _ = writer.finish();
                 ProxyOutcome::local(200)
             } else {
-                if let PipelineError::Provider(failure) = &error {
-                    if failure.kind == ProviderKind::AuthenticationError {
-                        mark_auth_recheck(&config.auth_recheck, turn.pipeline);
-                    }
-                    if let Some(diagnostic) = &failure.diagnostic {
-                        log_in_band_failure(
-                            turn.trace,
-                            &diagnostic.failure,
-                            request_phase(turn.body),
-                            diagnostic.request_shape.clone(),
-                        );
-                    }
-                }
-                if turn.probe {
-                    if let Some(verdict) = codex_pre_commit_failover_verdict(&error) {
-                        return ProxyOutcome::Declined(verdict);
-                    }
-                }
-                let status = error.http_status();
-                let _ =
-                    write_pipeline_error(stream, &error, turn.trace, Some(&config.status_usage));
-                ProxyOutcome::local(status)
+                handle_pre_commit_messages_error(stream, turn, &error)
             }
         }
         Err(error) => ProxyOutcome::local(write_history_error(stream, error, log)),
@@ -4456,6 +4482,7 @@ fn serve_messages_streaming(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) 
 /// Log what a completed stream reported: credential rechecks, repaired or
 /// recovered outputs, and in-band failures.
 fn report_stream_summary(turn: &MessagesTurn<'_>, summary: &crate::codex_pipeline::StreamSummary) {
+    exhausted_cooldown::note_stream_summary(turn, summary);
     let log = turn.log;
     if summary.authentication_failure {
         mark_auth_recheck(&turn.config.auth_recheck, turn.pipeline);
@@ -4562,30 +4589,14 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
             Ok(Some(completed))
         },
     ) {
-        Ok(Some(Ok(()))) => ProxyOutcome::local(200),
+        Ok(Some(Ok(()))) => {
+            exhausted_cooldown::note_success(config);
+            ProxyOutcome::local(200)
+        }
         Ok(Some(Err(error))) => {
             log_continuation_invariant(&error, conversation_key, log);
-            if let PipelineError::Provider(failure) = &error {
-                if failure.kind == ProviderKind::AuthenticationError {
-                    mark_auth_recheck(&config.auth_recheck, turn.pipeline);
-                }
-                if let Some(diagnostic) = &failure.diagnostic {
-                    log_in_band_failure(
-                        turn.trace,
-                        &diagnostic.failure,
-                        request_phase(turn.body),
-                        diagnostic.request_shape.clone(),
-                    );
-                }
-            }
-            if turn.probe {
-                if let Some(verdict) = codex_pre_commit_failover_verdict(&error) {
-                    return ProxyOutcome::Declined(verdict);
-                }
-            }
-            let status = error.http_status();
-            let _ = write_pipeline_error(stream, &error, turn.trace, Some(&config.status_usage));
-            ProxyOutcome::local(status)
+            exhausted_cooldown::note_failure(turn, &error);
+            handle_pre_commit_messages_error(stream, turn, &error)
         }
         Err(error) => ProxyOutcome::local(write_history_error(stream, error, log)),
         Ok(None) => {
@@ -4593,6 +4604,34 @@ fn serve_messages_complete(stream: &mut BridgeSocket, turn: &MessagesTurn<'_>) -
             ProxyOutcome::local(CACHE_FUSE_REFUSAL_STATUS)
         }
     }
+}
+
+fn handle_pre_commit_messages_error(
+    stream: &mut BridgeSocket,
+    turn: &MessagesTurn<'_>,
+    error: &PipelineError,
+) -> ProxyOutcome {
+    if let PipelineError::Provider(failure) = error {
+        if failure.kind == ProviderKind::AuthenticationError {
+            mark_auth_recheck(&turn.config.auth_recheck, turn.pipeline);
+        }
+        if let Some(diagnostic) = &failure.diagnostic {
+            log_in_band_failure(
+                turn.trace,
+                &diagnostic.failure,
+                request_phase(turn.body),
+                diagnostic.request_shape.clone(),
+            );
+        }
+    }
+    if turn.probe {
+        if let Some(verdict) = codex_pre_commit_failover_verdict(error) {
+            return ProxyOutcome::Declined(verdict);
+        }
+    }
+    let status = error.http_status();
+    let _ = write_pipeline_error(stream, error, turn.trace, Some(&turn.config.status_usage));
+    ProxyOutcome::local(status)
 }
 
 /// Maximum distinct `(requested, served)` pairs recorded per bridge instance

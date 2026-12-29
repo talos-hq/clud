@@ -33,6 +33,7 @@ pub(super) enum Reason {
     Read,
     ReadTimeout,
     PrematureEof,
+    ExhaustedCooldown,
     Unknown,
 }
 
