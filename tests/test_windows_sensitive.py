@@ -168,7 +168,6 @@ def test_the_2827_test_would_have_selected_windows() -> None:
         ("pull_request", "ci-windows", [], Mode.WINDOWS),
         ("pull_request", "ci-windows", ["x"], Mode.WINDOWS),
         ("pull_request", "ci-test", ["x"], Mode.EXTENDED),
-        ("pull_request", "ci-full", ["x"], Mode.FULL),
         # macOS + Windows combines into windows+macos without leaking windows-arm/linux-arm.
         ("pull_request", "ci-macos", ["x"], Mode.WINDOWS_MACOS),
         ("pull_request", "ci-macos", [], Mode.MACOS),
@@ -180,6 +179,12 @@ def test_the_2827_test_would_have_selected_windows() -> None:
 def test_auto_windows_decision(event, labels, reasons, expected) -> None:
     tier = resolve_tier(event, "", labels)
     assert with_auto_windows(tier, event, reasons) is expected
+
+
+@pytest.mark.parametrize("label", ["ci-full", "ci:full"])
+def test_auto_windows_rejects_banned_ci_full_label(label: str) -> None:
+    with pytest.raises(ValueError, match="banned"):
+        resolve_tier("pull_request", "", label)
 
 
 def test_auto_windows_selects_the_same_lanes_as_the_label() -> None:

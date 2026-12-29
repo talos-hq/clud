@@ -161,9 +161,6 @@ def test_minimal_and_extended_modes_are_strict_subsets():
     [
         ("pull_request", "", "", Mode.MINIMAL),
         ("pull_request", "", "ci-test", Mode.EXTENDED),
-        ("pull_request", "", "ci-full", Mode.FULL),
-        ("pull_request", "", "ci-test,ci-full", Mode.FULL),
-        ("pull_request", "", "ci:full", Mode.FULL),
         ("push", "", "", Mode.MINIMAL),
         ("merge_group", "", "", Mode.MINIMAL),
         ("schedule", "", "", Mode.FULL),
@@ -171,6 +168,29 @@ def test_minimal_and_extended_modes_are_strict_subsets():
 )
 def test_resolve_tier(event, dispatch, labels, expected):
     assert resolve_tier(event, dispatch, labels) is expected
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        "ci-full",
+        "ci:full",
+        "ci-test,ci-full",
+        "ci-windows,ci-full",
+        "ci-macos,ci-full",
+        "ci-windows,ci:full",
+    ],
+)
+def test_pr_ci_full_label_fails_closed(labels: str) -> None:
+    """PR ci-full / ci:full is banned fail-closed (#3640, mirroring soldr#5819)."""
+    with pytest.raises(
+        ValueError,
+        match=r"banned.*ci-windows.*ci-macos.*ci-test.*workflow_dispatch",
+    ):
+        resolve_tier("pull_request", "", labels)
+    # Nightly schedule and verified workflow_dispatch still resolve Mode.FULL.
+    assert resolve_tier("schedule", "", "") is Mode.FULL
+    assert resolve_tier("workflow_dispatch", "full", "", "a" * 40, "a" * 40, True) is Mode.FULL
 
 
 def test_full_dispatch_requires_exact_candidate_sha():
@@ -667,9 +687,10 @@ def test_ci_windows_label_selects_linux_x64_and_windows_x64():
         "x86_64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
     ]
-    # Merge-gating tiers win when both labels are present.
+    # Merge-gating tiers win when both labels are present; ci-full is banned on PRs.
     assert resolve_tier("pull_request", "", "ci-windows,ci-test") is Mode.EXTENDED
-    assert resolve_tier("pull_request", "", "ci-windows,ci-full") is Mode.FULL
+    with pytest.raises(ValueError, match="banned"):
+        resolve_tier("pull_request", "", "ci-windows,ci-full")
 
 
 def test_ci_macos_label_selects_linux_x64_and_both_darwin_triples():
@@ -681,7 +702,8 @@ def test_ci_macos_label_selects_linux_x64_and_both_darwin_triples():
         "x86_64-apple-darwin",
     ]
     assert resolve_tier("pull_request", "", "ci-macos,ci-test") is Mode.EXTENDED
-    assert resolve_tier("pull_request", "", "ci-macos,ci-full") is Mode.FULL
+    with pytest.raises(ValueError, match="banned"):
+        resolve_tier("pull_request", "", "ci-macos,ci-full")
     from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
 
     assert resolve_tier("pull_request", "", "ci-macos,ci-windows") is Mode.WINDOWS_MACOS
@@ -714,6 +736,35 @@ def test_ci_macos_label_selects_linux_x64_and_both_darwin_triples():
     assert not plan.run_windows_arm
     assert not plan.run_linux_arm
     assert not plan.run_test_linux_x64_integration
+
+
+def test_refresh_workflows_disable_persist_credentials() -> None:
+    """#3640: bot-push refresh workflows must set persist-credentials: false on checkout
+    so github-actions[bot]'s contents:read extraheader does not override REFRESH_BOT_TOKEN."""
+    for workflow_name in ("refresh-openrouter-catalog.yml", "refresh-model-contexts.yml"):
+        workflow_path = CI_YML.with_name(workflow_name)
+        doc = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+        assert isinstance(doc, dict), workflow_name
+        jobs = doc.get("jobs")
+        assert isinstance(jobs, dict), workflow_name
+        assert jobs, workflow_name
+        checkout_steps = [
+            step
+            for job in jobs.values()
+            if isinstance(job, dict)
+            for step in job.get("steps", [])
+            if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/checkout@")
+        ]
+        assert checkout_steps, f"{workflow_name} has no actions/checkout step"
+        for step in checkout_steps:
+            with_cfg = step.get("with")
+            assert isinstance(with_cfg, dict), (
+                f"{workflow_name} checkout step must configure `with: persist-credentials: false`"
+            )
+            assert with_cfg.get("persist-credentials") is False, (
+                f"{workflow_name} checkout step must set persist-credentials: false to avoid "
+                "403 push failures when using REFRESH_BOT_TOKEN"
+            )
 
 
 def test_ci_windows_mode_runs_and_gates_on_the_routine_linux_lanes():

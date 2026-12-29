@@ -696,7 +696,6 @@ def _cmd_gate(stage_raw: str, out_path: str | None) -> int:
             out_path,
             [
                 GithubFileEntry("runner_labels", res.runner_labels),
-                GithubFileEntry("cache_key_pr", res.lint_cache_suffix),
             ],
         )
         print(f"plan={encoded}")
