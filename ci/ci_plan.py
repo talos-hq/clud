@@ -49,6 +49,7 @@ class CiMode(Enum):
     FULL = "full"
     WINDOWS = "windows"
     MACOS = "macos"
+    WINDOWS_MACOS = "windows+macos"
 
 
 class CiGateStage(Enum):
@@ -105,12 +106,23 @@ class CiPlanInput:
     run_linux_integration: bool
     run_linux_harness: bool
     run_hosted_macos_arm: bool
+    repository: str = ""
+    pr_head_repo: str = ""
+    pr_number: str = ""
+    run_windows_x64: bool | None = None
+    run_macos_arm_build: bool | None = None
+    run_macos_x64: bool | None = None
+    run_linux_arm: bool | None = None
+    run_windows_arm: bool | None = None
 
 
 @dataclass(frozen=True)
 class CiPlan:
     mode: CiMode
     source_ref: str
+    source_repo: str
+    save_lint_cache: bool
+    lint_cache_suffix: str
     pool_eligible: bool
     dylints_changed: bool
     skip_lint: bool
@@ -145,12 +157,16 @@ class CiPlan:
 class PreLintGatePlan:
     allow_lint: bool
     source_ref: str
+    source_repo: str
+    save_lint_cache: bool
+    lint_cache_suffix: str
     runner_labels: str
 
 
 @dataclass(frozen=True)
 class PoolBuildsPlan:
     source_ref: str
+    source_repo: str
     linux_x64_pool: bool
     run_inline_unit_tests: bool
     publish_linux_x64_bundle: bool
@@ -309,15 +325,36 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
     run_lint = (not inp.skip_lint) and (not skip_lint_reuse)
     run_integration = inp.mode in (CiMode.EXTENDED, CiMode.FULL) or inp.run_linux_integration
     run_harness = inp.mode in (CiMode.EXTENDED, CiMode.FULL) or inp.run_linux_harness
-    run_windows_x64 = inp.mode in (CiMode.EXTENDED, CiMode.FULL, CiMode.WINDOWS)
-    run_macos_arm_build = inp.mode in (CiMode.FULL, CiMode.MACOS)
-    run_linux_arm = inp.mode is CiMode.FULL
-    run_windows_arm = inp.mode is CiMode.FULL
-    run_macos_x64 = inp.mode in (CiMode.FULL, CiMode.MACOS)
+    run_windows_x64 = (
+        inp.run_windows_x64
+        if inp.run_windows_x64 is not None
+        else inp.mode in (CiMode.EXTENDED, CiMode.FULL, CiMode.WINDOWS, CiMode.WINDOWS_MACOS)
+    )
+    run_macos_arm_build = (
+        inp.run_macos_arm_build
+        if inp.run_macos_arm_build is not None
+        else inp.mode in (CiMode.FULL, CiMode.MACOS, CiMode.WINDOWS_MACOS)
+    )
+    run_linux_arm = inp.run_linux_arm if inp.run_linux_arm is not None else inp.mode is CiMode.FULL
+    run_windows_arm = (
+        inp.run_windows_arm if inp.run_windows_arm is not None else inp.mode is CiMode.FULL
+    )
+    run_macos_x64 = (
+        inp.run_macos_x64
+        if inp.run_macos_x64 is not None
+        else inp.mode in (CiMode.FULL, CiMode.MACOS, CiMode.WINDOWS_MACOS)
+    )
+    is_pr = event is WorkflowEvent.PULL_REQUEST
+    source_repo = (inp.pr_head_repo.strip() if is_pr else "") or inp.repository.strip()
+    pr_num = inp.pr_number.strip()
+    lint_cache_suffix = f"pr-{pr_num}" if pr_num else ""
 
     return CiPlan(
         mode=inp.mode,
         source_ref=inp.source_ref.strip(),
+        source_repo=source_repo,
+        save_lint_cache=is_main_push,
+        lint_cache_suffix=lint_cache_suffix,
         pool_eligible=inp.pool_eligible,
         dylints_changed=inp.dylints_changed,
         skip_lint=inp.skip_lint,
@@ -380,6 +417,9 @@ def evaluate_pre_lint_gate(needs: NeedsMap) -> PreLintGatePlan:
     return PreLintGatePlan(
         allow_lint=allow,
         source_ref=str(plan.get("source_ref") or ""),
+        source_repo=str(plan.get("source_repo") or ""),
+        save_lint_cache=bool(plan.get("save_lint_cache", False)),
+        lint_cache_suffix=str(plan.get("lint_cache_suffix") or ""),
         runner_labels=runner_labels,
     )
 
@@ -414,6 +454,7 @@ def evaluate_pre_build_gate(needs: NeedsMap, *, forge_pool_labels: str) -> PoolB
     base_ok = static_ok and pool_ok
     return PoolBuildsPlan(
         source_ref=str(plan.get("source_ref") or ""),
+        source_repo=str(plan.get("source_repo") or ""),
         linux_x64_pool=linux_x64_pool,
         run_inline_unit_tests=run_inline_unit,
         publish_linux_x64_bundle=publish_bundle,
@@ -598,22 +639,46 @@ def _cmd_preplan(out_path: str | None) -> int:
     return 0
 
 
+def _parse_routing_bool(routing: PlanObject, key: str) -> bool | None:
+    if key not in routing:
+        return None
+    val = routing[key]
+    if isinstance(val, bool):
+        return val
+    raise ValueError(f"routing JSON field {key!r} must be a bool, got {type(val).__name__}")
+
+
 def _cmd_plan(out_path: str | None) -> int:
     preplan = parse_needs_json(os.environ.get("PREPLAN_JSON", "{}"))
+    routing_raw = os.environ.get("ROUTING_JSON", "").strip()
+    if not routing_raw:
+        raise ValueError("ROUTING_JSON is required (structured JSON output from ci.ci_matrix)")
+    routing = PlanObject(parse_needs_json(routing_raw))
+    raw_tier = routing.get("tier")
+    if not isinstance(raw_tier, str) or not raw_tier.strip():
+        raise ValueError(f"ROUTING_JSON missing string 'tier': {routing_raw!r}")
     inp = CiPlanInput(
-        mode=parse_ci_mode(os.environ["CI_MODE"]),
+        mode=parse_ci_mode(raw_tier),
         event_name=os.environ.get("GITHUB_EVENT_NAME", "").strip(),
         ref=os.environ.get("GITHUB_REF", "").strip(),
         candidate_sha=os.environ.get("CANDIDATE_SHA", "").strip(),
         source_ref=os.environ["SOURCE_REF"].strip(),
+        repository=os.environ.get("GITHUB_REPOSITORY", "").strip(),
+        pr_head_repo=os.environ.get("PR_HEAD_REPO", "").strip(),
+        pr_number=os.environ.get("PR_NUMBER", "").strip(),
         pool_eligible=bool(preplan.get("pool_eligible", False)),
         dell_pool=bool(preplan.get("dell_pool", False)),
         dylints_changed=bool(preplan.get("dylints_changed", False)),
         skip_lint=_parse_bool(os.environ.get("SKIP_LINT", "false")),
         reuse=_parse_bool(os.environ.get("REUSE", "false")),
-        run_linux_integration=_parse_bool(os.environ.get("RUN_LINUX_INTEGRATION", "false")),
-        run_linux_harness=_parse_bool(os.environ.get("RUN_LINUX_HARNESS", "false")),
-        run_hosted_macos_arm=_parse_bool(os.environ.get("RUN_HOSTED_MACOS_ARM", "false")),
+        run_linux_integration=bool(_parse_routing_bool(routing, "run_linux_integration") or False),
+        run_linux_harness=bool(_parse_routing_bool(routing, "run_linux_harness") or False),
+        run_hosted_macos_arm=bool(_parse_routing_bool(routing, "run_hosted_macos_arm") or False),
+        run_windows_x64=_parse_routing_bool(routing, "run_windows_x64"),
+        run_macos_arm_build=_parse_routing_bool(routing, "run_macos_arm_build"),
+        run_macos_x64=_parse_routing_bool(routing, "run_macos_x64"),
+        run_linux_arm=_parse_routing_bool(routing, "run_linux_arm"),
+        run_windows_arm=_parse_routing_bool(routing, "run_windows_arm"),
     )
     plan = compute_ci_plan(inp)
     encoded = write_typed_plan(plan, out_path)
@@ -627,7 +692,13 @@ def _cmd_gate(stage_raw: str, out_path: str | None) -> int:
     if stage is CiGateStage.PRE_LINT:
         res = evaluate_pre_lint_gate(needs)
         encoded = write_typed_plan(res, out_path)
-        append_github_file(out_path, [GithubFileEntry("runner_labels", res.runner_labels)])
+        append_github_file(
+            out_path,
+            [
+                GithubFileEntry("runner_labels", res.runner_labels),
+                GithubFileEntry("cache_key_pr", res.lint_cache_suffix),
+            ],
+        )
         print(f"plan={encoded}")
         return 0
     if stage is CiGateStage.PRE_BUILD:

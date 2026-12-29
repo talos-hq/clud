@@ -513,7 +513,7 @@ def test_macos_three_tier_ci_and_timeout_floors() -> None:
     assert "needs: post-macos-arm-gate" in arm
     assert "fromJSON(needs.post-macos-arm-gate.outputs.plan).allow_test_macos_arm" in arm
     static_block = _job_block(text, "static")
-    assert "RUN_HOSTED_MACOS_ARM: ${{ steps.mode.outputs.run_hosted_macos_arm }}" in static_block
+    assert "ROUTING_JSON: ${{ steps.mode.outputs.routing }}" in static_block
     assert "SKIP_HOSTED_MACOS:" in static_block
     run_tests = CI_YML.with_name("_run-tests.yml").read_text(encoding="utf-8")
     assert "timeout-minutes: ${{ inputs.timeout-minutes }}" in run_tests
@@ -684,8 +684,13 @@ def test_ci_macos_label_selects_linux_x64_and_both_darwin_triples():
     assert resolve_tier("pull_request", "", "ci-macos,ci-full") is Mode.FULL
     from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
 
-    with pytest.raises(ValueError, match="ci-full"):
-        resolve_tier("pull_request", "", "ci-macos,ci-windows")
+    assert resolve_tier("pull_request", "", "ci-macos,ci-windows") is Mode.WINDOWS_MACOS
+    assert [t.triple for t in selected(Mode.WINDOWS_MACOS)] == [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+    ]
     plan = compute_ci_plan(
         CiPlanInput(
             mode=CiMode.MACOS,
@@ -1794,8 +1799,9 @@ def test_test_004_integration_edit_selects_linux_integration_only(
         changed=["tests/integration/test_daemon_restart.py"],
     )
     assert out["tier"] == "minimal"
-    assert out["run_linux_integration"] == "true"
-    assert out["run_linux_harness"] == "false"
+    routing = json.loads(out["routing"])
+    assert routing["run_linux_integration"] is True
+    assert routing["run_linux_harness"] is False
     assert out["auto_windows"] == "[]"
     assert out["auto_macos"] == "[]"
 
@@ -1811,8 +1817,9 @@ def test_test_004_harness_edit_selects_linux_harness_only(
         changed=["tests/harness/test_grind.py"],
     )
     assert out["tier"] == "minimal"
-    assert out["run_linux_integration"] == "false"
-    assert out["run_linux_harness"] == "true"
+    routing = json.loads(out["routing"])
+    assert routing["run_linux_integration"] is False
+    assert routing["run_linux_harness"] is True
     assert out["auto_windows"] == "[]"
     assert out["auto_macos"] == "[]"
 
@@ -1863,8 +1870,9 @@ def test_test_004_docs_and_isolated_unit_edits_stay_minimal(
         changed=["docs/architecture/ci.md", "crates/clud-bin/src/args.rs"],
     )
     assert out["tier"] == "minimal"
-    assert out["run_linux_integration"] == "false"
-    assert out["run_linux_harness"] == "false"
+    routing = json.loads(out["routing"])
+    assert routing["run_linux_integration"] is False
+    assert routing["run_linux_harness"] is False
     assert out["auto_windows"] == "[]"
     assert out["auto_macos"] == "[]"
 
@@ -1885,10 +1893,45 @@ def test_test_004_merge_group_honors_linux_integration_and_harness_without_nativ
         ],
     )
     assert out["tier"] == "minimal"
-    assert out["run_linux_integration"] == "true"
-    assert out["run_linux_harness"] == "true"
+    routing = json.loads(out["routing"])
+    assert routing["tier"] == "minimal"
+    assert routing["run_linux_integration"] is True
+    assert routing["run_linux_harness"] is True
+    assert routing["run_windows_x64"] is False
+    assert routing["run_macos_arm_build"] is False
+    assert routing["run_windows_arm"] is False
+    assert routing["run_linux_arm"] is False
     assert "windows" not in out["build"]
     assert "apple-darwin" not in out["build"]
+
+
+def test_test_004_pr_touching_windows_and_macos_never_leaks_arm_lanes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Cross-OS PRs select windows+macos via structured JSON, never Mode.FULL / windows-arm."""
+    out = _run_matrix_cli(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        event_name="pull_request",
+        changed=[
+            "crates/clud-bin/src/platform/windows/console_input.rs",
+            "crates/clud-bin/src/platform/unix/host.rs",
+        ],
+    )
+    assert out["tier"] == "windows+macos"
+    routing = json.loads(out["routing"])
+    assert routing["tier"] == "windows+macos"
+    assert routing["run_windows_x64"] is True
+    assert routing["run_macos_arm_build"] is True
+    assert routing["run_macos_x64"] is True
+    assert routing["run_windows_arm"] is False
+    assert routing["run_linux_arm"] is False
+    assert "aarch64-pc-windows-msvc" not in out["build"]
+    assert "aarch64-unknown-linux-gnu" not in out["build"]
+    assert "x86_64-pc-windows-msvc" in out["build"]
+    assert "aarch64-apple-darwin" in out["build"]
+    assert "x86_64-apple-darwin" in out["build"]
 
 
 def test_test_004_workflow_wiring_and_suite_check() -> None:
@@ -1896,8 +1939,7 @@ def test_test_004_workflow_wiring_and_suite_check() -> None:
     static = _job_block(ci_text, "static")
     assert "github.event_name == 'merge_group'" in static
     assert "github.event.merge_group.base_sha" in static
-    assert "RUN_LINUX_INTEGRATION: ${{ steps.mode.outputs.run_linux_integration }}" in static
-    assert "RUN_LINUX_HARNESS: ${{ steps.mode.outputs.run_linux_harness }}" in static
+    assert "ROUTING_JSON: ${{ steps.mode.outputs.routing }}" in static
 
     integration = _job_block(ci_text, "test-linux-x64-integration")
     assert "fromJSON(needs.post-linux-build-gate.outputs.plan).allow_integration" in integration

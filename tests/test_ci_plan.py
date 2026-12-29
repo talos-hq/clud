@@ -59,8 +59,30 @@ def _plan_input(
 
 
 def test_ci_plan_minimal_pr_selects_only_linux_x64_and_lint() -> None:
-    plan = compute_ci_plan(_plan_input())
+    plan = compute_ci_plan(
+        CiPlanInput(
+            mode=CiMode.MINIMAL,
+            event_name="pull_request",
+            ref="refs/pull/42/merge",
+            candidate_sha="",
+            source_ref="a" * 40,
+            pool_eligible=True,
+            dell_pool=True,
+            dylints_changed=False,
+            skip_lint=False,
+            reuse=False,
+            run_linux_integration=False,
+            run_linux_harness=False,
+            run_hosted_macos_arm=False,
+            repository="talos-hq/clud",
+            pr_head_repo="fork/clud",
+            pr_number="42",
+        )
+    )
     assert plan.mode is CiMode.MINIMAL
+    assert plan.source_repo == "fork/clud"
+    assert plan.save_lint_cache is False
+    assert plan.lint_cache_suffix == "pr-42"
     assert plan.run_lint is True
     assert plan.run_lint_pool is True
     assert plan.run_build_linux_x64 is True
@@ -85,6 +107,7 @@ def test_ci_plan_minimal_pr_selects_only_linux_x64_and_lint() -> None:
         (CiMode.MINIMAL, False, False, False, False, False, False, False),
         (CiMode.WINDOWS, True, False, False, False, False, False, False),
         (CiMode.MACOS, False, True, False, False, True, False, False),
+        (CiMode.WINDOWS_MACOS, True, True, False, False, True, False, False),
         (CiMode.EXTENDED, True, False, False, False, False, True, True),
         (CiMode.FULL, True, True, True, True, True, True, True),
     ],
@@ -132,6 +155,8 @@ def test_ci_plan_attested_skip_lint_and_main_push_flags() -> None:
     assert main_push.run_auto_tag is True
     assert main_push.run_release_drift_alarm is True
     assert main_push.run_queue_cache_janitor is True
+    assert main_push.save_lint_cache is True
+    assert main_push.lint_cache_suffix == ""
 
     # On Dell pool, verified reuse ALSO skips duplicate non-full Lint and unit tests (#3602).
     main_dell = compute_ci_plan(
