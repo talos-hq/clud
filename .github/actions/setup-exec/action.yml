@@ -261,28 +261,48 @@ runs:
         # So walk back from this attempt to 1 (run 48537657291: built in
         # attempt 4, unit job rerun in attempt 5 found nothing).
         fetched=false
+        last_rc=0
+        last_key=""
         for ((attempt = GITHUB_RUN_ATTEMPT; attempt >= 1; attempt--)); do
           key="clud/${GITHUB_RUN_ID}/${attempt}/${BUNDLE_NAME}.tar"
+          last_key="$key"
           # Wait up to 30 s only on attempt 1. On rerun attempts (>1), probe
           # with wait=0 so a rerun test job whose build succeeded on an earlier
           # attempt walks down immediately instead of paying a 30 s 404 wait
           # (#3401). In-flight direct-to-R2 uploads still poll on HTTP 409.
           wait=0
           [ "$GITHUB_RUN_ATTEMPT" = "1" ] && [ "$attempt" = "1" ] && wait=30
-          if "$VENV_PY" .github/scripts/forge_artifact_transfer.py fetch \
-            --oidc \
-            --cache-url https://artifacts.forge-ci.com \
-            --key "$key" \
-            --out bundle-archive \
-            --wait-secs "$wait" \
-            --extract; then
-            fetched=true
-            break
-          fi
-          rm -rf bundle-archive
+          # Retry transient fetch failures once at the step level (#3628),
+          # skipping retry on explicit 404 not-found (exit 44) or an
+          # already-retried native fetch timeout (exit 124).
+          for try in 1 2; do
+            rc=0
+            "$VENV_PY" .github/scripts/forge_artifact_transfer.py fetch \
+              --oidc \
+              --cache-url https://artifacts.forge-ci.com \
+              --key "$key" \
+              --out bundle-archive \
+              --wait-secs "$wait" \
+              --extract || rc=$?
+            last_rc="$rc"
+            if [ "$rc" -eq 0 ]; then
+              fetched=true
+              break 2
+            fi
+            rm -rf bundle-archive
+            if [ "$rc" -eq 44 ] || [ "$rc" -eq 124 ] || [ "$try" -eq 2 ]; then
+              break
+            fi
+            echo "::warning::Forge artifact cache fetch transient failure (exit=${rc}, key=${key}, try=${try}/2); retrying in 5s"
+            sleep 5
+          done
         done
         if [ "$fetched" != true ]; then
-          echo "::warning::Forge artifact cache fetch failed for ${BUNDLE_NAME} in attempts ${GITHUB_RUN_ATTEMPT}..1; falling back to actions/download-artifact"
+          if [ "$last_rc" -eq 124 ]; then
+            echo "::warning::Forge artifact cache fetch timed out after internal retries (exit=${last_rc}, key=${last_key}); falling back to actions/download-artifact (note: if Build uploaded only to Forge cache, actions/download-artifact will report 'Artifact not found' — the root cause is the Forge cache timeout above)"
+          else
+            echo "::warning::Forge artifact cache fetch failed for ${BUNDLE_NAME} in attempts ${GITHUB_RUN_ATTEMPT}..1 (last exit=${last_rc}, key=${last_key}); falling back to actions/download-artifact"
+          fi
         fi
         echo "fetched=$fetched" >> "$GITHUB_OUTPUT"
 
