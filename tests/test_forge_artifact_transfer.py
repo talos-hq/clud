@@ -365,17 +365,23 @@ def test_native_handoff_normalizes_base_dir_paths_and_emits_telemetry(
         "already-relative.bin",
         "--daemon-url",
         "http://172.17.0.1:7891",
-        "--token",
-        "up-tok",
         "--fallback-direct",
         "--ttl-secs",
         "86400",
     ]
 
     recorded_cmds: list[list[str]] = []
+    recorded_envs: list[dict[str, str] | None] = []
 
-    def fake_run_daemon(run_cmd: list[str]) -> object:
+    def fake_run_daemon(
+        run_cmd: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+        timeout_secs: float = 600.0,
+    ) -> object:
+        del timeout_secs
         recorded_cmds.append(run_cmd)
+        recorded_envs.append(extra_env)
         payload = json.dumps(
             {
                 "via": "daemon",
@@ -393,14 +399,22 @@ def test_native_handoff_normalizes_base_dir_paths_and_emits_telemetry(
     monkeypatch.setattr(MOD, "_run_native_cmd", fake_run_daemon)
     assert MOD._run_native_handoff("/usr/local/bin/forge-artifact", args) == 0
     assert len(recorded_cmds) == 1
+    assert recorded_envs[-1] == {"FORGE_ARTIFACT_UPLOAD_TOKEN": "up-tok"}
     out = capsys.readouterr().out
     assert (
         "[forge-artifact] action=handoff mode=daemon "
         "key=soldr/1/1/foo.tar handoff_ms=42 bytes=12345 sha256_ok=true"
     ) in out
 
-    def fake_run_direct(run_cmd: list[str]) -> object:
+    def fake_run_direct(
+        run_cmd: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+        timeout_secs: float = 600.0,
+    ) -> object:
+        del timeout_secs
         recorded_cmds.append(run_cmd)
+        recorded_envs.append(extra_env)
         payload = json.dumps(
             {
                 "via": "direct_upload",
@@ -436,8 +450,16 @@ def test_native_fetch_emits_structured_telemetry(
         force_python=False,
     )
 
-    def fake_stream(run_cmd: list[str]) -> object:
+    def fake_stream(
+        run_cmd: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+        timeout_secs: float = 240.0,
+    ) -> object:
+        del timeout_secs
         assert run_cmd[:3] == ["/usr/local/bin/forge-artifact", "fetch", "--key"]
+        assert "--token" not in run_cmd
+        assert extra_env == {"FORGE_ARTIFACT_DOWNLOAD_TOKEN": "dl-tok"}
         payload = json.dumps(
             {
                 "key": "soldr/1/1/foo.tar",
@@ -458,7 +480,13 @@ def test_native_fetch_emits_structured_telemetry(
         "key=soldr/1/1/foo.tar fetch_ms=150 bytes=54321 sha256_ok=true"
     ) in out_stream
 
-    def fake_r2(run_cmd: list[str]) -> object:
+    def fake_r2(
+        run_cmd: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+        timeout_secs: float = 240.0,
+    ) -> object:
+        del run_cmd, extra_env, timeout_secs
         payload = json.dumps(
             {
                 "key": "soldr/1/1/foo.tar",
@@ -479,7 +507,13 @@ def test_native_fetch_emits_structured_telemetry(
         "key=soldr/1/1/foo.tar fetch_ms=210 bytes=98765 sha256_ok=true"
     ) in out_r2
 
-    def fake_lan(run_cmd: list[str]) -> object:
+    def fake_lan(
+        run_cmd: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+        timeout_secs: float = 240.0,
+    ) -> object:
+        del run_cmd, extra_env, timeout_secs
         payload = json.dumps(
             {
                 "key": "soldr/1/1/foo.tar",
@@ -903,7 +937,13 @@ def test_direct_r2_handoff_telemetry_normalization(
         force_python=False,
     )
 
-    def fake_run_r2(_cmd: list[str]) -> object:
+    def fake_run_r2(
+        _cmd: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+        timeout_secs: float = 600.0,
+    ) -> object:
+        del extra_env, timeout_secs
         payload = json.dumps({"via": "direct_r2", "key": "soldr/80/1/r2.tar", "size_bytes": 424242})
         print(payload)
         return MOD.NativeRunResult(returncode=0, stdout=payload, elapsed_ms=77)
@@ -1255,9 +1295,17 @@ def test_native_fetch_receives_oidc_resolved_token(
         monkeypatch.setattr(MOD.shutil, "which", lambda _name: "/usr/local/bin/forge-artifact")
         monkeypatch.setattr(MOD, "_native_subcommand_supports_flag", lambda _n, _s, _f: False)
         captured_cmds: list[list[str]] = []
+        captured_envs: list[dict[str, str] | None] = []
 
-        def fake_native_fetch(cmd: list[str]) -> object:
+        def fake_native_fetch(
+            cmd: list[str],
+            *,
+            extra_env: dict[str, str] | None = None,
+            timeout_secs: float = 240.0,
+        ) -> object:
+            del timeout_secs
             captured_cmds.append(cmd)
+            captured_envs.append(extra_env)
             payload = json.dumps({"mode": "r2_direct", "size_bytes": 123})
             return MOD.NativeRunResult(returncode=0, stdout=payload, elapsed_ms=10)
 
@@ -1275,8 +1323,9 @@ def test_native_fetch_receives_oidc_resolved_token(
         )
         assert MOD.cmd_fetch(fe_args) == 0
         assert len(captured_cmds) == 1
-        tok_idx = captured_cmds[0].index("--token")
-        assert captured_cmds[0][tok_idx + 1] == fo1_secret
+        assert "--token" not in captured_cmds[0]
+        assert fo1_secret not in " ".join(captured_cmds[0])
+        assert captured_envs[0] == {"FORGE_ARTIFACT_DOWNLOAD_TOKEN": fo1_secret}
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1904,3 +1953,400 @@ def test_fetch_rerun_attempt_404_falls_back_cleanly_without_traceback(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_redact_helpers_strip_fo1_tokens_and_token_flags() -> None:
+    """#3628: _redact_cmd and _redact_secrets must never allow bearer tokens to leak."""
+    secret = "fo1.eyJydW4iOjEyM30.super_secret_sig_987654"
+    cmd = [
+        "/usr/local/bin/forge-artifact",
+        "fetch",
+        "--key",
+        "clud/1/1/b.tar",
+        "--token",
+        secret,
+        f"--token={secret}",
+        "--cache-url",
+        "https://artifacts.forge-ci.com",
+    ]
+    redacted_cmd = MOD._redact_cmd(cmd)
+    assert secret not in " ".join(redacted_cmd)
+    assert redacted_cmd[4:6] == ["--token", "[REDACTED]"]
+    assert redacted_cmd[6] == "--token=[REDACTED]"
+    assert "--key" in redacted_cmd
+    assert "clud/1/1/b.tar" in redacted_cmd
+
+    raw_msg = (
+        f"TimeoutError: Process timed out: forge-artifact fetch --token {secret} "
+        f"Authorization: Bearer {secret} url=https://r2.example/x?X-Amz-Signature=deadbeef123"
+    )
+    redacted_msg = MOD._redact_secrets(raw_msg)
+    assert secret not in redacted_msg
+    assert "fo1." not in redacted_msg
+    assert "deadbeef123" not in redacted_msg
+    assert "[REDACTED]" in redacted_msg
+
+
+def test_native_argv_omits_token_passes_env_and_redacts_live_timeout_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#3628: native argv must omit --token, pass via env, stream stderr live, and redact."""
+    fo1_secret = "fo1.live-timeout-secret-token-xyz987"
+    monkeypatch.setattr(MOD, "_native_subcommand_supports_flag", lambda _n, _s, _f: False)
+
+    ho_args = argparse.Namespace(
+        key="clud/1/1/a.tar",
+        base_dir=None,
+        paths=["a.bin"],
+        daemon_url="http://127.0.0.1:7891",
+        cache_url="https://artifacts.forge-ci.com",
+        token=fo1_secret,
+        ttl_secs=3600,
+        force_python=False,
+    )
+    ho_cmd = MOD._build_native_handoff_cmd("/usr/local/bin/forge-artifact", ho_args)
+    assert "--token" not in ho_cmd
+    assert fo1_secret not in " ".join(ho_cmd)
+    assert "--fallback-direct" in ho_cmd
+
+    fe_args = argparse.Namespace(
+        key="clud/1/1/a.tar",
+        out=str(tmp_path / "out"),
+        extract=True,
+        daemon_url=None,
+        cache_url="https://artifacts.forge-ci.com",
+        token=fo1_secret,
+        wait_secs=30,
+        force_python=False,
+    )
+    fe_cmd = MOD._build_native_fetch_cmd("/usr/local/bin/forge-artifact", fe_args)
+    assert "--token" not in fe_cmd
+    assert fo1_secret not in " ".join(fe_cmd)
+
+    # Real subprocess that emits stderr containing the secret and stalls past timeout.
+    stall_script = tmp_path / "stall_child.py"
+    stall_script.write_text(
+        "import os, sys, time\n"
+        "tok = os.environ.get('FORGE_ARTIFACT_DOWNLOAD_TOKEN', '')\n"
+        "sys.stderr.write(f'phase=dial peer=10.0.0.2 token={tok}\\n')\n"
+        "sys.stderr.flush()\n"
+        "time.sleep(5)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(MOD.TimeoutExpired) as exc_info:
+        MOD._run_native_cmd(
+            [sys.executable, str(stall_script)],
+            extra_env={"FORGE_ARTIFACT_DOWNLOAD_TOKEN": fo1_secret},
+            timeout_secs=0.35,
+        )
+
+    err_captured = capsys.readouterr().err
+    exc_text = str(exc_info.value)
+    exc_stderr = str(exc_info.value.stderr or "")
+    for haystack in (err_captured, exc_text, exc_stderr):
+        assert fo1_secret not in haystack
+        assert "fo1." not in haystack
+    assert "phase=dial peer=10.0.0.2" in err_captured
+    assert "phase=dial peer=10.0.0.2" in exc_stderr
+
+
+def test_native_fetch_retries_timeout_and_surfaces_stderr_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#3628: _run_native_fetch retries TimeoutExpired and surfaces redacted diagnostics."""
+    fo1_secret = "fo1.retry-fetch-secret-4242"
+    fe_args = argparse.Namespace(
+        key="clud/77/1/bundle.tar",
+        out=str(tmp_path / "out"),
+        extract=True,
+        daemon_url=None,
+        cache_url="https://artifacts.forge-ci.com",
+        token=fo1_secret,
+        wait_secs=30,
+        force_python=False,
+    )
+
+    assert 60.0 <= MOD.NATIVE_FETCH_TIMEOUT_SECS <= 300.0
+    assert MOD.NATIVE_FETCH_MAX_ATTEMPTS >= 2
+
+    # Case 1: Attempt 1 times out, attempt 2 succeeds.
+    seen_envs: list[dict[str, str] | None] = []
+    seen_cmds: list[list[str]] = []
+
+    def flaky_run(
+        cmd: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+        timeout_secs: float = 240.0,
+    ) -> object:
+        del timeout_secs
+        seen_cmds.append(cmd)
+        seen_envs.append(extra_env)
+        if len(seen_cmds) == 1:
+            raise MOD.TimeoutExpired(
+                cmd=cmd,
+                timeout=240.0,
+                stderr=f"stalled on r2 stream with token {fo1_secret}",
+            )
+        payload = json.dumps({"mode": "r2_direct", "size_bytes": 4096})
+        return MOD.NativeRunResult(returncode=0, stdout=payload, elapsed_ms=88)
+
+    monkeypatch.setattr(MOD, "_run_native_cmd", flaky_run)
+    rc = MOD._run_native_fetch(
+        "/usr/local/bin/forge-artifact",
+        fe_args,
+        supports_daemon_url=False,
+        timeout_secs=240.0,
+        max_attempts=2,
+        retry_backoff_secs=0.0,
+    )
+    assert rc == 0
+    assert len(seen_cmds) == 2
+    assert all("--token" not in c for c in seen_cmds)
+    assert seen_envs[0] is not None
+    assert seen_envs[0]["FORGE_ARTIFACT_DOWNLOAD_TOKEN"] == fo1_secret
+    captured = capsys.readouterr()
+    assert "action=fetch status=timeout" in captured.err
+    assert "stalled on r2 stream" in captured.err
+    assert fo1_secret not in captured.err
+    assert "action=fetch mode=redirect-r2" in captured.out
+
+    # Case 2: All attempts time out -> raises RuntimeError with redacted diagnostics.
+    always_calls = 0
+
+    def always_timeout(
+        cmd: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+        timeout_secs: float = 240.0,
+    ) -> object:
+        nonlocal always_calls
+        del extra_env, timeout_secs
+        always_calls += 1
+        raise MOD.TimeoutExpired(
+            cmd=cmd,
+            timeout=240.0,
+            stderr=f"peer 10.0.0.9 stalled after 12MiB tok={fo1_secret}",
+        )
+
+    monkeypatch.setattr(MOD, "_run_native_cmd", always_timeout)
+    with pytest.raises(RuntimeError) as exc_info:
+        MOD._run_native_fetch(
+            "/usr/local/bin/forge-artifact",
+            fe_args,
+            supports_daemon_url=False,
+            timeout_secs=240.0,
+            max_attempts=2,
+            retry_backoff_secs=0.0,
+        )
+    assert always_calls == 2
+    msg = str(exc_info.value)
+    assert "peer 10.0.0.9 stalled after 12MiB" in msg
+    assert fo1_secret not in msg
+    assert "fo1." not in msg
+    err_after = capsys.readouterr().err
+    assert fo1_secret not in err_after
+    assert "fo1." not in err_after
+
+    # Case 3: cmd_fetch translates exhausted native fetch timeout to EXIT_TIMEOUT (124)
+    # without leaking the token or printing a raw Python traceback.
+    monkeypatch.setattr(MOD.shutil, "which", lambda _name: "/usr/local/bin/forge-artifact")
+    monkeypatch.setattr(MOD, "NATIVE_FETCH_RETRY_BACKOFF_SECS", 0.0)
+    rc_timeout = MOD.cmd_fetch(fe_args)
+    assert rc_timeout == MOD.EXIT_TIMEOUT
+    timeout_err = capsys.readouterr().err
+    assert "status=timeout" in timeout_err
+    assert "Traceback" not in timeout_err
+    assert fo1_secret not in timeout_err
+    assert "fo1." not in timeout_err
+
+    # Case 4: Native 404 returns EXIT_NOT_FOUND (44) so setup-exec skips transient retry.
+    def fake_404(
+        cmd: list[str],
+        *,
+        extra_env: dict[str, str] | None = None,
+        timeout_secs: float = 240.0,
+    ) -> object:
+        del cmd, extra_env, timeout_secs
+        return MOD.NativeRunResult(
+            returncode=1,
+            stdout="",
+            elapsed_ms=20,
+            stderr="lease failed: HTTP 404 not_found",
+        )
+
+    monkeypatch.setattr(MOD, "_run_native_cmd", fake_404)
+    assert MOD.cmd_fetch(fe_args) == MOD.EXIT_NOT_FOUND
+
+
+@dataclass(frozen=True)
+class _RangeResumeRequest:
+    range_header: str | None
+    authorization: str | None
+
+
+@dataclass
+class _RangeResumeState:
+    payload: bytes
+    split_at: int
+    stall_secs: float
+    honors_range: bool
+    requests: list[_RangeResumeRequest]
+    stalled_once: bool = False
+
+
+class _RangeResumeServer(http.server.ThreadingHTTPServer):
+    state: _RangeResumeState
+
+
+class _RangeResumeHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+    def do_GET(self) -> None:
+        assert isinstance(self.server, _RangeResumeServer)
+        st = self.server.state
+        range_hdr = self.headers.get("Range")
+        auth_hdr = self.headers.get("Authorization")
+        st.requests.append(_RangeResumeRequest(range_header=range_hdr, authorization=auth_hdr))
+
+        if not st.stalled_once:
+            st.stalled_once = True
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(st.payload)))
+            self.end_headers()
+            self.wfile.write(st.payload[: st.split_at])
+            self.wfile.flush()
+            time.sleep(st.stall_secs)
+            return
+
+        if range_hdr and range_hdr.startswith("bytes=") and st.honors_range:
+            start = int(range_hdr.removeprefix("bytes=").split("-", 1)[0])
+            tail = st.payload[start:]
+            end = len(st.payload) - 1
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(st.payload)}")
+            self.send_header("Content-Length", str(len(tail)))
+            self.end_headers()
+            self.wfile.write(tail)
+            self.wfile.flush()
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(st.payload)))
+        self.end_headers()
+        self.wfile.write(st.payload)
+        self.wfile.flush()
+
+
+def test_python_fallback_read_timeout_and_http_range_resume(tmp_path: Path) -> None:
+    """#3628: Python fallback uses 30-60s read timeout and resumes via HTTP Range."""
+    assert 30.0 <= MOD.HTTP_READ_TIMEOUT_SECS <= 60.0
+
+    payload = b"range-resume-integrity-check-0123456789abcdef\n" * 4000
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    split_at = len(payload) // 2
+
+    # Case 1: 206 Partial Content resume on _download_plain after mid-stream read timeout.
+    state_206 = _RangeResumeState(
+        payload=payload,
+        split_at=split_at,
+        stall_secs=1.2,
+        honors_range=True,
+        requests=[],
+    )
+    srv_206 = _RangeResumeServer(("127.0.0.1", 0), _RangeResumeHandler)
+    srv_206.state = state_206
+    threading.Thread(target=srv_206.serve_forever, daemon=True).start()
+    try:
+        dest = tmp_path / "resumed-206.tar"
+        res = MOD._download_plain(
+            f"http://127.0.0.1:{srv_206.server_port}/r2/blob?X-Amz-Signature=sig1",
+            dest,
+            max_attempts=4,
+            initial_backoff_s=0.01,
+            timeout_s=0.25,
+        )
+        assert dest.read_bytes() == payload
+        assert res.size_bytes == len(payload)
+        assert res.sha256 == expected_sha
+        assert state_206.requests == [
+            _RangeResumeRequest(range_header=None, authorization=None),
+            _RangeResumeRequest(range_header=f"bytes={split_at}-", authorization=None),
+        ]
+    finally:
+        srv_206.shutdown()
+        srv_206.server_close()
+
+    # Case 2: Server ignores Range and replies 200 OK -> clean restart (no doubled bytes).
+    state_200 = _RangeResumeState(
+        payload=payload,
+        split_at=split_at,
+        stall_secs=1.2,
+        honors_range=False,
+        requests=[],
+    )
+    srv_200 = _RangeResumeServer(("127.0.0.1", 0), _RangeResumeHandler)
+    srv_200.state = state_200
+    threading.Thread(target=srv_200.serve_forever, daemon=True).start()
+    try:
+        dest2 = tmp_path / "reset-200.tar"
+        res2 = MOD._download_plain(
+            f"http://127.0.0.1:{srv_200.server_port}/r2/blob",
+            dest2,
+            max_attempts=4,
+            initial_backoff_s=0.01,
+            timeout_s=0.25,
+        )
+        assert dest2.read_bytes() == payload
+        assert res2.size_bytes == len(payload)
+        assert res2.sha256 == expected_sha
+        assert state_200.requests[1].range_header == f"bytes={split_at}-"
+    finally:
+        srv_200.shutdown()
+        srv_200.server_close()
+
+    # Case 3: _stream_download also handles 200 OK clean reset after mid-stream timeout.
+    state_stream = _RangeResumeState(
+        payload=payload,
+        split_at=split_at,
+        stall_secs=1.2,
+        honors_range=False,
+        requests=[],
+    )
+    srv_stream = _RangeResumeServer(("127.0.0.1", 0), _RangeResumeHandler)
+    srv_stream.state = state_stream
+    threading.Thread(target=srv_stream.serve_forever, daemon=True).start()
+    try:
+        dest3 = tmp_path / "stream-reset-200.tar"
+        res3 = MOD._stream_download(
+            f"http://127.0.0.1:{srv_stream.server_port}/v1/stream/k",
+            dest3,
+            token="fo1.stream-tok",
+            max_retries=3,
+            timeout_s=0.25,
+        )
+        assert dest3.read_bytes() == payload
+        assert res3.size_bytes == len(payload)
+        assert res3.sha256 == expected_sha
+        assert state_stream.requests[1].range_header == f"bytes={split_at}-"
+    finally:
+        srv_stream.shutdown()
+        srv_stream.server_close()
+
+
+def test_setup_exec_retries_transient_forge_fetch_and_reports_timeout_clearly() -> None:
+    """#3628: setup-exec retries transient fetch failures and reports Forge timeouts clearly."""
+    setup_exec = (
+        Path(__file__).resolve().parent.parent / ".github" / "actions" / "setup-exec" / "action.yml"
+    ).read_text(encoding="utf-8")
+    fetch_section = setup_exec.split("- name: Download bundle from Forge artifact cache\n", 1)[
+        1
+    ].split("- name: Unpack bundle\n", 1)[0]
+    assert "for try in 1 2" in fetch_section
+    assert "124" in fetch_section
+    assert "Artifact not found" in fetch_section

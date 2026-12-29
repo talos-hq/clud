@@ -21,7 +21,9 @@ import concurrent.futures
 import hashlib
 import http.client
 import json
+import math
 import os
+import re
 import shutil
 import ssl
 import sys
@@ -31,12 +33,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, TypeAlias, cast
+from typing import Any, NoReturn, Protocol, TypeAlias, cast
 
-from running_process import PIPE, STDOUT, RunningProcess, TimeoutExpired
+from running_process import EOS, PIPE, STDOUT, RunningProcess, TimeoutExpired
 
 JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
@@ -48,11 +51,89 @@ DEFAULT_COMPRESS = "auto"
 LOCAL_LAN_PROBE_TIMEOUT_SECS = 2.0
 LOCAL_LAN_STREAM_TIMEOUT_SECS = 120.0
 OIDC_TIMEOUT_SECS = 10.0
+HTTP_READ_TIMEOUT_SECS = 45.0
+NATIVE_HANDOFF_TIMEOUT_SECS = 600.0
+NATIVE_FETCH_TIMEOUT_SECS = 240.0
+NATIVE_FETCH_MAX_ATTEMPTS = 2
+NATIVE_FETCH_RETRY_BACKOFF_SECS = 2.0
+EXIT_NOT_FOUND = 44
+EXIT_TIMEOUT = 124
 DIRECT_R2_MIN_BYTES = 8 * 1024 * 1024
 DIRECT_R2_MAX_WORKERS = 3
 DIRECT_R2_MAX_PART_RETRIES = 3
 DIRECT_R2_INITIAL_BACKOFF_SECS = 0.25
 DIRECT_R2_MAX_BACKOFF_SECS = 30.0
+
+_FO1_TOKEN_RE = re.compile(r"\bfo1\.[A-Za-z0-9._~+/=-]+")
+_BEARER_TOKEN_RE = re.compile(r"(?i)(Bearer\s+)([^\s\"',;]+)")
+_TOKEN_EQ_FLAG_RE = re.compile(r"(--token=)([^\s\"']+)")
+_TOKEN_SP_FLAG_RE = re.compile(r"(--token\s+)([^\s\"']+)")
+_AMZ_SIG_RE = re.compile(r"(X-Amz-(?:Signature|Credential|Security-Token)=)([^&\s\"']+)")
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_NATIVE_NOT_FOUND_RE = re.compile(r"not_found|\b(?:http|status)\s+404\b", re.IGNORECASE)
+
+
+class _ByteHasher(Protocol):
+    def update(self, data: bytes, /) -> None: ...
+    def hexdigest(self) -> str: ...
+
+
+class _HeaderMapping(Protocol):
+    def get(self, name: str, failobj: Any = None) -> Any: ...
+
+
+@dataclass(frozen=True)
+class _ContentRange:
+    start: int | None
+    total: int | None
+
+
+@dataclass(frozen=True)
+class _ResumableTarget:
+    append: bool
+    resp_len: int | None
+
+
+@dataclass
+class _ResumableState:
+    offset: int
+    hasher: _ByteHasher
+    expected_total: int | None = None
+
+
+def _env_get(name: str, default: str | None = None) -> str | None:
+    return os.environ.get(name, default)
+
+
+def _redact_secrets(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
+    """Redact bearer tokens, ``--token`` flags, and presigned query secrets."""
+    out = _TOKEN_EQ_FLAG_RE.sub(r"\1[REDACTED]", text)
+    out = _TOKEN_SP_FLAG_RE.sub(r"\1[REDACTED]", out)
+    out = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", out)
+    out = _FO1_TOKEN_RE.sub("[REDACTED]", out)
+    out = _AMZ_SIG_RE.sub(r"\1[REDACTED]", out)
+    for secret in extra_secrets:
+        if len(secret) >= 6:
+            out = out.replace(secret, "[REDACTED]")
+    return out
+
+
+def _redact_cmd(argv: Sequence[str], *, extra_secrets: Iterable[str] = ()) -> list[str]:
+    """Return a copy of ``argv`` with ``--token`` values and bearer tokens redacted."""
+    redacted: list[str] = []
+    mask_next = False
+    for item in argv:
+        if mask_next:
+            redacted.append("[REDACTED]")
+            mask_next = False
+        elif item == "--token":
+            redacted.append(item)
+            mask_next = True
+        elif item.startswith("--token="):
+            redacted.append("--token=[REDACTED]")
+        else:
+            redacted.append(_redact_secrets(item, extra_secrets=extra_secrets))
+    return redacted
 
 
 @dataclass(frozen=True)
@@ -164,6 +245,7 @@ class NativeRunResult:
     returncode: int
     stdout: str
     elapsed_ms: int
+    stderr: str = ""
 
 
 @dataclass(frozen=True)
@@ -179,11 +261,7 @@ class PurgePrefixResult:
 
 
 def _default_daemon_url() -> str | None:
-    return (
-        os.environ.get("FORGE_ARTIFACT_UPLOADER_URL")
-        or os.environ.get("FORGE_ARTIFACT_DAEMON_URL")
-        or None
-    )
+    return _env_get("FORGE_ARTIFACT_UPLOADER_URL") or _env_get("FORGE_ARTIFACT_DAEMON_URL") or None
 
 
 # stringly: edge
@@ -192,16 +270,21 @@ def _default_use_oidc() -> bool:
         from clud import _env as clud_env
         from clud._env import EnvKey
     except ImportError:
-        raw = os.environ.get("FORGE_ARTIFACT_USE_OIDC", "")
-        on = {"1", "true", "yes", "on"}  # env-flag-ok: standalone CI script fallback mirroring clud._env
+        raw = _env_get("FORGE_ARTIFACT_USE_OIDC") or ""
+        on = {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }  # env-flag-ok: standalone CI script fallback mirroring clud._env
         return raw.strip().lower() in on
     return clud_env.flag(EnvKey.FORGE_ARTIFACT_USE_OIDC)
 
 
 def _oidc_env_available() -> bool:
     return bool(
-        _optional_str(os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"))
-        and _optional_str(os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
+        _optional_str(_env_get("ACTIONS_ID_TOKEN_REQUEST_URL"))
+        and _optional_str(_env_get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
     )
 
 
@@ -336,8 +419,8 @@ def exchange_github_oidc_token(
     timeout_s: float = OIDC_TIMEOUT_SECS,
 ) -> str:
     """Exchange a GitHub Actions OIDC JWT for a run-scoped `fo1.*` bearer token."""
-    req_url = _optional_str(os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"))
-    req_token = _optional_str(os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
+    req_url = _optional_str(_env_get("ACTIONS_ID_TOKEN_REQUEST_URL"))
+    req_token = _optional_str(_env_get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
     if not req_url or not req_token:
         raise RuntimeError(
             "GitHub Actions OIDC environment variables "
@@ -785,7 +868,7 @@ def _build_native_handoff_cmd(
         cmd += ["--daemon-url", args.daemon_url]
     resolved_token = token if token is not None else _optional_str(getattr(args, "token", None))
     if resolved_token:
-        cmd += ["--token", resolved_token, "--fallback-direct"]
+        cmd.append("--fallback-direct")
     if args.ttl_secs is not None:
         cmd += ["--ttl-secs", str(args.ttl_secs)]
     priority = _optional_str(getattr(args, "priority", None)) or DEFAULT_PRIORITY
@@ -799,42 +882,136 @@ def _build_native_handoff_cmd(
     return cmd
 
 
-def _run_native_cmd(cmd: list[str]) -> NativeRunResult:
+def _decode_stream_piece(raw: object) -> str:
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", "replace")
+    return str(raw) if raw is not None else ""
+
+
+def _emit_stderr_line(
+    raw: object,
+    stderr_lines: list[str],
+    *,
+    extra_secrets: tuple[str, ...] = (),
+) -> None:
+    text = _redact_secrets(_decode_stream_piece(raw), extra_secrets=extra_secrets)
+    stderr_lines.append(text)
+    sys.stderr.write(text)
+    if not text.endswith("\n"):
+        sys.stderr.write("\n")
+    sys.stderr.flush()
+
+
+def _drain_remaining_stderr(
+    proc: RunningProcess,
+    stderr_lines: list[str],
+    *,
+    extra_secrets: tuple[str, ...] = (),
+) -> None:
+    for item in proc.drain_stderr():
+        _emit_stderr_line(item, stderr_lines, extra_secrets=extra_secrets)
+
+
+def _kill_and_raise_native_timeout(
+    proc: RunningProcess,
+    cmd: list[str],
+    timeout_secs: float,
+    stderr_lines: list[str],
+    *,
+    extra_secrets: tuple[str, ...] = (),
+) -> NoReturn:
+    _drain_remaining_stderr(proc, stderr_lines, extra_secrets=extra_secrets)
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    redacted_cmd = _redact_cmd(cmd, extra_secrets=extra_secrets)
+    stderr_text = "\n".join(stderr_lines)
+    raise TimeoutExpired(
+        cmd=redacted_cmd,
+        timeout=timeout_secs,
+        output=None,
+        stderr=stderr_text,
+    ) from None
+
+
+def _stream_stderr_until_eos(
+    proc: RunningProcess,
+    cmd: list[str],
+    timeout_secs: float,
+    deadline: float,
+    stderr_lines: list[str],
+    *,
+    extra_secrets: tuple[str, ...],
+) -> None:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _kill_and_raise_native_timeout(
+                proc, cmd, timeout_secs, stderr_lines, extra_secrets=extra_secrets
+            )
+        try:
+            item = proc.get_next_stderr_line(timeout=remaining)
+        except TimeoutError:
+            _kill_and_raise_native_timeout(
+                proc, cmd, timeout_secs, stderr_lines, extra_secrets=extra_secrets
+            )
+        if item is EOS:
+            return
+        _emit_stderr_line(item, stderr_lines, extra_secrets=extra_secrets)
+
+
+def _run_native_cmd(
+    cmd: list[str],
+    *,
+    extra_env: dict[str, str] | None = None,
+    timeout_secs: float = NATIVE_HANDOFF_TIMEOUT_SECS,
+) -> NativeRunResult:
     start = time.monotonic()
-    proc = RunningProcess.run(
+    deadline = start + timeout_secs
+    extra_secrets = tuple(v for v in (extra_env or {}).values() if len(v) >= 6)
+    stderr_lines: list[str] = []
+    proc_env = {**os.environ, **extra_env} if extra_env else None
+    proc = RunningProcess(
         cmd,
-        stdout=PIPE,
         stderr=PIPE,
         text=False,
-        check=False,
-        timeout=600,
+        env=proc_env,
+        timeout=max(1, int(math.ceil(timeout_secs))),
     )
-    elapsed_ms = int((time.monotonic() - start) * 1000)
-    raw_stdout = (
-        proc.stdout.decode("utf-8", "replace")
-        if isinstance(proc.stdout, bytes)
-        else (proc.stdout or "")
-    )
-    raw_stderr = (
-        proc.stderr.decode("utf-8", "replace")
-        if isinstance(proc.stderr, bytes)
-        else (proc.stderr or "")
-    )
-    if raw_stderr:
-        sys.stderr.write(raw_stderr)
-        if not raw_stderr.endswith("\n"):
-            sys.stderr.write("\n")
-        sys.stderr.flush()
-    if raw_stdout:
-        sys.stdout.write(raw_stdout)
-        if not raw_stdout.endswith("\n"):
-            sys.stdout.write("\n")
-        sys.stdout.flush()
-    return NativeRunResult(
-        returncode=proc.returncode,
-        stdout=raw_stdout,
-        elapsed_ms=elapsed_ms,
-    )
+    try:
+        _stream_stderr_until_eos(
+            proc,
+            cmd,
+            timeout_secs,
+            deadline,
+            stderr_lines,
+            extra_secrets=extra_secrets,
+        )
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            wait_rc = proc.wait(timeout=remaining)
+        except TimeoutError:
+            _kill_and_raise_native_timeout(
+                proc, cmd, timeout_secs, stderr_lines, extra_secrets=extra_secrets
+            )
+        _drain_remaining_stderr(proc, stderr_lines, extra_secrets=extra_secrets)
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        raw_stdout = _redact_secrets(_decode_stream_piece(proc.stdout), extra_secrets=extra_secrets)
+        if raw_stdout:
+            sys.stdout.write(raw_stdout)
+            if not raw_stdout.endswith("\n"):
+                sys.stdout.write("\n")
+            sys.stdout.flush()
+        rc = wait_rc if isinstance(wait_rc, int) else (proc.returncode or 0)
+        return NativeRunResult(
+            returncode=rc,
+            stdout=raw_stdout,
+            elapsed_ms=elapsed_ms,
+            stderr="\n".join(stderr_lines),
+        )
+    finally:
+        proc.close()
 
 
 def _parse_last_json_object(stdout: str) -> object:
@@ -903,8 +1080,10 @@ def _parse_native_fetch_telemetry(stdout: str) -> NativeTelemetry:
 
 
 def _run_native_handoff(native: str, args: argparse.Namespace, *, token: str | None = None) -> int:
-    cmd = _build_native_handoff_cmd(native, args, token=token)
-    res = _run_native_cmd(cmd)
+    resolved_token = token if token is not None else _optional_str(getattr(args, "token", None))
+    cmd = _build_native_handoff_cmd(native, args, token=resolved_token)
+    extra_env = {"FORGE_ARTIFACT_UPLOAD_TOKEN": resolved_token} if resolved_token else None
+    res = _run_native_cmd(cmd, extra_env=extra_env, timeout_secs=NATIVE_HANDOFF_TIMEOUT_SECS)
     if res.returncode == 0:
         default_mode = TransferMode.DAEMON if args.daemon_url else TransferMode.DIRECT
         telem = _parse_native_handoff_telemetry(res.stdout, default_mode)
@@ -1030,11 +1209,84 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _header_value(headers: _HeaderMapping | None, name: str) -> str | None:
+    if headers is None:
+        return None
+    raw = headers.get(name)
+    return raw if isinstance(raw, str) else None
+
+
+def _parse_content_length(headers: _HeaderMapping | None) -> int | None:
+    raw = _header_value(headers, "Content-Length")
+    if raw is None:
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def _parse_content_range_start_total(header: object) -> _ContentRange:
+    if not isinstance(header, str):
+        return _ContentRange(start=None, total=None)
+    match = _CONTENT_RANGE_RE.match(header.strip())
+    if match is None:
+        return _ContentRange(start=None, total=None)
+    start = int(match.group(1))
+    total_raw = match.group(3)
+    total = int(total_raw) if total_raw != "*" else None
+    return _ContentRange(start=start, total=total)
+
+
+def _prepare_resumable_target(
+    resp: Any,
+    state: _ResumableState,
+) -> _ResumableTarget:
+    status = getattr(resp, "status", 200)
+    headers: _HeaderMapping | None = getattr(resp, "headers", None)
+    resp_len = _parse_content_length(headers)
+    if state.offset > 0 and status == 206:
+        raw_cr = _header_value(headers, "Content-Range")
+        cr = _parse_content_range_start_total(raw_cr)
+        if cr.start is not None and cr.start != state.offset:
+            raise RuntimeError(f"unexpected Content-Range {raw_cr!r} for offset {state.offset}")
+        if cr.total is not None:
+            state.expected_total = cr.total
+        return _ResumableTarget(append=True, resp_len=resp_len)
+    state.offset = 0
+    state.hasher = hashlib.sha256()
+    if resp_len is not None:
+        state.expected_total = resp_len
+    return _ResumableTarget(append=False, resp_len=resp_len)
+
+
+def _read_resumable_body(resp: Any, dest_file: Path, state: _ResumableState) -> None:
+    target = _prepare_resumable_target(resp, state)
+    bytes_this_resp = 0
+    read_chunk = getattr(resp, "read1", resp.read)
+    with dest_file.open("ab" if target.append else "wb") as f:
+        while True:
+            chunk = read_chunk(CHUNK_SIZE)
+            if not chunk:
+                break
+            f.write(chunk)
+            state.hasher.update(chunk)
+            state.offset += len(chunk)
+            bytes_this_resp += len(chunk)
+    if target.resp_len is not None and bytes_this_resp < target.resp_len:
+        raise http.client.IncompleteRead(b"", target.resp_len - bytes_this_resp)
+    if state.expected_total is not None and state.offset < state.expected_total:
+        raise http.client.IncompleteRead(b"", state.expected_total - state.offset)
+
+
 def _open_stream_once(
     opener: urllib.request.OpenerDirector,
     url: str,
     token: str | None,
     offset: int,
+    *,
+    timeout_s: float = HTTP_READ_TIMEOUT_SECS,
 ) -> StreamAttempt:
     headers: dict[str, str] = {}
     if token:
@@ -1043,11 +1295,13 @@ def _open_stream_once(
         headers["Range"] = f"bytes={offset}-"
     req = urllib.request.Request(url, headers=headers)
     try:
-        return StreamAttempt(redirect_url=None, response=opener.open(req, timeout=300.0))
+        return StreamAttempt(redirect_url=None, response=opener.open(req, timeout=timeout_s))
     except urllib.error.HTTPError as e:
         if e.code in (302, 307) and e.headers.get("Location"):
             return StreamAttempt(redirect_url=e.headers["Location"], response=None)
-        detail = e.read().decode("utf-8", "replace")
+        if e.code == 416:
+            raise
+        detail = _redact_secrets(e.read().decode("utf-8", "replace"))
         raise RuntimeError(f"stream download HTTP {e.code}: {detail}") from e
 
 
@@ -1056,35 +1310,45 @@ def _stream_download(
     dest_file: Path,
     token: str | None,
     max_retries: int = 5,
+    *,
+    timeout_s: float = HTTP_READ_TIMEOUT_SECS,
 ) -> DownloadResult:
-    offset = 0
-    hasher = hashlib.sha256()
+    state = _ResumableState(offset=0, hasher=hashlib.sha256())
     opener = urllib.request.build_opener(_NoRedirect())
     attempts = 0
-    mode = "wb"
     while True:
         try:
-            attempt = _open_stream_once(opener, url, token, offset)
+            attempt = _open_stream_once(opener, url, token, state.offset, timeout_s=timeout_s)
             if attempt.redirect_url is not None:
-                return _download_plain(attempt.redirect_url, dest_file)
+                return _download_plain(attempt.redirect_url, dest_file, timeout_s=timeout_s)
             resp = attempt.response
             try:
-                with dest_file.open(mode) as f:
-                    mode = "ab"
-                    while True:
-                        chunk = resp.read(CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        hasher.update(chunk)
-                        offset += len(chunk)
+                _read_resumable_body(resp, dest_file, state)
                 return DownloadResult(
-                    size_bytes=offset,
-                    sha256=hasher.hexdigest(),
+                    size_bytes=state.offset,
+                    sha256=state.hasher.hexdigest(),
                     mode=TransferMode.STREAM_SPOOL,
                 )
             finally:
                 resp.close()
+        except urllib.error.HTTPError as exc:
+            if (
+                exc.code == 416
+                and state.expected_total is not None
+                and state.offset == state.expected_total
+            ):
+                return DownloadResult(
+                    size_bytes=state.offset,
+                    sha256=state.hasher.hexdigest(),
+                    mode=TransferMode.STREAM_SPOOL,
+                )
+            if attempts >= max_retries:
+                raise
+            state.offset = 0
+            state.hasher = hashlib.sha256()
+            state.expected_total = None
+            attempts += 1
+            time.sleep(0.25 * attempts)
         except RuntimeError:
             raise
         except Exception:
@@ -1098,22 +1362,63 @@ _RETRYABLE_R2_GET_STATUSES = frozenset({429, 500, 502, 503, 504})
 _DOWNLOAD_PLAIN_MAX_BACKOFF_SECS = 8.0
 
 
-def _download_plain_once(url: str, dest_file: Path) -> DownloadResult:
-    hasher = hashlib.sha256()
-    total = 0
-    with urllib.request.urlopen(url, timeout=600.0) as resp, dest_file.open("wb") as f:
-        while True:
-            chunk = resp.read(CHUNK_SIZE)
-            if not chunk:
-                break
-            f.write(chunk)
-            hasher.update(chunk)
-            total += len(chunk)
+def _download_plain_once(
+    url: str,
+    dest_file: Path,
+    state: _ResumableState,
+    *,
+    timeout_s: float = HTTP_READ_TIMEOUT_SECS,
+) -> DownloadResult:
+    headers: dict[str, str] = {}
+    if state.offset > 0:
+        headers["Range"] = f"bytes={state.offset}-"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        _read_resumable_body(resp, dest_file, state)
     return DownloadResult(
-        size_bytes=total,
-        sha256=hasher.hexdigest(),
+        size_bytes=state.offset,
+        sha256=state.hasher.hexdigest(),
         mode=TransferMode.REDIRECT_R2,
     )
+
+
+def _plain_retry_delay(attempt: int, initial_backoff_s: float) -> float:
+    return min(initial_backoff_s * (2**attempt), _DOWNLOAD_PLAIN_MAX_BACKOFF_SECS)
+
+
+def _handle_plain_http_error(
+    exc: urllib.error.HTTPError,
+    state: _ResumableState,
+    attempt: int,
+    attempts: int,
+    initial_backoff_s: float,
+) -> DownloadResult | None:
+    if (
+        exc.code == 416
+        and state.expected_total is not None
+        and state.offset == state.expected_total
+    ):
+        return DownloadResult(
+            size_bytes=state.offset,
+            sha256=state.hasher.hexdigest(),
+            mode=TransferMode.REDIRECT_R2,
+        )
+    if exc.code == 416 and attempt + 1 < attempts:
+        state.offset = 0
+        state.hasher = hashlib.sha256()
+        state.expected_total = None
+        return None
+    if exc.code not in _RETRYABLE_R2_GET_STATUSES or attempt + 1 >= attempts:
+        raise exc
+    delay = _plain_retry_delay(attempt, initial_backoff_s)
+    print(
+        f"forge-artifact: presigned GET HTTP {exc.code} "
+        f"(attempt {attempt + 1}/{attempts}, offset={state.offset}); "
+        f"retrying in {delay:.2f}s",
+        file=sys.stderr,
+    )
+    time.sleep(delay)
+    return None
 
 
 def _download_plain(
@@ -1122,33 +1427,31 @@ def _download_plain(
     *,
     max_attempts: int = 5,
     initial_backoff_s: float = 0.5,
+    timeout_s: float = HTTP_READ_TIMEOUT_SECS,
 ) -> DownloadResult:
     attempts = max(1, max_attempts)
+    state = _ResumableState(offset=0, hasher=hashlib.sha256())
     for attempt in range(attempts):
         try:
-            return _download_plain_once(url, dest_file)
+            return _download_plain_once(url, dest_file, state, timeout_s=timeout_s)
         except urllib.error.HTTPError as exc:
-            if exc.code not in _RETRYABLE_R2_GET_STATUSES or attempt + 1 >= attempts:
-                raise
-            delay = min(initial_backoff_s * (2**attempt), _DOWNLOAD_PLAIN_MAX_BACKOFF_SECS)
-            print(
-                f"forge-artifact: presigned GET HTTP {exc.code} "
-                f"(attempt {attempt + 1}/{attempts}); retrying in {delay:.2f}s",
-                file=sys.stderr,
-            )
-            time.sleep(delay)
+            completed = _handle_plain_http_error(exc, state, attempt, attempts, initial_backoff_s)
+            if completed is not None:
+                return completed
         except (
             urllib.error.URLError,
             http.client.IncompleteRead,
+            http.client.HTTPException,
             TimeoutError,
             OSError,
         ) as exc:
             if attempt + 1 >= attempts:
                 raise
-            delay = min(initial_backoff_s * (2**attempt), _DOWNLOAD_PLAIN_MAX_BACKOFF_SECS)
+            delay = _plain_retry_delay(attempt, initial_backoff_s)
             print(
                 f"forge-artifact: presigned GET transient error ({type(exc).__name__}) "
-                f"(attempt {attempt + 1}/{attempts}); retrying in {delay:.2f}s",
+                f"(attempt {attempt + 1}/{attempts}, offset={state.offset}); "
+                f"retrying in {delay:.2f}s",
                 file=sys.stderr,
             )
             time.sleep(delay)
@@ -1208,6 +1511,10 @@ def _try_local_lan_fetch(
         conn.close()
 
 
+class NativeFetchTimeoutError(RuntimeError):
+    """Raised when native ``forge-artifact fetch`` times out across all attempts."""
+
+
 def _build_native_fetch_cmd(
     native: str,
     args: argparse.Namespace,
@@ -1215,6 +1522,7 @@ def _build_native_fetch_cmd(
     supports_daemon_url: bool | None = None,
     token: str | None = None,
 ) -> list[str]:
+    del token  # Passed strictly via FORGE_ARTIFACT_DOWNLOAD_TOKEN env, never argv (#3628).
     cmd = [
         native,
         "fetch",
@@ -1229,9 +1537,6 @@ def _build_native_fetch_cmd(
     ]
     if args.extract:
         cmd.append("--extract")
-    resolved_token = token if token is not None else _optional_str(getattr(args, "token", None))
-    if resolved_token:
-        cmd += ["--token", resolved_token]
     daemon_url = _optional_str(getattr(args, "daemon_url", None))
     if daemon_url:
         _maybe_append_native_flag(
@@ -1245,25 +1550,73 @@ def _build_native_fetch_cmd(
     return cmd
 
 
+def _extract_timeout_diagnostics(
+    exc: BaseException,
+    *,
+    extra_secrets: tuple[str, ...] = (),
+) -> str:
+    raw_stderr = getattr(exc, "stderr", None)
+    if raw_stderr:
+        text = _redact_secrets(_decode_stream_piece(raw_stderr), extra_secrets=extra_secrets)
+        lines = [line for line in text.splitlines() if line.strip()]
+        if lines:
+            return " | ".join(lines[-10:])
+    return _redact_secrets(str(exc), extra_secrets=extra_secrets)
+
+
+def _is_native_not_found(stderr: str) -> bool:
+    return _NATIVE_NOT_FOUND_RE.search(stderr) is not None
+
+
 def _run_native_fetch(
     native: str,
     args: argparse.Namespace,
     *,
     supports_daemon_url: bool | None = None,
     token: str | None = None,
+    timeout_secs: float = NATIVE_FETCH_TIMEOUT_SECS,
+    max_attempts: int = NATIVE_FETCH_MAX_ATTEMPTS,
+    retry_backoff_secs: float = NATIVE_FETCH_RETRY_BACKOFF_SECS,
 ) -> int:
-    cmd = _build_native_fetch_cmd(
-        native, args, supports_daemon_url=supports_daemon_url, token=token
+    resolved_token = token if token is not None else _optional_str(getattr(args, "token", None))
+    cmd = _build_native_fetch_cmd(native, args, supports_daemon_url=supports_daemon_url)
+    extra_env = {"FORGE_ARTIFACT_DOWNLOAD_TOKEN": resolved_token} if resolved_token else None
+    extra_secrets = (resolved_token,) if resolved_token and len(resolved_token) >= 6 else ()
+    attempts = max(1, max_attempts)
+    last_diag = ""
+    for attempt in range(1, attempts + 1):
+        try:
+            res = _run_native_cmd(cmd, extra_env=extra_env, timeout_secs=timeout_secs)
+        except (TimeoutExpired, TimeoutError) as exc:
+            last_diag = _extract_timeout_diagnostics(exc, extra_secrets=extra_secrets)
+            print(
+                f"[forge-artifact] action=fetch status=timeout key={args.key} "
+                f"attempt={attempt}/{attempts} timeout_s={timeout_secs:g} "
+                f"stderr={last_diag}",
+                file=sys.stderr,
+            )
+            if attempt < attempts:
+                if retry_backoff_secs > 0:
+                    time.sleep(retry_backoff_secs)
+                continue
+            raise NativeFetchTimeoutError(
+                f"native forge-artifact fetch timed out after {attempts} attempts "
+                f"({timeout_secs:g}s each) for key={args.key}: {last_diag}"
+            ) from None
+        if res.returncode == 0:
+            telem = _parse_native_fetch_telemetry(res.stdout)
+            print(
+                f"[forge-artifact] action=fetch mode={telem.mode.to_wire()} "
+                f"key={args.key} fetch_ms={res.elapsed_ms} "
+                f"bytes={telem.size_bytes} sha256_ok=true"
+            )
+            return 0
+        if _is_native_not_found(res.stderr):
+            return EXIT_NOT_FOUND
+        return res.returncode
+    raise NativeFetchTimeoutError(
+        f"native forge-artifact fetch timed out for key={args.key}: {last_diag}"
     )
-    res = _run_native_cmd(cmd)
-    if res.returncode == 0:
-        telem = _parse_native_fetch_telemetry(res.stdout)
-        print(
-            f"[forge-artifact] action=fetch mode={telem.mode.to_wire()} "
-            f"key={args.key} fetch_ms={res.elapsed_ms} "
-            f"bytes={telem.size_bytes} sha256_ok=true"
-        )
-    return res.returncode
 
 
 def _finalize_fetched_tar(tmp_tar: Path, out_path: Path, extract: bool) -> None:
@@ -1402,7 +1755,7 @@ def _download_from_lease(
 ) -> DownloadResult:
     resolved_token = token if token is not None else _optional_str(getattr(args, "token", None))
     expected_sha = lease.sha256
-    if lease.mode is LeaseMode.REDIRECT_R2:
+    if lease.mode is LeaseMode.REDIRECT_R2 or lease.mode is LeaseMode.R2_DIRECT:
         if lease.url is None:
             raise RuntimeError("redirect_r2 lease missing url")
         dl = _download_plain(lease.url, tmp_tar)
@@ -1445,7 +1798,15 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     native = shutil.which("forge-artifact")
     if native and not args.force_python:
         token = _resolve_auth_token(args)
-        return _dispatch_native_fetch(native, daemon_url, args, start, token=token)
+        try:
+            return _dispatch_native_fetch(native, daemon_url, args, start, token=token)
+        except NativeFetchTimeoutError as exc:
+            print(
+                f"[forge-artifact] action=fetch status=timeout key={args.key} "
+                f"detail={_redact_secrets(str(exc))}",
+                file=sys.stderr,
+            )
+            return EXIT_TIMEOUT
 
     if daemon_url and _try_local_lan_fetch_and_extract(daemon_url, args, start):
         return 0
@@ -1459,7 +1820,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
             f"[forge-artifact] action=fetch status=not_found key={args.key} detail={exc}",
             file=sys.stderr,
         )
-        return 1
+        return EXIT_NOT_FOUND
     out_path = Path(args.out)
 
     with tempfile.NamedTemporaryFile(
@@ -1538,7 +1899,7 @@ def cmd_purge_prefix(args: argparse.Namespace) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Forge CI streaming artifact cache client")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    default_cache_url = os.environ.get("FORGE_ARTIFACT_CACHE_URL", "https://artifacts.forge-ci.com")
+    default_cache_url = _env_get("FORGE_ARTIFACT_CACHE_URL") or "https://artifacts.forge-ci.com"
 
     p_ho = sub.add_parser("handoff")
     p_ho.add_argument("--key", required=True)
@@ -1546,7 +1907,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--base-dir")
     p_ho.add_argument("--daemon-url", default=_default_daemon_url())
     p_ho.add_argument("--cache-url", default=default_cache_url)
-    p_ho.add_argument("--token", default=os.environ.get("FORGE_ARTIFACT_UPLOAD_TOKEN"))
+    p_ho.add_argument("--token", default=_env_get("FORGE_ARTIFACT_UPLOAD_TOKEN"))
     p_ho.add_argument("--oidc", action="store_true")
     p_ho.add_argument("--ttl-secs", type=int, default=86400)
     p_ho.add_argument(
@@ -1568,7 +1929,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fe.add_argument("--extract", action="store_true")
     p_fe.add_argument("--daemon-url", default=_default_daemon_url())
     p_fe.add_argument("--cache-url", default=default_cache_url)
-    p_fe.add_argument("--token", default=os.environ.get("FORGE_ARTIFACT_DOWNLOAD_TOKEN"))
+    p_fe.add_argument("--token", default=_env_get("FORGE_ARTIFACT_DOWNLOAD_TOKEN"))
     p_fe.add_argument("--oidc", action="store_true")
     p_fe.add_argument("--wait-secs", type=int, default=90)
     p_fe.add_argument("--force-python", action="store_true")
@@ -1578,10 +1939,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_purge.add_argument("--prefix", required=True)
     p_purge.add_argument(
         "--token",
-        default=(
-            os.environ.get("FORGE_ARTIFACT_PURGE_TOKEN")
-            or os.environ.get("FORGE_ARTIFACT_UPLOAD_TOKEN")
-        ),
+        default=(_env_get("FORGE_ARTIFACT_PURGE_TOKEN") or _env_get("FORGE_ARTIFACT_UPLOAD_TOKEN")),
     )
     p_purge.add_argument("--oidc", action="store_true")
     p_purge.add_argument("--best-effort", action="store_true")
