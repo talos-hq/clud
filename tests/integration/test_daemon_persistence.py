@@ -68,7 +68,7 @@ class TestDaemonCentralizedPersistence:
             "hello",
             "--",
             "--mock-sleep-ms",
-            "3000",
+            "1500",
         )
         proc, session_id = launched.proc, launched.session_id
         try:
@@ -104,7 +104,7 @@ class TestDaemonCentralizedPersistence:
             "hello-pty",
             "--",
             "--mock-sleep-ms",
-            "3000",
+            "1500",
         )
         proc, session_id = launched.proc, launched.session_id
         try:
@@ -151,7 +151,7 @@ class TestDaemonCentralizedPersistence:
             "--mock-ansi-script",
             str(paint_path),
             "--mock-sleep-ms",
-            "3000",
+            "1500",
         )
         proc, session_id = launched.proc, launched.session_id
         try:
@@ -359,7 +359,10 @@ class TestDaemonCentralizedPersistence:
         # If the pytest process dies during this deliberately destructive test,
         # its captured output and junit report are lost. Persist the last stage
         # in the CI failure artifact so the next abrupt exit has a location.
-        trace_path = Path(__file__).resolve().parents[2] / "logs" / "reboot-purge.log"
+        # Scope per xdist worker so parallel workers do not interleave lines (#3569).
+        worker = os.environ.get("PYTEST_XDIST_WORKER")
+        trace_name = f"reboot-purge-{worker}.log" if worker else "reboot-purge.log"
+        trace_path = Path(__file__).resolve().parents[2] / "logs" / trace_name
         trace_path.parent.mkdir(parents=True, exist_ok=True)
 
         def trace(stage: str) -> None:
@@ -431,7 +434,7 @@ class TestDaemonCentralizedPersistence:
             "post-reboot",
             "--",
             "--mock-sleep-ms",
-            "3000",
+            "1000",
         )
         proc2, session_id_2 = launched2.proc, launched2.session_id
         try:

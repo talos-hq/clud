@@ -202,11 +202,17 @@ mod tests {
     }
 
     fn sidecar_for(pid: u32, started_at_unix_ms: u64, state_dir: &Path) {
+        use running_process::backend_identity::DaemonIdentityHashPolicy;
         use running_process::broker::backend_handle::DaemonProcess;
         use running_process::broker::backend_sdk::write_daemon_identity_file;
         let endpoint =
             super::super::rp_broker::endpoint_for_state_dir(state_dir).expect("endpoint");
-        let mut daemon = DaemonProcess::current_process(endpoint, None).expect("identity");
+        let mut daemon = DaemonProcess::current_process_with_hash_policy(
+            endpoint,
+            None,
+            DaemonIdentityHashPolicy::Blake3Only,
+        )
+        .expect("identity");
         daemon.pid = pid;
         daemon.started_at_unix_ms = started_at_unix_ms;
         write_daemon_identity_file(&daemon_identity_path(state_dir), &daemon).expect("sidecar");

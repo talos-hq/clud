@@ -157,7 +157,7 @@ class TestDaemonSessionHardening:
             "safe-session",
             "--",
             "--mock-sleep-ms",
-            "5000",
+            "1000",
         )
         proc, session_id = launched.proc, launched.session_id
         try:
@@ -190,7 +190,7 @@ class TestDaemonSessionHardening:
             "auto-attach",
             "--",
             "--mock-sleep-ms",
-            "3000",
+            "1500",
         )
         proc, session_id = launched.proc, launched.session_id
         try:
@@ -308,7 +308,7 @@ class TestDaemonSessionHardening:
             "named-test",
             "--",
             "--mock-sleep-ms",
-            "3000",
+            "1000",
         )
         proc, session_id = launched.proc, launched.session_id
         try:
@@ -373,7 +373,7 @@ class TestDaemonSessionHardening:
             "prefix-test",
             "--",
             "--mock-sleep-ms",
-            "3000",
+            "1000",
         )
         proc, session_id = launched.proc, launched.session_id
         try:
@@ -436,7 +436,7 @@ class TestDaemonSessionHardening:
             "first-session",
             "--",
             "--mock-sleep-ms",
-            "5000",
+            "2000",
         )
         proc1, session_id_1 = launched1.proc, launched1.session_id
         assert wait_for_exit(proc1, timeout=DETACH_EXIT_TIMEOUT) == 0
@@ -450,7 +450,7 @@ class TestDaemonSessionHardening:
             "second-session",
             "--",
             "--mock-sleep-ms",
-            "3000",
+            "1000",
         )
         proc2, session_id_2 = launched2.proc, launched2.session_id
         assert wait_for_exit(proc2, timeout=DETACH_EXIT_TIMEOUT) == 0
@@ -535,3 +535,44 @@ class TestDaemonSessionHardening:
             )
         finally:
             kill_daemon_for_session(state_dir, session_id)
+
+
+def test_teardown_skips_zombie_sleep_when_scanner_absent_or_under_xdist(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """#3569: per-test teardown skips the 0.2s sleep and host-wide zombie scan
+    when scan_zombies is absent (all CI exec bundles) or under pytest-xdist."""
+    from . import conftest as integration_conftest
+
+    sleeps: list[float] = []
+    scans: list[bool] = []
+    monkeypatch.setattr(integration_conftest.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(
+        integration_conftest,
+        "_scan_for_clud_zombies",
+        lambda: scans.append(True) or [],
+    )
+    monkeypatch.setattr(integration_conftest, "stop_daemons_below", lambda *_a, **_kw: None)
+
+    # Absent scan_zombies binary -> no sleep, no scan.
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    monkeypatch.setattr(integration_conftest, "_find_scan_zombies_binary", lambda: None)
+    assert integration_conftest._run_post_test_cleanup(tmp_path, Path("clud")) == []
+    assert sleeps == []
+    assert scans == []
+
+    # Present binary under pytest-xdist worker -> no sleep, no scan.
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+    monkeypatch.setattr(
+        integration_conftest, "_find_scan_zombies_binary", lambda: tmp_path / "scan_zombies"
+    )
+    assert integration_conftest._run_post_test_cleanup(tmp_path, Path("clud")) == []
+    assert sleeps == []
+    assert scans == []
+
+    # Present binary in non-xdist run -> sleeps 0.2s and scans.
+    monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
+    assert integration_conftest._run_post_test_cleanup(tmp_path, Path("clud")) == []
+    assert sleeps == [0.2]
+    assert scans == [True]
