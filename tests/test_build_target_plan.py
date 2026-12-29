@@ -132,7 +132,7 @@ def test_cmd_wheel_dev_soldr_packages_prebuilt_binaries_without_soldr_wheel(
 
     def fake_run(argv: list[str], _env: dict[str, str]) -> int:
         commands.append(argv)
-        if argv[:2] == ["soldr", "build"] and "clud-webterm" in " ".join(argv):
+        if argv[:2] == ["soldr", "build"] and any("clud-webterm" in arg for arg in argv):
             companion.parent.mkdir(parents=True, exist_ok=True)
             companion.write_bytes(webterm_payload)
             return 0
