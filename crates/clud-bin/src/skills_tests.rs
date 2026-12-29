@@ -522,8 +522,16 @@ fn hermes_install_skill_is_auto_invocable_and_forbids_deleting_user_settings() {
             "clud-hermes-install skill lacks required guidance: {needle:?}"
         );
     }
+    for target in SkillTarget::ALL {
+        assert!(
+            !supported_skills(target_spec(target))
+                .iter()
+                .any(|skill| skill.name == "clud-hermes-install"),
+            "clud-hermes-install must not be deployed locally for {target:?}"
+        );
+    }
     assert!(
-        supported_skills(target_spec(SkillTarget::Claude))
+        supported_remote_skills(target_spec(SkillTarget::Claude))
             .iter()
             .any(|skill| skill.name == "clud-hermes-install"),
         "clud remote sessions must seed clud-hermes-install"
@@ -1514,7 +1522,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         spec.skills_dir(home.path()),
         home.path().join(".gemini/config/skills")
     );
-    assert_eq!(first.installed.len(), 28);
+    assert_eq!(first.installed.len(), 27);
     assert!(first.refreshed.is_empty());
     assert!(!home.path().join(".gemini/config/skills.json").exists());
 
@@ -1529,7 +1537,6 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         "clud-review",
         "clud-step-back",
         "clud-secret",
-        "clud-hermes-install",
         "clud-mcp",
         "video-use",
     ] {
@@ -1542,8 +1549,14 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
             "expected {expected} under ~/.gemini/config/skills/"
         );
     }
-    // Unsupported capability-gated skills are absent.
-    for excluded in ["grind", "grind-plan", "do", "clud-computer-use"] {
+    // Unsupported capability-gated and remote-only skills are absent.
+    for excluded in [
+        "grind",
+        "grind-plan",
+        "do",
+        "clud-computer-use",
+        "clud-hermes-install",
+    ] {
         assert!(
             !home
                 .path()
@@ -1560,7 +1573,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         .expect("antigravity target active");
     assert!(second.installed.is_empty());
     assert!(second.refreshed.is_empty());
-    assert_eq!(second.skipped_existing.len(), 28);
+    assert_eq!(second.skipped_existing.len(), 27);
 }
 
 #[test]
@@ -1664,7 +1677,7 @@ fn antigravity_preserves_user_owned_and_custom_skills_and_sweeps_retired() {
         .unwrap()
         .expect("antigravity active via .gemini/config");
 
-    assert_eq!(report.installed.len(), 27);
+    assert_eq!(report.installed.len(), 26);
     assert_eq!(report.skipped_existing, vec!["clud-git"]);
     assert_eq!(report.user_owned_diverged, vec!["clud-git"]);
     assert_eq!(
@@ -1697,9 +1710,9 @@ fn ensure_installed_at_populates_claude_codex_and_antigravity_with_capability_fi
             .installed
             .len()
     };
-    assert_eq!(count_for(SkillTarget::Claude), 39);
-    assert_eq!(count_for(SkillTarget::Codex), 30);
-    assert_eq!(count_for(SkillTarget::Antigravity), 28);
+    assert_eq!(count_for(SkillTarget::Claude), 38);
+    assert_eq!(count_for(SkillTarget::Codex), 29);
+    assert_eq!(count_for(SkillTarget::Antigravity), 27);
 
     assert!(home.path().join(".claude/skills/grind/SKILL.md").is_file());
     assert!(home.path().join(".claude/skills/do/SKILL.md").is_file());
@@ -1725,6 +1738,110 @@ fn ensure_installed_at_populates_claude_codex_and_antigravity_with_capability_fi
         .path()
         .join(".gemini/config/skills/clud-git/SKILL.md")
         .is_file());
+}
+
+#[test]
+fn remote_only_skills_are_excluded_and_purged_locally_but_deployed_in_remote_sessions() {
+    // 1. Fresh local install does not deploy remote-only skills to any target.
+    let fresh = TemporaryDirectory::new().unwrap();
+    std::fs::create_dir_all(fresh.path().join(".claude")).unwrap();
+    std::fs::create_dir_all(fresh.path().join(".codex")).unwrap();
+    std::fs::create_dir_all(fresh.path().join(".gemini/antigravity-cli")).unwrap();
+    ensure_installed_at(fresh.path()).unwrap();
+    for spec in SKILL_TARGETS {
+        assert!(
+            !spec
+                .skills_dir(fresh.path())
+                .join("clud-hermes-install/SKILL.md")
+                .exists(),
+            "fresh local install must not create clud-hermes-install for {:?}",
+            spec.target
+        );
+    }
+
+    // 2. Stale clud-managed local copies are purged across all targets on upgrade.
+    let stale_home = TemporaryDirectory::new().unwrap();
+    for spec in SKILL_TARGETS {
+        let dir = spec
+            .skills_dir(stale_home.path())
+            .join("clud-hermes-install");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: clud-hermes-install\n---\n<!-- managed-by: clud -->\nstale\n",
+        )
+        .unwrap();
+    }
+    ensure_installed_at(stale_home.path()).unwrap();
+    for spec in SKILL_TARGETS {
+        assert!(
+            !spec
+                .skills_dir(stale_home.path())
+                .join("clud-hermes-install")
+                .exists(),
+            "stale managed clud-hermes-install must be purged for {:?}",
+            spec.target
+        );
+    }
+
+    // Also verify install_primary_at reports the purge in purged_unsupported.
+    let primary_home = TemporaryDirectory::new().unwrap();
+    let claude_stale = target_spec(SkillTarget::Claude)
+        .skills_dir(primary_home.path())
+        .join("clud-hermes-install");
+    std::fs::create_dir_all(&claude_stale).unwrap();
+    std::fs::write(
+        claude_stale.join("SKILL.md"),
+        "---\nname: clud-hermes-install\n---\n<!-- managed-by: clud -->\nstale\n",
+    )
+    .unwrap();
+    let sync = install_primary_at(primary_home.path(), SkillTarget::Claude).unwrap();
+    assert!(sync
+        .purged_unsupported
+        .removed
+        .contains(&"clud-hermes-install"));
+    assert!(!claude_stale.exists());
+
+    // 3. User-owned copy (marker stripped) is preserved verbatim.
+    let owned_home = TemporaryDirectory::new().unwrap();
+    let owned_dir = target_spec(SkillTarget::Claude)
+        .skills_dir(owned_home.path())
+        .join("clud-hermes-install");
+    std::fs::create_dir_all(&owned_dir).unwrap();
+    let custom_body = "---\nname: clud-hermes-install\n---\n# User-owned copy\n";
+    std::fs::write(owned_dir.join("SKILL.md"), custom_body).unwrap();
+    let owned_sync = install_primary_at(owned_home.path(), SkillTarget::Claude).unwrap();
+    assert!(owned_sync
+        .purged_unsupported
+        .preserved
+        .contains(&"clud-hermes-install"));
+    assert_eq!(
+        std::fs::read_to_string(owned_dir.join("SKILL.md")).unwrap(),
+        custom_body
+    );
+
+    // 4. supported_remote_skills(Claude) contains clud-hermes-install and is a
+    // strict superset of supported_skills(Claude).
+    let claude = target_spec(SkillTarget::Claude);
+    let local = supported_skills(claude);
+    let remote = supported_remote_skills(claude);
+    let hermes = remote
+        .iter()
+        .find(|skill| skill.name == "clud-hermes-install")
+        .expect("supported_remote_skills(Claude) must include clud-hermes-install");
+    assert!(hermes.is_remote_only());
+    assert!(hermes.is_supported_in_remote_session(claude));
+    assert!(!local
+        .iter()
+        .any(|skill| skill.name == "clud-hermes-install"));
+    assert!(remote.len() > local.len());
+    for skill in &local {
+        assert!(
+            remote.iter().any(|r| r.name == skill.name),
+            "supported_remote_skills must include local skill {}",
+            skill.name
+        );
+    }
 }
 
 #[test]
@@ -2255,6 +2372,134 @@ fn concurrent_installs_publish_complete_assets() {
         assert_eq!(
             std::fs::read_to_string(dir.path().join(file.rel_path)).unwrap(),
             file.rendered()
+        );
+    }
+}
+
+/// Issue #3623: `clud-hermes-install` must route Windows installs across
+/// Windows 11 22H2+ (Microsoft Store / signed MSIX), Windows 10 & Win11 < 22621
+/// (native PowerShell CLI installer), and Windows 7 SP1 (`hermes-slim` candidate
+/// + legacy dependency swaps with upgrade guardrails).
+#[test]
+fn hermes_install_skill_covers_windows_os_tiered_guidance() {
+    let skill = BUNDLED_SKILLS
+        .iter()
+        .find(|skill| skill.name == "clud-hermes-install")
+        .expect("clud-hermes-install must be bundled")
+        .skill_md;
+
+    let flat = skill.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        // OS detection
+        "[System.Environment]::OSVersion.Version",
+        "Get-CimInstance Win32_OperatingSystem",
+        "22621",
+        // Tier 1: Windows 11 22H2+ (Store / MSIX)
+        "NousResearchInc.HermesAgent",
+        "Nous Research",
+        "ms-windows-store://",
+        "https://hermes-assets.nousresearch.com/releases/win32/stable/stable.appinstaller",
+        "HermesBundled-*-win.msixbundle",
+        "Add-AppxPackage",
+        "fathah.HermesDesktop",
+        "hermes-agent",
+        "%LOCALAPPDATA%\\hermes",
+        "10.0.22621.0",
+        "22000",
+        // Tier 2: Windows 10 & Windows 11 < 22H2
+        "iex (irm https://hermes-agent.nousresearch.com/install.ps1)",
+        "UV_NATIVE_TLS=1",
+        "UV_SYSTEM_CERTS=1",
+        "WSL2",
+        "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
+        // Tier 3: Windows 7 SP1 (hermes-slim candidate + dependency swap)
+        "talos-hq/hermes-slim",
+        "win32-x64-win7-candidate",
+        "Hermes-Setup.exe",
+        "slim/install.ps1",
+        "[IO.Compression.ZipFile]::ExtractToDirectory",
+        "tar.exe",
+        "PythonVista",
+        "3.14.9",
+        "api-ms-win-core-path-l1-1-0.dll",
+        "x86_64-win7-windows-msvc",
+        "pydantic-core",
+        "jiter",
+        "rpds-py",
+        "watchfiles",
+        "resvg-py",
+        "primp",
+        "nemo-relay",
+        "cryptography",
+        "firecrawl-anydoc",
+        "ConPTY",
+        "pywinpty",
+        "Node 26",
+        "cua-driver",
+        "hermes update",
+        "pip install --upgrade",
+        // Verification
+        "hermes --version",
+        "hermes doctor",
+    ] {
+        assert!(
+            flat.contains(needle),
+            "clud-hermes-install Windows guidance lacks required needle: {needle:?}"
+        );
+    }
+}
+
+/// Issue #3624: `clud-hermes-install` must document Rosetta-safe macOS detection,
+/// Tier 1 Apple Silicon bundled DMG / `hermes-slim`, Tier 2 Intel `darwin-x64`
+/// bundles, and Tier 3 legacy Mac OS X "Frankenstein" mix-and-match installs
+/// with prominent upgrade warnings and scrubbed-env verification.
+#[test]
+fn hermes_install_skill_covers_macos_bundles_and_legacy_frankenstein_guardrails() {
+    let body = BUNDLED_SKILLS
+        .iter()
+        .find(|skill| skill.name == "clud-hermes-install")
+        .expect("clud-hermes-install must be bundled")
+        .skill_md;
+
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "### macOS & Legacy Mac OS X",
+        "sw_vers -productVersion",
+        "uname -m",
+        "sysctl -n hw.optional.arm64",
+        "HermesBundled-",
+        "https://hermes-assets.nousresearch.com/releases/darwin/stable/",
+        "hdiutil attach",
+        "Hermes Agent.app",
+        "talos-hq/hermes-slim",
+        "darwin-arm64.tar.zst",
+        "Hermes-Slim.pkg",
+        "Python 3.14.9",
+        "cua-driver",
+        "#148622",
+        "cryptography==50.0.2",
+        "darwin-x64",
+        "hermes-slim/wheels",
+        "macosx_11_0_x86_64",
+        "Frankenstein",
+        "10.15",
+        "minos=11.0",
+        "20.19.0",
+        "--no-deps",
+        "--find-links",
+        ".frankenstein-manifest.json",
+        "CRITICAL UPGRADE WARNING",
+        "hermes update",
+        "uv sync",
+        "pip install --upgrade",
+        "Disable auto-updates",
+        "Recovery / re-pin procedure",
+        "hermes --version",
+        "hermes doctor",
+    ] {
+        assert!(
+            flat.contains(needle),
+            "clud-hermes-install macOS/legacy guidance missing required needle: {needle:?}"
         );
     }
 }

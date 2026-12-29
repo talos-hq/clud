@@ -110,6 +110,12 @@ pub enum HarnessCapability {
     GoalStopHook,
     /// `clud`-registered `cua` MCP server (`mcp__cua__*`, DD-233).
     CuaMcp,
+    /// Ephemeral `clud remote` session config dir (`SessionProxy::seed_agent_config`).
+    /// Remote-only skills are deployed ONLY when `clud remote` seeds an isolated
+    /// session config dir and are never installed into local `$HOME/.claude`,
+    /// `$HOME/.codex`, or `$HOME/.gemini/config` (and stale clud-managed local
+    /// copies are purged on upgrade).
+    RemoteSession,
 }
 
 /// Pure filesystem presence check under `$HOME` (never reads PATH so
@@ -197,6 +203,22 @@ impl BundledSkill {
         self.required_capabilities
             .iter()
             .all(|cap| spec.has_capability(*cap))
+    }
+
+    /// True when this skill is gated to ephemeral `clud remote` sessions and
+    /// must never be installed into local user homes.
+    pub fn is_remote_only(&self) -> bool {
+        self.required_capabilities
+            .contains(&HarnessCapability::RemoteSession)
+    }
+
+    /// True when `spec` can run this skill inside an isolated `clud remote`
+    /// session (every required capability is either [`HarnessCapability::RemoteSession`]
+    /// or provided by `spec`).
+    pub fn is_supported_in_remote_session(&self, spec: &SkillTargetSpec) -> bool {
+        self.required_capabilities
+            .iter()
+            .all(|cap| *cap == HarnessCapability::RemoteSession || spec.has_capability(*cap))
     }
 }
 
@@ -485,7 +507,7 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
     BundledSkill {
         name: "clud-hermes-install",
         skill_md: include_str!("../assets/skills/clud-hermes-install/SKILL.md"),
-        required_capabilities: &[],
+        required_capabilities: &[HarnessCapability::RemoteSession],
         invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
@@ -594,12 +616,23 @@ pub fn active_targets(home: &Path) -> Vec<&'static SkillTargetSpec> {
         .collect()
 }
 
-/// All bundled skills supported by `spec`.
+/// All bundled skills supported by `spec` in local homes.
 pub fn supported_skills(spec: &SkillTargetSpec) -> Vec<BundledSkill> {
     BUNDLED_SKILLS
         .iter()
         .copied()
         .filter(|skill| skill.is_supported_by(spec))
+        .collect()
+}
+
+/// All bundled skills supported by `spec` inside an isolated `clud remote`
+/// session, including remote-only skills gated by
+/// [`HarnessCapability::RemoteSession`].
+pub fn supported_remote_skills(spec: &SkillTargetSpec) -> Vec<BundledSkill> {
+    BUNDLED_SKILLS
+        .iter()
+        .copied()
+        .filter(|skill| skill.is_supported_in_remote_session(spec))
         .collect()
 }
 

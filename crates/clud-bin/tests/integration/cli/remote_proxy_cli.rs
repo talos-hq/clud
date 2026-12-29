@@ -527,3 +527,247 @@ fn run(env: &[(String, String)], root: &std::path::Path, report: &std::path::Pat
         "{output}"
     );
 }
+
+const HERMES_ENV_GROUND_TRUTH: &str =
+    "OPENROUTER_API_KEY=sk-or-user-ground-truth\nTELEGRAM_BOT_TOKEN=123:user-bot\n";
+const HERMES_CONFIG_GROUND_TRUTH: &str = "model:\n  default: deepseek-v4-flash\n";
+const HERMES_AUTH_GROUND_TRUTH: &str = r#"{"user":"kept"}"#;
+
+#[derive(serde::Deserialize)]
+struct RemoteDryRunPlan {
+    command: Vec<String>,
+}
+
+fn test_skills_dir(parent: &std::path::Path) -> std::path::PathBuf {
+    parent.join("skills") // skill-source-lint: allow (asserts skill layout, not a writer)
+}
+
+fn seed_hermes_ground_truth(home: &std::path::Path) {
+    let hermes = home.join(".hermes");
+    std::fs::create_dir_all(&hermes).unwrap();
+    std::fs::write(hermes.join(".env"), HERMES_ENV_GROUND_TRUTH).unwrap();
+    std::fs::write(hermes.join("config.yaml"), HERMES_CONFIG_GROUND_TRUTH).unwrap();
+    std::fs::write(hermes.join("auth.json"), HERMES_AUTH_GROUND_TRUTH).unwrap();
+}
+
+fn assert_hermes_ground_truth_unchanged(home: &std::path::Path) {
+    let hermes = home.join(".hermes");
+    assert_eq!(
+        std::fs::read(hermes.join(".env")).unwrap(),
+        HERMES_ENV_GROUND_TRUTH.as_bytes(),
+        "~/.hermes/.env must remain byte-for-byte unchanged"
+    );
+    assert_eq!(
+        std::fs::read(hermes.join("config.yaml")).unwrap(),
+        HERMES_CONFIG_GROUND_TRUTH.as_bytes(),
+        "~/.hermes/config.yaml must remain byte-for-byte unchanged"
+    );
+    assert_eq!(
+        std::fs::read(hermes.join("auth.json")).unwrap(),
+        HERMES_AUTH_GROUND_TRUTH.as_bytes(),
+        "~/.hermes/auth.json must remain byte-for-byte unchanged"
+    );
+}
+
+fn clean_local_env(home: &std::path::Path) -> Vec<(String, String)> {
+    let mut env: Vec<_> = std::env::vars()
+        .filter(|(key, _)| {
+            !["HOME", "USERPROFILE"]
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
+                && !["CLAUDE", "CLUD", "HERMES"]
+                    .iter()
+                    .any(|prefix| key.to_ascii_uppercase().starts_with(prefix))
+        })
+        .collect();
+    let home_str = home.to_string_lossy().into_owned();
+    env.push(("HOME".into(), home_str.clone()));
+    env.push(("USERPROFILE".into(), home_str));
+    env
+}
+
+fn remote_proxy_env_for_config(
+    home: &std::path::Path,
+    bin: &std::path::Path,
+    claude_config_dir: &std::path::Path,
+) -> Vec<(String, String)> {
+    let mut env = deepseek_proxy_env(home, home, bin);
+    env.retain(|(key, _)| !key.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"));
+    env.push((
+        "CLAUDE_CONFIG_DIR".into(),
+        claude_config_dir.to_string_lossy().into_owned(),
+    ));
+    env
+}
+
+fn assert_hermes_install_skill_covers_os_tiers(body: &str) {
+    let lower = body.to_ascii_lowercase();
+    for exact in [
+        "managed-by: clud",
+        "OPENROUTER_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "CLUD_REMOTE_PROXY_ORIGIN",
+        "22621",
+        "install.ps1",
+        "win32-x64-win7-candidate",
+        "mac-arm64.dmg",
+        "darwin-x64",
+        "10.15",
+        ".frankenstein-manifest.json",
+        "install.sh",
+        "hermes-slim",
+    ] {
+        assert!(
+            body.contains(exact),
+            "deployed clud-hermes-install SKILL.md missing required token {exact:?}"
+        );
+    }
+    for lowered in [
+        "frankenstein",
+        "appimage",
+        "hermes-slim.pkg",
+        "hermesbundled",
+        "without an explicit user request",
+    ] {
+        assert!(
+            lower.contains(lowered),
+            "deployed clud-hermes-install SKILL.md missing required guidance {lowered:?}"
+        );
+    }
+    assert!(
+        lower.contains("msix") || lower.contains("microsoft store"),
+        "deployed clud-hermes-install SKILL.md must document Win11 >= 22621 Microsoft Store/MSIX route"
+    );
+}
+
+/// #3625: `clud install-assets --home <home>` (local mode) installs normal
+/// bundled skills into `$HOME/.claude`, excludes remote-only
+/// `clud-hermes-install`, purges stale clud-managed copies, preserves
+/// user-owned copies, and leaves `$HOME/.hermes` untouched byte-for-byte.
+#[test]
+fn local_install_assets_excludes_and_purges_remote_only_hermes_skill() {
+    let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    seed_hermes_ground_truth(&home);
+
+    let claude_skills = test_skills_dir(&home.join(".claude"));
+    let codex_skills = test_skills_dir(&home.join(".codex"));
+    let agy_skills = test_skills_dir(&home.join(".gemini").join("config"));
+    std::fs::create_dir_all(claude_skills.join("clud-hermes-install")).unwrap();
+    std::fs::create_dir_all(codex_skills.join("clud-hermes-install")).unwrap();
+    std::fs::create_dir_all(home.join(".gemini").join("config")).unwrap();
+
+    let stale_claude = claude_skills.join("clud-hermes-install").join("SKILL.md");
+    std::fs::write(
+        &stale_claude,
+        "---\nname: clud-hermes-install\n---\n<!-- managed-by: clud -->\nstale\n",
+    )
+    .unwrap();
+    let user_codex = codex_skills.join("clud-hermes-install").join("SKILL.md");
+    let user_body = "---\nname: clud-hermes-install\n---\n# User-owned copy\n";
+    std::fs::write(&user_codex, user_body).unwrap();
+
+    let home_arg = home.to_string_lossy().into_owned();
+    let env = clean_local_env(&home);
+    run_stdout(&env, root.path(), &["install-assets", "--home", &home_arg]);
+
+    assert!(
+        !stale_claude.exists(),
+        "local install-assets must purge stale clud-managed clud-hermes-install"
+    );
+    assert!(
+        !agy_skills
+            .join("clud-hermes-install")
+            .join("SKILL.md")
+            .exists(),
+        "local install-assets must not install remote-only clud-hermes-install for Antigravity"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&user_codex).unwrap(),
+        user_body,
+        "user-owned clud-hermes-install copy must be preserved verbatim"
+    );
+    for normal in ["clud-git", "clud-secret"] {
+        assert!(
+            claude_skills.join(normal).join("SKILL.md").is_file(),
+            "local install-assets must install normal skill {normal}"
+        );
+    }
+    assert_hermes_ground_truth_unchanged(&home);
+}
+
+/// #3625: Remote sessions seed `clud-hermes-install` (with all OS tiers) into
+/// the isolated `$CLAUDE_CONFIG_DIR`, wire `--setting-sources user` and the
+/// remote safety directive, leave `$HOME/.claude` and `$HOME/.hermes`
+/// untouched, and clean up `$CLAUDE_CONFIG_DIR` on drop.
+#[test]
+fn remote_session_deploys_hermes_install_skill_and_cleans_up_on_drop() {
+    let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let home = root.path().join("home");
+    let bin = root.path().join("bin");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    seed_hermes_ground_truth(&home);
+
+    let claude_exe = if clud::platform::host::WINDOWS {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    std::fs::copy(common::mock_agent_path(), bin.join(claude_exe)).unwrap();
+
+    let isolated = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    clud::remote_connect::proxy::SessionProxy::seed_agent_config(isolated.path()).unwrap();
+    let isolated_claude = isolated.path().join("claude");
+    let deployed_skill = test_skills_dir(&isolated_claude)
+        .join("clud-hermes-install")
+        .join("SKILL.md");
+    let body = std::fs::read_to_string(&deployed_skill)
+        .expect("remote session must seed clud-hermes-install/SKILL.md");
+    assert_hermes_install_skill_covers_os_tiers(&body);
+
+    let env = remote_proxy_env_for_config(&home, &bin, &isolated_claude);
+    let dry_run = run_stdout(&env, root.path(), &["--dry-run"]);
+    let plan: RemoteDryRunPlan = serde_json::from_str(&dry_run).unwrap();
+    let ss_idx = plan
+        .command
+        .iter()
+        .position(|arg| arg == "--setting-sources")
+        .expect("remote session must pass --setting-sources");
+    assert_eq!(
+        plan.command.get(ss_idx + 1).map(String::as_str),
+        Some("user")
+    );
+    assert!(
+        !plan.command.iter().any(|arg| arg == "--plugin-dir"),
+        "remote session must not use --plugin-dir: {:?}",
+        plan.command
+    );
+    let prompt_idx = plan
+        .command
+        .iter()
+        .position(|arg| arg == "--append-system-prompt")
+        .expect("remote session must append remote safety directive");
+    let prompt = &plan.command[prompt_idx + 1];
+    assert!(
+        prompt.contains("Remote session safety:")
+            && prompt.contains("clud-hermes-install")
+            && prompt.contains("without an explicit user request"),
+        "remote session prompt must include REMOTE_SESSION_DIRECTIVE: {prompt}"
+    );
+
+    assert!(
+        !test_skills_dir(&home.join(".claude"))
+            .join("clud-hermes-install")
+            .exists(),
+        "remote seeding must not write clud-hermes-install into user home Claude skills"
+    );
+    assert_hermes_ground_truth_unchanged(&home);
+
+    drop(isolated);
+    assert!(
+        !isolated_claude.exists(),
+        "isolated remote CLAUDE_CONFIG_DIR must be cleaned up on drop"
+    );
+}

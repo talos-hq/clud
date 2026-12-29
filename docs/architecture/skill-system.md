@@ -21,6 +21,14 @@ by `required_capabilities` so harness-specific skills (such as `/grind` and its
 and previously installed clud-managed copies of now-unsupported skills are
 purged safely on upgrade (`purge_unsupported_bundled_skills`).
 
+Remote-only skills declare `HarnessCapability::RemoteSession` (which no local
+`SKILL_TARGETS` entry provides). Local installs (`supported_skills`) exclude
+them and purge any stale clud-managed copies from `~/.claude/skills/`,
+`~/.codex/skills/`, and `~/.gemini/config/skills/` while preserving user-owned
+copies. Ephemeral `clud remote` sessions deploy them via
+`supported_remote_skills(spec)` when `SessionProxy::seed_agent_config` seeds
+an isolated `$CLAUDE_CONFIG_DIR` (e.g., `clud-hermes-install`).
+
 Repo-local codebase playbooks in `.claude/skills/` are bridged into
 Antigravity workspace discovery via `.agents/skills.json`.
 
