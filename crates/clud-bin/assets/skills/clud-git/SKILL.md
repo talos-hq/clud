@@ -27,9 +27,10 @@ Once the PR head matches, confirm the feature branch still points at that commit
 
 Pass the PR URL and verified head SHA to the repository's merge mechanism or authorized watcher. Queue admission, auto-merge and direct merges each follow repository policy and user authorization. Auto-merge enabled and queue admission are intermediate states. When the task requires a merge, observe the PR by explicit repository and number until it merges or a blocker requires intervention. Recheck the PR head before any merge or queue action. On fixup, confirm ownership and check out the feature branch again, fix and validate, then repeat publication and handoff for the new SHA. After merge, retire the branch from the checkout with `"$CLUD_EXE" gc branches --retire`. For PR-only work, return the verified URL once publication and checkout release have been handled.
 
-**Merge-queue push vs ambiguous intent:**
+**Merge queue and user intent**
 
-- **If the user asks to push a change (or push a PR / PR stack):** push it **all the way into the merge queue** — do not stop at a bare `git push` or leave the PR / stacked rollup PR parked in draft. Flip any draft PR to ready (`gh pr ready <PR>`), wait for required checks to turn green, and submit it to the merge queue (`"$CLUD_EXE" tool run github/pr_merge.py -- <PR> --repo <owner/repo> --match-head-commit <head-sha>` or `gh pr merge <PR> --auto --squash` per repository policy; never bypass protections with `--admin`).
+- **Explicit bypass request.** If the user explicitly asks to bypass the merge queue for a PR or stack, you may merge it directly where repository policy and your permissions allow. Use `--admin` only if authorized for that queue bypass. Keep required checks, reviews, other branch protections and `--safe` in force.
+- **Ordinary push request.** A request to push a change, PR or stack does not authorize a bypass. Mark the PR or stacked rollup ready (`gh pr ready <PR>`), wait for required checks to pass, and submit it to the merge queue with `"$CLUD_EXE" tool run github/pr_merge.py -- <PR> --repo <owner/repo> --match-head-commit <head-sha>` or `gh pr merge <PR> --auto --squash` per repository policy.
 - **If delivery intent is ambiguous** (the user did not specify whether to stop at a draft/open PR or push into the merge queue): **raise an explicit question to the user**:
 
   > Do you want to push this PR (or PR stack(s)) to the merge queue?
