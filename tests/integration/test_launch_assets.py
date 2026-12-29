@@ -81,13 +81,15 @@ mv "$HOME/seen.tmp" "$HOME/seen"
     assert seen.exists(), (result.returncode, result.stderr, result.stdout)
     files = set(seen.read_text(encoding="utf-8").splitlines())
     assets = Path(__file__).resolve().parents[2] / "crates/clud-bin/assets"
+    remote_only = {"skills/clud-hermes-install/SKILL.md"}
     expected = {
         path.relative_to(assets).as_posix()
         for pattern in ("skills/*/SKILL.md", "agents/*.md", "workflows/*.js")
         for path in assets.glob(pattern)
-    }
+    } - remote_only
     assert "skills/grind/SKILL.md" in expected
     assert expected <= files
+    assert "skills/clud-hermes-install/SKILL.md" not in files
     if fresh:
         assert not (home / ".codex").exists()
         assert not (home / ".gemini").exists()

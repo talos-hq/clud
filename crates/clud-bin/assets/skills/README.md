@@ -83,12 +83,15 @@ every backend's skills dir on launch. `clud-loop` was retired once
   loop, recovering a missing driver with `clud computer-use`, macOS TCC,
   Windows sessions, Linux X11 vs Wayland limits, and safety rules. Contract:
   [computer-use.md](../../../../docs/architecture/computer-use.md).
-- [clud-hermes-install/](clud-hermes-install/SKILL.md) - Automatically invocable
-  playbook for installing, configuring, launching, and troubleshooting Hermes
-  Agent / Hermes Slim (especially inside `clud remote`): scrubs child-process
-  proxy env vars and strictly forbids deleting, wiping, resetting, or
-  overwriting existing user settings or credentials without an explicit user
-  request. Also loaded into `clud remote` sessions via a session-scoped plugin.
+- [clud-hermes-install/](clud-hermes-install/SKILL.md) - Remote-only
+  (`HarnessCapability::RemoteSession`), automatically invocable playbook for
+  installing, configuring, launching, and troubleshooting Hermes Agent /
+  Hermes Slim inside `clud remote` sessions: scrubs child-process proxy env
+  vars and strictly forbids deleting, wiping, resetting, or overwriting
+  existing user settings or credentials without an explicit user request.
+  Deployed only when `SessionProxy::seed_agent_config` seeds an isolated
+  `$CLAUDE_CONFIG_DIR` — never installed into local homes (stale clud-managed
+  local copies are purged on upgrade).
 - [clud-mcp/](clud-mcp/SKILL.md) - Automatically invocable Chief-of-Staff MCP
   playbook for Hermes and other orchestrator agents delegating coding sessions,
   bulletin-board coordination, and local gateways through `clud mcp serve --stdio`.

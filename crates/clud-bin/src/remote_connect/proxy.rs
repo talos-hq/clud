@@ -215,7 +215,7 @@ impl SessionProxy {
         )?;
         std::fs::write(claude.join("settings.json"), "{}\n")?;
         let spec = crate::skills::target_spec(crate::skills::SkillTarget::Claude);
-        let supported = crate::skills::supported_skills(spec);
+        let supported = crate::skills::supported_remote_skills(spec);
         crate::skills::install_to(&claude.join(spec.skills_subdir), &supported)
             .map_err(std::io::Error::other)?;
         crate::claude_files::install_to(&claude, crate::claude_files::BUNDLED_CLAUDE_FILES)?;
@@ -508,12 +508,10 @@ mod tests {
             "remote skills must be seeded under CLAUDE_CONFIG_DIR/skills, not a namespaced --plugin-dir"
         );
         let spec = crate::skills::target_spec(crate::skills::SkillTarget::Claude);
-        for bundled in crate::skills::supported_skills(spec) {
+        let remote_skills = crate::skills::supported_remote_skills(spec);
+        for bundled in &remote_skills {
             let skill = bundled.name;
-            let skill_path = claude
-                .join("skills") // skill-source-lint: allow (asserts seeded remote skill layout, not a writer)
-                .join(skill)
-                .join("SKILL.md");
+            let skill_path = claude.join(spec.skills_subdir).join(skill).join("SKILL.md");
             let body = std::fs::read_to_string(&skill_path)
                 .unwrap_or_else(|e| panic!("missing seeded remote skill {skill}: {e}"));
             assert_eq!(body, bundled.skill_md);
@@ -522,6 +520,20 @@ mod tests {
                 "seeded remote skill {skill} must hold no credential"
             );
         }
+        assert!(
+            claude
+                .join(spec.skills_subdir)
+                .join("clud-hermes-install")
+                .join("SKILL.md")
+                .is_file(),
+            "remote session must seed clud-hermes-install under CLAUDE_CONFIG_DIR"
+        );
+        assert!(
+            !crate::skills::supported_skills(spec)
+                .iter()
+                .any(|skill| skill.name == "clud-hermes-install"),
+            "clud-hermes-install must remain excluded from local supported_skills"
+        );
         for file in crate::claude_files::BUNDLED_CLAUDE_FILES {
             assert_eq!(
                 std::fs::read_to_string(claude.join(file.rel_path)).unwrap(),
