@@ -67,6 +67,13 @@ every backend's skills dir on launch. `clud-loop` was retired once
   fixer subagent, and lands fixes (RED -> GREEN) under codified Relaxed Merge
   Rules ([DD-256](../../../../docs/DESIGN_DECISIONS.md#dd-256-proactive-ghd-flake-loop-detection-and-relaxed-merge-rules-for-ci-unblocker-and-flake-sweep-fixes))
   or files a meta-issue via `/clud-meta-issue` (or `/clud-issue`).
+- [clud-ci-sentinel/](clud-ci-sentinel/SKILL.md) - Proactive CI-jam detector
+  and periodic read-only sentinel subagent ahead of multi-PR waves and long
+  `/goal` runs: classifies shared failing test/check clusters, merge-queue
+  evictions/stranded green PRs, and stale-base draft pileups, claims a single
+  RED -> GREEN unjam fixer on the agent bulletin board (`board_read` /
+  `board_status`), rebounds stranded PRs once `main` recovers, and hands off
+  clean batches to `/clud-pr-stack`.
 - [clud-omarchy/](clud-omarchy/SKILL.md) - Route Omarchy and Hyprland desktop
   configuration tasks to current official documentation and maintained agent
   skills without bundling a stale copy of their configuration syntax.
