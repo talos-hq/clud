@@ -397,6 +397,12 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
         invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
+        name: "clud-ci-sentinel",
+        skill_md: include_str!("../assets/skills/clud-ci-sentinel/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
+    },
+    BundledSkill {
         name: "clud-git",
         skill_md: include_str!("../assets/skills/clud-git/SKILL.md"),
         required_capabilities: &[],

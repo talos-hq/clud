@@ -197,6 +197,7 @@ Never silently lose individual sub-PR traceability:
 
 ## Related
 
+- `[[clud-ci-sentinel]]` — proactive cross-PR CI-jam detection, single-owner unjam fixer, and post-fix rebound before stacking batches.
 - `[[clud-git]]` — PR publication, worktree policy, and `"$CLUD_EXE" gc branches --retire` branch-retirement playbook.
 - `[[clud-review]]` — pre-push code review gate for source-code changes before stacking.
 - `[[clud-fix-quick]]` — fast path for a single small, well-understood change (no stack needed).

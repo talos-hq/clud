@@ -206,3 +206,8 @@ Codified repository policy ([DD-256](https://github.com/talos-hq/clud/blob/main/
 - **Speculative micro-patches without a local reproduction.** Never push a
   guess to "see if CI turns green" after multiple failed rounds; reproduce
   locally (RED -> GREEN) or prove the mechanism from code first.
+
+## Related
+
+- `[[clud-ci-sentinel]]` — proactive periodic cross-PR CI-jam detection, bulletin-board deduped single-owner unjam fixer, and stranded-PR rebound ahead of multi-PR waves.
+- `[[clud-pr-stack]]` — 5-at-a-time stacked rollup trains and Pipeline-Unblock Rollups for circular CI deadlocks.

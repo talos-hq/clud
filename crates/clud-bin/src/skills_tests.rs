@@ -409,6 +409,8 @@ fn bundled_includes_all_known_skills() {
         "clud-issue-triage",
         "clud-fix-quick",
         "clud-review",
+        "clud-step-back",
+        "clud-ci-sentinel",
         "clud-tag-release",
         "clud-docker-rust-app-dev",
         "clud-windows-trash",
@@ -1522,7 +1524,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         spec.skills_dir(home.path()),
         home.path().join(".gemini/config/skills")
     );
-    assert_eq!(first.installed.len(), 27);
+    assert_eq!(first.installed.len(), 28);
     assert!(first.refreshed.is_empty());
     assert!(!home.path().join(".gemini/config/skills.json").exists());
 
@@ -1536,6 +1538,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         "clud-edit",
         "clud-review",
         "clud-step-back",
+        "clud-ci-sentinel",
         "clud-secret",
         "clud-mcp",
         "video-use",
@@ -1573,7 +1576,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         .expect("antigravity target active");
     assert!(second.installed.is_empty());
     assert!(second.refreshed.is_empty());
-    assert_eq!(second.skipped_existing.len(), 27);
+    assert_eq!(second.skipped_existing.len(), 28);
 }
 
 #[test]
@@ -1677,7 +1680,7 @@ fn antigravity_preserves_user_owned_and_custom_skills_and_sweeps_retired() {
         .unwrap()
         .expect("antigravity active via .gemini/config");
 
-    assert_eq!(report.installed.len(), 26);
+    assert_eq!(report.installed.len(), 27);
     assert_eq!(report.skipped_existing, vec!["clud-git"]);
     assert_eq!(report.user_owned_diverged, vec!["clud-git"]);
     assert_eq!(
@@ -1710,9 +1713,9 @@ fn ensure_installed_at_populates_claude_codex_and_antigravity_with_capability_fi
             .installed
             .len()
     };
-    assert_eq!(count_for(SkillTarget::Claude), 38);
-    assert_eq!(count_for(SkillTarget::Codex), 29);
-    assert_eq!(count_for(SkillTarget::Antigravity), 27);
+    assert_eq!(count_for(SkillTarget::Claude), 39);
+    assert_eq!(count_for(SkillTarget::Codex), 30);
+    assert_eq!(count_for(SkillTarget::Antigravity), 28);
 
     assert!(home.path().join(".claude/skills/grind/SKILL.md").is_file());
     assert!(home.path().join(".claude/skills/do/SKILL.md").is_file());
@@ -2501,5 +2504,127 @@ fn hermes_install_skill_covers_macos_bundles_and_legacy_frankenstein_guardrails(
             flat.contains(needle),
             "clud-hermes-install macOS/legacy guidance missing required needle: {needle:?}"
         );
+    }
+}
+
+#[test]
+fn clud_ci_sentinel_skill_is_bundled_valid_and_cross_linked() {
+    let bundled = BUNDLED_SKILLS
+        .iter()
+        .find(|s| s.name == "clud-ci-sentinel")
+        .expect("clud-ci-sentinel must be bundled");
+    assert!(bundled.required_capabilities.is_empty());
+    assert_eq!(
+        bundled.invocation_policy,
+        InvocationPolicy::AutoDiscoverable
+    );
+
+    let frontmatter = parse_frontmatter(bundled);
+    assert_eq!(frontmatter.name, "clud-ci-sentinel");
+    assert!(!frontmatter.description.trim().is_empty());
+    for trigger in [
+        "ci jam",
+        "ci sentinel",
+        "detect ci break",
+        "failing test across prs",
+        "merge queue jammed",
+        "pr list red",
+        "unjam ci",
+        "periodic ci watch",
+    ] {
+        assert!(
+            frontmatter.triggers.iter().any(|t| t == trigger),
+            "clud-ci-sentinel missing required trigger: {trigger:?}"
+        );
+    }
+
+    let body = bundled.skill_md;
+    assert!(body.contains(MANAGED_BY_CLUD_MARKER));
+    assert!(!body.contains("disable-model-invocation"));
+
+    let flat = flattened("clud-ci-sentinel");
+    for required in [
+        "docs/architecture/bounded-output.md",
+        "Class 1 — Shared Failing Test / Check Cluster",
+        "Class 2 — Merge-Queue Eviction & Stranded Green PRs",
+        "Class 3 — Stale-Base Draft-Wave Pileup",
+        "Phase 1 — Periodic Read-Only Sentinel Subagent",
+        "Phase 2 — Single-Owner `RED -> GREEN` Unjam Fixer",
+        "Phase 3 — Post-Fix Rebound & 5-PR Stacked Train Handoff",
+        "RED -> GREEN",
+        "\"$CLUD_EXE\" tool run github/ci_flake_scan.py",
+        "\"$CLUD_EXE\" tool run github/ci_failure_report.py",
+        "\"$CLUD_EXE\" tool run github/pr_merge.py",
+        "check-runs/<id>/annotations",
+        "board_read",
+        "board_repos",
+        "board_status",
+        "board_post",
+        "[[clud-pr-stack]]",
+        "[[clud-step-back]]",
+        "[[clud-git]]",
+        "[[clud-fix-quick]]",
+        "[[clud-review]]",
+        "[[clud-issue-triage]]",
+    ] {
+        assert!(
+            flat.contains(required),
+            "clud-ci-sentinel skill missing required guidance: {required:?}"
+        );
+    }
+
+    // Sibling skills must cross-link cleanly to [[clud-ci-sentinel]].
+    assert!(
+        bundled_skill_md("clud-step-back").contains("[[clud-ci-sentinel]]"),
+        "clud-step-back must cross-link to [[clud-ci-sentinel]]"
+    );
+    assert!(
+        bundled_skill_md("clud-pr-stack").contains("[[clud-ci-sentinel]]"),
+        "clud-pr-stack must cross-link to [[clud-ci-sentinel]]"
+    );
+}
+
+#[test]
+fn clud_ci_sentinel_skill_installs_across_claude_codex_and_antigravity() {
+    let bundled = BUNDLED_SKILLS
+        .iter()
+        .find(|s| s.name == "clud-ci-sentinel")
+        .expect("clud-ci-sentinel must be bundled");
+
+    let home = TemporaryDirectory::new().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+    std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+    std::fs::create_dir_all(home.path().join(".gemini/antigravity-cli")).unwrap();
+
+    let first = ensure_installed_at(home.path()).unwrap();
+    assert_eq!(first.len(), 3);
+
+    for rel in [
+        ".claude/skills/clud-ci-sentinel/SKILL.md",
+        ".codex/skills/clud-ci-sentinel/SKILL.md",
+        ".gemini/config/skills/clud-ci-sentinel/SKILL.md",
+    ] {
+        let installed = home.path().join(rel);
+        assert!(installed.is_file(), "missing {rel}");
+        assert_eq!(
+            std::fs::read_to_string(&installed).unwrap(),
+            bundled.skill_md,
+            "{rel} must match bundled bytes"
+        );
+    }
+    assert!(
+        !home
+            .path()
+            .join(".codex/skills/clud-ci-sentinel/agents/openai.yaml")
+            .exists(),
+        "clud-ci-sentinel must stay automatically invocable on Codex"
+    );
+
+    // Second pass is strictly idempotent.
+    let second = ensure_installed_at(home.path()).unwrap();
+    for (_, report) in second {
+        assert!(report.installed.is_empty());
+        assert!(report.refreshed.is_empty());
+        assert!(report.skipped_existing.contains(&"clud-ci-sentinel"));
     }
 }
