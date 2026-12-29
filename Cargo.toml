@@ -24,7 +24,7 @@ exclude = [
 # refactored function's suppression is deleted in the same change.
 [workspace.dependencies]
 # Shared facade (forge-ci/kernal-api). Crates opt into the features they use.
-kernal-api = { version = "=0.1.50", default-features = false }
+kernal-api = { git = "https://github.com/forge-ci/kernal-api.git", rev = "0cf798d1a2682b100bffc590b7db0329686e8bfc", default-features = false }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values("clud_dylints"))'] }

@@ -344,13 +344,21 @@ impl Window {
     /// Start `lokr request --session` and open the window. `Unavailable`
     /// when this host has no session channel or lokr does not speak it.
     pub(crate) fn open(open: Open, alert: Option<Box<dyn FnOnce()>>) -> Result<Self, Failure> {
+        Self::open_with_env(open, alert, None)
+    }
+
+    pub(crate) fn open_with_env(
+        open: Open,
+        alert: Option<Box<dyn FnOnce()>>,
+        env: Option<&[(String, String)]>,
+    ) -> Result<Self, Failure> {
         if !host::SUPPORTED {
             return Err(Failure::Unavailable);
         }
         let deadline = open.deadline_secs.map(Duration::from_secs);
-        let mut argv = super::lokr::command_prefix()?;
+        let mut argv = super::lokr::command_prefix_for(env)?;
         argv.extend(["request".to_owned(), "--session".to_owned()]);
-        let (child, channel) = host::spawn(&argv).map_err(|_| Failure::Unavailable)?;
+        let (child, channel) = host::spawn(&argv, env).map_err(|_| Failure::Unavailable)?;
         // A lokr that never answers must not hold the caller forever.
         let _ = host::set_read_timeout(&channel, deadline.map(|d| d + DEADLINE_SLACK));
         let session = Session::begin(channel, open, alert)?;

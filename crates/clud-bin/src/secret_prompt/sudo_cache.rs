@@ -46,14 +46,33 @@ const COMMAND_NOTICE_GAP: Duration = Duration::from_secs(60);
 /// The facts this process can see, for a prompt the leader or this process
 /// would open.
 pub(crate) fn facts(session: bool) -> Facts {
+    facts_for_env(session, None)
+}
+
+/// The facts resolved against an optional explicit caller environment
+/// (used by the detached session leader so per-call `CLUD_SUDO_REMEMBER_SECS`
+/// and `CLUD_REMOTE_PROXY_ORIGIN` overrides are honored).
+pub(crate) fn facts_for_env(session: bool, env: Option<&[(String, String)]>) -> Facts {
+    let lookup = |key: &str| -> Option<String> {
+        env.and_then(|entries| {
+            entries
+                .iter()
+                .rfind(|(k, _)| crate::env::env_key_eq(k, key))
+                .map(|(_, v)| v.clone())
+        })
+    };
+    let remote = crate::remote_connect::proxy::active()
+        || lookup(crate::remote_connect::proxy::ORIGIN).is_some_and(|v| !v.trim().is_empty());
+    let remember_raw = match env {
+        Some(_) => lookup(sudo_grant::REMEMBER_ENV),
+        None => crate::env::EnvKey::CludSudoRememberSecs.var().ok(),
+    };
     Facts {
         policy: sudo_grant::load_policy(),
         caps: sudo_grant::load_capabilities(),
-        remote: crate::remote_connect::proxy::active(),
+        remote,
         session,
-        user_cap: sudo_grant::user_cap_from(
-            std::env::var(sudo_grant::REMEMBER_ENV).ok().as_deref(),
-        ),
+        user_cap: sudo_grant::user_cap_from(remember_raw.as_deref()),
         over_the_shoulder: false,
     }
 }
@@ -619,10 +638,11 @@ impl Leader {
             command,
             ..SudoOptions::default()
         };
+        let facts = facts_for_env(true, Some(&env));
         let context = sudo::Context {
             cwd,
             env: Some(env),
-            facts: facts(true),
+            facts,
         };
         let Ok(guard) = host::redirect_stdio(fds) else {
             return Reply::NoPrompt;

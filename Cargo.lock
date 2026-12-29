@@ -2541,8 +2541,7 @@ dependencies = [
 [[package]]
 name = "kernal-api"
 version = "0.1.50"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fdcb31462e1b5ae8d441dfaeb09c0d0813f4c53df1f8a4e3d48f7474a8fafbb1"
+source = "git+https://github.com/forge-ci/kernal-api.git?rev=0cf798d1a2682b100bffc590b7db0329686e8bfc#0cf798d1a2682b100bffc590b7db0329686e8bfc"
 dependencies = [
  "blake3",
  "bytes",
@@ -2743,13 +2742,15 @@ dependencies = [
 
 [[package]]
 name = "lokr"
-version = "0.1.6"
-source = "git+https://github.com/forge-ci/lokr.git?rev=61891ee468ef5499c7d453fe9cb90e482d89a573#61891ee468ef5499c7d453fe9cb90e482d89a573"
+version = "0.1.7"
+source = "git+https://github.com/forge-ci/lokr.git?rev=e6962a0dc28c0d421f2ec3317a6c7ed611f88016#e6962a0dc28c0d421f2ec3317a6c7ed611f88016"
 dependencies = [
  "kernal-api",
  "keyring",
  "regex",
  "rpassword",
+ "serde",
+ "serde_json",
  "tempfile",
  "zeroize",
 ]
@@ -3287,7 +3288,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.45.0",
 ]
 
 [[package]]
@@ -3884,7 +3885,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "rustix",
- "windows 0.62.2",
+ "windows 0.61.3",
 ]
 
 [[package]]
@@ -4715,7 +4716,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

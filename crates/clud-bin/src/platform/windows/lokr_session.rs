@@ -110,9 +110,11 @@ pub fn set_read_timeout(channel: &Channel, timeout: Option<Duration>) -> io::Res
 /// Start `argv` (lokr `request --session`) with the channel on its stdin and
 /// stdout, and return clud's end. The window may take the foreground: lokr
 /// is a child of the process the user is waiting on.
-pub fn spawn(argv: &[String]) -> io::Result<(Child, Channel)> {
-    let mut words: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
-    words.extend(SESSION_ARGS.iter().map(Into::into));
+pub fn spawn(argv: &[String], env: Option<&[(String, String)]>) -> io::Result<(Child, Channel)> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| io::Error::other("empty lokr argv"))?;
+    let mut command = super::subprocess::build_argv_command(program, args, SESSION_ARGS);
     // reason: lokr is a long-lived secret-prompt session over stdin/stdout pipes; suppressing stderr prevents secret-adjacent leakage and unread-pipe deadlocks
     #[cfg_attr(dylint_lib = "clud_dylints", allow(ban_swallowed_child_stdio))]
     let stdio = running_process::SpawnStdio {
@@ -122,7 +124,19 @@ pub fn spawn(argv: &[String]) -> io::Result<(Child, Channel)> {
         drain_timeout: None,
         show_console: false,
     };
-    let mut child = running_process::spawn_argv_with_stdio(&words, None, None, stdio)?;
+    let mut child = match env {
+        Some(entries) => {
+            let explicit: Vec<(std::ffi::OsString, std::ffi::OsString)> = entries
+                .iter()
+                .filter(|(k, v)| {
+                    !k.is_empty() && !k.contains('=') && !k.contains('\0') && !v.contains('\0')
+                })
+                .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)))
+                .collect();
+            running_process::spawn_with_explicit_environment(&mut command, stdio, explicit, None)?
+        }
+        None => running_process::spawn(&mut command, stdio)?,
+    };
     let writer = child
         .stdin
         .take()
@@ -136,7 +150,7 @@ pub fn spawn(argv: &[String]) -> io::Result<(Child, Channel)> {
 }
 
 /// Let the dialog take the foreground from this process (spec 5.2).
-fn allow_foreground(pid: u32) {
+pub fn allow_foreground(pid: u32) {
     // SAFETY: AllowSetForegroundWindow takes a plain process id.
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) };
 }
