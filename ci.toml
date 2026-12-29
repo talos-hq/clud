@@ -1,6 +1,6 @@
 schema = 3
 profile = "rust-pypi-app"
-# Exact ci-lint commit precheck runs (forge-ci/ci.yml@9b4a79f, talos-hq/clud#3549).
+# Exact ci-lint commit precheck runs (forge-ci/ci.yml@80df3bd5, talos-hq/clud#3640).
 # Carries:
 #   - GEN-039: a new direct linter call outside `soldr lint` fails (DD-257);
 #     GEN-004 and GATE-020 accept Ruff run by soldr.
@@ -11,10 +11,12 @@ profile = "rust-pypi-app"
 #     (routine CI only / never `ci-full`, skip non-blocking review ceremony when
 #     proven by local RED -> GREEN + scoped lint, fast-track merge per repo
 #     policy, whole-class sibling sweeps).
-#   - WF-CONC-001, RUN-006 summary/aggregator enforcement, GEN-043a..f DAG safety.
+#   - WF-CONC-001, RUN-006 summary/aggregator enforcement, GEN-043a..g DAG safety
+#     and mandatory typed-plan AST consumers, CACHE-013 typed JSON PR cache-key
+#     harmonization.
 # `pool-select` is pinned separately in the workflows: the Dell runners allowlist
 # that commit.
-linter  = "forge-ci/ci.yml@9b4a79f6e37f49f4ac8e4df126127e19fcaeb848"
+linter  = "forge-ci/ci.yml@80df3bd5d81d5c3ccf9a825f33eeaa7e55e65ba6"
 
 [repo]
 visibility = "public"

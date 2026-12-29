@@ -231,16 +231,19 @@ def resolve_tier(  # noqa: C901
     if event is not CiEvent.PULL_REQUEST:
         raise ValueError(f"unsupported CI event: {event_name}")
     labels = {label.strip() for label in pr_labels.split(",") if label.strip()}
+    if FULL_TIER_LABEL in labels or LEGACY_FULL_TIER_LABEL in labels:
+        raise ValueError(
+            "PR label 'ci-full'/'ci:full' is banned on pull_request runs; "
+            "use targeted labels ('ci-windows', 'ci-macos', 'ci-test') or "
+            "workflow_dispatch instead"
+        )
     unknown = {label for label in labels if label.startswith("ci-")} - {
-        FULL_TIER_LABEL,
         EXTENDED_TIER_LABEL,
         WINDOWS_TIER_LABEL,
         MACOS_TIER_LABEL,
     }
     if unknown:
         raise ValueError(f"unknown CI labels: {', '.join(sorted(unknown))}")
-    if FULL_TIER_LABEL in labels or LEGACY_FULL_TIER_LABEL in labels:
-        return Mode.FULL
     if EXTENDED_TIER_LABEL in labels:
         return Mode.EXTENDED
     if WINDOWS_TIER_LABEL in labels and MACOS_TIER_LABEL in labels:
