@@ -13,8 +13,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import cast
+
+from ci.ci_types import JsonValue
 
 REPO = Path(__file__).resolve().parents[1]
 REGISTRY = REPO / "docs" / "env.json"
@@ -39,6 +42,13 @@ class EnvKey(Enum):
 LINE_LENGTH = 100
 
 
+@dataclass(frozen=True)
+class EnvRegistry:
+    """Typed view of registered environment key names from ``docs/env.json``."""
+
+    key_names: tuple[str, ...]
+
+
 def member(name: str) -> str:
     identifier = name.replace("-", "_")
     line = f'    {identifier} = "{name}"'
@@ -52,8 +62,26 @@ def python_spellable(name: str) -> bool:
     return not name.startswith("__")
 
 
-def render(registry: dict[str, Any]) -> str:
-    names = sorted(key["name"] for key in registry["keys"] if python_spellable(key["name"]))
+def parse_registry(raw_json: str) -> EnvRegistry:
+    raw = cast(JsonValue, json.loads(raw_json))
+    if not isinstance(raw, dict):
+        raise ValueError("docs/env.json root must be a JSON object")
+    raw_keys = raw.get("keys")
+    if not isinstance(raw_keys, list):
+        raise ValueError("docs/env.json must contain a 'keys' list")
+    names: list[str] = []
+    for entry in raw_keys:
+        if not isinstance(entry, dict):
+            raise ValueError("each docs/env.json entry must be a JSON object")
+        name = entry.get("name")
+        if not isinstance(name, str):
+            raise ValueError("each docs/env.json entry must have a string 'name'")
+        names.append(name)
+    return EnvRegistry(key_names=tuple(names))
+
+
+def render(registry: EnvRegistry) -> str:
+    names = sorted(name for name in registry.key_names if python_spellable(name))
     if len({name.replace("-", "_") for name in names}) != len(names):
         raise ValueError("environment names collide as Python symbols")
     return HEADER + "\n".join(member(name) for name in names) + "\n"
@@ -63,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--check", action="store_true", help="fail when the module is stale")
     args = parser.parse_args(argv)
-    rendered = render(json.loads(REGISTRY.read_text(encoding="utf-8")))
+    rendered = render(parse_registry(REGISTRY.read_text(encoding="utf-8")))
     if args.check:
         current = MODULE.read_text(encoding="utf-8") if MODULE.exists() else ""
         if current != rendered:

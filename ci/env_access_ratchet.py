@@ -161,6 +161,7 @@ def _is_adapter_build(node: ast.AST | None) -> bool:
     )
 
 
+# stringly: edge
 def _env_keywords(node: ast.AST, scope: ast.AST) -> Iterator[ScopedKeyword]:
     for child in ast.iter_child_nodes(node):
         if isinstance(child, ast.keyword) and child.arg == "env":
@@ -252,6 +253,7 @@ def _typed_child_env(scoped: ScopedKeyword) -> bool:
     return isinstance(value, ast.Name) and _adapter_built_name(value.id, scoped.scope)
 
 
+# stringly: edge
 def _python_os_env_count(tree: ast.AST) -> int:
     imported: set[str] = set()
     os_attr_count = 0

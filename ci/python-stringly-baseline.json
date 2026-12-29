@@ -2,7 +2,7 @@
   "_comment": "Python stringly-typed closed-set ratchet (#3550, ported from forge-ci/soldr#5131). Counts may only go down; new files start at 0. Regenerate with `python .github/scripts/lint_stringly.py --update-baseline`.",
   "files": {
     ".github/scripts/forge_artifact_transfer.py": {
-      "STR001": 11
+      "STR001": 10
     },
     ".github/scripts/lint_stringly.py": {
       "OK": 1
@@ -14,7 +14,7 @@
       "STR001": 1
     },
     "ci/auto_tag.py": {
-      "STR001": 6
+      "STR001": 5
     },
     "ci/banned_cross_tools.py": {
       "STR001": 1
@@ -50,7 +50,7 @@
       "STR001": 24
     },
     "ci/env.py": {
-      "STR001": 3
+      "STR001": 2
     },
     "ci/forge_env.py": {
       "STR001": 20
@@ -109,9 +109,6 @@
     "ci/sign_macos_release.py": {
       "STR001": 6
     },
-    "ci/sign_windows_release.py": {
-      "STR001": 1
-    },
     "ci/suite_check.py": {
       "STR001": 2
     },
@@ -122,7 +119,7 @@
       "STR001": 1
     },
     "ci/xbuild.py": {
-      "STR001": 28
+      "STR001": 26
     },
     "crates/clud-bin/assets/tools/code/ast_grep.py": {
       "STR001": 1
@@ -164,7 +161,7 @@
       "STR001": 16
     },
     "crates/clud-bin/assets/tools/github/pr_merge_watch.py": {
-      "STR001": 89
+      "STR001": 87
     },
     "crates/clud-bin/assets/tools/github/pr_status.py": {
       "STR001": 1

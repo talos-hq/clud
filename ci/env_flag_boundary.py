@@ -89,12 +89,15 @@ def hand_rolled_spelling_sets(source: str) -> list[str]:
     return found
 
 
+EXCLUDED_RUST_DIRS = frozenset({"tests", "benches", "examples"})
+
+
 def in_scope(rel: str) -> bool:
     """Every production Rust source under SOURCE_ROOTS, excluding tests and exemptions."""
     if not rel.endswith(".rs") or rel in EXEMPT:
         return False
     parts = rel.split("/")
-    if any(part in ("tests", "benches", "examples") for part in parts[:-1]):
+    if any(part in EXCLUDED_RUST_DIRS for part in parts[:-1]):
         return False
     name = parts[-1]
     return not (name.endswith("_tests.rs") or name.endswith("_test.rs"))
@@ -158,6 +161,7 @@ def violations(root: Path = REPO_ROOT) -> list[BoundaryViolation]:
     return found
 
 
+# stringly: edge
 def _is_env_read_expr(node: ast.AST) -> bool:
     """True when `node` reads from `_env.get(...)` / `env.get(...)` / `os.environ.get(...)`."""
     cur = node
@@ -186,6 +190,7 @@ def _is_env_read_expr(node: ast.AST) -> bool:
     return False
 
 
+# stringly: edge
 def _is_bool_literal_str(node: ast.AST) -> bool:
     return (
         isinstance(node, ast.Constant)

@@ -133,7 +133,8 @@ def test_ci_ok_attempt_runs_standalone_in_sparse_checkout(tmp_path: Path) -> Non
     """Regression (#3552): `CI OK` checks out only `ci/` with no `src/clud/`."""
     sparse_ci = tmp_path / "ci"
     sparse_ci.mkdir()
-    shutil.copy2(REPO_ROOT / "ci" / "ci_ok_attempt.py", sparse_ci / "ci_ok_attempt.py")
+    for name in ("ci_ok_attempt.py", "ci_types.py"):
+        shutil.copy2(REPO_ROOT / "ci" / name, sparse_ci / name)
 
     probe = (
         "from ci.ci_ok_attempt import config_from_env; "
