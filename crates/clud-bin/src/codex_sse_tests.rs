@@ -1455,3 +1455,42 @@ fn in_band_server_error_and_overloaded_codes_are_classified_and_sanitized() {
     assert_eq!(recorded.kind, ProviderKind::OverloadedError);
     assert_eq!(recorded.code, Some(ErrorCode::Overloaded));
 }
+
+#[test]
+fn policy_client_message_is_explicitly_non_retryable_and_sanitized() {
+    let secret = "SECRET_UPSTREAM_POLICY_PROSE";
+    let frame = json!({
+        "type": "response.failed",
+        "response": {
+            "error": {
+                "type": "invalid_request",
+                "code": "cyber_policy",
+                "message": secret
+            },
+            "request_id": "req_cyber_policy"
+        }
+    });
+    let failure = InBandFailure::from_upstream(&frame);
+    assert_eq!(failure.kind, ProviderKind::InvalidRequestError);
+    assert_eq!(failure.category, Category::Policy);
+    assert_eq!(failure.code, Some(ErrorCode::CyberPolicy));
+
+    let msg = failure.client_message();
+    assert!(msg.contains("provider policy"), "{msg}");
+    assert!(msg.contains("not retryable"), "{msg}");
+    assert!(msg.contains("cyber_policy"), "{msg}");
+    assert!(msg.contains("--claude"), "{msg}");
+    assert!(!msg.contains(secret), "{msg}");
+
+    let generic_policy = InBandFailure {
+        kind: ProviderKind::InvalidRequestError,
+        category: Category::Policy,
+        code: None,
+        request_id: None,
+    };
+    let generic_msg = generic_policy.client_message();
+    assert!(generic_msg.contains("provider policy"), "{generic_msg}");
+    assert!(generic_msg.contains("not retryable"), "{generic_msg}");
+    assert!(generic_msg.contains("--claude"), "{generic_msg}");
+    assert!(!generic_msg.contains("cyber_policy"), "{generic_msg}");
+}

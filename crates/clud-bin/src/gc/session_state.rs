@@ -57,10 +57,15 @@ pub const NOTABLE_STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60)
 /// matters, and this ordering makes it impossible.
 const AMBIENT_EVENTS: &[&str] = &[
     "admission_acquired",
+    // #3585: no longer emitted, retained so pre-upgrade session logs on disk
+    // still classify as Ambient rather than Notable.
     "admission_queued",
     "catalog_advertised",
     // #1007: a `/model` pick the bridge served with the launch selection.
     "model_substituted",
+    // #3587: intentional DD-043 404 on `/v1/messages/count_tokens` so Claude
+    // Code falls back to its local token estimator.
+    "token_counting_unsupported",
 ];
 
 /// Read-only view of [`AMBIENT_EVENTS`], so the daemon-side drift test can

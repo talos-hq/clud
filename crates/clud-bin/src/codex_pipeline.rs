@@ -20,14 +20,16 @@ use crate::cache_health::TokenUsage;
 use crate::codex_auth::{REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY};
 use crate::codex_history::{ConversationHistory, HistoryError};
 use crate::codex_model::ModelSpec;
-use crate::codex_sse::{ErrorCode, FrameDecoder, InBandFailure, ProviderKind, StreamTranslator};
+use crate::codex_sse::{
+    ErrorCode, FrameDecoder, InBandFailure, ProviderKind, SseFrame, StreamTranslator,
+};
 use crate::codex_translate::{
     default_model_spec, translate_bytes, CompactResponse, CompactionError, ResponsesRequest,
     SystemPlacement, TranslateError, TranslateOptions,
 };
 use crate::codex_upstream::{
-    CredentialSource, FailureClass, UpstreamClient, UpstreamError, UpstreamFailure, UpstreamTarget,
-    CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED,
+    CredentialSource, FailureClass, StreamSink, UpstreamClient, UpstreamError, UpstreamFailure,
+    UpstreamTarget, CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED, STREAM_ENDED_BEFORE_TERMINAL,
 };
 
 /// "Client Closed Request". Not in the RFC status registry, but the
@@ -346,6 +348,10 @@ impl PipelineError {
                 // real exhaustion went unnoticed until the balance was gone.
                 let mut message = match failure.class() {
                     FailureClass::Exhausted => QUOTA_EXHAUSTED_MESSAGE.to_string(),
+                    _ if failure.is_context_length_exceeded() => {
+                        "upstream rejected this request because its context is too long"
+                            .to_string()
+                    }
                     _ if failure.is_model_not_found() => {
                         "upstream rejected the selected Codex model. Update clud or choose a model available to this account".to_string()
                     }
@@ -654,6 +660,121 @@ struct AttemptOutcome {
     pre_output_failure: Option<UpstreamError>,
 }
 
+/// Per-attempt parser, translator, and pre-commit frame buffer owned by
+/// [`Pipeline::stream_attempt`] and driven by [`UpstreamClient::stream_with_commit`].
+struct AttemptStream<'a> {
+    request: &'a ResponsesRequest,
+    message_id: &'a str,
+    tool_names: HashMap<String, String>,
+    sink: &'a mut dyn FnMut(&str) -> Result<(), UpstreamError>,
+    delivered: &'a AtomicBool,
+    decoder: FrameDecoder,
+    translator: StreamTranslator,
+    output_items: Vec<serde_json::Value>,
+    completed: bool,
+    response_incomplete: bool,
+    visible: bool,
+    deferred_frames: Vec<String>,
+}
+
+impl<'a> AttemptStream<'a> {
+    fn new(
+        request: &'a ResponsesRequest,
+        message_id: &'a str,
+        tool_names: HashMap<String, String>,
+        sink: &'a mut dyn FnMut(&str) -> Result<(), UpstreamError>,
+        delivered: &'a AtomicBool,
+    ) -> Self {
+        let translator = StreamTranslator::for_request(request, message_id, tool_names.clone());
+        Self {
+            request,
+            message_id,
+            tool_names,
+            sink,
+            delivered,
+            decoder: FrameDecoder::new(),
+            translator,
+            output_items: Vec::new(),
+            completed: false,
+            response_incomplete: false,
+            visible: false,
+            deferred_frames: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.decoder = FrameDecoder::new();
+        self.translator =
+            StreamTranslator::for_request(self.request, self.message_id, self.tool_names.clone());
+        self.output_items.clear();
+        self.completed = false;
+        self.response_incomplete = false;
+        self.visible = false;
+        self.deferred_frames.clear();
+    }
+
+    fn forward(&mut self, frames: Vec<String>) -> Result<(), UpstreamError> {
+        if anthropic_frames_have_visible_output(&frames) && !self.visible {
+            self.visible = true;
+            for frame in std::mem::take(&mut self.deferred_frames) {
+                // Commit before calling the writer: an I/O error may occur
+                // after it has flushed bytes downstream, where replay would
+                // duplicate a visible frame.
+                self.delivered.store(true, Ordering::Release);
+                (self.sink)(&frame)?;
+            }
+        }
+        for frame in frames {
+            if self.visible {
+                // See the deferred-frame commit boundary above.
+                self.delivered.store(true, Ordering::Release);
+                (self.sink)(&frame)?;
+            } else {
+                self.deferred_frames.push(frame);
+            }
+        }
+        Ok(())
+    }
+
+    fn process_frames(&mut self, frames: Vec<SseFrame>) -> Result<(), UpstreamError> {
+        for frame in frames {
+            self.completed |= response_terminated(&frame);
+            self.response_incomplete |= response_is_incomplete(&frame);
+            capture_output_item(&frame, &mut self.output_items);
+            let translated = self.translator.push(&frame);
+            self.forward(translated)?;
+        }
+        Ok(())
+    }
+}
+
+impl StreamSink for AttemptStream<'_> {
+    fn on_attempt_start(&mut self) {
+        if !self.delivered.load(Ordering::Acquire) {
+            self.reset();
+        }
+    }
+
+    fn on_chunk(&mut self, chunk: &[u8]) -> Result<(), UpstreamError> {
+        let frames = self.decoder.push(chunk);
+        self.process_frames(frames)
+    }
+
+    fn on_eof(&mut self) -> Result<(), UpstreamError> {
+        let frames = self.decoder.finish();
+        self.process_frames(frames)?;
+        if self.completed {
+            let tail = self.translator.finish();
+            self.forward(tail)?;
+            return Ok(());
+        }
+        if self.translator.has_in_band_provider_failure() {
+            return Ok(());
+        }
+        Err(UpstreamError::Transport(STREAM_ENDED_BEFORE_TERMINAL))
+    }
+}
+
 fn emit_deferred_frames(
     frames: &[String],
     sink: &mut dyn FnMut(&str) -> Result<(), UpstreamError>,
@@ -726,6 +847,20 @@ fn response_is_incomplete(frame: &crate::codex_sse::SseFrame) -> bool {
                 .map(|kind| kind == "response.incomplete")
         })
         .unwrap_or(false)
+}
+
+fn pre_output_context_length_error(
+    first: AttemptOutcome,
+    request_shape: RequestShape,
+) -> PipelineError {
+    if let Some(error) = first.pre_output_failure {
+        return PipelineError::Upstream(error);
+    }
+    PipelineError::Provider(pre_output_provider_failure(
+        &first.deferred_frames,
+        first.in_band_failure,
+        request_shape,
+    ))
 }
 
 fn pre_output_provider_failure(
@@ -1146,7 +1281,9 @@ fn history_aware_input(
     (upstream_input, turn_input, pending_outputs_recovered)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum InputKind {
     Message,
@@ -1160,8 +1297,8 @@ pub enum InputKind {
 pub struct RequestShape {
     #[serde(skip_deserializing)]
     top_level_fields: &'static [&'static str],
-    input_count: usize,
-    pub input_kinds: Vec<InputKind>,
+    pub input_count: usize,
+    pub input_kinds: BTreeMap<InputKind, usize>,
     tool_count: usize,
     has_instructions: bool,
     has_tool_choice: bool,
@@ -1172,17 +1309,17 @@ pub struct RequestShape {
 
 fn translated_request_shape(request: &crate::codex_translate::ResponsesRequest) -> RequestShape {
     use crate::codex_translate::InputItem;
-    let input_kinds = request
-        .input
-        .iter()
-        .map(|item| match item {
+    let mut input_kinds = BTreeMap::new();
+    for item in &request.input {
+        let kind = match item {
             InputItem::Message { .. } => InputKind::Message,
             InputItem::FunctionCall { .. } => InputKind::FunctionCall,
             InputItem::FunctionCallOutput { .. } => InputKind::FunctionCallOutput,
             InputItem::Reasoning { .. } => InputKind::Reasoning,
             InputItem::Compaction { .. } => InputKind::Compaction,
-        })
-        .collect();
+        };
+        *input_kinds.entry(kind).or_insert(0) += 1;
+    }
     RequestShape {
         top_level_fields: &[
             "model",
@@ -1218,9 +1355,12 @@ struct PreparedTurn {
     pending_outputs_recovered: usize,
 }
 
+type CompactFailureObserver = std::sync::Arc<dyn Fn(&PipelineError) + Send + Sync>;
+
 pub struct Pipeline<C: CredentialSource> {
     client: UpstreamClient<C>,
     default_model: ModelSpec,
+    compact_failure_observer: Option<CompactFailureObserver>,
 }
 
 impl<C: CredentialSource> std::fmt::Debug for Pipeline<C> {
@@ -1237,6 +1377,7 @@ impl<C: CredentialSource> Pipeline<C> {
         Self {
             client,
             default_model: default_model_spec(),
+            compact_failure_observer: None,
         }
     }
 
@@ -1248,6 +1389,16 @@ impl<C: CredentialSource> Pipeline<C> {
     /// This is how a launch-time `--model terra@high` reaches the wire.
     pub fn with_default_model(mut self, model: ModelSpec) -> Self {
         self.default_model = model;
+        self
+    }
+
+    /// Observe an in-pipeline `/responses/compact` failure before the bridge
+    /// surfaces the triggering `context_length_exceeded` error (#3590).
+    pub fn with_compact_failure_observer(
+        mut self,
+        observer: impl Fn(&PipelineError) + Send + Sync + 'static,
+    ) -> Self {
+        self.compact_failure_observer = Some(std::sync::Arc::new(observer));
         self
     }
 
@@ -1350,10 +1501,6 @@ impl<C: CredentialSource> Pipeline<C> {
         self.stream_inner(request_body, message_id, cancel, sink, Some(history))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
-    )]
     fn stream_attempt(
         &self,
         request: &ResponsesRequest,
@@ -1376,113 +1523,69 @@ impl<C: CredentialSource> Pipeline<C> {
                 PipelineError::Translate(TranslateError::Invalid(error.to_string()))
             })?
         };
-        let mut decoder = FrameDecoder::new();
-        let mut translator = StreamTranslator::for_request(request, message_id, tool_names);
-        let mut output_items = Vec::new();
-        let mut completed = false;
-        let mut response_incomplete = false;
-        let mut visible = false;
-        let mut deferred_frames: Vec<String> = Vec::new();
         let delivered = AtomicBool::new(false);
-        let mut forward = |frames: Vec<String>| -> Result<(), UpstreamError> {
-            if anthropic_frames_have_visible_output(&frames) && !visible {
-                visible = true;
-                for frame in std::mem::take(&mut deferred_frames) {
-                    // Commit before calling the writer: an I/O error may occur
-                    // after it has flushed bytes downstream, where replay would
-                    // duplicate a visible frame.
-                    delivered.store(true, Ordering::Release);
-                    sink(&frame)?;
-                }
+        let mut state = AttemptStream::new(request, message_id, tool_names, sink, &delivered);
+        let result = self
+            .client
+            .stream_with_commit(&upstream_body, cancel, &mut state, &delivered);
+        if let Err(error) = result {
+            // `delivered` is the commit boundary shared with the upstream
+            // client. It is equivalent to `!state.visible` here, and governs
+            // whether pre-output context compaction may recover.
+            if !delivered.load(Ordering::Acquire) && error.is_context_length_exceeded() {
+                return Ok(AttemptOutcome {
+                    usage: state.translator.terminal_usage(),
+                    terminal_account_failure: false,
+                    authentication_failure: false,
+                    in_band_failure: None,
+                    in_band_provider_failure: false,
+                    response_incomplete: state.response_incomplete,
+                    output_items: state.output_items,
+                    visible: state.visible,
+                    deferred_frames: state.deferred_frames,
+                    pre_output_failure: Some(error),
+                });
             }
-            for frame in frames {
-                if visible {
-                    // See the deferred-frame commit boundary above.
-                    delivered.store(true, Ordering::Release);
-                    sink(&frame)?;
-                } else {
-                    deferred_frames.push(frame);
-                }
+            if !state.translator.is_finished() {
+                let opaque = state.translator.fail_opaque();
+                state.forward(opaque).map_err(PipelineError::Upstream)?;
             }
-            Ok(())
-        };
-        let result = {
-            let mut pump = |chunk: &[u8]| -> Result<(), UpstreamError> {
-                for frame in decoder.push(chunk) {
-                    completed |= response_terminated(&frame);
-                    response_incomplete |= response_is_incomplete(&frame);
-                    capture_output_item(&frame, &mut output_items);
-                    forward(translator.push(&frame))?;
-                }
-                Ok(())
-            };
-            self.client
-                .stream_with_commit(&upstream_body, cancel, &mut pump, &delivered)
-        };
-        match result {
-            Ok(_) => {
-                for frame in decoder.finish() {
-                    completed |= response_terminated(&frame);
-                    response_incomplete |= response_is_incomplete(&frame);
-                    capture_output_item(&frame, &mut output_items);
-                    forward(translator.push(&frame)).map_err(PipelineError::Upstream)?;
-                }
-                if completed {
-                    forward(translator.finish()).map_err(PipelineError::Upstream)?;
-                }
-            }
-            Err(error) => {
-                // `delivered` is the commit boundary shared with the
-                // upstream client. It is equivalent to `!visible` here, but
-                // avoids borrowing the frame-forwarding closure while its
-                // error path is still being examined.
-                if !delivered.load(Ordering::Acquire) && error.is_context_length_exceeded() {
-                    return Ok(AttemptOutcome {
-                        usage: translator.terminal_usage(),
-                        terminal_account_failure: false,
-                        authentication_failure: false,
-                        in_band_failure: None,
-                        in_band_provider_failure: false,
-                        response_incomplete,
-                        output_items,
-                        visible,
-                        deferred_frames,
-                        pre_output_failure: Some(error),
-                    });
-                }
-                if !translator.is_finished() {
-                    forward(translator.fail_opaque()).map_err(PipelineError::Upstream)?;
-                }
-                return Err(PipelineError::Upstream(error));
-            }
-        }
-        let in_band_failure = translator.in_band_failure().cloned();
-        let in_band_provider_failure = translator.has_in_band_provider_failure();
-        let terminal_account_failure = translator.terminal_account_failure();
-        let authentication_failure = translator.authentication_failure();
-        let usage = translator.terminal_usage();
-        if !completed {
-            if !in_band_provider_failure && !translator.is_finished() {
-                forward(translator.fail_opaque()).map_err(PipelineError::Upstream)?;
-            }
-            if !in_band_provider_failure {
-                return Err(PipelineError::Upstream(UpstreamError::Transport(
-                    "stream ended before a terminal response event",
-                )));
-            }
+            return Err(PipelineError::Upstream(error));
         }
         Ok(AttemptOutcome {
-            usage,
-            terminal_account_failure,
-            authentication_failure,
-            in_band_failure,
-            in_band_provider_failure,
-            response_incomplete,
-            output_items,
-            visible,
-            deferred_frames,
+            usage: state.translator.terminal_usage(),
+            terminal_account_failure: state.translator.terminal_account_failure(),
+            authentication_failure: state.translator.authentication_failure(),
+            in_band_failure: state.translator.in_band_failure().cloned(),
+            in_band_provider_failure: state.translator.has_in_band_provider_failure(),
+            response_incomplete: state.response_incomplete,
+            output_items: state.output_items,
+            visible: state.visible,
+            deferred_frames: state.deferred_frames,
             pre_output_failure: None,
         })
+    }
+
+    fn compact_or_surface_context_overflow(
+        &self,
+        request: &ResponsesRequest,
+        history: Vec<serde_json::Value>,
+        cancel: &AtomicBool,
+        first: AttemptOutcome,
+        request_shape: RequestShape,
+    ) -> Result<Vec<serde_json::Value>, PipelineError> {
+        match self.compact_history(request, history, cancel) {
+            Ok(output) => Ok(output),
+            Err(PipelineError::Upstream(UpstreamError::Cancelled)) => {
+                Err(PipelineError::Upstream(UpstreamError::Cancelled))
+            }
+            Err(compact_error) => {
+                if let Some(observer) = &self.compact_failure_observer {
+                    observer(&compact_error);
+                }
+                Err(pre_output_context_length_error(first, request_shape))
+            }
+        }
     }
 
     #[expect(
@@ -1592,15 +1695,20 @@ impl<C: CredentialSource> Pipeline<C> {
         }
 
         // The request's first failure produced no Anthropic-visible output. Only
-        // this exact classified code earns one recovery cycle; every compact
-        // endpoint failure and every retry failure returns normally below.
-        let compact_output = self.compact_history(
+        // this exact classified code earns one recovery cycle. When compact
+        // itself fails (other than cancellation), preserve canonical history
+        // and surface the original context_length_exceeded error so the
+        // harness can trigger its own compaction instead of wedging on a
+        // synthetic 502 (#3590).
+        let compact_output = self.compact_or_surface_context_overflow(
             &request,
             history
                 .as_ref()
                 .expect("guarded by should_recover")
                 .snapshot(),
             cancel,
+            first,
+            request_shape.clone(),
         )?;
         let history = history.expect("canonical history requires a history store");
         history
@@ -1885,12 +1993,26 @@ mod tests {
 
     impl FakeResponses {
         fn start(reply: Vec<u8>) -> Self {
+            Self::start_with_replies(Vec::new(), Some(reply))
+        }
+
+        fn start_sequence(replies: Vec<Vec<u8>>) -> Self {
+            Self::start_with_replies(replies, None)
+        }
+
+        fn start_with_replies(replies: Vec<Vec<u8>>, fallback: Option<Vec<u8>>) -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();
             let requests = Arc::new(Mutex::new(Vec::new()));
+            let scripted = Arc::new(Mutex::new(
+                replies
+                    .into_iter()
+                    .collect::<std::collections::VecDeque<Vec<u8>>>(),
+            ));
             let shutdown = Arc::new(AtomicBool::new(false));
             let thread_requests = Arc::clone(&requests);
+            let thread_scripted = Arc::clone(&scripted);
             let thread_shutdown = Arc::clone(&shutdown);
             let handle = std::thread::spawn(move || {
                 while !thread_shutdown.load(Ordering::Acquire) {
@@ -1931,8 +2053,15 @@ mod tests {
                         .lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&body).to_string());
-                    let _ = stream.write_all(&reply);
-                    let _ = stream.flush();
+                    let next_reply = thread_scripted
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .or_else(|| fallback.clone());
+                    if let Some(reply) = next_reply {
+                        let _ = stream.write_all(&reply);
+                        let _ = stream.flush();
+                    }
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                 }
             });
@@ -3226,5 +3355,278 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
                 Ok(())
             })
             .unwrap();
+    }
+
+    fn truncated_chunked_sse(partial_body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{partial_body}\r\n",
+            partial_body.len()
+        )
+        .into_bytes()
+    }
+
+    /// #3593: a pre-commit retry after `response.created` + non-visible output
+    /// item + truncated SSE line must reset decoder, translator, deferred
+    /// frames, and `output_items` so attempt 2 yields a clean turn.
+    #[test]
+    fn pre_commit_retry_resets_parser_translator_and_output_items_3593() {
+        let attempt_1 = truncated_chunked_sse(concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_stale\",\"type\":\"reasoning\",\"summary\":[]}}\n\n",
+            "data: {\"type\":\"truncated_partial_line",
+        ));
+        let attempt_2 = sse(&[
+            json!({"type": "response.created"}),
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "clean retry reply"}),
+            json!({"type": "response.output_item.done", "item": {"id": "msg_2", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "clean retry reply"}]}}),
+            json!({"type": "response.completed", "response": {"usage": {"input_tokens": 5, "output_tokens": 3}}}),
+        ]);
+        let server = FakeResponses::start_sequence(vec![attempt_1, attempt_2]);
+        let pipeline = pipeline(&server.base_url);
+        let body = messages_body(&[json!({"role": "user", "content": "hi"})]);
+        let cancel = AtomicBool::new(false);
+        let mut frames = Vec::new();
+
+        let summary = pipeline
+            .stream(&body, "msg_retry_reset", &cancel, &mut |frame| {
+                frames.push(frame.to_string());
+                Ok(())
+            })
+            .expect("attempt 2 must succeed cleanly after attempt 1 pre-commit read failure");
+
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+        let message_starts = frames
+            .iter()
+            .filter(|frame| frame.starts_with("event: message_start\n"))
+            .count();
+        assert_eq!(
+            message_starts, 1,
+            "must emit exactly one message_start: {frames:?}"
+        );
+        let joined = frames.join("");
+        assert!(
+            joined.contains("clean retry reply"),
+            "attempt 2 text must arrive intact: {joined}"
+        );
+        assert!(
+            !joined.contains("truncated_partial_line"),
+            "attempt 1 partial bytes must not leak: {joined}"
+        );
+        assert_eq!(
+            summary.output_items.len(),
+            1,
+            "attempt 1 non-visible output items must not leak: {:?}",
+            summary.output_items
+        );
+        assert_eq!(summary.output_items[0]["id"], json!("msg_2"));
+    }
+
+    /// #3593: a clean EOF before any visible output or terminal event must
+    /// retry within the transient budget and succeed on attempt 2.
+    #[test]
+    fn pre_commit_premature_eof_retries_within_budget_3593() {
+        let attempt_1 = sse(&[json!({"type": "response.created"})]);
+        let attempt_2 = text_reply();
+        let server = FakeResponses::start_sequence(vec![attempt_1, attempt_2]);
+        let pipeline = pipeline(&server.base_url);
+        let body = messages_body(&[json!({"role": "user", "content": "hi"})]);
+        let cancel = AtomicBool::new(false);
+        let mut frames = Vec::new();
+
+        pipeline
+            .stream(&body, "msg_eof_retry", &cancel, &mut |frame| {
+                frames.push(frame.to_string());
+                Ok(())
+            })
+            .expect("pre-commit premature EOF must retry and succeed on attempt 2");
+
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+        let message_starts = frames
+            .iter()
+            .filter(|frame| frame.starts_with("event: message_start\n"))
+            .count();
+        assert_eq!(message_starts, 1, "{frames:?}");
+        assert!(frames.join("").contains("Hello "), "{frames:?}");
+    }
+
+    #[test]
+    fn client_message_for_http_400_context_length_exceeded_is_clear_and_sanitized() {
+        let failure = UpstreamFailure::from_parts(
+            400,
+            |name| match name {
+                "x-request-id" => Some("req_ctx_400".to_string()),
+                _ => None,
+            },
+            r#"{"error":{"type":"invalid_request","code":"context_length_exceeded","message":"secret prompt leak"}}"#,
+            Duration::from_secs(60),
+        );
+        let error = PipelineError::Upstream(UpstreamError::Status(failure));
+        assert_eq!(error.http_status(), 400);
+        let message = error.client_message();
+        assert!(
+            message.contains("context is too long"),
+            "expected clear context-too-long message, got: {message}"
+        );
+        assert!(
+            message.contains("(request-id req_ctx_400)"),
+            "expected request-id preserved, got: {message}"
+        );
+        assert!(
+            !message.contains("secret prompt leak"),
+            "must not leak upstream prose: {message}"
+        );
+        assert!(
+            !message.contains("returned status 400"),
+            "must not fall back to bare status message: {message}"
+        );
+    }
+
+    fn start_scripted_server(
+        replies: Vec<Vec<u8>>,
+        on_compact: Option<Arc<AtomicBool>>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut raw = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => raw.push(byte[0]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0_u8; length];
+                if length > 0 {
+                    let _ = stream.read_exact(&mut body);
+                }
+                if head.starts_with("POST /v1/responses/compact ") {
+                    if let Some(cancel) = &on_compact {
+                        cancel.store(true, Ordering::Release);
+                    }
+                }
+                let _ = stream.write_all(&reply);
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn compact_cancellation_during_context_recovery_propagates_cancelled_not_400() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sse_ctx = sse(&[
+            json!({"type": "response.created"}),
+            json!({"type": "response.failed", "response": {"error": {"type": "invalid_request", "code": "context_length_exceeded"}}}),
+        ]);
+        let compact_503 = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec();
+        let (base_url, handle) =
+            start_scripted_server(vec![sse_ctx, compact_503], Some(Arc::clone(&cancel)));
+        let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_obs = Arc::clone(&observed);
+        let pipeline = Pipeline::new(UpstreamClient::new(
+            ApiKeyCredentials::new("sk-test", Some(base_url)).unwrap(),
+            UpstreamConfig {
+                retry_delay: Duration::from_millis(200),
+                max_attempts: 3,
+                ..UpstreamConfig::default()
+            },
+        ))
+        .with_compact_failure_observer(move |error| {
+            sink_obs.lock().unwrap().push(error.to_string());
+        });
+
+        let store = crate::codex_history::ConversationStore::default();
+        store
+            .with_history("compact-cancel-3590", |history| {
+                let _ = seed_multi_turn_tool_history(history);
+                let before = history.snapshot();
+                let body = messages_body(&[json!({"role": "user", "content": "next turn"})]);
+                let mut frames = Vec::new();
+                let err = pipeline
+                    .stream_with_history(
+                        &body,
+                        "msg_cancel",
+                        &cancel,
+                        &mut |frame| {
+                            frames.push(frame.to_string());
+                            Ok(())
+                        },
+                        history,
+                    )
+                    .expect_err("cancellation during compact must stay cancelled");
+                assert!(
+                    matches!(err, PipelineError::Upstream(UpstreamError::Cancelled)),
+                    "expected Cancelled, got: {err:?}"
+                );
+                assert_eq!(err.http_status(), CLIENT_CLOSED_REQUEST);
+                assert!(frames.is_empty());
+                assert!(
+                    observed.lock().unwrap().is_empty(),
+                    "cancellation must not report compact recovery fallback"
+                );
+                assert_eq!(history.snapshot(), before);
+                Ok(())
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn compact_empty_output_during_context_recovery_preserves_context_length_exceeded() {
+        let sse_ctx = sse(&[
+            json!({"type": "response.created"}),
+            json!({"type": "response.failed", "response": {"error": {"type": "invalid_request", "code": "context_length_exceeded"}}}),
+        ]);
+        let empty_compact = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"output\":[]}".to_vec();
+        let (base_url, handle) = start_scripted_server(vec![sse_ctx, empty_compact], None);
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let sink_obs = Arc::clone(&observed);
+        let pipeline = pipeline(&base_url).with_compact_failure_observer(move |error| {
+            sink_obs
+                .lock()
+                .unwrap()
+                .push(matches!(error, PipelineError::Compaction(_)));
+        });
+
+        let store = crate::codex_history::ConversationStore::default();
+        store
+            .with_history("compact-empty-3590", |history| {
+                let _ = seed_multi_turn_tool_history(history);
+                let before = history.snapshot();
+                let body = messages_body(&[json!({"role": "user", "content": "next turn"})]);
+                let err = pipeline
+                    .stream_with_history(
+                        &body,
+                        "msg_empty",
+                        &AtomicBool::new(false),
+                        &mut |_| Ok(()),
+                        history,
+                    )
+                    .expect_err("empty compact output must surface original context overflow");
+                assert_eq!(err.http_status(), 400);
+                assert!(err.is_context_length_exceeded(), "{err:?}");
+                assert!(err.client_message().contains("context is too long"));
+                assert_eq!(*observed.lock().unwrap(), vec![true]);
+                assert_eq!(history.snapshot(), before);
+                Ok(())
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 }

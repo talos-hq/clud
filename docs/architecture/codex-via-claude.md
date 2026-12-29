@@ -41,46 +41,41 @@ preference does not auto-replace a rejected record. Native Codex auth is never
 modified. Clud owns one selected subscription record, not a multi-account
 pool, and never falls back to a different account or API key automatically.
 
-The bridge admits two request workers at a time (`DEFAULT_MAX_CONCURRENCY`),
-the smallest bound under which two connections can be in flight at once: one
-slot for the foreground turn and one for anything else, such as a background
-side-model call or a subagent. A single worker meant every later request
-waited for the foreground turn's connection to release the sole worker, so a
-subagent put nothing on the wire until the turn finished and was
-indistinguishable from a hang (#989). Two is not sufficient in every case: a
-subagent can still queue behind a background side-model call, and if that
-happens the question is which request it queued behind, where the answer may
-be a separate admission lane rather than a larger pool. The bound only makes
-a second in-flight connection possible; it is not a throughput change and
-does not make subagents or parallel work faster.
+The bridge admits up to eight concurrent upstream-dispatching turns by default
+(`DEFAULT_MAX_CONCURRENCY = 8`, #3584), accommodating one foreground streaming
+turn alongside parallel subagents and background side-model calls without
+head-of-line blocking. Request worker threads are spawned lazily per open
+connection, so an idle bridge holds zero worker threads regardless of the
+ceiling.
 
-The per-bridge advertised worker count stays flat and small however many
-bridges a process stands up, preserving #778's host-footprint cap: forensics
-captured 15 bridges constructed inside one millisecond in a single pid, each
-advertising a 16-worker ceiling, for 15 x 16 = 240 advertised workers. At two
-workers per bridge that arithmetic is 15 x 2 = 30 advertised workers instead,
-so the same host stays legible to an operator reasoning about it while
-already saturated.
+Local control-plane endpoints (`/v1/models`, `/v1/messages/count_tokens`,
+`/_clud/context/compact`, `/_clud/context/compact-finished`,
+`/_clud/context/clear`, `/_clud/route/*`, `/healthz`) run on an isolated
+admission lane above the upstream concurrency semaphore: connections are
+accepted into a bounded lightweight connection cap (`max_concurrency` plus
+control/queue headroom) and only upstream-dispatching handlers acquire an
+upstream concurrency permit, so hooks and discovery never stall behind active
+upstream streams.
 
-When both workers are occupied, later TCP connections remain in the
-operating system listener backlog until a slot opens or the foreground
-bridge shuts down. clud does not accept those sockets early, buffer their
-request bodies, create waiter threads, or return a local `503 bridge busy`
-for ordinary contention. The original socket is admitted once into the
-normal pipeline, so local contention cannot duplicate a model request or
-canonical-history commit. The upstream client may still make its existing
-classified retries after that admission.
+When all upstream concurrency slots are occupied, later upstream requests wait
+for a permit until a slot opens or the foreground bridge shuts down rather than
+returning a local `503 bridge busy` for ordinary contention. Each queued
+upstream request enters the pipeline once after acquiring its permit (without
+reading or buffering its request body while queued), so local contention cannot
+duplicate a model request or canonical-history commit. The upstream client may
+still make its existing classified retries after that admission.
 
 An occupied worker retains the existing five-minute first-frame and
-stream-idle protections; a healthy stream may run longer and its backlog age is
-not itself a failure. Shutdown closes active connections and the listener, so
-both an active worker and queued clients are released promptly. Bridge forensic
-logs record secret-free `admission_queued` and `admission_acquired` events with
-aggregate upper-bound `wait_ms`; these are local scheduling observability and
-are distinct from `upstream_attempt` retry records. Claude Code's own retry loop
-remains a defence for transport or upstream failures that reach the harness.
-The bridge does not set Claude retry environment variables to compensate for
-local admission contention.
+stream-idle protections; a healthy stream may run longer and its queue age is
+not itself a failure. Shutdown wakes parked permit waiters and closes active
+connections and the listener, so both active workers and queued clients are
+released promptly. Bridge forensic logs record secret-free `admission_queued`
+and `admission_acquired` events with each queued request's measured permit
+`wait_ms`; these are local scheduling observability and are distinct from
+`upstream_attempt` retry records. Claude Code's own retry loop remains a
+defence for transport or upstream failures that reach the harness. The bridge
+does not set Claude retry environment variables to compensate for local
+admission contention.
 
 ## Diagnosing failed Messages turns
 
@@ -88,9 +83,15 @@ Match the transcript timestamp to `pipeline_failure` in the foreground session's
 `bridge.jsonl`. Check `bridge_version` on that record, not the version now on
 PATH. Group by `bridge_request_id`: another dispatch (including a repeated
 wakeup) gets a new ID; `upstream_attempt` records with the same ID describe
-attempts within that dispatch. `operation` distinguishes streaming and complete
-Messages. `attempt` counts Responses sends, starting at one; zero means none
-started. Old records without these fields cannot establish retry attribution.
+attempts within that dispatch and include `upstream_endpoint` (`responses` vs
+`responses_compact`) to distinguish inference sends from compaction sends.
+`operation` distinguishes streaming, complete Messages, and lifecycle compact.
+`attempt` counts Responses sends on inference records (starting at one; zero
+means none started) and compact attempts on `responses_compact` records.
+When in-pipeline `/responses/compact` recovery fails, `compact_recovery_failed`
+records the sanitized compact failure under the same `bridge_request_id` while
+`pipeline_failure` preserves the triggering `context_length_exceeded` error.
+Old records without these fields cannot establish retry attribution.
 
 Count terminal `pipeline_failure` records, not the accompanying retry or
 `in_band_upstream_failure` details. Compare `upstream_status` with
@@ -345,9 +346,17 @@ appends the pending current input exactly once, and retries inference once.
 `response.created` is only a protocol envelope and does not count as visible
 output. No other error code recovers; a compact error, malformed compact
 output, cancellation, a second context-full response, or any output before
-failure stays terminal. Recovery suppresses every frame from the failed
-attempt, so the client receives only the retry's single valid response
-sequence.
+failure stays terminal. When `/responses/compact` itself fails (for any
+non-cancellation error such as 404, 5xx, timeout, or malformed/empty compact
+output), the bridge leaves canonical history unmodified, records the failed
+compact attempt (`upstream_attempt` with `upstream_endpoint: "responses_compact"`)
+and `compact_recovery_failed` under the same `bridge_request_id`, and surfaces
+the original triggering `context_length_exceeded` failure (HTTP 400
+`invalid_request_error`) rather than masking it behind the compact endpoint's
+status so Claude Code can run its own context recovery. Cancellation during
+compaction still propagates as `Cancelled` (499). Recovery suppresses every
+frame from the failed attempt, so the client receives only the retry's single
+valid response sequence.
 
 The authenticated loopback listener also exposes three launch-private lifecycle
 controls. Every bridged Claude launch registers session-local HTTP hooks through

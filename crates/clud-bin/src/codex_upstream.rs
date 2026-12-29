@@ -92,6 +92,38 @@ pub const CREDENTIALS_EXPIRED: &str = "the Codex login has expired -- run `codex
 /// Expiry guidance for clud's separately-managed subscription credential.
 pub const CLUD_CREDENTIALS_EXPIRED: &str =
     "the Codex login has expired -- run `clud auth login codex`";
+/// Transport reason when an HTTP 200 SSE stream closes before emitting a
+/// terminal response event (`response.completed`, `response.incomplete`, or an
+/// in-band failure).
+pub const STREAM_ENDED_BEFORE_TERMINAL: &str = "stream ended before a terminal response event";
+
+/// Per-attempt streaming lifecycle hooks for [`UpstreamClient::stream_with_commit`].
+///
+/// Separating attempt start, chunk delivery, and EOF validation lets the
+/// pipeline reset parser/translator state before every pre-commit retry and
+/// report premature SSE EOF back into the retry loop without violating DD-029
+/// after downstream output is committed.
+pub(crate) trait StreamSink {
+    /// Called at the start of each pre-commit upstream attempt before sending.
+    fn on_attempt_start(&mut self) {}
+
+    /// Called for each non-empty body chunk read from the upstream response.
+    fn on_chunk(&mut self, chunk: &[u8]) -> Result<(), UpstreamError>;
+
+    /// Called when the upstream response reaches clean EOF (`Ok(0)`).
+    fn on_eof(&mut self) -> Result<(), UpstreamError> {
+        Ok(())
+    }
+}
+
+impl<F> StreamSink for F
+where
+    F: FnMut(&[u8]) -> Result<(), UpstreamError>,
+{
+    fn on_chunk(&mut self, chunk: &[u8]) -> Result<(), UpstreamError> {
+        self(chunk)
+    }
+}
 
 /// Whether a failure could ever succeed on a fresh attempt.
 ///
@@ -793,6 +825,14 @@ pub use codex_upstream_credentials::{
     ApiKeyCredentials, CludSubscriptionCredentials, CodexBridgeCredentialError,
     CodexCliCredentials, ResolvedCredentials, StreamOutcome, UpstreamConfig,
 };
+/// Which upstream Codex endpoint an observed attempt targeted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamEndpoint {
+    Responses,
+    ResponsesCompact,
+}
+
 pub struct UpstreamClient<C: CredentialSource> {
     credentials: C,
     config: UpstreamConfig,
@@ -935,10 +975,26 @@ impl<C: CredentialSource> UpstreamClient<C> {
 
     pub fn with_retry_observer(
         mut self,
-        observer: impl Fn(&UpstreamError, u32, u32, Option<Duration>) + Send + Sync + 'static,
+        observer: impl Fn(UpstreamEndpoint, &UpstreamError, u32, u32, Option<Duration>)
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         self.retry_observer = Some(std::sync::Arc::new(observer));
         self
+    }
+
+    fn notify_attempt(
+        &self,
+        endpoint: UpstreamEndpoint,
+        error: &UpstreamError,
+        attempt: u32,
+        budget: u32,
+        backoff: Option<Duration>,
+    ) {
+        if let Some(observer) = &self.retry_observer {
+            observer(endpoint, error, attempt, budget, backoff);
+        }
     }
 
     /// Override the generated client identity when a caller owns a longer
@@ -1006,14 +1062,23 @@ impl<C: CredentialSource> UpstreamClient<C> {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(UpstreamError::Timeout);
+                let err = UpstreamError::Timeout;
+                self.notify_attempt(
+                    UpstreamEndpoint::ResponsesCompact,
+                    &err,
+                    attempt + 1,
+                    max_attempts,
+                    None,
+                );
+                return Err(err);
             }
+            *self.lock_target()? = Some(target.clone());
             let redacted = self.redacted_body(body, &target)?;
             let request = self
                 .request(&target, &target.compact_url(), "application/json", true)
                 .timeout(remaining);
-            let response = match request.send_bytes(&redacted) {
-                Ok(response) => response,
+            match request.send_bytes(&redacted) {
+                Ok(response) => return self.read_compact_response(response, attempt + 1),
                 Err(ureq::Error::Status(401, response)) if !refreshed_auth => {
                     let failure = capture_failure(401, response, self.config.max_retry_delay);
                     refreshed_auth = true;
@@ -1024,23 +1089,28 @@ impl<C: CredentialSource> UpstreamClient<C> {
                         // retries once with the refreshed token).
                         continue;
                     }
-                    return Err(UpstreamError::Status(failure));
+                    let err = UpstreamError::Status(failure);
+                    self.notify_attempt(
+                        UpstreamEndpoint::ResponsesCompact,
+                        &err,
+                        attempt + 1,
+                        1,
+                        None,
+                    );
+                    return Err(err);
                 }
                 Err(ureq::Error::Status(status, response)) => {
                     let failure = capture_failure(status, response, self.config.max_retry_delay);
                     let retryable = matches!(failure.class, FailureClass::Transient);
                     let err = UpstreamError::Status(failure);
-                    if retryable && attempt + 1 < max_attempts {
-                        let delay = self
-                            .retry_backoff(&err, attempt + 1)
-                            .min(deadline.saturating_duration_since(Instant::now()));
-                        attempt += 1;
-                        if wait_or_cancel(delay, cancel) {
-                            return Err(UpstreamError::Cancelled);
-                        }
-                        continue;
-                    }
-                    return Err(err);
+                    attempt = self.finish_compact_failure(
+                        err,
+                        attempt,
+                        if retryable { max_attempts } else { 1 },
+                        retryable,
+                        deadline,
+                        cancel,
+                    )?;
                 }
                 Err(ureq::Error::Transport(error)) => {
                     let err = if is_timeout_transport(&error) {
@@ -1048,31 +1118,79 @@ impl<C: CredentialSource> UpstreamClient<C> {
                     } else {
                         UpstreamError::Transport("connection failed")
                     };
-                    if attempt + 1 < max_attempts {
-                        let delay = self
-                            .retry_backoff(&err, attempt + 1)
-                            .min(deadline.saturating_duration_since(Instant::now()));
-                        attempt += 1;
-                        if wait_or_cancel(delay, cancel) {
-                            return Err(UpstreamError::Cancelled);
-                        }
-                        continue;
-                    }
-                    return Err(err);
+                    attempt = self.finish_compact_failure(
+                        err,
+                        attempt,
+                        max_attempts,
+                        true,
+                        deadline,
+                        cancel,
+                    )?;
                 }
-            };
-            let mut raw = Vec::new();
-            let mut reader = response
-                .into_reader()
-                .take(self.config.max_response_bytes.saturating_add(1) as u64);
-            reader
-                .read_to_end(&mut raw)
-                .map_err(|_| UpstreamError::Transport("read failed"))?;
-            if raw.len() > self.config.max_response_bytes {
-                return Err(UpstreamError::TooLarge);
             }
-            return serde_json::from_slice(&raw).map_err(|_| UpstreamError::CompactMalformed);
         }
+    }
+
+    fn finish_compact_failure(
+        &self,
+        err: UpstreamError,
+        attempt: u32,
+        budget: u32,
+        retryable: bool,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> Result<u32, UpstreamError> {
+        let current_attempt = attempt + 1;
+        if retryable && current_attempt < budget {
+            let delay = self
+                .retry_backoff(&err, current_attempt)
+                .min(deadline.saturating_duration_since(Instant::now()));
+            self.notify_attempt(
+                UpstreamEndpoint::ResponsesCompact,
+                &err,
+                current_attempt,
+                budget,
+                Some(delay),
+            );
+            if wait_or_cancel(delay, cancel) {
+                return Err(UpstreamError::Cancelled);
+            }
+            return Ok(current_attempt);
+        }
+        self.notify_attempt(
+            UpstreamEndpoint::ResponsesCompact,
+            &err,
+            current_attempt,
+            budget,
+            None,
+        );
+        Err(err)
+    }
+
+    fn read_compact_response(
+        &self,
+        response: ureq::Response,
+        attempt: u32,
+    ) -> Result<crate::codex_translate::CompactResponse, UpstreamError> {
+        let mut raw = Vec::new();
+        let mut reader = response
+            .into_reader()
+            .take(self.config.max_response_bytes.saturating_add(1) as u64);
+        if reader.read_to_end(&mut raw).is_err() {
+            let err = UpstreamError::Transport("read failed");
+            self.notify_attempt(UpstreamEndpoint::ResponsesCompact, &err, attempt, 1, None);
+            return Err(err);
+        }
+        if raw.len() > self.config.max_response_bytes {
+            let err = UpstreamError::TooLarge;
+            self.notify_attempt(UpstreamEndpoint::ResponsesCompact, &err, attempt, 1, None);
+            return Err(err);
+        }
+        serde_json::from_slice(&raw).map_err(|_| {
+            let err = UpstreamError::CompactMalformed;
+            self.notify_attempt(UpstreamEndpoint::ResponsesCompact, &err, attempt, 1, None);
+            err
+        })
     }
 
     /// Stream one Responses request, handing each chunk to `sink` as it lands.
@@ -1102,7 +1220,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
         &self,
         body: &[u8],
         cancel: &AtomicBool,
-        sink: &mut dyn FnMut(&[u8]) -> Result<(), UpstreamError>,
+        sink: &mut dyn StreamSink,
         delivered: &AtomicBool,
     ) -> Result<StreamOutcome, UpstreamError> {
         if cancel.load(Ordering::Acquire) {
@@ -1133,8 +1251,8 @@ impl<C: CredentialSource> UpstreamClient<C> {
                     })
                 }
                 Err(error) => {
-                    if target.official_subscription
-                        && !compatibility_retried
+                    if !compatibility_retried
+                        && target.official_subscription
                         && !delivered.load(Ordering::Acquire)
                         && !cancel.load(Ordering::Acquire)
                         && deadline.saturating_duration_since(Instant::now())
@@ -1144,18 +1262,14 @@ impl<C: CredentialSource> UpstreamClient<C> {
                             .is_some_and(UpstreamFailure::is_model_not_found)
                     {
                         compatibility_retried = true;
-                        let refreshed = (self.compatibility_version)(Lookup::Refresh);
-                        if cancel.load(Ordering::Acquire) {
-                            return Err(UpstreamError::Cancelled);
-                        }
-                        if Instant::now() < deadline
-                            && !delivered.load(Ordering::Acquire)
-                            && target.client_version.as_deref() != Some(refreshed.as_str())
-                        {
-                            if let Some(observer) = &self.retry_observer {
-                                observer(&error, attempt, attempt + 1, Some(Duration::ZERO));
-                            }
-                            target.client_version = Some(refreshed);
+                        if self.refresh_compatibility_version(
+                            &mut target,
+                            delivered,
+                            cancel,
+                            deadline,
+                            &error,
+                            attempt,
+                        )? {
                             continue;
                         }
                     }
@@ -1193,9 +1307,13 @@ impl<C: CredentialSource> UpstreamClient<C> {
                     let backoff = retry_allowed
                         .then(|| self.retry_backoff(&error, attempt))
                         .filter(|delay| slept + *delay <= self.config.max_retry_elapsed);
-                    if let Some(observer) = &self.retry_observer {
-                        observer(&error, attempt, budget, backoff);
-                    }
+                    self.notify_attempt(
+                        UpstreamEndpoint::Responses,
+                        &error,
+                        attempt,
+                        budget,
+                        backoff,
+                    );
                     let Some(backoff) = backoff else {
                         return Err(error);
                     };
@@ -1206,6 +1324,36 @@ impl<C: CredentialSource> UpstreamClient<C> {
                 }
             }
         }
+    }
+
+    fn refresh_compatibility_version(
+        &self,
+        target: &mut UpstreamTarget,
+        delivered: &AtomicBool,
+        cancel: &AtomicBool,
+        deadline: Instant,
+        error: &UpstreamError,
+        attempt: u32,
+    ) -> Result<bool, UpstreamError> {
+        let refreshed = (self.compatibility_version)(Lookup::Refresh);
+        if cancel.load(Ordering::Acquire) {
+            return Err(UpstreamError::Cancelled);
+        }
+        if Instant::now() < deadline
+            && !delivered.load(Ordering::Acquire)
+            && target.client_version.as_deref() != Some(refreshed.as_str())
+        {
+            self.notify_attempt(
+                UpstreamEndpoint::Responses,
+                error,
+                attempt,
+                attempt + 1,
+                Some(Duration::ZERO),
+            );
+            target.client_version = Some(refreshed);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn retry_backoff(&self, error: &UpstreamError, attempt: u32) -> Duration {
@@ -1570,9 +1718,12 @@ impl<C: CredentialSource> UpstreamClient<C> {
         body: &[u8],
         cancel: &AtomicBool,
         deadline: Instant,
-        sink: &mut dyn FnMut(&[u8]) -> Result<(), UpstreamError>,
+        sink: &mut dyn StreamSink,
         delivered: &AtomicBool,
     ) -> Result<usize, UpstreamError> {
+        if !delivered.load(Ordering::Acquire) {
+            sink.on_attempt_start();
+        }
         let body = self.redacted_body(body, target)?;
         let attempt_deadline = self
             .config
@@ -1669,8 +1820,9 @@ impl<C: CredentialSource> UpstreamClient<C> {
             }
             // The pipeline alone knows whether the chunk became a complete,
             // downstream-visible frame, so it owns the commit marker.
-            sink(&buffer[..count])?;
+            sink.on_chunk(&buffer[..count])?;
         }
+        sink.on_eof()?;
         Ok(total)
     }
 }
@@ -2150,6 +2302,89 @@ mod tests {
     }
 
     #[test]
+    fn compact_reports_404_503_retries_and_malformed_to_observer_and_updates_last_target() {
+        let server = FakeUpstream::start(vec![
+            body_response(
+                404,
+                r#"{"detail":"Not Found"}"#,
+                &[("cf-ray", "ray_compact_404-SJC")],
+            ),
+            body_response(503, "{}", &[("Retry-After", "0")]),
+            body_response(503, "{}", &[("Retry-After", "0")]),
+            body_response(503, "{}", &[("Retry-After", "0")]),
+            body_response(200, "not valid json", &[]),
+        ]);
+        let observed = Arc::new(Mutex::new(Vec::<(
+            UpstreamEndpoint,
+            UpstreamError,
+            u32,
+            u32,
+            bool,
+        )>::new()));
+        let sink = Arc::clone(&observed);
+        let client = client(&server.base_url, fast_config()).with_retry_observer(
+            move |endpoint, error, attempt, budget, backoff| {
+                sink.lock().unwrap().push((
+                    endpoint,
+                    error.clone(),
+                    attempt,
+                    budget,
+                    backoff.is_some(),
+                ));
+            },
+        );
+
+        let err_404 = client
+            .compact(b"{}", &AtomicBool::new(false))
+            .expect_err("404 must fail");
+        let failure = err_404.failure().expect("status failure");
+        assert_eq!(failure.status(), 404);
+        assert_eq!(failure.detail(), Some("upstream_not_found"));
+        assert_eq!(failure.cf_ray(), Some("ray_compact_404-SJC"));
+        assert_eq!(failure.request_id(), None);
+        assert!(
+            client.lock_target().unwrap().is_some(),
+            "compact must record last_target consistently with other upstream methods"
+        );
+
+        let err_503 = client
+            .compact(b"{}", &AtomicBool::new(false))
+            .expect_err("503 exhaustion must fail");
+        assert_eq!(err_503.failure().map(UpstreamFailure::status), Some(503));
+
+        let err_malformed = client
+            .compact(b"{}", &AtomicBool::new(false))
+            .expect_err("malformed json must fail");
+        assert_eq!(err_malformed, UpstreamError::CompactMalformed);
+
+        let events = observed.lock().unwrap();
+        assert_eq!(
+            events.len(),
+            5,
+            "expected 1 (404) + 3 (503) + 1 (malformed)"
+        );
+        assert_eq!(events[0].0, UpstreamEndpoint::ResponsesCompact);
+        assert_eq!((events[0].2, events[0].3, events[0].4), (1, 1, false));
+        assert_eq!(
+            events[0].1.failure().map(UpstreamFailure::status),
+            Some(404)
+        );
+
+        for (idx, (attempt, will_retry)) in
+            [(1, true), (2, true), (3, false)].into_iter().enumerate()
+        {
+            let event = &events[1 + idx];
+            assert_eq!(event.0, UpstreamEndpoint::ResponsesCompact);
+            assert_eq!((event.2, event.3, event.4), (attempt, 3, will_retry));
+            assert_eq!(event.1.failure().map(UpstreamFailure::status), Some(503));
+        }
+
+        assert_eq!(events[4].0, UpstreamEndpoint::ResponsesCompact);
+        assert_eq!(events[4].1, UpstreamError::CompactMalformed);
+        assert_eq!((events[4].2, events[4].3, events[4].4), (1, 1, false));
+    }
+
+    #[test]
     fn compact_body_relays_the_upstream_answer_verbatim_and_posts_the_compact_route() {
         let reply = r#"{"output":[{"type":"compaction","id":"cmp_1","encrypted_content":"opaque"}],"unmodelled":true}"#;
         let server = FakeUpstream::start(vec![body_response(200, reply, &[])]);
@@ -2533,7 +2768,7 @@ mod tests {
                 .stream_with_commit(
                     b"{}",
                     &AtomicBool::new(false),
-                    &mut |_| panic!("no response stream expected"),
+                    &mut |_: &[u8]| panic!("no response stream expected"),
                     &AtomicBool::new(committed),
                 )
                 .unwrap_err();
@@ -2544,6 +2779,89 @@ mod tests {
                 "{body} {official} {committed} {updated}"
             );
         }
+    }
+
+    #[test]
+    fn stream_with_commit_resets_before_retry_and_retries_pre_commit_eof_3593() {
+        struct LifecycleSink<'a> {
+            delivered: &'a AtomicBool,
+            starts: usize,
+            buffered: Vec<u8>,
+            commit_on_chunk: bool,
+        }
+
+        impl StreamSink for LifecycleSink<'_> {
+            fn on_attempt_start(&mut self) {
+                self.starts += 1;
+                self.buffered.clear();
+            }
+
+            fn on_chunk(&mut self, chunk: &[u8]) -> Result<(), UpstreamError> {
+                if self.commit_on_chunk {
+                    self.delivered.store(true, Ordering::Release);
+                }
+                self.buffered.extend_from_slice(chunk);
+                Ok(())
+            }
+
+            fn on_eof(&mut self) -> Result<(), UpstreamError> {
+                if self.buffered == b"complete" {
+                    Ok(())
+                } else {
+                    Err(UpstreamError::Transport(STREAM_ENDED_BEFORE_TERMINAL))
+                }
+            }
+        }
+
+        // Pre-commit premature EOF retries and invokes `on_attempt_start` on attempt 2.
+        let server = FakeUpstream::start(vec![
+            body_response(200, "partial", &[]),
+            body_response(200, "complete", &[]),
+        ]);
+        let client = UpstreamClient::new(
+            TestTarget(UpstreamTarget::new(&server.base_url, "Bearer test")),
+            fast_config(),
+        );
+        let delivered = AtomicBool::new(false);
+        let mut sink = LifecycleSink {
+            delivered: &delivered,
+            starts: 0,
+            buffered: Vec::new(),
+            commit_on_chunk: false,
+        };
+        let outcome = client
+            .stream_with_commit(b"{}", &AtomicBool::new(false), &mut sink, &delivered)
+            .expect("pre-commit premature EOF must retry and succeed");
+        assert_eq!(outcome.attempts, 2);
+        assert_eq!(sink.starts, 2);
+        assert_eq!(sink.buffered, b"complete");
+        assert_eq!(server.hits(), 2);
+
+        // Post-commit premature EOF stops immediately without retrying (DD-029).
+        let server = FakeUpstream::start(vec![
+            body_response(200, "partial", &[]),
+            body_response(200, "complete", &[]),
+        ]);
+        let client = UpstreamClient::new(
+            TestTarget(UpstreamTarget::new(&server.base_url, "Bearer test")),
+            fast_config(),
+        );
+        let delivered = AtomicBool::new(false);
+        let mut sink = LifecycleSink {
+            delivered: &delivered,
+            starts: 0,
+            buffered: Vec::new(),
+            commit_on_chunk: true,
+        };
+        let error = client
+            .stream_with_commit(b"{}", &AtomicBool::new(false), &mut sink, &delivered)
+            .expect_err("post-commit premature EOF must not retry");
+        assert_eq!(
+            error,
+            UpstreamError::Transport(STREAM_ENDED_BEFORE_TERMINAL)
+        );
+        assert_eq!(sink.starts, 1);
+        assert_eq!(server.hits(), 1);
     }
 
     #[test]

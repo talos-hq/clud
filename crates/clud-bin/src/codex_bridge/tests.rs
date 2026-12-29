@@ -3311,6 +3311,10 @@ fn hardening_non_http_reasons() {
         (Transport("connection failed"), Reason::Connect),
         (Transport("read failed"), Reason::Read),
         (Transport("read timed out"), Reason::ReadTimeout),
+        (
+            Transport(crate::codex_upstream::STREAM_ENDED_BEFORE_TERMINAL),
+            Reason::PrematureEof,
+        ),
         (Transport("canary"), Reason::Unknown),
     ];
     for (error, _) in &cases {
@@ -6672,10 +6676,6 @@ fn shutdown_and_drop_are_idempotent_and_close_the_listener() {
     let mut bridge = BridgeHandle::start(
         BridgeConfig {
             header_timeout: Duration::from_secs(10),
-            // Pinned, not defaulted: since #989 the default admits two
-            // workers, and this test needs a saturated listener so the
-            // second socket is still in the backlog at shutdown. It owns
-            // teardown and shutdown idempotency, not the default bound.
             max_concurrency: 1,
             ..BridgeConfig::default()
         }
@@ -6691,21 +6691,54 @@ fn shutdown_and_drop_are_idempotent_and_close_the_listener() {
         .recv_timeout(Duration::from_secs(30))
         .expect("request worker admission signal");
     assert_eq!(bridge.active_requests(), 1);
-    // This connection remains in the kernel backlog: the sole worker (see
-    // the pinned bound above) is blocked on the slow header and must not
-    // create a second worker.
-    let mut queued = TcpStream::connect(addr).unwrap();
+    let shutdown_started = Instant::now();
+    bridge.shutdown().unwrap();
+    assert!(shutdown_started.elapsed() < Duration::from_secs(5));
+    bridge.shutdown().unwrap();
+
+    // A queued upstream request waiting on a saturated upstream slot must
+    // also be torn down cleanly without writing an HTTP reply on shutdown.
+    let upstream = FakeResponses::start();
+    let (upstream_tx, upstream_rx) = std::sync::mpsc::sync_channel(4);
+    let mut saturated = BridgeHandle::start(
+        BridgeConfig {
+            header_timeout: Duration::from_secs(10),
+            max_concurrency: 1,
+            ..bridged_config(&upstream)
+        }
+        .with_request_hold(Duration::from_secs(10))
+        .with_admission_notifier(upstream_tx),
+    )
+    .unwrap();
+    let sat_addr = saturated.socket_addr();
+    let sat_token = saturated.bearer_token().to_owned();
+    let mut occupied = TcpStream::connect(sat_addr).unwrap();
+    occupied
+        .write_all(authorized("POST", "/v1/messages", &sat_token, PROBE_BODY).as_bytes())
+        .unwrap();
+    upstream_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("occupied upstream worker admitted");
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while saturated.active_upstream_requests() == 0 && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(saturated.active_upstream_requests(), 1);
+    let mut queued = TcpStream::connect(sat_addr).unwrap();
     queued
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     queued
-        .write_all(b"GET / HTTP/1.1\r\nHost: queued\r\n\r\n")
+        .write_all(authorized("POST", "/v1/messages", &sat_token, PROBE_BODY).as_bytes())
         .unwrap();
+    upstream_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("queued upstream connection accepted");
     thread::sleep(Duration::from_millis(50));
-    assert_eq!(bridge.active_requests(), 1);
-    let shutdown_started = Instant::now();
-    bridge.shutdown().unwrap();
-    assert!(shutdown_started.elapsed() < Duration::from_secs(5));
+    assert_eq!(saturated.active_upstream_requests(), 1);
+    let sat_shutdown_started = Instant::now();
+    saturated.shutdown().unwrap();
+    assert!(sat_shutdown_started.elapsed() < Duration::from_secs(5));
     let mut byte = [0_u8; 1];
     let queued_result = queued.read(&mut byte);
     assert!(
@@ -6720,7 +6753,8 @@ fn shutdown_and_drop_are_idempotent_and_close_the_listener() {
             }),
         "listener shutdown must tear down a queued socket: {queued_result:?}"
     );
-    bridge.shutdown().unwrap();
+    drop(occupied);
+    saturated.shutdown().unwrap();
 
     // Probing a released ephemeral port is racy: a test running in
     // parallel can bind it, so the connect succeeds (#1929). Prove drop
@@ -7631,18 +7665,18 @@ fn benchmark_loopback_bridge_overhead() {
     );
 }
 
-/// #1054 RED: local admission saturation is not an API error.  A second
-/// socket stays in the kernel backlog past the old finite budget, then its
-/// original request is admitted exactly once when the sole worker exits.
+/// #1054 RED: local admission saturation is not an API error. A second
+/// upstream request waits past the old finite budget, then its original
+/// request is admitted exactly once when the sole upstream slot opens.
 #[test]
 fn a_saturated_bridge_admits_the_original_request_after_the_old_budget() {
-    let (admitted_tx, admitted_rx) = std::sync::mpsc::sync_channel(1);
+    let (admitted_tx, admitted_rx) = std::sync::mpsc::sync_channel(2);
     let upstream = FakeResponses::start();
     let log_dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let log_path = log_dir.path().join("bridge.jsonl");
-    // Keep the first worker alive past the former admission deadline.
-    // The second request must remain unaccepted rather than collecting a
-    // synthetic 503, then make one normal upstream call after admission.
+    // Keep the first upstream worker alive past the former admission deadline.
+    // The second upstream request must wait rather than collecting a synthetic
+    // 503, then make one normal upstream call after admission.
     let bridge = BridgeHandle::start(
         BridgeConfig {
             max_concurrency: 1,
@@ -7657,25 +7691,51 @@ fn a_saturated_bridge_admits_the_original_request_after_the_old_budget() {
     let addr = bridge.socket_addr();
     let token = bridge.bearer_token().to_owned();
 
-    let mut occupied = TcpStream::connect(addr).unwrap();
-    occupied
-        .write_all(authorized("HEAD", "/v1/messages", &token, "").as_bytes())
-        .unwrap();
+    let occupied_token = token.clone();
+    let occupied = thread::spawn(move || {
+        request(
+            addr,
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                &occupied_token,
+                PROBE_BODY,
+                &[("X-Claude-Code-Agent-Id", "occupied-1054")],
+            ),
+        )
+    });
     admitted_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("first request admitted");
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while bridge.active_upstream_requests() == 0 && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(bridge.active_upstream_requests(), 1);
 
     let queued_token = token.clone();
     let queued = thread::spawn(move || {
         request(
             addr,
-            &authorized("POST", "/v1/messages", &queued_token, PROBE_BODY),
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                &queued_token,
+                PROBE_BODY,
+                &[("X-Claude-Code-Agent-Id", "queued-1054")],
+            ),
         )
     });
     thread::sleep(Duration::from_millis(500));
     assert!(
         !queued.is_finished(),
-        "the queued socket must outlive the old admission budget"
+        "the queued request must outlive the old admission budget"
+    );
+    let occupied_response = occupied.join().expect("occupied request thread");
+    assert_eq!(
+        status(&occupied_response),
+        200,
+        "occupied request: {occupied_response}"
     );
     let response = queued.join().expect("queued request thread");
     assert_eq!(status(&response), 200, "queued request: {response}");
@@ -7686,14 +7746,13 @@ fn a_saturated_bridge_admits_the_original_request_after_the_old_budget() {
             .iter()
             .filter(|request| request.starts_with("POST /v1/responses HTTP/1.1"))
             .count(),
-        1,
-        "the queued original must make exactly one upstream request"
+        2,
+        "occupied and queued originals must each reach upstream exactly once"
     );
-    drop(occupied);
     let mut bridge = bridge;
     bridge.shutdown().unwrap();
     let log = std::fs::read_to_string(log_path).unwrap_or_default();
-    assert!(log.contains("admission_queued"), "{log}");
+    assert!(!log.contains("admission_queued"), "{log}");
     assert!(log.contains("admission_acquired"), "{log}");
     assert!(log.contains("wait_ms"), "{log}");
 }
@@ -7722,18 +7781,16 @@ fn a_lone_held_request_emits_no_admission_events() {
     assert!(!log.contains("admission_acquired"), "{log}");
 }
 
-/// #989 RED: the default must admit a second connection while the first
-/// is still held. At `DEFAULT_MAX_CONCURRENCY == 1` the later socket sat
-/// in the listen backlog and the accept loop logged `admission_queued`;
-/// the assertion here is the *absence* of admission events rather than a
-/// wall-clock threshold, because a timing threshold is flaky across exec
-/// lanes.
+/// #989 / #3584: the default must admit concurrent upstream turns without
+/// queueing while keeping lazy per-connection workers. The assertion here is
+/// the *absence* of admission events rather than a wall-clock threshold,
+/// because a timing threshold is flaky across exec lanes.
 #[test]
 fn two_concurrent_requests_are_admitted_under_the_default_concurrency() {
     assert_eq!(
         BridgeConfig::default().max_concurrency,
-        2,
-        "the default must leave one slot for the foreground turn and one for anything else"
+        8,
+        "the default must leave room for a foreground turn, parallel subagents, and side-model calls"
     );
     let (admitted_tx, admitted_rx) = std::sync::mpsc::sync_channel(1);
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
@@ -7789,6 +7846,445 @@ fn two_concurrent_requests_are_admitted_under_the_default_concurrency() {
         "the second connection must not wait in the backlog: {log}"
     );
     assert!(!log.contains("admission_acquired"), "{log}");
+}
+
+fn request_with_timeout(addr: SocketAddr, payload: &str, timeout: Duration) -> io::Result<String> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.write_all(payload.as_bytes())?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+/// Multi-threaded upstream SSE fixture for #3584 tests. Any request whose body
+/// contains `hold_marker` streams `response.created`, signals `in_flight_tx`,
+/// and stays genuinely open on the wire until `release()` is called (or the
+/// safety deadline expires). All other requests complete immediately.
+struct GatedStreamingUpstream {
+    base_url: String,
+    in_flight_rx: std::sync::mpsc::Receiver<()>,
+    release: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl GatedStreamingUpstream {
+    fn start(hold_marker: &'static str) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (in_flight_tx, in_flight_rx) = std::sync::mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_release = Arc::clone(&release);
+        let thread_shutdown = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while !thread_shutdown.load(Ordering::Acquire) {
+                let (stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let worker_tx = in_flight_tx.clone();
+                let worker_release = Arc::clone(&thread_release);
+                let worker_shutdown = Arc::clone(&thread_shutdown);
+                workers.push(thread::spawn(move || {
+                    serve_gated_sse_connection(
+                        stream,
+                        hold_marker,
+                        &worker_tx,
+                        &worker_release,
+                        &worker_shutdown,
+                    );
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+            in_flight_rx,
+            release,
+            shutdown,
+            handle: Some(handle),
+        }
+    }
+
+    fn wait_in_flight(&self, count: usize) {
+        for index in 0..count {
+            self.in_flight_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|error| {
+                    panic!("expected held stream #{index} to reach upstream: {error}")
+                });
+        }
+    }
+
+    fn release(&self) {
+        self.release.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for GatedStreamingUpstream {
+    fn drop(&mut self) {
+        self.release.store(true, Ordering::Release);
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve_gated_sse_connection(
+    mut upstream: TcpStream,
+    hold_marker: &str,
+    in_flight_tx: &std::sync::mpsc::Sender<()>,
+    release: &AtomicBool,
+    shutdown: &AtomicBool,
+) {
+    upstream.set_nonblocking(false).unwrap();
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut raw = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+        match upstream.read(&mut byte) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => raw.push(byte[0]),
+        }
+    }
+    let head = String::from_utf8_lossy(&raw).to_string();
+    let length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0);
+    let mut body = vec![0_u8; length];
+    if length > 0 && upstream.read_exact(&mut body).is_err() {
+        return;
+    }
+    let should_hold = String::from_utf8_lossy(&body).contains(hold_marker);
+    let first_event = "event: response.created\ndata: {\"type\":\"response.created\"}\n\n";
+    let tail_events = concat!(
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"bridged \"}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"reply\"}\n\n",
+        "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"content_index\":0}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":4,\"output_tokens\":2}}}\n\n",
+    );
+    let total_len = first_event.len() + tail_events.len();
+    let response_head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n{first_event}"
+    );
+    if upstream.write_all(response_head.as_bytes()).is_err() || upstream.flush().is_err() {
+        return;
+    }
+    if should_hold {
+        let _ = in_flight_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !release.load(Ordering::Acquire)
+            && !shutdown.load(Ordering::Acquire)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let _ = upstream.write_all(tail_events.as_bytes());
+    let _ = upstream.flush();
+    let _ = upstream.shutdown(Shutdown::Both);
+}
+
+#[derive(serde::Deserialize)]
+struct AdmissionLogRecord {
+    event: String,
+    wait_ms: Option<u64>,
+}
+
+/// #3584 RED -> GREEN: under `BridgeConfig::default()`, holding 2 concurrent
+/// streaming `/v1/messages` turns in flight must not block a 3rd streaming
+/// `/v1/messages` turn or local control-plane endpoints (`/v1/models` and
+/// `/_clud/context/compact`), nor trigger admission queueing.
+#[test]
+fn default_concurrency_serves_third_turn_and_control_endpoints_without_blocking_on_two_streams() {
+    let upstream = GatedStreamingUpstream::start("hold-stream");
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = dir.path().join("bridge.jsonl");
+    let mut bridge = BridgeHandle::start(
+        BridgeConfig::default()
+            .with_test_upstream_url(Some(upstream.base_url.clone()))
+            .with_log_path(log_path.clone()),
+    )
+    .unwrap();
+    let addr = bridge.socket_addr();
+    let token = bridge.bearer_token().to_owned();
+
+    let spawn_stream_turn = |agent_id: &'static str, content: &'static str| {
+        let token = token.clone();
+        thread::spawn(move || {
+            let body = format!(
+                r#"{{"model":"claude-x","messages":[{{"role":"user","content":"{content}"}}],"stream":true}}"#
+            );
+            request(
+                addr,
+                &authorized_with_headers(
+                    "POST",
+                    "/v1/messages",
+                    &token,
+                    &body,
+                    &[("X-Claude-Code-Agent-Id", agent_id)],
+                ),
+            )
+        })
+    };
+
+    let first = spawn_stream_turn("sub-1", "hold-stream-1");
+    let second = spawn_stream_turn("sub-2", "hold-stream-2");
+    upstream.wait_in_flight(2);
+
+    // While both streaming turns remain genuinely in flight, a 3rd streaming
+    // turn and local control-plane endpoints must all complete promptly.
+    let third_body = r#"{"model":"claude-x","messages":[{"role":"user","content":"fast-turn-3"}],"stream":true}"#;
+    let third = request_with_timeout(
+        addr,
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            &token,
+            third_body,
+            &[("X-Claude-Code-Agent-Id", "sub-3")],
+        ),
+        Duration::from_secs(2),
+    )
+    .expect("3rd streaming /v1/messages turn must not block behind 2 active streams");
+    assert_eq!(status(&third), 200, "3rd turn: {third}");
+    assert!(third.contains("bridged "), "3rd turn body: {third}");
+
+    let models = request_with_timeout(
+        addr,
+        &authorized("GET", "/v1/models", &token, ""),
+        Duration::from_secs(2),
+    )
+    .expect("GET /v1/models must not block behind 2 active streams");
+    assert_eq!(status(&models), 200, "models: {models}");
+
+    let compact = request_with_timeout(
+        addr,
+        &authorized(
+            "POST",
+            "/_clud/context/compact",
+            &token,
+            r#"{"hook_event_name":"PreCompact","trigger":"auto","session_id":"compact-3584"}"#,
+        ),
+        Duration::from_secs(2),
+    )
+    .expect("POST /_clud/context/compact must not block behind 2 active streams");
+    assert_eq!(status(&compact), 204, "compact: {compact}");
+
+    upstream.release();
+    assert_eq!(status(&first.join().unwrap()), 200);
+    assert_eq!(status(&second.join().unwrap()), 200);
+
+    bridge.shutdown().unwrap();
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    assert!(
+        !log.contains("admission_queued"),
+        "default concurrency must not queue on 3 concurrent turns + control calls: {log}"
+    );
+    assert!(!log.contains("admission_acquired"), "{log}");
+}
+
+/// #3584 RED -> GREEN: even when every upstream concurrency slot is occupied
+/// (`max_concurrency = 1`), local control-plane endpoints must run on an
+/// isolated lane and complete without waiting on the in-flight stream or
+/// logging admission queueing.
+#[test]
+fn local_control_endpoints_complete_when_upstream_slots_are_saturated() {
+    let upstream = GatedStreamingUpstream::start("hold-stream");
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = dir.path().join("bridge.jsonl");
+    let mut bridge = BridgeHandle::start(
+        BridgeConfig {
+            max_concurrency: 1,
+            ..BridgeConfig::default()
+        }
+        .with_test_upstream_url(Some(upstream.base_url.clone()))
+        .with_log_path(log_path.clone()),
+    )
+    .unwrap();
+    let addr = bridge.socket_addr();
+    let token = bridge.bearer_token().to_owned();
+
+    let first_token = token.clone();
+    let first = thread::spawn(move || {
+        request(
+            addr,
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                &first_token,
+                r#"{"model":"claude-x","messages":[{"role":"user","content":"hold-stream-only"}],"stream":true}"#,
+                &[("X-Claude-Code-Agent-Id", "saturated-stream")],
+            ),
+        )
+    });
+    upstream.wait_in_flight(1);
+
+    let models = request_with_timeout(
+        addr,
+        &authorized("GET", "/v1/models", &token, ""),
+        Duration::from_secs(2),
+    )
+    .expect("GET /v1/models must bypass saturated upstream slots");
+    assert_eq!(status(&models), 200, "models: {models}");
+
+    let compact = request_with_timeout(
+        addr,
+        &authorized(
+            "POST",
+            "/_clud/context/compact",
+            &token,
+            r#"{"hook_event_name":"PreCompact","trigger":"auto","session_id":"compact-sat-3584"}"#,
+        ),
+        Duration::from_secs(2),
+    )
+    .expect("POST /_clud/context/compact must bypass saturated upstream slots");
+    assert_eq!(status(&compact), 204, "compact: {compact}");
+
+    let compact_finished = request_with_timeout(
+        addr,
+        &authorized(
+            "POST",
+            "/_clud/context/compact-finished",
+            &token,
+            r#"{"hook_event_name":"SessionStart","source":"compact","session_id":"compact-sat-3584"}"#,
+        ),
+        Duration::from_secs(2),
+    )
+    .expect("POST /_clud/context/compact-finished must bypass saturated upstream slots");
+    assert_eq!(
+        status(&compact_finished),
+        204,
+        "compact-finished: {compact_finished}"
+    );
+
+    let clear = request_with_timeout(
+        addr,
+        &authorized(
+            "POST",
+            "/_clud/context/clear",
+            &token,
+            r#"{"hook_event_name":"SessionStart","source":"clear","session_id":"compact-sat-3584"}"#,
+        ),
+        Duration::from_secs(2),
+    )
+    .expect("POST /_clud/context/clear must bypass saturated upstream slots");
+    assert_eq!(status(&clear), 204, "clear: {clear}");
+
+    let count_tokens = request_with_timeout(
+        addr,
+        &authorized("POST", "/v1/messages/count_tokens", &token, "{}"),
+        Duration::from_secs(2),
+    )
+    .expect("POST /v1/messages/count_tokens must bypass saturated upstream slots");
+    assert_eq!(status(&count_tokens), 404, "count_tokens: {count_tokens}");
+
+    upstream.release();
+    assert_eq!(status(&first.join().unwrap()), 200);
+
+    bridge.shutdown().unwrap();
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    assert!(!log.contains("admission_queued"), "{log}");
+    assert!(!log.contains("admission_acquired"), "{log}");
+}
+
+/// #3584 RED -> GREEN: `wait_ms` on `admission_acquired` must measure the
+/// queued request's own wait for an upstream permit (~500 ms), not the earlier
+/// request's total slot-occupancy duration (~1500 ms).
+#[test]
+fn queued_request_records_actual_permit_wait_not_pool_saturation_age() {
+    let (admitted_tx, admitted_rx) = std::sync::mpsc::sync_channel(2);
+    let upstream = FakeResponses::start();
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = dir.path().join("bridge.jsonl");
+    let mut bridge = BridgeHandle::start(
+        BridgeConfig {
+            max_concurrency: 1,
+            ..bridged_config(&upstream)
+        }
+        .with_request_hold(Duration::from_millis(1500))
+        .with_admission_notifier(admitted_tx)
+        .with_log_path(log_path.clone()),
+    )
+    .unwrap();
+    let addr = bridge.socket_addr();
+    let token = bridge.bearer_token().to_owned();
+
+    let first_token = token.clone();
+    let first = thread::spawn(move || {
+        request(
+            addr,
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                &first_token,
+                PROBE_BODY,
+                &[("X-Claude-Code-Agent-Id", "wait-1")],
+            ),
+        )
+    });
+    admitted_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("first request admitted");
+
+    // Let request #1 occupy the sole slot for 1.0 s before request #2 arrives,
+    // so request #2 only waits ~0.5 s for the remaining hold duration.
+    thread::sleep(Duration::from_secs(1));
+
+    let second_token = token.clone();
+    let second = thread::spawn(move || {
+        request(
+            addr,
+            &authorized_with_headers(
+                "POST",
+                "/v1/messages",
+                &second_token,
+                PROBE_BODY,
+                &[("X-Claude-Code-Agent-Id", "wait-2")],
+            ),
+        )
+    });
+
+    assert_eq!(status(&first.join().unwrap()), 200);
+    assert_eq!(status(&second.join().unwrap()), 200);
+
+    bridge.shutdown().unwrap();
+    let log = std::fs::read_to_string(log_path).unwrap_or_default();
+    let waits: Vec<u64> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<AdmissionLogRecord>(line).ok())
+        .filter(|record| record.event == "admission_acquired")
+        .filter_map(|record| record.wait_ms)
+        .collect();
+    assert_eq!(
+        waits.len(),
+        1,
+        "expected exactly one admission_acquired event in log: {log}"
+    );
+    let wait_ms = waits[0];
+    assert!(
+        (200..1000).contains(&wait_ms),
+        "expected request #2 actual wait (~500 ms, < 1000 ms), got {wait_ms} ms in log: {log}"
+    );
 }
 
 /// Regression guard: Claude Code sends `POST /v1/messages?beta=true`.
@@ -8996,11 +9492,10 @@ fn an_in_band_400_after_a_successful_turn_is_redacted_and_classified() {
     assert_eq!(status, 200);
     assert_eq!(
         shape.input_kinds,
-        [
-            InputKind::Message,
-            InputKind::Message,
-            InputKind::FunctionCallOutput
-        ]
+        std::collections::BTreeMap::from([
+            (InputKind::Message, 2),
+            (InputKind::FunctionCallOutput, 1),
+        ])
     );
     assert!(shape.has_reasoning);
     for forbidden in [secret, tool_output, upstream_secret, "Authorization"] {
@@ -10360,5 +10855,1122 @@ fn error_type_for_and_http_status_preserve_provider_kind_distinctions() {
     assert_eq!(
         codex_pre_commit_failover_verdict(&overloaded),
         Some(RouteVerdict::ProviderFault)
+    );
+}
+
+#[derive(serde::Deserialize)]
+struct CountTokensErrorResponse {
+    error: AnthropicErrorBody,
+}
+
+#[derive(serde::Deserialize)]
+struct AmbientBridgeLogLine {
+    ts_ms: u64,
+    event: String,
+    downstream_status: Option<u16>,
+}
+
+fn parse_ambient_bridge_lines(text: &str) -> Vec<AmbientBridgeLogLine> {
+    text.lines()
+        .map(|line| serde_json::from_str::<AmbientBridgeLogLine>(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn codex_count_tokens_404_is_ambient_and_keeps_log_non_notable() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(BridgeConfig::default().with_log_path(log_path.clone())).unwrap();
+    let token = bridge.bearer_token().to_string();
+
+    let response = request(
+        bridge.socket_addr(),
+        &authorized("POST", "/v1/messages/count_tokens", &token, "{}"),
+    );
+    assert_eq!(status(&response), 404, "{response}");
+    let (_, body) = response.split_once("\r\n\r\n").expect("HTTP body");
+    let parsed: CountTokensErrorResponse =
+        serde_json::from_str(body).expect("documented DD-043 JSON error body");
+    assert_eq!(parsed.error.kind, "not_found_error");
+    assert_eq!(
+        parsed.error.message,
+        "token counting is not supported by the Codex bridge"
+    );
+
+    let log = bridge.log.as_ref().expect("configured log");
+    assert!(
+        !lock_log(log).unwrap().has_notable_records(),
+        "DD-043 count_tokens 404 in Codex mode must not mark BridgeLog notable"
+    );
+    bridge.shutdown().unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!text.contains(r#""event":"request_rejected""#), "{text}");
+    let lines = parse_ambient_bridge_lines(&text);
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].ts_ms > 0, "{text}");
+    assert_eq!(lines[0].event, "token_counting_unsupported");
+    assert_eq!(lines[0].downstream_status, Some(404));
+    assert_eq!(
+        crate::gc::session_state::classify(tmp.path()),
+        crate::gc::session_state::Retention::Ambient,
+        "Codex count_tokens 404 alone must retain as Retention::Ambient"
+    );
+}
+
+#[test]
+fn unified_synthetic_count_tokens_404_is_ambient_and_keeps_log_non_notable() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge = BridgeHandle::start(unified_test_bridge_config(log_path.clone())).unwrap();
+    let token = bridge.bearer_token().to_string();
+
+    let models = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "GET",
+            "/v1/models?limit=1000",
+            "native-claude-credential",
+            "",
+            &[(UNIFIED_GATEWAY_TOKEN_HEADER, &token)],
+        ),
+    );
+    assert_eq!(status(&models), 200, "{models}");
+
+    let response = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages/count_tokens",
+            "native-claude-credential",
+            r#"{"model":"clud-claude-kimi-k3","messages":[{"role":"user","content":"hi"}]}"#,
+            &[(UNIFIED_GATEWAY_TOKEN_HEADER, &token)],
+        ),
+    );
+    assert_eq!(status(&response), 404, "{response}");
+    let (_, body) = response.split_once("\r\n\r\n").expect("HTTP body");
+    let parsed: CountTokensErrorResponse =
+        serde_json::from_str(body).expect("documented DD-043 JSON error body");
+    assert_eq!(parsed.error.kind, "not_found_error");
+    assert_eq!(
+        parsed.error.message,
+        "token counting is not supported for this unified provider route"
+    );
+
+    let log = bridge.log.as_ref().expect("configured log");
+    assert!(
+        !lock_log(log).unwrap().has_notable_records(),
+        "DD-043 count_tokens 404 in Unified mode must not mark BridgeLog notable"
+    );
+    bridge.shutdown().unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!text.contains(r#""event":"request_rejected""#), "{text}");
+    let lines = parse_ambient_bridge_lines(&text);
+    let count_tokens_lines: Vec<_> = lines
+        .iter()
+        .filter(|line| line.event == "token_counting_unsupported")
+        .collect();
+    assert_eq!(count_tokens_lines.len(), 1, "{text}");
+    assert!(count_tokens_lines[0].ts_ms > 0, "{text}");
+    assert_eq!(count_tokens_lines[0].downstream_status, Some(404));
+    assert_eq!(
+        crate::gc::session_state::classify(tmp.path()),
+        crate::gc::session_state::Retention::Ambient,
+        "catalog_advertised + token_counting_unsupported must retain as Retention::Ambient"
+    );
+}
+
+/// #3585 RED -> GREEN: a 5,000-item turn failing with `context_length_exceeded`
+/// must produce a bounded `in_band_upstream_failure` line (<= 2,048 bytes), and
+/// 20 repeated failures must stay well below BridgeLog's 1 MiB cap without
+/// emitting `truncated`.
+#[test]
+fn in_band_context_length_failures_with_5000_inputs_stay_bounded_and_never_truncate() {
+    let failed_event = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"type\":\"invalid_request\",\"code\":\"context_length_exceeded\",\"message\":\"too many tokens\"},\"request_id\":\"req_huge_5000\"}}\n\n";
+    let failed_reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{failed_event}",
+        failed_event.len()
+    )
+    .into_bytes();
+    let upstream = FakeResponses::start_with_response(Some(failed_reply));
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+
+    // 1,000 cycles x 5 items = 5,000 Responses input items:
+    // 3,000 Message + 1,000 FunctionCall + 1,000 FunctionCallOutput.
+    let mut messages = Vec::with_capacity(5_000);
+    for idx in 0..1_000 {
+        messages.push(serde_json::json!({"role": "user", "content": "u"}));
+        messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": format!("call_{idx}"), "name": "t", "input": {}}]
+        }));
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": format!("call_{idx}"), "content": "ok"}]
+        }));
+        messages.push(serde_json::json!({"role": "assistant", "content": "a"}));
+        messages.push(serde_json::json!({"role": "user", "content": "u"}));
+    }
+    let body = serde_json::json!({
+        "model": "claude-x",
+        "messages": messages,
+        "stream": true,
+    })
+    .to_string();
+
+    for attempt in 0..20 {
+        let response = request(
+            bridge.socket_addr(),
+            &authorized("POST", "/v1/messages", bridge.bearer_token(), &body),
+        );
+        assert_eq!(status(&response), 400, "attempt {attempt}: {response}");
+    }
+    bridge.shutdown().unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        !text.contains(r#""event":"truncated""#),
+        "20 repeated 5,000-item failures must not truncate BridgeLog (size={} bytes)",
+        text.len()
+    );
+    assert!(
+        text.len() < crate::bridge_log::DEFAULT_MAX_BYTES / 4,
+        "20 repeated failures must stay well below 1 MiB, got {} bytes",
+        text.len()
+    );
+
+    let in_band_lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""event":"in_band_upstream_failure""#))
+        .collect();
+    assert_eq!(in_band_lines.len(), 20, "expected 20 in-band failure lines");
+    use crate::codex_pipeline::InputKind;
+    let expected_kinds = std::collections::BTreeMap::from([
+        (InputKind::Message, 3_000),
+        (InputKind::FunctionCall, 1_000),
+        (InputKind::FunctionCallOutput, 1_000),
+    ]);
+    for (idx, line) in in_band_lines.iter().enumerate() {
+        assert!(
+            line.len() <= 2_048,
+            "in_band_upstream_failure line #{idx} exceeded 2,048 bytes: {} bytes",
+            line.len()
+        );
+        match serde_json::from_str::<Event>(line).unwrap() {
+            Event::InBandUpstreamFailure {
+                request_shape,
+                code,
+                ..
+            } => {
+                assert_eq!(
+                    code,
+                    Some(crate::codex_sse::ErrorCode::ContextLengthExceeded)
+                );
+                assert_eq!(request_shape.input_count, 5_000);
+                assert_eq!(request_shape.input_kinds, expected_kinds);
+            }
+            other => panic!("unexpected parsed event for line #{idx}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn pre_output_permanent_in_band_400s_emit_x_should_retry_false_streaming_and_non_streaming() {
+    let secret = "SECRET_PERMANENT_400_UPSTREAM_PROSE";
+    let cases = [
+        (
+            "cyber_policy",
+            format!(r#"{{"code":"cyber_policy","message":"{secret}"}}"#),
+        ),
+        (
+            "model_not_found",
+            format!(r#"{{"code":"model_not_found","message":"{secret}"}}"#),
+        ),
+        (
+            "invalid_request",
+            format!(r#"{{"type":"invalid_request","message":"{secret}"}}"#),
+        ),
+    ];
+
+    for (label, error_json) in cases {
+        for (mode, request_body) in [
+            ("streaming", PROBE_STREAM_BODY),
+            ("non_streaming", PROBE_BODY),
+        ] {
+            let failed = response_with_events(&format!(
+                "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n\
+                 event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{error_json},\"request_id\":\"req_{label}\"}}}}\n\n"
+            ));
+            let upstream = FakeResponses::start_with_response(Some(failed));
+            let mut bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+            let response = request(
+                bridge.socket_addr(),
+                &authorized("POST", "/v1/messages", bridge.bearer_token(), request_body),
+            );
+            bridge.shutdown().unwrap();
+
+            assert_eq!(status(&response), 400, "{label}/{mode}: {response}");
+            let (headers, _) = response.split_once("\r\n\r\n").expect("HTTP headers");
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("x-should-retry: false"),
+                "{label}/{mode}: missing x-should-retry: false header: {headers}"
+            );
+            let envelope = parse_error_envelope(&response);
+            assert_eq!(envelope.kind, "error", "{label}/{mode}");
+            assert_eq!(
+                envelope.error.kind, "invalid_request_error",
+                "{label}/{mode}"
+            );
+            assert!(
+                !response.contains(secret),
+                "{label}/{mode}: leaked upstream prose: {response}"
+            );
+            if label == "cyber_policy" {
+                assert!(
+                    envelope.error.message.contains("provider policy")
+                        && envelope.error.message.contains("not retryable")
+                        && envelope.error.message.contains("cyber_policy")
+                        && envelope.error.message.contains("--claude"),
+                    "{label}/{mode}: unexpected policy message: {}",
+                    envelope.error.message
+                );
+            }
+        }
+    }
+}
+
+/// #3585 RED -> GREEN: repeated requests with the same Anthropic model emit
+/// exactly one `model_substituted` line per `(requested, served)` pair per
+/// bridge instance, while a different requested model emits a new line.
+#[test]
+fn model_substituted_is_deduplicated_per_pair_per_bridge() {
+    #[derive(serde::Deserialize)]
+    struct LoggedModelSub {
+        event: String,
+        requested: Option<String>,
+        served: Option<String>,
+    }
+
+    let upstream = FakeResponses::start();
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let config = bridged_config(&upstream)
+        .with_default_model(Some(ModelSpec::parse("sol@xhigh").unwrap()))
+        .with_log_path(log_path.clone());
+    let mut bridge = BridgeHandle::start(config.clone()).unwrap();
+
+    let opus_body = PROBE_BODY.replace("claude-x", "claude-opus-5-5");
+    for i in 0..10 {
+        let response = request(
+            bridge.socket_addr(),
+            &authorized("POST", "/v1/messages", bridge.bearer_token(), &opus_body),
+        );
+        assert_eq!(status(&response), 200, "opus request #{i}: {response}");
+    }
+    let sonnet_body = PROBE_BODY.replace("claude-x", "claude-sonnet-4-5");
+    for i in 0..2 {
+        let response = request(
+            bridge.socket_addr(),
+            &authorized("POST", "/v1/messages", bridge.bearer_token(), &sonnet_body),
+        );
+        assert_eq!(status(&response), 200, "sonnet request #{i}: {response}");
+    }
+    bridge.shutdown().unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    let subs: Vec<LoggedModelSub> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<LoggedModelSub>(line).ok())
+        .filter(|rec| rec.event == "model_substituted")
+        .collect();
+    assert_eq!(
+        subs.len(),
+        2,
+        "expected 2 unique model_substituted lines:\n{text}"
+    );
+    assert_eq!(
+        subs.iter()
+            .filter(|rec| {
+                rec.requested.as_deref() == Some("claude-opus-5-5")
+                    && rec.served.as_deref() == Some("gpt-6-sol@xhigh")
+            })
+            .count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        subs.iter()
+            .filter(|rec| {
+                rec.requested.as_deref() == Some("claude-sonnet-4-5")
+                    && rec.served.as_deref() == Some("gpt-6-sol@xhigh")
+            })
+            .count(),
+        1,
+        "{text}"
+    );
+    let log = bridge.log.as_ref().expect("configured log");
+    assert!(!lock_log(log).unwrap().has_notable_records(), "{text}");
+
+    // A second bridge instance started from a cloned config gets its own dedup set.
+    let second_log_path = tmp.path().join("bridge-2.jsonl");
+    let mut second_bridge =
+        BridgeHandle::start(config.with_log_path(second_log_path.clone())).unwrap();
+    let response = request(
+        second_bridge.socket_addr(),
+        &authorized(
+            "POST",
+            "/v1/messages",
+            second_bridge.bearer_token(),
+            &opus_body,
+        ),
+    );
+    assert_eq!(status(&response), 200, "{response}");
+    second_bridge.shutdown().unwrap();
+    let second_text = std::fs::read_to_string(&second_log_path).unwrap();
+    assert_eq!(
+        second_text
+            .lines()
+            .filter(|line| line.contains(r#""event":"model_substituted""#))
+            .count(),
+        1,
+        "cloned config must not share dedup state across bridge instances:\n{second_text}"
+    );
+}
+
+/// #3585 RED -> GREEN: repeated queued accepts emit `admission_acquired` with
+/// `wait_ms` without emitting a duplicate back-to-back `admission_queued` line.
+#[test]
+fn repeated_queued_accepts_omit_redundant_admission_queued_lines() {
+    #[derive(serde::Deserialize)]
+    struct AdmissionRecord {
+        event: String,
+        wait_ms: Option<u64>,
+    }
+
+    let (admitted_tx, admitted_rx) = std::sync::mpsc::sync_channel(4);
+    let upstream = FakeResponses::start();
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge = BridgeHandle::start(
+        BridgeConfig {
+            max_concurrency: 1,
+            header_timeout: Duration::from_secs(5),
+            ..bridged_config(&upstream)
+        }
+        .with_request_hold(Duration::from_millis(120))
+        .with_admission_notifier(admitted_tx)
+        .with_log_path(log_path.clone()),
+    )
+    .unwrap();
+    let addr = bridge.socket_addr();
+    let token = bridge.bearer_token().to_owned();
+
+    let first_token = token.clone();
+    let first = thread::spawn(move || {
+        request(
+            addr,
+            &authorized("POST", "/v1/messages", &first_token, PROBE_BODY),
+        )
+    });
+    admitted_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("first request admitted");
+
+    let mut queued = Vec::new();
+    for _ in 0..3 {
+        let tok = token.clone();
+        queued.push(thread::spawn(move || {
+            request(addr, &authorized("POST", "/v1/messages", &tok, PROBE_BODY))
+        }));
+    }
+
+    assert_eq!(status(&first.join().unwrap()), 200);
+    for worker in queued {
+        assert_eq!(status(&worker.join().unwrap()), 200);
+    }
+    bridge.shutdown().unwrap();
+
+    let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let records: Vec<AdmissionRecord> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<AdmissionRecord>(line).ok())
+        .collect();
+    let queued_count = records
+        .iter()
+        .filter(|rec| rec.event == "admission_queued")
+        .count();
+    let acquired: Vec<&AdmissionRecord> = records
+        .iter()
+        .filter(|rec| rec.event == "admission_acquired")
+        .collect();
+    assert_eq!(
+        queued_count, 0,
+        "must not emit redundant back-to-back admission_queued lines:\n{text}"
+    );
+    assert!(
+        acquired.len() >= 2,
+        "expected repeated admission_acquired records, got {}:\n{text}",
+        acquired.len()
+    );
+    assert!(
+        acquired.iter().all(|rec| rec.wait_ms.is_some()),
+        "every admission_acquired must carry wait_ms:\n{text}"
+    );
+    let log = bridge.log.as_ref().expect("configured log");
+    assert!(!lock_log(log).unwrap().has_notable_records(), "{text}");
+}
+
+/// #3585: the per-bridge `model_substituted` deduplication set is bounded so
+/// even a caller cycling through unbounded distinct model IDs cannot flood
+/// memory or `bridge.jsonl`.
+#[test]
+fn model_substituted_dedup_set_caps_distinct_pairs() {
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let log: SharedBridgeLog = Arc::new(Mutex::new(BridgeLog::new(log_path.clone())));
+    let seen = Mutex::new(HashSet::new());
+
+    for idx in 0..(MAX_RECORDED_MODEL_SUBSTITUTIONS + 10) {
+        let requested = format!("claude-opus-{idx}");
+        record_model_substitution(Some(&log), &seen, &requested, "gpt-6-sol@xhigh");
+        // Repeating the same pair must never log a second time.
+        record_model_substitution(Some(&log), &seen, &requested, "gpt-6-sol@xhigh");
+    }
+    lock_log(&log).unwrap().flush();
+
+    let text = std::fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(r#""event":"model_substituted""#))
+        .collect();
+    assert_eq!(lines.len(), MAX_RECORDED_MODEL_SUBSTITUTIONS, "{text}");
+    assert_eq!(
+        lock_state(&seen).unwrap().len(),
+        MAX_RECORDED_MODEL_SUBSTITUTIONS
+    );
+}
+
+#[test]
+fn pipeline_error_headers_sets_x_should_retry_false_on_permanent_400s_not_transients() {
+    use crate::codex_pipeline::ContinuationInvariantFailure;
+    use crate::codex_translate::TranslateError;
+    use std::collections::BTreeMap;
+
+    let has_no_retry = |error: &PipelineError| {
+        pipeline_error_headers(error)
+            .iter()
+            .any(|(k, v)| k == "x-should-retry" && v == "false")
+    };
+    let has_any_retry_header = |error: &PipelineError| {
+        pipeline_error_headers(error)
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("x-should-retry"))
+    };
+
+    // Permanent client-request pipeline errors must emit x-should-retry: false.
+    let permanent_cases = vec![
+        PipelineError::Provider(ProviderFailure {
+            kind: ProviderKind::InvalidRequestError,
+            message: "policy".into(),
+            diagnostic: None,
+        }),
+        PipelineError::Translate(TranslateError::Invalid("bad request".into())),
+        PipelineError::ContinuationInvariant(Box::new(ContinuationInvariantFailure {
+            input_count: 2,
+            input_kinds: BTreeMap::new(),
+            function_call_count: 1,
+            function_call_output_count: 0,
+            unmatched_call_count: 1,
+            orphaned_output_count: 0,
+            source: "test",
+        })),
+    ];
+    for error in &permanent_cases {
+        assert_eq!(error.http_status(), 400, "{error:?}");
+        assert!(
+            has_no_retry(error),
+            "missing x-should-retry: false: {error:?}"
+        );
+    }
+
+    // Non-transient upstream HTTP 400/403/404/413/422 statuses must emit x-should-retry: false.
+    for (code, body) in [
+        (400, r#"{"error":{"code":"invalid_request"}}"#),
+        (403, r#"{"error":{"code":"forbidden"}}"#),
+        (404, r#"{"error":{"code":"model_not_found"}}"#),
+        (404, r#"{"detail":"Not Found"}"#),
+        (413, r#"{"error":{"code":"payload_too_large"}}"#),
+        (422, r#"{"error":{"code":"unprocessable"}}"#),
+    ] {
+        let failure = UpstreamFailure::from_parts(code, |_| None, body, Duration::from_secs(8));
+        let error = PipelineError::Upstream(UpstreamError::Status(failure));
+        assert!(
+            has_no_retry(&error),
+            "expected x-should-retry: false for upstream HTTP {code} ({body})"
+        );
+    }
+
+    // Retryable transient failures must NOT emit x-should-retry: false.
+    for kind in [
+        ProviderKind::RateLimitError,
+        ProviderKind::OverloadedError,
+        ProviderKind::Generic,
+    ] {
+        let error = PipelineError::Provider(ProviderFailure {
+            kind,
+            message: "transient".into(),
+            diagnostic: None,
+        });
+        assert!(
+            !has_any_retry_header(&error),
+            "transient provider failure {kind} must stay retryable"
+        );
+    }
+
+    let rate_limited = UpstreamFailure::from_parts(
+        429,
+        |name| (name == "retry-after").then(|| "5".to_string()),
+        r#"{"error":{"code":"rate_limit_exceeded"}}"#,
+        Duration::from_secs(8),
+    );
+    let rate_limit_err = PipelineError::Upstream(UpstreamError::Status(rate_limited));
+    assert!(!has_any_retry_header(&rate_limit_err));
+    assert!(
+        pipeline_error_headers(&rate_limit_err)
+            .iter()
+            .any(|(k, v)| k == "Retry-After" && v == "5"),
+        "Retry-After must be preserved on transient 429"
+    );
+
+    let generic_502 =
+        UpstreamFailure::from_parts(502, |_| None, "Bad Gateway", Duration::from_secs(8));
+    let generic_502_err = PipelineError::Upstream(UpstreamError::Status(generic_502));
+    assert!(!has_any_retry_header(&generic_502_err));
+
+    // Exhausted 429 keeps both x-should-retry: false and Retry-After.
+    let exhausted = UpstreamFailure::from_parts(
+        429,
+        |name| (name == "retry-after").then(|| "7".to_string()),
+        r#"{"error":{"code":"usage_limit_reached","resets_in_seconds":7}}"#,
+        Duration::from_secs(8),
+    );
+    let exhausted_err = PipelineError::Upstream(UpstreamError::Status(exhausted));
+    assert!(has_no_retry(&exhausted_err));
+    assert!(
+        pipeline_error_headers(&exhausted_err)
+            .iter()
+            .any(|(k, v)| k == "Retry-After" && v == "7"),
+        "Retry-After must be preserved on exhausted 429"
+    );
+}
+
+#[test]
+fn pre_output_transient_in_band_failures_do_not_emit_x_should_retry_false() {
+    for (code, expected_status) in [("rate_limit_exceeded", 429), ("server_error", 502)] {
+        let failed = response_with_events(&format!(
+            "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n\
+             event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"{code}\",\"message\":\"transient\"}}}}}}\n\n"
+        ));
+        let upstream = FakeResponses::start_with_response(Some(failed));
+        let mut bridge = BridgeHandle::start(bridged_config(&upstream)).unwrap();
+        let response = request(
+            bridge.socket_addr(),
+            &authorized(
+                "POST",
+                "/v1/messages",
+                bridge.bearer_token(),
+                PROBE_STREAM_BODY,
+            ),
+        );
+        bridge.shutdown().unwrap();
+
+        assert_eq!(status(&response), expected_status, "{code}: {response}");
+        let (headers, _) = response.split_once("\r\n\r\n").expect("HTTP headers");
+        assert!(
+            !headers.to_ascii_lowercase().contains("x-should-retry"),
+            "{code}: transient failure must not set x-should-retry: {headers}"
+        );
+    }
+}
+
+#[test]
+fn pre_commit_retry_resets_parser_and_translator_state_3593() {
+    let partial = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+        "data: {\"type\":\"truncated_partial_line",
+    );
+    let attempt_1 = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{partial}\r\n",
+        partial.len()
+    )
+    .into_bytes();
+    let attempt_2 = response_with_events(concat!(
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"recovered \"}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"cleanly\"}\n\n",
+        "event: response.output_text.done\ndata: {\"type\":\"response.output_text.done\",\"output_index\":0,\"content_index\":0}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n",
+    ));
+    let upstream = FakeResponses::start_with_responses(vec![Some(attempt_1), Some(attempt_2)]);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let response = request(
+        bridge.socket_addr(),
+        &authorized(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_STREAM_BODY,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&response), 200, "{response}");
+    assert_eq!(upstream.requests().len(), 2);
+    let body = decode_chunked_body(&response);
+    assert_eq!(
+        body.matches("event: message_start\n").count(),
+        1,
+        "must emit exactly one message_start: {body}"
+    );
+    assert!(
+        body.contains("recovered "),
+        "first delta must not be corrupted by attempt 1 partial line: {body}"
+    );
+    assert!(body.contains("cleanly"), "{body}");
+    assert!(!body.contains("truncated_partial_line"), "{body}");
+}
+
+#[test]
+fn pre_commit_premature_eof_retries_within_budget_and_logs_premature_eof_3593() {
+    let attempt_1 =
+        response_with_events("event: response.created\ndata: {\"type\":\"response.created\"}\n\n");
+    let attempt_2 = recovery_success_response();
+    let upstream = FakeResponses::start_with_responses(vec![Some(attempt_1), Some(attempt_2)]);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let response = request(
+        bridge.socket_addr(),
+        &authorized(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_STREAM_BODY,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&response), 200, "{response}");
+    assert_eq!(upstream.requests().len(), 2);
+    let body = decode_chunked_body(&response);
+    assert_eq!(body.matches("event: message_start\n").count(), 1, "{body}");
+    assert!(body.contains("recovered"), "{body}");
+
+    let text = std::fs::read_to_string(log_path).unwrap();
+    assert!(
+        text.contains(r#""event":"upstream_attempt""#)
+            && text.contains(r#""reason":"premature_eof""#)
+            && text.contains(r#""decision":"retry""#),
+        "expected upstream_attempt retry with reason=premature_eof: {text}"
+    );
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::UpstreamAttempt {
+                reason: Some(Reason::PrematureEof),
+                decision: diagnostics::Decision::Retry,
+                ..
+            }
+        )),
+        "expected typed UpstreamAttempt with Reason::PrematureEof and Decision::Retry: {text}"
+    );
+    assert_eq!(terminal_failures(&text).count(), 0, "{text}");
+}
+
+#[test]
+fn post_commit_premature_eof_stops_without_retrying_and_logs_premature_eof_3593() {
+    let attempt_1 = response_with_events(concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"partial visible output\"}\n\n",
+    ));
+    let upstream = FakeResponses::start_with_responses(vec![
+        Some(attempt_1),
+        Some(recovery_success_response()),
+    ]);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let response = request(
+        bridge.socket_addr(),
+        &authorized(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_STREAM_BODY,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&response), 200, "{response}");
+    assert_eq!(
+        upstream.requests().len(),
+        1,
+        "post-commit premature EOF must not retry"
+    );
+    let body = decode_chunked_body(&response);
+    assert!(body.contains("partial visible output"), "{body}");
+    assert!(
+        body.contains("event: error\n"),
+        "post-commit premature EOF must emit opaque SSE error frame: {body}"
+    );
+
+    let text = std::fs::read_to_string(log_path).unwrap();
+    assert!(
+        text.contains(r#""event":"pipeline_failure""#)
+            && text.contains(r#""committed":true"#)
+            && text.contains(r#""reason":"premature_eof""#),
+        "expected committed pipeline_failure with reason=premature_eof: {text}"
+    );
+    let failures: Vec<_> = terminal_failures(&text).collect();
+    assert_eq!(failures.len(), 1, "{text}");
+    assert!(failures[0].committed);
+    assert_eq!(failures[0].downstream_status, 200);
+    assert_eq!(failures[0].trace.attempt, 1);
+    assert_eq!(failures[0].reason, Some(Reason::PrematureEof));
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::UpstreamAttempt {
+                reason: Some(Reason::PrematureEof),
+                decision: diagnostics::Decision::Stop,
+                ..
+            }
+        )),
+        "expected typed UpstreamAttempt with Reason::PrematureEof and Decision::Stop: {text}"
+    );
+}
+
+fn assert_in_band_compact_404_log(text: &str, secrets: &[&str]) {
+    for secret in secrets {
+        assert!(!text.contains(secret), "bridge log leaked {secret}: {text}");
+    }
+    let failures: Vec<_> = terminal_failures(text).collect();
+    assert_eq!(failures.len(), 1, "{text}");
+    let failure = &failures[0];
+    assert_eq!(failure.downstream_status, 400);
+    assert_eq!(failure.upstream_status, Some(200));
+    assert_eq!(
+        failure.provider_kind,
+        Some(ProviderKind::InvalidRequestError)
+    );
+    assert!(!failure.committed);
+    let request_id = failure.trace.bridge_request_id.as_str();
+
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::UpstreamAttempt {
+                ref trace,
+                upstream_endpoint: crate::codex_upstream::UpstreamEndpoint::ResponsesCompact,
+                budget: 1,
+                decision: diagnostics::Decision::Stop,
+                ..
+            } if trace.bridge_request_id == request_id
+                && trace.attempt == 1
+                && line.contains(r#""upstream_status":404"#)
+                && line.contains(r#""cf_ray":"ray_compact_404-SJC""#)
+                && line.contains(r#""x_request_id":null"#)
+                && line.contains(r#""detail":"upstream_not_found""#)
+        )),
+        "expected responses_compact upstream_attempt sharing bridge_request_id={request_id}: {text}"
+    );
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::CompactRecoveryFailed {
+                ref trace,
+                ref conversation_scope,
+                ..
+            } if trace.bridge_request_id == request_id
+                && conversation_scope == "main"
+                && line.contains(r#""upstream_status":404"#)
+                && line.contains(r#""cf_ray":"ray_compact_404-SJC""#)
+                && line.contains(r#""detail":"upstream_not_found""#)
+        )),
+        "expected compact_recovery_failed sharing bridge_request_id={request_id}: {text}"
+    );
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::InBandUpstreamFailure {
+                ref bridge_request_id,
+                code: Some(crate::codex_sse::ErrorCode::ContextLengthExceeded),
+                category: crate::codex_sse::Category::ContextLength,
+                request_id: Some(ref upstream_req_id),
+                upstream_status: 200,
+                ..
+            } if bridge_request_id == request_id && upstream_req_id == "req_ctx_sse_3590"
+        )),
+        "expected triggering in_band_upstream_failure sharing bridge_request_id={request_id}: {text}"
+    );
+}
+
+#[test]
+fn in_band_context_length_exceeded_with_compact_404_returns_400_and_traces_compact_attempt() {
+    let prompt_secret = "SECRET_PROMPT_3590";
+    let sse_secret = "SECRET_UPSTREAM_SSE_PROSE_3590";
+    let compact_secret = "SECRET_COMPACT_BODY_3590";
+    let sse_ctx_exceeded = response_with_events(&format!(
+        "event: response.created\ndata: {{\"type\":\"response.created\"}}\n\n\
+         event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"type\":\"invalid_request\",\"code\":\"context_length_exceeded\",\"message\":\"{sse_secret}\"}},\"request_id\":\"req_ctx_sse_3590\"}}}}\n\n"
+    ));
+    let compact_404_body = format!(r#"{{"detail":"Not Found {compact_secret}"}}"#);
+    let compact_404 = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\ncf-ray: ray_compact_404-SJC\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{compact_404_body}",
+        compact_404_body.len()
+    )
+    .into_bytes();
+    let upstream = FakeResponses::start_with_responses(vec![
+        Some(canonical_compaction_reply()),
+        Some(sse_ctx_exceeded),
+        Some(compact_404),
+        Some(recovery_success_response()),
+    ]);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let headers = [("X-Claude-Code-Session-Id", "session-compact-404-3590")];
+
+    let first = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_STREAM_BODY,
+            &headers,
+        ),
+    );
+    assert_eq!(status(&first), 200, "{first}");
+
+    let continuation = format!(
+        r#"{{"model":"claude-x","messages":[{{"role":"user","content":"{prompt_secret}"}},{{"role":"assistant","content":"bridged reply"}},{{"role":"user","content":"pending"}}],"stream":true}}"#
+    );
+    let second = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            &continuation,
+            &headers,
+        ),
+    );
+    assert_eq!(status(&second), 400, "{second}");
+    assert!(second.contains("invalid_request_error"), "{second}");
+    assert!(second.contains("context is too long"), "{second}");
+    for secret in [prompt_secret, sse_secret, compact_secret] {
+        assert!(!second.contains(secret), "leaked {secret}: {second}");
+    }
+
+    let third = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            r#"{"model":"claude-x","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"bridged reply"},{"role":"user","content":"after compact 404"}],"stream":true}"#,
+            &headers,
+        ),
+    );
+    assert_eq!(status(&third), 200, "{third}");
+    assert!(decode_chunked_body(&third).contains("recovered"), "{third}");
+    bridge.shutdown().unwrap();
+
+    let requests = upstream.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.starts_with("POST /v1/responses/compact HTTP/1.1"))
+            .count(),
+        1,
+        "{requests:#?}"
+    );
+    let last_request = requests.last().expect("third turn request");
+    assert!(
+        last_request.contains("rs_canonical"),
+        "canonical history must survive failed compact recovery: {last_request}"
+    );
+    let text = std::fs::read_to_string(log_path).unwrap();
+    assert_in_band_compact_404_log(&text, &[prompt_secret, sse_secret, compact_secret]);
+}
+
+fn assert_http_400_compact_failure_case(
+    label: &str,
+    compact_replies: Vec<Vec<u8>>,
+    expected_compact_attempts: u32,
+    expected_compact_marker: &str,
+) {
+    let ctx_400_body = r#"{"error":{"type":"invalid_request","code":"context_length_exceeded","message":"SECRET_HTTP_400_PROSE"}}"#;
+    let ctx_400 = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nx-request-id: req_ctx_http_400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ctx_400_body}",
+        ctx_400_body.len()
+    )
+    .into_bytes();
+    let mut responses = vec![Some(canonical_compaction_reply()), Some(ctx_400)];
+    responses.extend(compact_replies.into_iter().map(Some));
+    let upstream = FakeResponses::start_with_responses(responses);
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let log_path = tmp.path().join("bridge.jsonl");
+    let mut bridge =
+        BridgeHandle::start(bridged_config(&upstream).with_log_path(log_path.clone())).unwrap();
+    let session = format!("session-http400-{label}");
+    let headers = [("X-Claude-Code-Session-Id", session.as_str())];
+
+    let first = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            PROBE_BODY,
+            &headers,
+        ),
+    );
+    assert_eq!(status(&first), 200, "{label}: {first}");
+
+    let continuation = r#"{"model":"claude-x","messages":[{"role":"user","content":"first"},{"role":"assistant","content":"bridged reply"},{"role":"user","content":"pending"}],"stream":false}"#;
+    let second = request(
+        bridge.socket_addr(),
+        &authorized_with_headers(
+            "POST",
+            "/v1/messages",
+            bridge.bearer_token(),
+            continuation,
+            &headers,
+        ),
+    );
+    bridge.shutdown().unwrap();
+
+    assert_eq!(status(&second), 400, "{label}: {second}");
+    assert!(
+        second.contains("invalid_request_error"),
+        "{label}: {second}"
+    );
+    assert!(second.contains("context is too long"), "{label}: {second}");
+    assert!(second.contains("req_ctx_http_400"), "{label}: {second}");
+    assert!(
+        !second.contains("SECRET_HTTP_400_PROSE"),
+        "{label}: {second}"
+    );
+
+    let text = std::fs::read_to_string(log_path).unwrap();
+    assert_http_400_compact_failure_log(
+        label,
+        &text,
+        expected_compact_attempts,
+        expected_compact_marker,
+    );
+}
+
+fn assert_http_400_compact_failure_log(
+    label: &str,
+    text: &str,
+    expected_compact_attempts: u32,
+    expected_compact_marker: &str,
+) {
+    assert!(!text.contains("SECRET_HTTP_400_PROSE"), "{label}: {text}");
+    let failures: Vec<_> = terminal_failures(text).collect();
+    assert_eq!(failures.len(), 1, "{label}: {text}");
+    assert_eq!(failures[0].downstream_status, 400, "{label}: {text}");
+    assert_eq!(failures[0].upstream_status, Some(400), "{label}: {text}");
+    let request_id = failures[0].trace.bridge_request_id.as_str();
+
+    let compact_attempts: Vec<_> = text
+        .lines()
+        .filter_map(|line| match serde_json::from_str::<Event>(line).unwrap() {
+            Event::UpstreamAttempt {
+                trace,
+                upstream_endpoint: crate::codex_upstream::UpstreamEndpoint::ResponsesCompact,
+                ..
+            } if trace.bridge_request_id == request_id => {
+                assert!(line.contains(expected_compact_marker), "{label}: {line}");
+                Some(trace.attempt)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        compact_attempts,
+        (1..=expected_compact_attempts).collect::<Vec<_>>(),
+        "{label}: {text}"
+    );
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::CompactRecoveryFailed { ref trace, .. }
+                if trace.bridge_request_id == request_id
+                    && line.contains(expected_compact_marker)
+        )),
+        "{label}: expected compact_recovery_failed: {text}"
+    );
+    assert!(
+        text.lines().any(|line| matches!(
+            serde_json::from_str::<Event>(line).unwrap(),
+            Event::UpstreamAttempt {
+                ref trace,
+                upstream_endpoint: crate::codex_upstream::UpstreamEndpoint::Responses,
+                ..
+            } if trace.bridge_request_id == request_id
+                && line.contains(r#""upstream_status":400"#)
+        )),
+        "{label}: expected triggering responses 400 attempt: {text}"
+    );
+}
+
+#[test]
+fn http_400_context_length_exceeded_with_compact_404_503_and_malformed_returns_400() {
+    let compact_404_body = r#"{"detail":"Not Found"}"#;
+    let compact_404 = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\ncf-ray: ray_http400_c404-SJC\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{compact_404_body}",
+        compact_404_body.len()
+    )
+    .into_bytes();
+    let compact_503 = || {
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec()
+    };
+    let compact_malformed = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\nnot valid json".to_vec();
+
+    assert_http_400_compact_failure_case(
+        "compact-404",
+        vec![compact_404],
+        1,
+        r#""upstream_status":404"#,
+    );
+    // #3591 classifies 503 as Transient, so `compact()` retries up to its
+    // clamped 3-attempt cap before surfacing the triggering 400.
+    assert_http_400_compact_failure_case(
+        "compact-503",
+        vec![compact_503(), compact_503(), compact_503()],
+        3,
+        r#""upstream_status":503"#,
+    );
+    assert_http_400_compact_failure_case(
+        "compact-malformed",
+        vec![compact_malformed],
+        1,
+        r#""kind":"compact_malformed""#,
     );
 }

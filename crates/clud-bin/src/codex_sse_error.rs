@@ -125,7 +125,12 @@ impl InBandFailure {
     pub(crate) fn client_message(&self) -> &'static str {
         match self.category {
             Category::ContextLength => "upstream rejected this request because its context is too long",
-            Category::Policy => "upstream rejected this request due to provider policy",
+            Category::Policy if self.code == Some(ErrorCode::CyberPolicy) => {
+                "upstream rejected this request due to provider policy (cyber_policy); this is not retryable as-is -- rephrase or omit the flagged content, or switch providers with --claude"
+            }
+            Category::Policy => {
+                "upstream rejected this request due to provider policy; this is not retryable as-is -- rephrase or omit the flagged content, or switch providers with --claude"
+            }
             Category::ModelNotFound => "upstream rejected the selected Codex model",
             Category::MalformedRequest => "upstream rejected an unsupported or malformed bridge request",
             Category::UnknownInvalidRequest => "upstream rejected the request as invalid (unclassified; enable CLUD_CODEX_BRIDGE_DEBUG=1 for a safe diagnostic)",

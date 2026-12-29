@@ -3,7 +3,9 @@
 use super::{new_message_id, SharedBridgeLog, UpstreamError};
 use crate::codex_auth::{REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY};
 use crate::codex_sse::ProviderKind;
-use crate::codex_upstream::{CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED};
+use crate::codex_upstream::{
+    CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED, STREAM_ENDED_BEFORE_TERMINAL,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -30,6 +32,7 @@ pub(super) enum Reason {
     Connect,
     Read,
     ReadTimeout,
+    PrematureEof,
     Unknown,
 }
 
@@ -44,6 +47,7 @@ pub(super) fn reason(error: &UpstreamError) -> Option<Reason> {
         Transport("connection failed") => Reason::Connect,
         Transport("read failed") => Reason::Read,
         Transport("read timed out") => Reason::ReadTimeout,
+        Transport(STREAM_ENDED_BEFORE_TERMINAL) => Reason::PrematureEof,
         Credentials(_) | Transport(_) => Reason::Unknown,
         _ => return None,
     })
@@ -93,6 +97,10 @@ pub(super) struct Record {
     pub event: Event,
 }
 
+fn default_upstream_endpoint() -> crate::codex_upstream::UpstreamEndpoint {
+    crate::codex_upstream::UpstreamEndpoint::Responses
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(super) enum Event {
@@ -103,10 +111,18 @@ pub(super) enum Event {
     UpstreamAttempt {
         #[serde(flatten)]
         trace: TraceFields,
+        #[serde(default = "default_upstream_endpoint")]
+        upstream_endpoint: crate::codex_upstream::UpstreamEndpoint,
         reason: Option<Reason>,
         budget: u32,
         decision: Decision,
         backoff_ms: Option<u64>,
+    },
+    CompactRecoveryFailed {
+        #[serde(flatten)]
+        trace: TraceFields,
+        conversation_scope: String,
+        reason: Option<Reason>,
     },
     InBandUpstreamFailure {
         ts_ms: u64,
@@ -130,7 +146,7 @@ pub(super) enum Phase {
     Unknown,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Decision {
     Retry,

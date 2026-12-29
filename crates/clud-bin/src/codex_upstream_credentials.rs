@@ -582,8 +582,9 @@ pub struct StreamOutcome {
     pub bytes: usize,
 }
 
-pub(super) type RetryObserver =
-    std::sync::Arc<dyn Fn(&UpstreamError, u32, u32, Option<Duration>) + Send + Sync>;
+pub(super) type RetryObserver = std::sync::Arc<
+    dyn Fn(UpstreamEndpoint, &UpstreamError, u32, u32, Option<Duration>) + Send + Sync,
+>;
 
 #[cfg(test)]
 mod preflight_tests {
