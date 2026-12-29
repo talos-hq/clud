@@ -403,36 +403,73 @@ pub(crate) struct Granted {
     pub facts: super::sudo_grant::Facts,
 }
 
+/// Masked prompt backend selected for `clud sudo` via `CLUD_SUDO_PROMPT` (#3599).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PromptBackend {
+    Lokr,
+    Askpass,
+}
+
+pub(crate) fn prompt_backend_from_env(value: Option<&str>) -> PromptBackend {
+    match value.map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("askpass") => PromptBackend::Askpass,
+        _ => PromptBackend::Lokr,
+    }
+}
+
+fn prompt_backend() -> PromptBackend {
+    prompt_backend_from_env(crate::env::EnvKey::CludSudoPrompt.var().ok().as_deref())
+}
+
 /// Where the passwords for one `sudo -S -v` come from, in the fallback
 /// order of spec 5.4: one lokr window, then (Linux) the user's
-/// `SUDO_ASKPASS` program, then nothing (exit 5). Test fixtures keep the
-/// single-shot acquisition.
+/// `SUDO_ASKPASS` program, then nothing (exit 5). `CLUD_SUDO_PROMPT=askpass`
+/// selects `SUDO_ASKPASS` directly on Linux and fails closed when unavailable.
+/// Test fixtures keep the single-shot acquisition.
 struct Asker<'a> {
     options: &'a SudoOptions,
     facts: super::sudo_grant::Facts,
+    backend: PromptBackend,
     window: Option<super::session::Window>,
     askpass: Option<std::path::PathBuf>,
+    using_askpass: bool,
     /// The duration picked with the latest password.
     choice: super::sudo_grant::Choice,
 }
 
 impl<'a> Asker<'a> {
     fn new(options: &'a SudoOptions, facts: super::sudo_grant::Facts) -> Self {
+        Self::with_backend(options, facts, prompt_backend(), askpass_program())
+    }
+
+    fn with_backend(
+        options: &'a SudoOptions,
+        facts: super::sudo_grant::Facts,
+        backend: PromptBackend,
+        askpass: Option<std::path::PathBuf>,
+    ) -> Self {
         Self {
             options,
             facts,
+            backend,
             window: None,
-            askpass: None,
+            askpass,
+            using_askpass: false,
             choice: super::sudo_grant::Choice::Once,
         }
     }
 
     /// The password for attempt `attempt` (1-based).
     fn ask(&mut self, attempt: u32, account: Option<&str>) -> Result<Secret, Failure> {
+        if self.backend == PromptBackend::Askpass {
+            let program = self.askpass.as_deref().ok_or(Failure::Unavailable)?;
+            return askpass(program, self.options, account);
+        }
         if super::test_mode() && std::env::var_os("CLUD_TEST_LOKR_BINARY").is_none() {
             return super::acquire_with(&prompt_options(self.options, attempt), super::acquire);
         }
-        if let Some(program) = &self.askpass {
+        if self.using_askpass {
+            let program = self.askpass.as_deref().ok_or(Failure::Unavailable)?;
             return askpass(program, self.options, account);
         }
         if let Some(window) = &mut self.window {
@@ -460,9 +497,9 @@ impl<'a> Asker<'a> {
                 Ok(answer.secret)
             }
             Err(error @ Failure::Unavailable) => {
-                let program = askpass_program().ok_or(error)?;
-                let secret = askpass(&program, self.options, account);
-                self.askpass = Some(program);
+                let program = self.askpass.as_deref().ok_or(error)?;
+                let secret = askpass(program, self.options, account);
+                self.using_askpass = true;
                 secret
             }
             Err(error) => Err(error),
@@ -524,14 +561,30 @@ impl<'a> Asker<'a> {
     }
 }
 
+pub(crate) fn resolve_askpass_program(
+    raw: Option<std::ffi::OsString>,
+    is_linux: bool,
+    allow_real_ui: bool,
+) -> Option<std::path::PathBuf> {
+    if !is_linux || !allow_real_ui {
+        return None;
+    }
+    let raw = raw?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(raw);
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
 /// `SUDO_ASKPASS`, when set to an executable file (Linux only, spec 5.4).
 fn askpass_program() -> Option<std::path::PathBuf> {
     // Tests never reach a real desktop dialog through the user's askpass.
-    if !crate::platform::host::LINUX || super::real_ui_disabled() || super::test_mode() {
-        return None;
-    }
-    let path = std::path::PathBuf::from(std::env::var_os("SUDO_ASKPASS")?);
-    (path.is_absolute() && path.is_file()).then_some(path)
+    resolve_askpass_program(
+        crate::env::EnvKey::SudoAskpass.get_os(),
+        crate::platform::host::LINUX,
+        !super::real_ui_disabled() && !super::test_mode(),
+    )
 }
 
 /// Run the user's askpass program and read one line from its stdout into
@@ -806,6 +859,51 @@ pub(crate) const EXIT_PROMPT_TIMEOUT: i32 = 4;
 /// Exit code when no masked prompt can be shown at all.
 pub(crate) const EXIT_NO_PROMPT: i32 = 5;
 
+/// Name what is missing when no masked prompt could open (#3109, #3599).
+pub(crate) fn unavailable_reason_for(
+    backend: PromptBackend,
+    display: bool,
+    wayland: bool,
+    tty: bool,
+) -> &'static str {
+    if backend == PromptBackend::Askpass {
+        if crate::platform::host::LINUX {
+            "CLUD_SUDO_PROMPT=askpass requires SUDO_ASKPASS to point to an existing executable file (absolute path)"
+        } else {
+            "CLUD_SUDO_PROMPT=askpass requires SUDO_ASKPASS on Linux"
+        }
+    } else {
+        unavailable_reason(display, wayland, tty)
+    }
+}
+
+pub(crate) fn unavailable_message_for(
+    backend: PromptBackend,
+    display: bool,
+    wayland: bool,
+    tty: bool,
+) -> String {
+    let reason = unavailable_reason_for(backend, display, wayland, tty);
+    format!("clud sudo: no masked prompt is available: {reason}. Do not ask for the password in chat; report that sudo could not be authorized here.")
+}
+
+pub(crate) fn timeout_message(
+    host: &str,
+    timeout_secs: u64,
+    is_linux: bool,
+    has_wayland: bool,
+) -> String {
+    let mut message = format!(
+        "clud sudo: nobody answered the sudo prompt on {host} within {timeout_secs}s; nothing was run. The window may be behind other windows; ask the user to watch for it, then retry once."
+    );
+    if is_linux && has_wayland {
+        message.push_str(
+            " On Wayland, if the prompt window did not appear, retry with `env -u WAYLAND_DISPLAY` (X11/XWayland) or set `CLUD_SUDO_PROMPT=askpass` with `SUDO_ASKPASS` pointing to an executable askpass helper.",
+        );
+    }
+    message
+}
+
 /// Name what is missing when no masked prompt could open (#3109).
 pub(crate) fn unavailable_reason(display: bool, wayland: bool, tty: bool) -> &'static str {
     if crate::platform::host::LINUX && !display && !wayland && !tty {
@@ -825,23 +923,24 @@ pub(crate) fn failure_message(error: Failure) -> (i32, String) {
         Failure::Cancelled => (3, "clud sudo: cancelled; nothing was run.".into()),
         Failure::TimedOut => (
             EXIT_PROMPT_TIMEOUT,
-            format!(
-                "clud sudo: nobody answered the sudo prompt on {} within {}s; nothing was run. The window may be behind other windows; ask the user to watch for it, then retry once.",
-                host_name(),
-                super::lokr::prompt_timeout().as_secs()
+            timeout_message(
+                &host_name(),
+                super::lokr::prompt_timeout().as_secs(),
+                crate::platform::host::LINUX,
+                crate::env::EnvKey::WaylandDisplay
+                    .get_os()
+                    .is_some_and(|value| !value.is_empty()),
             ),
         ),
-        Failure::Unavailable => {
-            let reason = unavailable_reason(
-                std::env::var_os("DISPLAY").is_some(),
-                std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        Failure::Unavailable => (
+            EXIT_NO_PROMPT,
+            unavailable_message_for(
+                prompt_backend(),
+                crate::env::EnvKey::Display.is_set(),
+                crate::env::EnvKey::WaylandDisplay.is_set(),
                 has_tty(),
-            );
-            (
-                EXIT_NO_PROMPT,
-                format!("clud sudo: no masked prompt is available: {reason}. Do not ask for the password in chat; report that sudo could not be authorized here."),
-            )
-        }
+            ),
+        ),
         Failure::Stalled => (
             1,
             format!(
@@ -1303,5 +1402,173 @@ mod tests {
             }
             other => panic!("expected immediate prompt line, got {other:?}"),
         }
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "clud-sudo-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn prompt_backend_env_parses_askpass_override_and_defaults_to_lokr() {
+        assert_eq!(
+            crate::env::EnvKey::CludSudoPrompt.name(),
+            "CLUD_SUDO_PROMPT"
+        );
+        assert_eq!(prompt_backend_from_env(None), PromptBackend::Lokr);
+        assert_eq!(prompt_backend_from_env(Some("")), PromptBackend::Lokr);
+        assert_eq!(prompt_backend_from_env(Some("   ")), PromptBackend::Lokr);
+        assert_eq!(prompt_backend_from_env(Some("lokr")), PromptBackend::Lokr);
+        assert_eq!(prompt_backend_from_env(Some("LOKR")), PromptBackend::Lokr);
+        assert_eq!(
+            prompt_backend_from_env(Some("askpass")),
+            PromptBackend::Askpass
+        );
+        assert_eq!(
+            prompt_backend_from_env(Some("ASKPASS")),
+            PromptBackend::Askpass
+        );
+        assert_eq!(
+            prompt_backend_from_env(Some("  askpass  ")),
+            PromptBackend::Askpass
+        );
+    }
+
+    #[test]
+    fn askpass_override_runs_valid_executable_script_directly_bypassing_lokr() {
+        if !crate::platform::host::LINUX {
+            return;
+        }
+        let dir = TempDir::new("askpass-ok");
+        let script = dir.path().join("fake-askpass.sh");
+        let sentinel = dir.path().join("prompt-arg.txt");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nprintf 'synthetic-askpass-secret\\n'\n",
+                sentinel.display()
+            ),
+        )
+        .expect("write askpass fixture");
+        crate::platform::runner::mark_executable_for_test(&script);
+
+        let resolved = resolve_askpass_program(Some(script.clone().into_os_string()), true, true);
+        assert_eq!(resolved.as_deref(), Some(script.as_path()));
+        // Test-mode / non-Linux guards stay fail-closed.
+        assert_eq!(
+            resolve_askpass_program(Some(script.clone().into_os_string()), true, false),
+            None
+        );
+        assert_eq!(
+            resolve_askpass_program(Some(script.into_os_string()), false, true),
+            None
+        );
+
+        let options =
+            SudoOptions::try_parse_from(["sudo", "--", "id", "-u"]).expect("parse sudo options");
+        let mut asker = Asker::with_backend(
+            &options,
+            super::super::sudo_grant::Facts::default(),
+            PromptBackend::Askpass,
+            resolved,
+        );
+        let secret = asker
+            .ask(1, Some("alice"))
+            .expect("askpass backend should return line directly without lokr");
+        assert_eq!(secret.as_str(), "synthetic-askpass-secret");
+        assert!(asker.window.is_none(), "lokr window must not be opened");
+        let prompt_arg = std::fs::read_to_string(&sentinel).expect("askpass script ran");
+        assert!(prompt_arg.contains("alice"), "{prompt_arg}");
+        assert!(prompt_arg.contains("id -u"), "{prompt_arg}");
+    }
+
+    #[test]
+    fn askpass_override_fails_closed_when_sudo_askpass_is_missing_relative_or_nonexistent() {
+        let dir = TempDir::new("askpass-missing");
+        let missing = dir.path().join("does-not-exist");
+        assert_eq!(resolve_askpass_program(None, true, true), None);
+        assert_eq!(
+            resolve_askpass_program(Some(std::ffi::OsString::from("")), true, true),
+            None
+        );
+        assert_eq!(
+            resolve_askpass_program(
+                Some(std::ffi::OsString::from("relative/askpass")),
+                true,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_askpass_program(Some(missing.into_os_string()), true, true),
+            None
+        );
+        assert_eq!(
+            resolve_askpass_program(Some(dir.path().as_os_str().to_os_string()), true, true),
+            None
+        );
+
+        let options = SudoOptions::try_parse_from(["sudo", "--", "id"]).expect("parse");
+        let mut asker = Asker::with_backend(
+            &options,
+            super::super::sudo_grant::Facts::default(),
+            PromptBackend::Askpass,
+            None,
+        );
+        assert_eq!(asker.ask(1, Some("alice")), Err(Failure::Unavailable));
+
+        let message = unavailable_message_for(PromptBackend::Askpass, true, true, false);
+        assert!(message.contains("CLUD_SUDO_PROMPT=askpass"), "{message}");
+        assert!(message.contains("SUDO_ASKPASS"), "{message}");
+    }
+
+    #[test]
+    fn timeout_message_includes_wayland_fallback_hint_only_when_wayland_is_active_on_linux() {
+        let with_wayland = timeout_message("devbox", 300, true, true);
+        assert!(
+            with_wayland.contains("nobody answered the sudo prompt on devbox within 300s"),
+            "{with_wayland}"
+        );
+        assert!(with_wayland.contains("WAYLAND_DISPLAY"), "{with_wayland}");
+        assert!(
+            with_wayland.contains("CLUD_SUDO_PROMPT=askpass"),
+            "{with_wayland}"
+        );
+        assert!(with_wayland.contains("SUDO_ASKPASS"), "{with_wayland}");
+
+        let without_wayland = timeout_message("devbox", 300, true, false);
+        assert!(
+            !without_wayland.contains("WAYLAND_DISPLAY"),
+            "{without_wayland}"
+        );
+        assert!(
+            !without_wayland.contains("SUDO_ASKPASS"),
+            "{without_wayland}"
+        );
+
+        let non_linux = timeout_message("macbox", 300, false, true);
+        assert!(!non_linux.contains("WAYLAND_DISPLAY"), "{non_linux}");
+        assert!(!non_linux.contains("SUDO_ASKPASS"), "{non_linux}");
     }
 }

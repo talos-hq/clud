@@ -334,6 +334,7 @@ env_keys! {
     CludStubMarker = "CLUD_STUB_MARKER": String, owned, internal, CludSession, "Clud internal variable `CLUD_STUB_MARKER`.";
     CludSubscriptionProvider = "CLUD_SUBSCRIPTION_PROVIDER": String, owned, public, CludSession, "Clud configuration variable `CLUD_SUBSCRIPTION_PROVIDER`.";
     CludSudoNotifyCommands = "CLUD_SUDO_NOTIFY_COMMANDS": Bool, owned, public, CludSession, "Clud configuration variable `CLUD_SUDO_NOTIFY_COMMANDS`.";
+    CludSudoPrompt = "CLUD_SUDO_PROMPT": Enum, owned, public, CludSession, "Select the masked prompt backend for `clud sudo` (`lokr` default or `askpass` on Linux).";
     CludSudoRememberSecs = "CLUD_SUDO_REMEMBER_SECS": DurationSecs, owned, public, CludSession, "Clud configuration variable `CLUD_SUDO_REMEMBER_SECS`.";
     CludSudoTestExe = "CLUD_SUDO_TEST_EXE": String, owned, internal, CludSession, "Clud internal variable `CLUD_SUDO_TEST_EXE`.";
     CludTarget = "CLUD_TARGET": String, owned, internal, CludSession, "Clud internal variable `CLUD_TARGET`.";
