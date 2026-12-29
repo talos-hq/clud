@@ -495,6 +495,11 @@ TIER2_KERNEL_SURFACE_RULES: tuple[PartitionRule, ...] = (
         "fclonefileat/copyfile syscall (ENOSYS on Darling overlayfs)",
     ),
     PartitionRule(
+        "loop_console::tests::broken_stderr_pipe_teardown_paths_do_not_panic_or_crash_3583",
+        "signals",
+        "subprocess spawn with broken stderr pipe hits SIGPIPE (-13) under Darling (#3583)",
+    ),
+    PartitionRule(
         "orphan_reaper",
         "process_fork",
         "live process-group orphan reaper",
