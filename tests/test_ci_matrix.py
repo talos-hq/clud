@@ -352,7 +352,7 @@ def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
     assert "ci_lint precheck --local --repo ." in ci_ok
     precheck, verify = ci_ok.split("- name: Check results", 1)
     assert (
-        "fromJSON(needs.static.outputs.plan).run_build_linux_x64"
+        "fromJSON(needs.static.outputs.plan || '{}').run_build_linux_x64"
         in precheck.split("- name: Policy precheck (ci-lint)", 1)[1]
     )
     assert "run_build_linux_x64" not in verify
