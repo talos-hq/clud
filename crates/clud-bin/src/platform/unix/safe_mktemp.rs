@@ -55,7 +55,7 @@ pub(crate) fn create(
         session_id: session,
         path: target.display().to_string(),
         kind: crate::gc::CreatedKind::Dir,
-        role: request.role.clone(),
+        role: request.role.clone().into(),
         created_unix: request.now_unix,
         dev: Some(identity.0),
         ino: Some(identity.1),

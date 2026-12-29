@@ -13,9 +13,6 @@
     "ci/attest_queue.py": {
       "STR001": 1
     },
-    "ci/auto_tag.py": {
-      "STR001": 5
-    },
     "ci/banned_cross_tools.py": {
       "STR001": 1
     },
@@ -42,9 +39,6 @@
     },
     "ci/check_wheel_modes.py": {
       "STR001": 1
-    },
-    "ci/ci_matrix.py": {
-      "STR001": 15
     },
     "ci/docker/l4_sudo_matrix/guest_suite.py": {
       "STR001": 24
@@ -75,9 +69,6 @@
     },
     "ci/platforms/__init__.py": {
       "STR001": 8
-    },
-    "ci/public_release.py": {
-      "STR001": 3
     },
     "ci/publish.py": {
       "STR001": 2
@@ -161,7 +152,7 @@
       "STR001": 16
     },
     "crates/clud-bin/assets/tools/github/pr_merge_watch.py": {
-      "STR001": 87
+      "STR001": 47
     },
     "crates/clud-bin/assets/tools/github/pr_status.py": {
       "STR001": 1
@@ -171,9 +162,6 @@
     },
     "crates/clud-bin/assets/tools/grind/detect_gate.py": {
       "STR001": 9
-    },
-    "crates/clud-bin/assets/tools/grind/lint_workflow.py": {
-      "STR001": 32
     },
     "crates/clud-bin/assets/tools/hooks/uv_run_hook_guard.py": {
       "STR001": 1

@@ -80,6 +80,24 @@ impl std::fmt::Display for HostArch {
     }
 }
 
+/// Compile-time host CPU architecture, centralized once at the platform root
+/// and re-exported by `platform::unix::host` and `platform::windows::host`.
+#[must_use]
+pub const fn host_arch() -> HostArch {
+    #[cfg(target_arch = "x86_64")]
+    {
+        HostArch::X86_64
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        HostArch::Aarch64
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        HostArch::Other(std::env::consts::ARCH)
+    }
+}
+
 /// Validated Windows named-pipe leaf name that assembles `\\.\pipe\<name>`
 /// once, rejecting empty names, pre-prefixed `\\.\pipe\` paths, NUL bytes, and
 /// path separators (`\` or `/`) (#3553).

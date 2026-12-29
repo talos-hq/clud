@@ -1,23 +1,6 @@
 //! Shared POSIX CPU-feature probe and arch facts used by `linux::host` and `macos::host`.
 
-pub use super::super::{HostArch, HostOs};
-
-/// Compile-time host CPU architecture.
-#[must_use]
-pub const fn host_arch() -> HostArch {
-    #[cfg(target_arch = "x86_64")]
-    {
-        HostArch::X86_64
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        HostArch::Aarch64
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        HostArch::Other(std::env::consts::ARCH)
-    }
-}
+pub use super::super::{host_arch, HostArch, HostOs};
 
 /// x86_64 instruction set features commonly required by precompiled native
 /// runtimes (x86-64-v2/Bun baseline plus AVX/AVX2) that are absent on this

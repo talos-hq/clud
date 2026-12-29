@@ -297,13 +297,17 @@ impl UnifiedGatewayConfig {
             return None;
         }
         let routing = self.upstream_routing.as_ref()?;
-        let mut document: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(body).ok()?;
-        document.insert(
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct OpenRouterRequestEnvelope {
+            #[serde(flatten)]
+            fields: serde_json::Map<String, serde_json::Value>,
+        }
+        let mut envelope: OpenRouterRequestEnvelope = serde_json::from_slice(body).ok()?;
+        envelope.fields.insert(
             "provider".to_string(),
             serde_json::to_value(routing).expect("routing contains only JSON values"),
         );
-        serde_json::to_vec(&serde_json::Value::Object(document)).ok()
+        serde_json::to_vec(&envelope).ok()
     }
 
     /// Point every unified proxy destination at the deterministic foreground
@@ -1680,6 +1684,32 @@ fn route_count_tokens(
     serve_unified_count_tokens(stream, connection, &body, conversation_key, &parsed.headers);
 }
 
+/// Typed header probe for `/v1/responses` and `/v1/completions` routing (DCT).
+#[derive(serde::Deserialize)]
+struct ModelStreamHeader {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    stream: Option<bool>,
+}
+
+/// Typed top-level JSON object envelope decoded at HTTP ingress boundaries (DCT).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct JsonObjectBody {
+    #[serde(flatten)]
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl JsonObjectBody {
+    fn into_value(self) -> serde_json::Value {
+        serde_json::Value::Object(self.fields)
+    }
+}
+
+fn decode_json_object_body(body: &[u8]) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_slice::<JsonObjectBody>(body).map(JsonObjectBody::into_value)
+}
+
 /// `POST /v1/messages`: one model turn, through the unified gateway or the
 /// Codex discovery translator.
 fn route_messages(
@@ -1697,7 +1727,7 @@ fn route_messages(
     let Some(body) = read_request_body(stream, connection, parsed, "request_body") else {
         return;
     };
-    let mut json: serde_json::Value = match serde_json::from_slice(&body) {
+    let mut json = match decode_json_object_body(&body) {
         Ok(json) => json,
         Err(_) => {
             record_rejection(log, 400, "invalid_json");
@@ -1777,7 +1807,7 @@ fn route_chat_completions(
     let Some(body) = read_request_body(stream, connection, parsed, "request_body") else {
         return;
     };
-    let request: serde_json::Value = match serde_json::from_slice(&body) {
+    let request = match decode_json_object_body(&body) {
         Ok(request) => request,
         Err(_) => {
             record_rejection(log, 400, "invalid_json");
@@ -1818,8 +1848,7 @@ fn route_chat_completions(
     // (`payload_helpers.go`: `ApplyPayloadConfigWithRequest`). Do the same on
     // the translated Messages body so a rule can target chat callers only
     // (`from-protocol: openai`) instead of every Messages request.
-    let (translated, rules_outcome) = match serde_json::from_slice::<serde_json::Value>(&translated)
-    {
+    let (translated, rules_outcome) = match decode_json_object_body(&translated) {
         Ok(mut translated_json) => crate::payload_rules::rewrite_body_with_source(
             &model,
             "claude",
@@ -1985,21 +2014,20 @@ fn route_responses(
     let Some(body) = read_request_body(stream, connection, parsed, "request_body") else {
         return;
     };
-    let request: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(request) => request,
+    let header: ModelStreamHeader = match serde_json::from_slice(&body) {
+        Ok(header) => header,
         Err(_) => {
             record_rejection(log, 400, "invalid_json");
             refuse_responses(stream, 400, "request body is not valid JSON");
             return;
         }
     };
-    let Some(model) = request.get("model").and_then(serde_json::Value::as_str) else {
+    let Some(model) = header.model else {
         record_rejection(log, 400, "missing_model");
         refuse_responses(stream, 400, "request is missing a model");
         return;
     };
-    let model = model.to_string();
-    let streaming = request.get("stream").and_then(serde_json::Value::as_bool) == Some(true);
+    let streaming = header.stream == Some(true);
     if !matches!(config.gateway_mode, GatewayMode::Unified(_)) {
         record_rejection(log, 501, "responses_unsupported");
         refuse_responses(
@@ -2161,21 +2189,20 @@ fn route_completions(
     let Some(body) = read_request_body(stream, connection, parsed, "request_body") else {
         return;
     };
-    let request: serde_json::Value = match serde_json::from_slice(&body) {
-        Ok(request) => request,
+    let header: ModelStreamHeader = match serde_json::from_slice(&body) {
+        Ok(header) => header,
         Err(_) => {
             record_rejection(log, 400, "invalid_json");
             refuse_completions(stream, 400, "request body is not valid JSON");
             return;
         }
     };
-    let Some(model) = request.get("model").and_then(serde_json::Value::as_str) else {
+    let Some(model) = header.model else {
         record_rejection(log, 400, "missing_model");
         refuse_completions(stream, 400, "request is missing a model");
         return;
     };
-    let model = model.to_string();
-    let streaming = request.get("stream").and_then(serde_json::Value::as_bool) == Some(true);
+    let streaming = header.stream == Some(true);
     if !matches!(config.gateway_mode, GatewayMode::Unified(_)) {
         record_rejection(log, 501, "completions_unsupported");
         refuse_completions(
@@ -2829,14 +2856,14 @@ fn route_state_json(state: RouteState) -> serde_json::Value {
 /// so after the operator tops up a balance or replaces a key nothing else can
 /// bring it back.
 fn serve_route_clear(stream: &mut BridgeSocket, unified: &UnifiedGatewayConfig, body: &[u8]) {
-    let requested = serde_json::from_slice::<serde_json::Value>(body)
+    #[derive(serde::Deserialize)]
+    struct RouteClearBody {
+        #[serde(default)]
+        route: Option<String>,
+    }
+    let requested = serde_json::from_slice::<RouteClearBody>(body)
         .ok()
-        .and_then(|value| {
-            value
-                .get("route")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        });
+        .and_then(|parsed| parsed.route);
     let route = match requested.as_deref() {
         Some("claude") => Some(ConversationRoute::Claude),
         Some("codex") => Some(ConversationRoute::Codex),
@@ -3341,7 +3368,7 @@ fn serve_unified_messages(
     let (conversations, conversation_key) = side_key
         .as_ref()
         .map_or((conversations, conversation_key), |key| (&side_store, key));
-    let mut request: serde_json::Value = match serde_json::from_slice(body) {
+    let mut request = match decode_json_object_body(body) {
         Ok(request) => request,
         Err(_) => {
             let _ = write_bridge_error(stream, 400);
@@ -3926,7 +3953,7 @@ fn ingress_cached_body(
     }) {
         return None;
     }
-    let mut request: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let mut request = decode_json_object_body(body).ok()?;
     crate::ingress_cache::add_defaults(&mut request);
     serde_json::to_vec(&request).ok()
 }
@@ -3951,7 +3978,7 @@ fn serve_codex_discovery_messages(
     log: Option<&SharedBridgeLog>,
     cache_health: &SharedCacheHealth,
 ) {
-    let mut request: serde_json::Value = match serde_json::from_slice(body) {
+    let mut request = match decode_json_object_body(body) {
         Ok(request) => request,
         Err(_) => {
             let _ = write_bridge_error(stream, 400);
@@ -4231,22 +4258,28 @@ fn serve_messages(stream: &mut BridgeSocket, req: ServeMessagesRequest<'_>) -> P
 /// digest of its system prompt, so repeated side calls of one kind share a
 /// stable cache key without touching the main one.
 fn side_call_key(body: &[u8], main: &ConversationKey) -> Option<ConversationKey> {
-    let request: serde_json::Value = serde_json::from_slice(body).ok()?;
+    #[derive(serde::Deserialize)]
+    struct SideCallRequest {
+        #[serde(default)]
+        tools: Option<Vec<serde::de::IgnoredAny>>,
+        #[serde(default)]
+        thinking: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        context_management: Option<serde::de::IgnoredAny>,
+        #[serde(default)]
+        system: Option<serde_json::Value>,
+    }
+    let request: SideCallRequest = serde_json::from_slice(body).ok()?;
     // Captured from Claude Code 2.1.316: the side call sends `"tools": []`,
     // explicitly empty, without main-turn controls. `--tools ""` main turns
     // still send thinking or context management and must keep canonical history.
-    let explicitly_tool_less = request
-        .get("tools")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(Vec::is_empty);
-    if !explicitly_tool_less
-        || request.get("thinking").is_some()
-        || request.get("context_management").is_some()
-    {
+    let explicitly_tool_less = request.tools.as_ref().is_some_and(Vec::is_empty);
+    if !explicitly_tool_less || request.thinking.is_some() || request.context_management.is_some() {
         return None;
     }
     let system = request
-        .get("system")
+        .system
+        .as_ref()
         .map(ToString::to_string)
         .unwrap_or_default();
     let digest = kernal_api::hash::Sha256Hasher::digest(system.as_bytes());

@@ -10,7 +10,9 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
+from typing import TypedDict, cast
 from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
@@ -24,6 +26,121 @@ from installer.catalog import (
 )
 from installer.releases_manifest import RELEASES_MANIFEST_URL
 from installer.verify_native_assets import verify as verify_native_assets
+
+
+class AssetUploadState(Enum):
+    UPLOADED = "uploaded"
+    OTHER = "other"
+
+
+class PagesDeployOutcome(Enum):
+    SUCCESS = "success"
+    OTHER = "other"
+
+
+# stringly: edge
+def _parse_asset_state(raw: object) -> AssetUploadState:
+    return (
+        AssetUploadState.UPLOADED
+        if raw == AssetUploadState.UPLOADED.value
+        else AssetUploadState.OTHER
+    )
+
+
+# stringly: edge
+def _parse_pages_outcome(raw: str) -> PagesDeployOutcome:
+    return (
+        PagesDeployOutcome.SUCCESS
+        if raw == PagesDeployOutcome.SUCCESS.value
+        else PagesDeployOutcome.OTHER
+    )
+
+
+class AssetRecordDict(TypedDict):
+    id: int
+    size: int
+    digest: str
+
+
+class PriorSnapshotDict(TypedDict):
+    prior_id: int
+    prior_tag: str
+
+
+class AssetSnapshotMap(dict[str, AssetRecordDict]):
+    """Release asset filename -> AssetRecordDict map (PY-002)."""
+
+
+class PrereleaseSnapshotDict(TypedDict):
+    release_id: int
+    tag: str
+    assets: AssetSnapshotMap
+
+
+class ReleaseAssetInputDict(TypedDict, total=False):
+    name: str
+    id: int
+    size: int
+    digest: str
+    state: str | AssetUploadState
+
+
+class ReleaseInputDict(TypedDict, total=False):
+    id: int
+    tag_name: str
+    draft: bool
+    prerelease: bool
+    assets: list[ReleaseAssetInputDict]
+
+
+class CatalogInputDict(TypedDict, total=False):
+    channels: dict[str, str]
+
+
+class SnapshotTagInputDict(TypedDict):
+    prior_tag: str
+    tag: str
+
+
+@dataclass(frozen=True)
+class AssetRecord:
+    """Typed GitHub Release asset metadata snapshot (DCT)."""
+
+    asset_id: int
+    size: int
+    digest: str
+
+    def to_record_dict(self) -> AssetRecordDict:
+        return {"id": self.asset_id, "size": self.size, "digest": self.digest}
+
+
+@dataclass(frozen=True)
+class PriorReleaseSnapshot:
+    """Typed snapshot of the prior stable GitHub Release before promotion (DCT)."""
+
+    prior_id: int
+    prior_tag: str
+
+    def to_record_dict(self) -> PriorSnapshotDict:
+        return {"prior_id": self.prior_id, "prior_tag": self.prior_tag}
+
+
+@dataclass(frozen=True)
+class PrereleaseSnapshot:
+    """Typed snapshot of the prerelease candidate verified before promotion (DCT)."""
+
+    release_id: int
+    tag: str
+    assets: Mapping[str, AssetRecord]
+
+    def to_record_dict(self) -> PrereleaseSnapshotDict:
+        return {
+            "release_id": self.release_id,
+            "tag": self.tag,
+            "assets": AssetSnapshotMap(
+                {name: rec.to_record_dict() for name, rec in self.assets.items()}
+            ),
+        }
 
 
 @dataclass(frozen=True)
@@ -73,54 +190,83 @@ PYPI_MANAGE_URL = "https://pypi.org/manage/project/clud/release"
 _RETRYABLE_API_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
-def capture_prior(latest: dict, catalog: dict, new_tag: str) -> dict:
-    if latest.get("draft") or latest.get("prerelease") or not isinstance(latest.get("id"), int):
+def parse_release_input(raw: object) -> ReleaseInputDict:
+    if not isinstance(raw, Mapping):
+        raise ValueError("release payload must be a mapping")
+    return cast(ReleaseInputDict, raw)
+
+
+def parse_catalog_input(raw: object) -> CatalogInputDict:
+    if not isinstance(raw, Mapping):
+        raise ValueError("catalog payload must be a mapping")
+    return cast(CatalogInputDict, raw)
+
+
+def parse_snapshot_tag_input(raw: object) -> SnapshotTagInputDict:
+    if not isinstance(raw, Mapping):
+        raise ValueError("snapshot payload must be a mapping")
+    return cast(SnapshotTagInputDict, raw)
+
+
+def capture_prior(latest: object, catalog: object, new_tag: str) -> PriorSnapshotDict:
+    latest_doc = parse_release_input(latest)
+    catalog_doc = parse_catalog_input(catalog)
+    latest_id = latest_doc.get("id")
+    if latest_doc.get("draft") or latest_doc.get("prerelease") or not isinstance(latest_id, int):
         raise ValueError("prior latest release is not published stable")
-    prior_tag = latest.get("tag_name")
+    prior_tag = latest_doc.get("tag_name")
     if not isinstance(prior_tag, str):
         raise ValueError("prior latest release has no tag")
     prior_version = prior_tag.removeprefix("v")
-    if catalog.get("channels", {}).get("latest-stable") != prior_version:
+    channels = catalog_doc.get("channels")
+    if not isinstance(channels, Mapping) or channels.get("latest-stable") != prior_version:
         raise ValueError("canonical catalog differs from prior latest release")
     if version_key(new_tag.removeprefix("v")) <= version_key(prior_version):
         raise ValueError("new release must be newer than previous stable")
-    return {"prior_id": latest["id"], "prior_tag": prior_tag}
+    return PriorReleaseSnapshot(prior_id=latest_id, prior_tag=prior_tag).to_record_dict()
 
 
-def asset_snapshot(release: dict) -> dict:
-    assets = release.get("assets")
+def asset_snapshot(release: object) -> AssetSnapshotMap:
+    release_doc = parse_release_input(release)
+    assets = release_doc.get("assets")
     if not isinstance(assets, list) or not assets:
         raise ValueError("release assets are missing")
-    result = {}
+    result: dict[str, AssetRecord] = {}
     for asset in assets:
         name = asset.get("name")
+        asset_id = asset.get("id")
+        size = asset.get("size")
         digest = asset.get("digest")
         if (
             not isinstance(name, str)
             or name in result
-            or not isinstance(asset.get("id"), int)
-            or not isinstance(asset.get("size"), int)
-            or asset["size"] <= 0
+            or not isinstance(asset_id, int)
+            or not isinstance(size, int)
+            or size <= 0
             or not isinstance(digest, str)
             or not digest.startswith("sha256:")
             or len(digest) != 71
-            or asset.get("state") != "uploaded"
+            or _parse_asset_state(asset.get("state")) is not AssetUploadState.UPLOADED
         ):
             raise ValueError("release asset metadata is incomplete or duplicated")
-        result[name] = {"id": asset["id"], "size": asset["size"], "digest": digest}
-    return result
+        result[name] = AssetRecord(asset_id=asset_id, size=size, digest=digest)
+    return AssetSnapshotMap({name: rec.to_record_dict() for name, rec in result.items()})
 
 
-def require_prerelease(release: dict, tag: str, expected: Mapping[str, ExpectedAsset]) -> dict:
+def require_prerelease(
+    release: object, tag: str, expected: Mapping[str, ExpectedAsset]
+) -> PrereleaseSnapshotDict:
+    release_doc = parse_release_input(release)
+    release_id = release_doc.get("id")
     if (
-        release.get("tag_name") != tag
-        or release.get("draft")
-        or release.get("prerelease") is not True
+        release_doc.get("tag_name") != tag
+        or release_doc.get("draft")
+        or release_doc.get("prerelease") is not True
     ):
         raise ValueError("release is not the requested public prerelease")
-    if not isinstance(release.get("id"), int):
+    if not isinstance(release_id, int):
         raise ValueError("public prerelease has no ID")
-    assets = asset_snapshot(release)
+    assets = asset_snapshot(release_doc)
     for name, spec in expected.items():
         size, digest = (spec.size, spec.digest) if isinstance(spec, ExpectedAsset) else spec
         row = assets.get(name)
@@ -128,18 +274,30 @@ def require_prerelease(release: dict, tag: str, expected: Mapping[str, ExpectedA
             raise ValueError(f"missing final native release asset: {name}")
         if row["size"] != size or row["digest"] != f"sha256:{digest}":
             raise ValueError(f"published asset differs from final bytes: {name}")
-    return {"release_id": release["id"], "tag": tag, "assets": assets}
+    records = {
+        name: AssetRecord(asset_id=row["id"], size=row["size"], digest=row["digest"])
+        for name, row in assets.items()
+    }
+    return PrereleaseSnapshot(release_id=release_id, tag=tag, assets=records).to_record_dict()
 
 
-def require_promoted(release: dict, snapshot: dict) -> None:
+def parse_prerelease_snapshot(raw: object) -> PrereleaseSnapshotDict:
+    if not isinstance(raw, Mapping):
+        raise ValueError("prerelease snapshot must be a mapping")
+    return cast(PrereleaseSnapshotDict, raw)
+
+
+def require_promoted(release: object, snapshot: object) -> None:
+    release_doc = parse_release_input(release)
+    snap = parse_prerelease_snapshot(snapshot)
     if (
-        release.get("id") != snapshot["release_id"]
-        or release.get("tag_name") != snapshot["tag"]
-        or release.get("draft")
-        or release.get("prerelease")
+        release_doc.get("id") != snap["release_id"]
+        or release_doc.get("tag_name") != snap["tag"]
+        or release_doc.get("draft")
+        or release_doc.get("prerelease")
     ):
         raise ValueError("release promotion state is wrong")
-    if asset_snapshot(release) != snapshot["assets"]:
+    if asset_snapshot(release_doc) != snap["assets"]:
         raise ValueError("release assets changed during promotion")
 
 
@@ -275,6 +433,7 @@ def api(
     raise AssertionError("unreachable")
 
 
+# stringly: edge
 def _with_cache_buster(url: str, cache_bust: str) -> str:
     parts = urlsplit(url)
     query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "_cb"]
@@ -356,7 +515,10 @@ def snapshot_command(tag: str, output: Path) -> None:
         raise ValueError("release tag already exists")
     latest = api("releases/latest")
     pub = public_catalog()
-    snapshot = {**capture_prior(latest, pub.document, tag), "catalog_sha256": pub.sha256}
+    snapshot = {
+        **capture_prior(cast(ReleaseInputDict, latest), cast(CatalogInputDict, pub.document), tag),
+        "catalog_sha256": pub.sha256,
+    }
     save(output, snapshot)
     if path := os.environ.get("GITHUB_OUTPUT"):
         with Path(path).open("a", encoding="utf-8") as stream:
@@ -388,7 +550,10 @@ def verify_prerelease_command(tag: str, native_dir: Path, prior_path: Path, outp
         for name, verified in expected.items()
     }
     release = release_by_tag(tag)
-    snapshot = {**prior, **require_prerelease(release, tag, expected_assets)}
+    snapshot = {
+        **prior,
+        **require_prerelease(cast(ReleaseInputDict, release), tag, expected_assets),
+    }
     if "installer-candidate-manifest.json" not in snapshot["assets"]:
         raise ValueError("public candidate catalog asset is missing")
     for asset in release["assets"]:
@@ -422,7 +587,8 @@ def promote_command(snapshot: dict) -> None:
     release = release_by_tag(snapshot["tag"])
     if release.get("id") != snapshot["release_id"] or release.get("prerelease") is not True:
         raise ValueError("candidate release changed before promotion")
-    if asset_snapshot(release) != snapshot["assets"]:
+    snap = parse_prerelease_snapshot(snapshot)
+    if asset_snapshot(release) != snap["assets"]:
         raise ValueError("candidate assets changed before promotion")
     api(
         f"releases/{snapshot['release_id']}",
@@ -454,11 +620,12 @@ def _pages_origin_latest(url: str, nonce: str) -> PagesOriginLatest:
     return PagesOriginLatest(version=str(version) if version is not None else None, meta=pub.meta)
 
 
-def _check_pages_before_demote(snapshot: dict, pages_deploy_outcome: str) -> None:
+def _check_pages_before_demote(snapshot: object, pages_deploy_outcome: str) -> None:
     """Prevent GitHub/Pages split-brain when deploy-pages fails (#3116)."""
-    if pages_deploy_outcome == "success":
+    if _parse_pages_outcome(pages_deploy_outcome) is PagesDeployOutcome.SUCCESS:
         return
-    prior_version = snapshot["prior_tag"].removeprefix("v")
+    snap = parse_snapshot_tag_input(snapshot)
+    prior_version = snap["prior_tag"].removeprefix("v")
     nonce = f"pre-demote-{int(time.time())}"
     install = _pages_origin_latest(ONLINE_URL, nonce)
     releases = _pages_origin_latest(RELEASES_MANIFEST_URL, nonce)
@@ -471,7 +638,7 @@ def _check_pages_before_demote(snapshot: dict, pages_deploy_outcome: str) -> Non
         )
         return
     raise ValueError(
-        f"refusing to demote GitHub Release {snapshot['tag']!r} after deploy-pages "
+        f"refusing to demote GitHub Release {snap['tag']!r} after deploy-pages "
         f"outcome={pages_deploy_outcome!r} to avoid split-brain: Pages install/manifest.json="
         f"{install.version!r}{_format_http_meta(install.meta)}, Pages releases/manifest.json="
         f"{releases.version!r}{_format_http_meta(releases.meta)}, expected prior {prior_version!r}"
@@ -479,7 +646,7 @@ def _check_pages_before_demote(snapshot: dict, pages_deploy_outcome: str) -> Non
 
 
 def rollback_command(snapshot: dict, *, pages_deploy_outcome: str = "success") -> None:
-    _check_pages_before_demote(snapshot, pages_deploy_outcome)
+    _check_pages_before_demote(cast(SnapshotTagInputDict, snapshot), pages_deploy_outcome)
     release = release_by_tag(snapshot["tag"])
     if release.get("id") != snapshot["release_id"]:
         raise ValueError("rollback candidate release ID changed")

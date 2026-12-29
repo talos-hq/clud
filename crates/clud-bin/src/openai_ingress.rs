@@ -751,15 +751,49 @@ impl MessagesUsage {
     }
 }
 
+/// Typed Anthropic `stop_reason` parsed at the stream boundary (STR-01).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum AnthropicStopReason {
+    #[default]
+    None,
+    EndTurn,
+    StopSequence,
+    ToolUse,
+    MaxTokens,
+    ModelContextWindowExceeded,
+    Refusal,
+    Sensitive,
+    Other,
+}
+
+impl AnthropicStopReason {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "" => Self::None,
+            "end_turn" => Self::EndTurn,
+            "stop_sequence" => Self::StopSequence,
+            "tool_use" => Self::ToolUse,
+            "max_tokens" => Self::MaxTokens,
+            "model_context_window_exceeded" => Self::ModelContextWindowExceeded,
+            "refusal" => Self::Refusal,
+            "sensitive" => Self::Sensitive,
+            _ => Self::Other,
+        }
+    }
+
+    fn to_openai_finish_reason(self) -> &'static str {
+        match self {
+            Self::ToolUse => "tool_calls",
+            Self::MaxTokens | Self::ModelContextWindowExceeded => "length",
+            Self::Refusal | Self::Sensitive => "content_filter",
+            Self::None | Self::EndTurn | Self::StopSequence | Self::Other => "stop",
+        }
+    }
+}
+
 /// Anthropic `stop_reason` → OpenAI `finish_reason`, upstream's table.
 pub fn finish_reason(stop_reason: &str) -> &'static str {
-    match stop_reason {
-        "end_turn" | "stop_sequence" => "stop",
-        "tool_use" => "tool_calls",
-        "max_tokens" | "model_context_window_exceeded" => "length",
-        "refusal" | "sensitive" => "content_filter",
-        _ => "stop",
-    }
+    AnthropicStopReason::parse(stop_reason).to_openai_finish_reason()
 }
 
 fn now_seconds() -> u64 {
@@ -888,7 +922,7 @@ pub struct ChatStreamTranslator {
     model: String,
     id: String,
     created: u64,
-    stop_reason: String,
+    stop_reason: AnthropicStopReason,
     usage: MessagesUsage,
     pending: std::collections::BTreeMap<u64, PendingToolCall>,
     reasoning_blocks: std::collections::BTreeMap<u64, Value>,
@@ -903,7 +937,7 @@ impl ChatStreamTranslator {
             model: model.into(),
             id: String::new(),
             created: 0,
-            stop_reason: String::new(),
+            stop_reason: AnthropicStopReason::None,
             usage: MessagesUsage::default(),
             pending: std::collections::BTreeMap::new(),
             reasoning_blocks: std::collections::BTreeMap::new(),
@@ -1118,14 +1152,10 @@ impl ChatStreamTranslator {
             .and_then(|delta| delta.get("stop_reason"))
             .and_then(Value::as_str)
         {
-            self.stop_reason = reason.to_string();
+            self.stop_reason = AnthropicStopReason::parse(reason);
         }
         self.usage.merge(event.get("usage"));
-        let mapped = if self.stop_reason.is_empty() {
-            "stop"
-        } else {
-            finish_reason(&self.stop_reason)
-        };
+        let mapped = self.stop_reason.to_openai_finish_reason();
         let mut chunk = self.chunk(json!({}), Some(mapped));
         if event.get("usage").is_some() {
             chunk["usage"] = self.usage.openai();

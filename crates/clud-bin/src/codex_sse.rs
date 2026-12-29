@@ -588,9 +588,15 @@ impl StreamTranslator {
         }
         // Ignore non-JSON sentinels (`[DONE]`). Search-only text/refusals are
         // buffered until we know whether the provider actually ran a search.
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&frame.data) else {
+        #[derive(serde::Deserialize)]
+        struct SseEventEnvelope {
+            #[serde(flatten)]
+            fields: serde_json::Map<String, serde_json::Value>,
+        }
+        let Ok(envelope) = serde_json::from_str::<SseEventEnvelope>(&frame.data) else {
             return Vec::new();
         };
+        let value = serde_json::Value::Object(envelope.fields);
         let kind = value["type"]
             .as_str()
             .or(frame.event.as_deref())

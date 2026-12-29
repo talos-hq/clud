@@ -160,6 +160,72 @@ impl CreatedKind {
     }
 }
 
+/// Typed creator role recorded in the creation ledger (STR-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatorRole {
+    Agent,
+    Other(String),
+}
+
+impl CreatorRole {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Agent => "agent",
+            Self::Other(other) => other,
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "agent" => Self::Agent,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
+impl std::fmt::Display for CreatorRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(Self::as_str(self))
+    }
+}
+
+impl PartialEq<&str> for CreatorRole {
+    fn eq(&self, other: &&str) -> bool {
+        Self::as_str(self) == *other
+    }
+}
+
+impl From<&str> for CreatorRole {
+    fn from(value: &str) -> Self {
+        Self::parse(value)
+    }
+}
+
+impl From<String> for CreatorRole {
+    fn from(value: String) -> Self {
+        if value == "agent" {
+            Self::Agent
+        } else {
+            Self::Other(value)
+        }
+    }
+}
+
+impl Serialize for CreatorRole {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(Self::as_str(self))
+    }
+}
+
+impl<'de> Deserialize<'de> for CreatorRole {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::from(raw))
+    }
+}
+
 /// One creation-ledger row (the `created` row kind, #1666): a path a clud
 /// helper created for `session_id`, with the identity it had at creation.
 /// `dev`/`ino`/`uid` are `None` where the platform has no stable identity
@@ -171,7 +237,7 @@ pub struct CreatedEntry {
     pub path: String,
     pub kind: CreatedKind,
     /// The creating role (`agent`, `grind-editor`, ...).
-    pub role: String,
+    pub role: CreatorRole,
     pub created_unix: i64,
     #[serde(default)]
     pub dev: Option<u64>,

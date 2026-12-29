@@ -23,6 +23,43 @@ from ci.path_routing import RouteSelection, route_changed_files
 from ci.windows_sensitive import windows_reasons
 
 
+class CiEvent(Enum):
+    WORKFLOW_DISPATCH = "workflow_dispatch"
+    SCHEDULE = "schedule"
+    PUSH = "push"
+    MERGE_GROUP = "merge_group"
+    PULL_REQUEST = "pull_request"
+    OTHER = "other"
+
+
+class DispatchTier(Enum):
+    FULL = "full"
+    OTHER = "other"
+
+
+# stringly: edge
+def _parse_ci_event(raw: str) -> CiEvent:
+    for member in CiEvent:
+        if member is not CiEvent.OTHER and member.value == raw:
+            return member
+    return CiEvent.OTHER
+
+
+# stringly: edge
+def _parse_dispatch_tier(raw: str) -> DispatchTier:
+    return DispatchTier.FULL if raw == DispatchTier.FULL.value else DispatchTier.OTHER
+
+
+# stringly: edge
+def _is_windows_x64_target(target: Target) -> bool:
+    return target.triple == "x86_64-pc-windows-msvc"
+
+
+# stringly: edge
+def _is_linux_wheel_target(target: Target) -> bool:
+    return "windows" not in target.triple and "apple-darwin" not in target.triple
+
+
 # `zigbuild` is gone: the strategy was retired when soldr took ownership of
 # the Linux cross (#859); `ci/xbuild.py::cargo_argv` refuses it structurally.
 # `native` remains only as xbuild's local-development default — no CI lane
@@ -171,20 +208,25 @@ def resolve_tier(  # noqa: C901
     provenance_verified: bool = False,
 ) -> Mode:
     """Pick CI coverage; manual full runs need proven source provenance."""
-    if event_name == "workflow_dispatch":
-        if dispatch_tier != "full" or not candidate_sha or len(candidate_sha) != 40:
+    event = _parse_ci_event(event_name)
+    if event is CiEvent.WORKFLOW_DISPATCH:
+        if (
+            _parse_dispatch_tier(dispatch_tier) is not DispatchTier.FULL
+            or not candidate_sha
+            or len(candidate_sha) != 40
+        ):
             raise ValueError("full dispatch requires a 40-character candidate SHA")
         if not provenance_verified:
             raise ValueError("full dispatch requires verified source/workflow provenance")
         return Mode.FULL
     # The nightly native run on main (#1849): every lane, no labels to read.
-    if event_name == "schedule":
+    if event is CiEvent.SCHEDULE:
         return Mode.FULL
     # A merge-queue group gets the lanes a main push gets (#2125): native
     # coverage stays on the nightly run, ci-full labels and releases.
-    if event_name in ("push", "merge_group"):
+    if event in (CiEvent.PUSH, CiEvent.MERGE_GROUP):
         return Mode.MINIMAL
-    if event_name != "pull_request":
+    if event is not CiEvent.PULL_REQUEST:
         raise ValueError(f"unsupported CI event: {event_name}")
     labels = {label.strip() for label in pr_labels.split(",") if label.strip()}
     unknown = {label for label in labels if label.startswith("ci-")} - {
@@ -227,9 +269,10 @@ def resolve_hosted_macos_arm(
     """
     if skip_hosted_macos:
         return False
-    if event_name in ("schedule", "workflow_dispatch"):
+    event = _parse_ci_event(event_name)
+    if event in (CiEvent.SCHEDULE, CiEvent.WORKFLOW_DISPATCH):
         return True
-    if event_name == "pull_request":
+    if event is CiEvent.PULL_REQUEST:
         labels = {label.strip() for label in pr_labels.split(",") if label.strip()}
         return MACOS_TIER_LABEL in labels
     return False
@@ -244,7 +287,7 @@ def with_auto_windows(tier: Mode, event_name: str, reasons: list[str]) -> Mode:
     and `CI OK` there required it. `macos` becomes `full`, the one mode with
     both native sets (the same rule as `ci-windows` + `ci-macos`).
     """
-    if event_name != "pull_request" or not reasons:
+    if _parse_ci_event(event_name) is not CiEvent.PULL_REQUEST or not reasons:
         return tier
     if tier is Mode.MINIMAL:
         return Mode.WINDOWS
@@ -270,8 +313,9 @@ def apply_path_routing(tier: Mode, event_name: str, selection: RouteSelection) -
       and harness selection from the queue commit diff.
     - Other events (`push`, `schedule`, `workflow_dispatch`) follow their tier.
     """
+    event = _parse_ci_event(event_name)
     effective = tier
-    if event_name == "pull_request":
+    if event is CiEvent.PULL_REQUEST:
         if selection.windows:
             effective = with_auto_windows(effective, event_name, list(selection.windows))
         if selection.macos:
@@ -282,7 +326,7 @@ def apply_path_routing(tier: Mode, event_name: str, selection: RouteSelection) -
 
     run_integration = effective in (Mode.EXTENDED, Mode.FULL)
     run_harness = effective in (Mode.EXTENDED, Mode.FULL)
-    if event_name in ("pull_request", "merge_group"):
+    if event in (CiEvent.PULL_REQUEST, CiEvent.MERGE_GROUP):
         run_integration = run_integration or bool(selection.integration)
         run_harness = run_harness or bool(selection.harness)
 
@@ -317,7 +361,7 @@ def selected(tier: Mode | TargetTier) -> list[Target]:
         return [TARGETS[0]]
     if tier is Mode.WINDOWS:
         # #1652: the routine Linux x64 lanes run too, so CI OK covers them.
-        return [TARGETS[0], *(t for t in TARGETS if t.triple == "x86_64-pc-windows-msvc")]
+        return [TARGETS[0], *(t for t in TARGETS if _is_windows_x64_target(t))]
     if tier is Mode.MACOS:
         return [TARGETS[0], *(t for t in TARGETS if t.triple.endswith("-apple-darwin"))]
     raise ValueError(f"unsupported CI tier: {tier}")
@@ -399,7 +443,7 @@ def wheel_smoke_matrix() -> dict[str, JsonValue]:
                 "artifact": target.artifact,
             }
             for target in TARGETS
-            if "windows" not in target.triple and "apple-darwin" not in target.triple
+            if _is_linux_wheel_target(target)
         ]
     }
 
@@ -437,12 +481,13 @@ def macos_only(matrix: dict[str, JsonValue]) -> dict[str, JsonValue]:
 
 def auto_routing(event_name: str, changed_files: str) -> RouteSelection:
     """Classify a pull_request or merge_group diff; fail closed if missing."""
-    if event_name not in ("pull_request", "merge_group"):
+    event = _parse_ci_event(event_name)
+    if event not in (CiEvent.PULL_REQUEST, CiEvent.MERGE_GROUP):
         return RouteSelection()
     if not changed_files:
         raise ValueError(f"a {event_name} run needs --changed-files (CHANGED_FILES)")
     selection = changed_file_routing(changed_files)
-    if event_name == "pull_request":
+    if event is CiEvent.PULL_REQUEST:
         for reason in selection.windows:
             print(f"::notice title=Windows lanes auto-selected::{reason}")
         for reason in selection.macos:

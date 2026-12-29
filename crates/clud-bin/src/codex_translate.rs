@@ -329,20 +329,29 @@ fn strip_failed_assistants(
     body: &[u8],
     failed: &crate::codex_history::FailedTurn,
 ) -> Result<Vec<u8>, TranslateError> {
-    let mut value: serde_json::Value =
+    #[derive(Serialize, Deserialize)]
+    struct StripFailedMessage {
+        #[serde(default)]
+        role: Option<String>,
+        #[serde(flatten)]
+        rest: serde_json::Map<String, serde_json::Value>,
+    }
+    #[derive(Serialize, Deserialize)]
+    struct StripFailedEnvelope {
+        messages: Vec<StripFailedMessage>,
+        #[serde(flatten)]
+        rest: serde_json::Map<String, serde_json::Value>,
+    }
+    let mut envelope: StripFailedEnvelope =
         serde_json::from_slice(body).map_err(|error| invalid(error.to_string()))?;
-    let messages = value
-        .get_mut("messages")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or_else(|| invalid("messages must be an array"))?;
     let mut index = 0;
-    messages.retain(|message| {
-        let synthetic =
-            message["role"] == "assistant" && failed.assistant_positions.contains(&index);
+    envelope.messages.retain(|message| {
+        let synthetic = message.role.as_deref() == Some("assistant")
+            && failed.assistant_positions.contains(&index);
         index += 1;
         !synthetic
     });
-    serde_json::to_vec(&value).map_err(|error| invalid(error.to_string()))
+    serde_json::to_vec(&envelope).map_err(|error| invalid(error.to_string()))
 }
 
 /// Responses rejects identifiers longer than this.
@@ -1639,15 +1648,37 @@ pub fn translate_request(
 /// verbatim sent `"null"` or a double-encoded string, which the model reads as
 /// an empty or garbled call. Missing/`null` becomes `{}`, and a string that
 /// already holds a JSON object is passed through unencoded.
+fn is_json_object_str(text: &str) -> bool {
+    struct JsonObjectProbe;
+    impl<'de> Deserialize<'de> for JsonObjectProbe {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ObjectVisitor;
+            impl<'de> serde::de::Visitor<'de> for ObjectVisitor {
+                type Value = JsonObjectProbe;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    while map
+                        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                        .is_some()
+                    {}
+                    Ok(JsonObjectProbe)
+                }
+            }
+            deserializer.deserialize_map(ObjectVisitor)
+        }
+    }
+    serde_json::from_str::<JsonObjectProbe>(text).is_ok()
+}
+
 fn tool_use_arguments(input: &serde_json::Value) -> String {
     match input {
         serde_json::Value::Null => "{}".to_string(),
-        serde_json::Value::String(text)
-            if serde_json::from_str::<serde_json::Value>(text)
-                .is_ok_and(|value| value.is_object()) =>
-        {
-            text.clone()
-        }
+        serde_json::Value::String(text) if is_json_object_str(text) => text.clone(),
         other => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
     }
 }
@@ -1665,9 +1696,14 @@ pub fn translate_bytes(
 /// Whether the client asked for a streamed reply. Read separately because the
 /// upstream request always streams regardless.
 pub fn wants_stream(body: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body)
+    #[derive(Deserialize)]
+    struct StreamFlag {
+        #[serde(default)]
+        stream: Option<bool>,
+    }
+    serde_json::from_slice::<StreamFlag>(body)
         .ok()
-        .and_then(|value| value.get("stream").and_then(serde_json::Value::as_bool))
+        .and_then(|flag| flag.stream)
         .unwrap_or(false)
 }
 

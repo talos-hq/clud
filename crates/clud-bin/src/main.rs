@@ -253,7 +253,7 @@ fn start_checkout_presence(
                 std::sync::Arc::clone(interrupted),
             )?;
             if args.daemon_state_dir.is_some() {
-                std::env::set_var(daemon::ENV_STATE_DIR, &state_dir);
+                clud::env::EnvKey::CludDaemonStateDir.set_var(&state_dir);
             }
             Ok(presence)
         });
@@ -371,9 +371,7 @@ fn dispatch_before_startup(args: &args::Args) -> Option<i32> {
     // Daemon-spawn authority is process-local and never trusted from the
     // parent environment. The normal launch path grants it later, after all
     // utility and internal dispatch has returned.
-    unsafe {
-        std::env::remove_var(daemon::ENV_ALLOW_DAEMON_SPAWN);
-    }
+    clud::env::EnvKey::CludAllowDaemonSpawn.remove_var();
     if let Some(code) = dispatch_fast_path_command(args.command.as_ref()) {
         return Some(code);
     }
@@ -537,10 +535,8 @@ fn dispatch_fast_path_command(cmd: Option<&args::Command>) -> Option<i32> {
         args::Command::SafeRm { args } => clud::rm_tool::run(args),
         args::Command::InstallAssets { home } => install_assets(home.as_deref()),
         args::Command::Tool { subcommand } => {
-            unsafe {
-                std::env::set_var("UV_CACHE_DIR", tools::clud_uv_cache_dir());
-                std::env::remove_var(daemon::ENV_ALLOW_DAEMON_SPAWN);
-            }
+            clud::env::EnvKey::UvCacheDir.set_var(tools::clud_uv_cache_dir());
+            clud::env::EnvKey::CludAllowDaemonSpawn.remove_var();
             tool_cli::run(subcommand)
         }
         _ => return None,
@@ -913,9 +909,7 @@ fn dispatch_maintenance_command(args: &args::Args) -> Option<i32> {
             // collected when none was. `--no-daemon` still withholds the grant,
             // which is the documented `clud gc *` precondition.
             if !args.no_daemon && !args.dry_run {
-                unsafe {
-                    std::env::set_var(daemon::ENV_ALLOW_DAEMON_SPAWN, "1");
-                }
+                clud::env::EnvKey::CludAllowDaemonSpawn.set_var("1");
             }
             gc::run(args, subcommand.clone())
         }
@@ -1048,7 +1042,7 @@ fn resolve_do_target(args: &mut args::Args) {
     {
         let kind = command::do_kind::classify(
             target,
-            std::env::var(command::do_kind::DO_KIND_ENV).ok().as_deref(),
+            clud::env::EnvKey::CludDoKind.var().ok().as_deref(),
             command::do_kind::query_sub_issues,
         );
         match kind {
@@ -2122,13 +2116,9 @@ fn admit_provider_bridge(args: &args::Args, launch_target: backend::ResolvedLaun
 /// was normalized to this above). Non-launch modes never inherit it.
 fn set_daemon_spawn_authority(args: &args::Args) {
     if args.command.is_none() && !args.no_daemon && !args.dry_run {
-        unsafe {
-            std::env::set_var(daemon::ENV_ALLOW_DAEMON_SPAWN, "1");
-        }
+        clud::env::EnvKey::CludAllowDaemonSpawn.set_var("1");
     } else {
-        unsafe {
-            std::env::remove_var(daemon::ENV_ALLOW_DAEMON_SPAWN);
-        }
+        clud::env::EnvKey::CludAllowDaemonSpawn.remove_var();
     }
 }
 
@@ -2166,9 +2156,7 @@ fn start_early_daemon(args: &args::Args) -> Option<daemon::ForegroundClientLease
     }
     // The capability is granted for the same launches that need the
     // daemon; `run_centralized_session` re-grants it harmlessly.
-    unsafe {
-        std::env::set_var(daemon::ENV_ALLOW_DAEMON_SPAWN, "1");
-    }
+    clud::env::EnvKey::CludAllowDaemonSpawn.set_var("1");
     if args.verbose {
         verbose_log::log("[clud] daemon: ensure running");
     }
@@ -2874,7 +2862,7 @@ struct BannerCfgs {
 
 fn emit_plan_soul_notice(plan: &command::LaunchPlan) {
     use std::io::IsTerminal;
-    let use_color = std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal();
+    let use_color = !clud::env::EnvKey::NoColor.is_set() && std::io::stderr().is_terminal();
     let msg = if use_color {
         plan.soul_notice_colored
             .as_deref()

@@ -1,6 +1,6 @@
 //! Compile-time facts about the host, as constants neutral code can branch on.
 
-pub use super::super::{HostArch, HostOs};
+pub use super::super::{host_arch, HostArch, HostOs};
 
 pub const WINDOWS: bool = true;
 pub const UNIX: bool = false;
@@ -12,23 +12,6 @@ pub const AARCH64: bool = cfg!(target_arch = "aarch64");
 #[must_use]
 pub const fn host_os() -> HostOs {
     HostOs::Windows
-}
-
-/// Compile-time host CPU architecture.
-#[must_use]
-pub const fn host_arch() -> HostArch {
-    #[cfg(target_arch = "x86_64")]
-    {
-        HostArch::X86_64
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        HostArch::Aarch64
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        HostArch::Other(std::env::consts::ARCH)
-    }
 }
 
 /// x86_64 instruction set features commonly required by precompiled native
