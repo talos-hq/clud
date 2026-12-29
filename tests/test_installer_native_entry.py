@@ -321,7 +321,7 @@ def test_upgrade_replaces_uv_launcher_and_preserves_package_target(tmp_path: Pat
         [str(clud_binary()), "--installer", "--install-current", "--yes", "--no-modify-path"],
         env=isolated_env(home),
         capture_output=True,
-        timeout=30,
+        timeout=INSTALL_STALL_BUDGET_SECONDS,
         check=False,
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
@@ -349,7 +349,7 @@ def test_install_only_preserves_profiles_and_reports_activation(tmp_path: Path) 
         [str(clud_binary()), "--installer", "--install-current", "--yes", "--no-modify-path"],
         env=env,
         capture_output=True,
-        timeout=30,
+        timeout=INSTALL_STALL_BUDGET_SECONDS,
         check=False,
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
@@ -488,7 +488,7 @@ def test_installed_lokr_release_accepts_headless_probe(installer_target) -> None
         [str(clud_binary()), "--installer", "--install-current", "--yes", "--no-modify-path"],
         env=env,
         capture_output=True,
-        timeout=30,
+        timeout=INSTALL_STALL_BUDGET_SECONDS,
         check=False,
     )
     assert installed.returncode == 0, installed.stderr.decode(errors="replace")
