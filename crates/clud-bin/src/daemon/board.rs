@@ -417,7 +417,7 @@ fn query_bool(url: &str, name: &str) -> bool {
         query_value(url, name)
             .map(str::to_ascii_lowercase)
             .as_deref(),
-        Some("1" | "true" | "yes")
+        Some("1" | "true" | "yes") // env-flag-ok: HTTP URL query param, not an env var
     )
 }
 

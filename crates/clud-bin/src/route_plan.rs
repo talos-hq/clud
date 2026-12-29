@@ -1394,10 +1394,14 @@ pub fn render_codex_bridge(
 /// Whether the child environment forbids the non-essential traffic model
 /// discovery needs. Every gateway route refuses the launch rather than
 /// silently serving an unfiltered catalog (#998).
+///
+/// Uses the strict truthy allowlist (`1`/`true`/`yes`/`on`): arbitrary
+/// non-boolean strings such as `"custom-traffic"` must not trip
+/// `DiscoveryDisabled` on case-insensitive Windows overlays.
 pub fn discovery_is_disabled(env: &[(String, String)]) -> bool {
     env.iter().any(|(key, value)| {
         os_env_key_eq(key, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
-            && (value.trim() == "1" || value.trim().eq_ignore_ascii_case("true"))
+            && crate::env_flag::flag_value(value)
     })
 }
 

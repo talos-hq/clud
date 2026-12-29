@@ -186,9 +186,16 @@ def _default_daemon_url() -> str | None:
     )
 
 
+# stringly: edge
 def _default_use_oidc() -> bool:
-    raw = os.environ.get("FORGE_ARTIFACT_USE_OIDC", "").strip().lower()
-    return raw in ("1", "true", "yes")
+    try:
+        from clud import _env as clud_env
+        from clud._env import EnvKey
+    except ImportError:
+        raw = os.environ.get("FORGE_ARTIFACT_USE_OIDC", "")
+        on = {"1", "true", "yes", "on"}  # env-flag-ok: standalone CI script fallback mirroring clud._env
+        return raw.strip().lower() in on
+    return clud_env.flag(EnvKey.FORGE_ARTIFACT_USE_OIDC)
 
 
 def _oidc_env_available() -> bool:

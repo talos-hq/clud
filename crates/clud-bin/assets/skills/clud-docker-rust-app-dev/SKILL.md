@@ -202,7 +202,7 @@ def main(argv: list[str]) -> int:
     ]
     # Git-Bash on Windows fools isatty(); skip -it unless explicitly enabled,
     # else `docker run -it` errors with "the input device is not a TTY".
-    if os.environ.get("CLUD_DOCKER_TTY", "").strip() in ("1", "true", "yes"):
+    if os.environ.get("DOCKER_TTY", "").strip() in ("1", "true", "yes"):
         cmd.insert(2, "-it")
     env = os.environ.copy()
     env.setdefault("MSYS_NO_PATHCONV", "1")  # stop Git-Bash mangling /work

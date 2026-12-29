@@ -12,6 +12,8 @@ import tomllib
 from ci import platforms as host_platform
 from ci import process
 from ci.ci_types import EnvDict
+from src.clud import _env as clud_env
+from src.clud._env import EnvKey
 
 
 def cargo_home() -> Path:
@@ -107,7 +109,7 @@ def toolchain_bin() -> Path:
 
 
 def _env_flag_enabled(value: str | None) -> bool:
-    return value is not None and value.strip().lower() in {"1", "true", "yes", "on"}
+    return value is not None and clud_env.flag_value(value)
 
 
 def _path_is_within(path: str | Path, directory: str | Path) -> bool:
@@ -121,7 +123,7 @@ def _path_is_within(path: str | Path, directory: str | Path) -> bool:
 
 def _soldr_shims_requested(env: dict[str, str] | None = None) -> bool:
     source = os.environ if env is None else env
-    if _env_flag_enabled(source.get("CLUD_USE_SOLDR_SHIMS")):
+    if clud_env.flag(EnvKey.CLUD_USE_SOLDR_SHIMS, source):
         return True
 
     path = source.get("PATH")

@@ -581,11 +581,12 @@ fn verify_fresh_shells(
 ) -> Result<(), String> {
     let expected = format!("clud {version}");
     for mode in ["-lc", "-ic", "-lic"] {
-        let mut env: Vec<(String, String)> = std::env::vars_os()
-            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-            .filter(|(key, _)| !matches!(key.as_str(), "PATH" | "BASH_ENV" | "ENV"))
-            .collect();
-        env.push(("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()));
+        let mut child = crate::env::ChildEnv::inherited();
+        child
+            .scrub_clud_vars()
+            .scrub_shell_startup()
+            .set(crate::env::EnvKey::Path, "/usr/bin:/bin:/usr/sbin:/sbin");
+        let env = child.into_pairs();
         let command = vec![
             plan.shell.to_string_lossy().to_string(),
             mode.into(),

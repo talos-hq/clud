@@ -193,7 +193,10 @@ def access_token() -> str:
     token = completed.stdout.strip()
     if not token:
         raise SigningError("az returned an empty code-signing access token")
-    if os.environ.get("GITHUB_ACTIONS") == "true":
+    from src.clud import _env as clud_env
+    from src.clud._env import EnvKey
+
+    if clud_env.foreign_flag(EnvKey.GITHUB_ACTIONS):
         print(f"::add-mask::{token}", flush=True)
     return token
 

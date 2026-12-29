@@ -281,13 +281,12 @@ fn materialize_windows() -> io::Result<Vec<(String, String)>> {
 
     let mut environment = Vec::new();
     // A normal Windows process has these loader-owned values even when they
-    // are absent from the persisted user/machine keys. Seed them before
-    // reading registry values so `%SystemRoot%` can expand in a machine PATH.
-    for key in ["SystemRoot", "SystemDrive", "USERPROFILE"] {
-        if let Ok(value) = std::env::var(key) {
-            replace(&mut environment, key.to_string(), value);
-        }
-    }
+    // are absent from the persisted user/machine keys. Seed the full typed
+    // Windows loader baseline (`SystemRoot`, `SystemDrive`,
+    // `PROCESSOR_ARCHITECTURE`, `PATHEXT`, `ComSpec`, `USERPROFILE`) before
+    // reading registry values so `%SystemRoot%` can expand in a machine PATH
+    // and PowerShell / cmd children keep loader invariants (#3460, #3552).
+    crate::env::seed_windows_loader_baseline(&mut environment);
     let machine = read_environment_key(EnvironmentKey::Machine)?;
     append_registry_values(&mut environment, machine);
     let user = read_environment_key(EnvironmentKey::User)?;

@@ -32,7 +32,6 @@ use crate::daemon::{read_api_info, resolve_board_state_dir, ApiClient};
 
 use super::HookPayloadView;
 
-pub(super) const HOOK_DELIVER_ENV: &str = "CLUD_BOARD_HOOK_DELIVER";
 pub(super) const HOOK_SENDERS_ENV: &str = "CLUD_BOARD_HOOK_SENDERS";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
@@ -60,14 +59,16 @@ struct DeliveredPage {
 }
 
 fn is_enabled_value(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes")
-    )
+    raw.is_some_and(crate::env_flag::flag_value)
 }
 
 fn is_enabled() -> bool {
-    is_enabled_value(std::env::var(HOOK_DELIVER_ENV).ok().as_deref())
+    is_enabled_value(
+        crate::env::EnvKey::CludBoardHookDeliver
+            .var()
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn authorized_senders() -> Option<String> {

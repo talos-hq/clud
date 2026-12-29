@@ -97,14 +97,12 @@ const SHIM_DIR_KEY: &str = crate::shim_registry::SESSION_DIR_KEY;
 
 /// Whether the caller asked to launch without nounset.
 pub fn is_opted_out() -> bool {
-    matches!(std::env::var(OPT_OUT_KEY), Ok(v) if is_truthy(&v))
+    crate::env::EnvKey::CludNoBashNounset.flag()
 }
 
+#[cfg(test)]
 fn is_truthy(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    crate::env_flag::flag_value(raw)
 }
 
 /// The startup file's contents.

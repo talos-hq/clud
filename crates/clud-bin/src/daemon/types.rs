@@ -17,7 +17,6 @@ use crate::process_identity::ProcessIdentity;
 
 use super::process_utils::signal_verified_tree;
 
-pub(super) const ENV_FEATURE_FLAG: &str = "CLUD_EXPERIMENTAL_DAEMON";
 /// Widened to `pub(crate)` for `gc::delete_audit` (#893): the audit log
 /// resolves the same state dir the daemon uses, so the variable's name has
 /// exactly one definition.

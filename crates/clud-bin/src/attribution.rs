@@ -45,18 +45,10 @@ pub fn resolve(flag: Option<&str>, env_value: Option<&str>) -> Coauthor {
     let Some(value) = env_value.map(str::trim) else {
         return Coauthor::Hidden;
     };
-    if value.is_empty()
-        || value == "0"
-        || value.eq_ignore_ascii_case("false")
-        || value.eq_ignore_ascii_case("off")
-    {
+    if value.is_empty() || crate::env_flag::is_off_value(value) {
         return Coauthor::Hidden;
     }
-    if value == "1"
-        || value.eq_ignore_ascii_case("true")
-        || value.eq_ignore_ascii_case("on")
-        || value.eq_ignore_ascii_case("yes")
-    {
+    if crate::env_flag::flag_value(value) {
         return Coauthor::Harness;
     }
     Coauthor::Tag(value.to_string())

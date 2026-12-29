@@ -23,13 +23,7 @@ impl VoiceConfig {
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
-        let enabled_flag = matches!(
-            env::var("CLUD_VOICE")
-                .ok()
-                .as_deref()
-                .map(|value| value.to_ascii_lowercase()),
-            Some(ref value) if matches!(value.as_str(), "1" | "true" | "yes" | "on")
-        );
+        let enabled_flag = crate::env::EnvKey::CludVoice.flag();
 
         Self {
             enabled: enabled_flag

@@ -208,6 +208,8 @@ def _run_repo_guards() -> int:
     from ci.banned_untyped_json import main as check_untyped_json
     from ci.banned_wheel_writes import main as check_banned_wheel_writes
     from ci.ci_workflow_spec import main as check_ci_workflow_spec
+    from ci.env_access_ratchet import main as check_env_access_ratchet
+    from ci.env_flag_boundary import main as check_env_flag_boundary
     from ci.fetch_fallbacks import main as check_fetch_fallbacks
     from ci.harness_budget import main as check_harness_budget
     from ci.indirect_launch_ratchet import main as check_indirect_launch_ratchet
@@ -250,6 +252,10 @@ def _run_repo_guards() -> int:
         # #3554: zero-slack ratchet for indirect shell launches and ToolManifest
         # boundary enforcement under `crates/clud-bin/src/tools/`.
         lambda: check_indirect_launch_ratchet([]),
+        # #3552: canonical boolean env-flag parsing lives only in env_flag.rs and
+        # src/clud/_env.py; raw env access may not grow relative to the merge base.
+        lambda: check_env_flag_boundary([]),
+        lambda: check_env_access_ratchet([]),
     )
     for check in checks:
         if check() != 0:

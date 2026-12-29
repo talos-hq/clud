@@ -2560,14 +2560,7 @@ pub fn recursive_agent_decision(
 /// Whether the guard is switched on for this process.
 #[must_use]
 pub fn recursive_agent_guard_enabled() -> bool {
-    std::env::var(RECURSIVE_AGENT_GUARD_ENV)
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    crate::env::EnvKey::CludBlockRecursiveAgents.flag()
 }
 
 pub fn parse_payload(raw: &str, process_cwd: &Path) -> Option<HookPayloadView> {

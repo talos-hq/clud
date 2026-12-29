@@ -664,7 +664,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return exec_lane(args[1], table[args[1]])
     serial = "--serial" in args
     fail_fast = "--no-fail-fast" not in args
-    remote_soldr = "--remote-soldr" in args or os.environ.get("CLUD_ATTEST_SOLDR_REMOTE") == "1"
+    from src.clud import _env as clud_env
+    from src.clud._env import EnvKey
+
+    remote_soldr = "--remote-soldr" in args or clud_env.flag(EnvKey.CLUD_ATTEST_SOLDR_REMOTE)
     args = [
         arg
         for arg in args

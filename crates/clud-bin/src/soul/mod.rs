@@ -375,13 +375,7 @@ pub fn resolve_for_host_launch(
 
 #[must_use]
 pub fn no_soul_env_enabled() -> bool {
-    matches!(
-        std::env::var(NO_SOUL_ENV)
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("1" | "true" | "yes")
-    )
+    crate::env::EnvKey::CludNoSoul.flag()
 }
 
 fn trigger_background_daemon_refresh(cwd: &Path) {
@@ -870,5 +864,21 @@ mod tests {
         assert_eq!(summary.layers.len(), 1);
         assert!(summary.layers[0].auto_discovered);
         assert!(summary.toast_label().contains("[org:forge-ci, auto]"));
+    }
+
+    #[test]
+    fn no_soul_env_recognizes_on_and_rejects_off() {
+        let _guard = crate::test_env::home_lock();
+        let prev = crate::env::EnvKey::CludNoSoul.get_os();
+        crate::env::EnvKey::CludNoSoul.set_var("on");
+        assert!(no_soul_env_enabled());
+        crate::env::EnvKey::CludNoSoul.set_var("0");
+        assert!(!no_soul_env_enabled());
+        crate::env::EnvKey::CludNoSoul.set_var("false");
+        assert!(!no_soul_env_enabled());
+        match prev {
+            Some(v) => crate::env::EnvKey::CludNoSoul.set_var(v),
+            None => crate::env::EnvKey::CludNoSoul.remove_var(),
+        }
     }
 }

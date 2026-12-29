@@ -4,6 +4,7 @@
 
 mod antigravity_cli;
 mod codex_bridge_preflight_cli;
+mod env_registry_guard;
 mod hook_payload_guard_cli;
 mod install_products_cli;
 mod metered_policy_cli;

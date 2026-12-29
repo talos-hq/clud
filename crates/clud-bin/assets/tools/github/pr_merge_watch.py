@@ -586,10 +586,20 @@ def gh(*args: str, check: bool = False, timeout: float | None = None) -> GhResul
     return GhResult(res.returncode, stdout, stderr)
 
 
+def _env_flag(value: str | None) -> bool:
+    if value is None:
+        return False
+    try:
+        from clud._env import flag_value
+    except ImportError:
+        return value.strip().lower() in {"1", "true", "yes", "on"}  # env-flag-ok: standalone PEP 723 tool fallback mirroring clud._env
+    return flag_value(value)
+
+
 def broker_reads() -> bool:
     """Whether this process's `gh api` GETs go through the clud session
     read broker (#1743), which revalidates them by ETag for every reader."""
-    return os.environ.get("CLUD_GH_READ_BROKER") == "1" and bool(
+    return _env_flag(os.environ.get("CLUD_GH_READ_BROKER")) and bool(
         os.environ.get("CLUD_GH_SHIM_TARGET")
     )
 
@@ -2542,7 +2552,7 @@ def coderabbit_gate_note(
     return None
 
 
-_YAML_FALSE = {"false", "no", "off"}
+_YAML_FALSE = {"false", "no", "off"}  # env-flag-ok: YAML boolean literals for .coderabbit.yaml, not env var
 
 
 def coderabbit_config_disables_auto_review(text: str) -> bool:
@@ -5557,7 +5567,7 @@ def after_merge_branch(repo: str, pr: int) -> None:
     """DD-230: once merged, delete the head branch on GitHub when the repo's
     own `delete_branch_on_merge` is off, and name the local cleanup. Best
     effort: it never changes the watch's exit code."""
-    if os.environ.get("CLUD_PR_MERGE_WATCH_NO_BRANCH_CLEANUP") == "1":
+    if _env_flag(os.environ.get("CLUD_PR_MERGE_WATCH_NO_BRANCH_CLEANUP")):
         return
     try:
         view = gh_json("pr", "view", str(pr), "--repo", repo, "--json",
@@ -5872,7 +5882,7 @@ def _ghd_eligible(ns: argparse.Namespace, opts: CancelOptions) -> bool:
     return (
         os.environ.get("CLUD_GH_BACKEND") == "ghd"
         and os.environ.get("GH_HOST", "").lower() in {"", "github.com"}
-        and os.environ.get("CLUD_PR_MERGE_WATCH_LEGACY") != "1"
+        and not _env_flag(os.environ.get("CLUD_PR_MERGE_WATCH_LEGACY"))
         and not ns.legacy
         and ns.merge_wait
         and not any((ns.until, ns.land_when_ready, ns.enqueue_when_ready, opts.on))
@@ -5975,7 +5985,7 @@ def main(argv: list[str] | None = None) -> int:
     repo, pr_number = first, second
     log = WatchLog.create(pr_number, repo)
     # Honor an env override for testing.
-    if os.environ.get("CLUD_PR_MERGE_WATCH_DRY_RUN") == "1":
+    if _env_flag(os.environ.get("CLUD_PR_MERGE_WATCH_DRY_RUN")):
         print(
             f"DRY-RUN pr={pr_number} repo={repo} "
             f"timeout={ns.timeout} "

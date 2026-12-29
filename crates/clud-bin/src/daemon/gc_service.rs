@@ -510,11 +510,7 @@ fn parse_hours_to_duration(raw: Option<&str>, default_hours: u64) -> Duration {
 }
 
 fn parse_bool_setting(raw: Option<&str>, default: bool) -> bool {
-    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("1" | "true" | "yes" | "on") => true,
-        Some("0" | "false" | "no" | "off") => false,
-        _ => default,
-    }
+    crate::env_flag::parse_bool_override(raw, default)
 }
 
 struct RegistryWorkerConfig {

@@ -61,14 +61,12 @@ pub const OPT_OUT_KEY: &str = "CLUD_GIT_BASH_COMPLETIONS";
 
 /// Whether the caller asked to keep completions via [`OPT_OUT_KEY`].
 pub fn is_opted_out() -> bool {
-    matches!(std::env::var(OPT_OUT_KEY), Ok(v) if is_truthy(&v))
+    crate::env::EnvKey::CludGitBashCompletions.flag()
 }
 
+#[cfg(test)]
 fn is_truthy(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    crate::env_flag::flag_value(raw)
 }
 
 /// The `(key, value)` overrides to layer onto a backend child environment.

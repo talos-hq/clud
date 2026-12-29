@@ -65,6 +65,17 @@ job = "lint"
 # (GATE-008, DD-255). Read from the PR's base, never its head.
 trusted-owners = ["zackees"]
 
+[env]
+registry = "docs/env.json"
+prefixes = ["CLUD_"]
+mode = "ratchet"
+base-ref = "origin/main"
+rust-registry = [
+  "crates/clud-bin/src/env.rs",
+  "crates/clud-bin/src/env_keys.rs",
+  "crates/clud-bin/src/env_flag.rs",
+]
+
 [suites]
 # `static` then `lint`: both halves of the one `lint` job.
 static      = { run = "python -m ci.lint --static-only",              required = true }

@@ -1058,12 +1058,7 @@ fn manifest_or_cached(
 }
 
 fn manifest_fetch_disabled(value: Option<&str>) -> bool {
-    value.is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        )
-    })
+    value.is_some_and(crate::env_flag::is_off_value)
 }
 
 fn load_choice() -> Choice {

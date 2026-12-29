@@ -46,7 +46,7 @@ impl Phase {
 
 /// True when breadcrumbs should also go to stderr via `verbose_log`.
 pub fn stderr_enabled(verbose: bool) -> bool {
-    verbose || std::env::var_os("CLUD_EXIT_TIMING").is_some()
+    verbose || crate::env::EnvKey::CludExitTiming.flag()
 }
 
 /// True when any sink is live, so callers can skip formatting on the default

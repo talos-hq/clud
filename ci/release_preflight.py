@@ -99,7 +99,10 @@ def main() -> int:
     candidate_sha = _git_output(["git", "rev-parse", "HEAD"])
     out_path = env["GITHUB_OUTPUT"]
 
-    if env.get("NOTARIZE_ONLY") == "true":
+    from src.clud import _env as clud_env
+    from src.clud._env import EnvKey
+
+    if clud_env.flag(EnvKey.NOTARIZE_ONLY, env):
         if env.get("RAW_TAG", "").strip() or env.get("RESUME_RUN_ID", "").strip():
             sys.exit("notarize_only takes no tag or resume_run_id")
         _write_outputs(

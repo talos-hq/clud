@@ -161,10 +161,13 @@ def handoff(version: str, sha: str) -> dict | None:
 
 
 def reconcile(event: dict, sha: str) -> dict | None:
+    from src.clud import _env as clud_env
+    from src.clud._env import EnvKey
+
     if (
         os.environ.get("GITHUB_EVENT_NAME") != "push"
         or os.environ.get("GITHUB_REF") != "refs/heads/main"
-        or os.environ.get("CI_VERIFIED") != "true"
+        or not clud_env.flag(EnvKey.CI_VERIFIED)
         or os.environ.get("CANDIDATE_SHA")
     ):
         raise ValueError("Auto-tag requires executed, successful post-merge main CI")

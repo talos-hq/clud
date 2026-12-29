@@ -218,9 +218,7 @@ revalidation is free, so every object has a TTL.
 
 Concurrent requests for a key share one leader. A joiner waits up to 40 s.
 An independent watchdog fails and evicts a leader's flight after 60 s by
-default, even when it has no joiners. Set
-`CLUD_GH_BROKER_FLIGHT_TIMEOUT_SECS` in the daemon environment to a positive
-integer to change that limit. A timed-out read returns HTTP 504 so the shim
+default, even when it has no joiners. A timed-out read returns HTTP 504 so the shim
 can fall back to the real `gh`. The watchdog logs the stalled stage and frees
 the key for another attempt. If a blocking call stays stuck, its worker
 continues to occupy one of the daemon's bounded broker slots.

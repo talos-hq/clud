@@ -1276,3 +1276,27 @@ fn ambient_and_native_route_resolve_remote_proxy_context_for_claude_only() {
     assert_eq!(codex_route.backend, RouteBackend::Native);
     assert_eq!(codex_route.context.max_tokens, None);
 }
+
+#[test]
+fn discovery_is_disabled_uses_strict_truthy_allowlist() {
+    for on in ["1", "true", "TRUE", "yes", "on", " ON "] {
+        let pairs = [(
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+            on.to_string(),
+        )];
+        assert!(
+            discovery_is_disabled(&pairs),
+            "{on:?} must disable discovery"
+        );
+    }
+    for not_on in ["0", "false", "no", "off", "", "custom-traffic"] {
+        let pairs = [(
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+            not_on.to_string(),
+        )];
+        assert!(
+            !discovery_is_disabled(&pairs),
+            "{not_on:?} must not disable discovery"
+        );
+    }
+}

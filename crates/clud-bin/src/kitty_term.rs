@@ -4,7 +4,6 @@ use crate::args::Args;
 use crate::subprocess::ManagedSubprocess;
 use std::path::{Path, PathBuf};
 
-const ENV_KITTY_TERM: &str = "CLUD_KITTY_TERM";
 const ENV_BINARY_OVERRIDE: &str = "CLUD_KITTY_TERM_BINARY";
 const ENV_CONFIG_OVERRIDE: &str = "CLUD_KITTY_TERM_CONFIG";
 
@@ -21,9 +20,7 @@ pub fn handle(args: &Args) -> Option<i32> {
         eprintln!("[clud] --kitty-term only applies to a backend launch, not a clud subcommand");
         return Some(2);
     }
-    if std::env::var_os(ENV_KITTY_TERM).is_some()
-        || std::env::var_os(crate::webterm::ENV_WEBTERM).is_some()
-    {
+    if crate::env::EnvKey::CludKittyTerm.flag() || crate::env::EnvKey::CludWebterm.flag() {
         eprintln!("[clud] --kitty-term cannot launch inside an existing desktop terminal");
         return Some(2);
     }
@@ -58,9 +55,7 @@ fn handle_shell(args: &Args) -> Option<i32> {
         eprintln!("[clud] --shell only applies to a backend launch or `clud loop`");
         return Some(2);
     }
-    if std::env::var_os(ENV_KITTY_TERM).is_some()
-        || std::env::var_os(crate::webterm::ENV_WEBTERM).is_some()
-    {
+    if crate::env::EnvKey::CludKittyTerm.flag() || crate::env::EnvKey::CludWebterm.flag() {
         eprintln!("[clud] --shell cannot launch inside an existing desktop terminal");
         return Some(2);
     }

@@ -27,8 +27,6 @@ pub(crate) const SESSION_CAP: Duration = REMOTE_CAP;
 /// `CLUD_SUDO_REMEMBER_SECS`: `0` hides the picker (never remember); a
 /// positive value caps every grant at that many seconds.
 pub(crate) const REMEMBER_ENV: &str = "CLUD_SUDO_REMEMBER_SECS";
-/// `0` turns off the per-command notification during a grant.
-pub(crate) const NOTIFY_COMMANDS_ENV: &str = "CLUD_SUDO_NOTIFY_COMMANDS";
 
 pub(crate) const WHY_POLICY: &str = "Limited by this computer's policy.";
 pub(crate) const WHY_NO_TICKET: &str =

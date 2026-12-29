@@ -484,7 +484,7 @@ impl Leader {
     /// a minute, unless turned off.
     fn notice_command(&mut self, command: &[String]) {
         if self.info.is_none()
-            || std::env::var(sudo_grant::NOTIFY_COMMANDS_ENV).is_ok_and(|value| value.trim() == "0")
+            || crate::env::EnvKey::CludSudoNotifyCommands.is_disabled()
             || self
                 .last_notice
                 .is_some_and(|at| at.elapsed() < COMMAND_NOTICE_GAP)

@@ -30,10 +30,6 @@ use crate::file_lock::FileExt;
 /// live. Mirrors zccache's `runtime-binaries/` convention.
 const RUNTIME_SUBDIR: &str = "runtime";
 
-/// Opt-in gate for the runtime-cache hop. Default off until the
-/// re-exec path has soaked in real PTY / backend workflows.
-const CLUD_USE_RUNTIME_CACHE: &str = "CLUD_USE_RUNTIME_CACHE";
-
 // NOTE: the runtime-cache hop is deliberately **not** gated on
 // `CLUD_NO_UNLOCK`. That variable is the escape hatch for the Windows-only
 // unlock trampoline (`trampoline.rs`), which is a no-op on POSIX — so on
@@ -120,7 +116,7 @@ pub fn role_pid_is_load_bearing(subcommand_name: Option<&str>) -> bool {
 /// Returns true when the runtime-cache hop should run.
 pub fn runtime_cache_hop_enabled() -> bool {
     runtime_cache_hop_enabled_from_vars(
-        std::env::var_os(CLUD_USE_RUNTIME_CACHE).is_some(),
+        crate::env::EnvKey::CludUseRuntimeCache.flag(),
         cfg!(debug_assertions),
     )
 }

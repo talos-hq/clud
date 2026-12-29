@@ -20,9 +20,7 @@ use super::io_helpers::{read_json_file, resolve_backlog_bytes, terminal_dimensio
 use super::paths::{daemon_events_path, daemon_info_path, state_dir};
 use super::server::run_daemon;
 use super::sessions::{most_recent_session, most_recent_session_any};
-use super::types::{
-    DaemonInfo, DaemonRequest, DaemonResponse, SessionKind, WorkerLaunchSpec, ENV_FEATURE_FLAG,
-};
+use super::types::{DaemonInfo, DaemonRequest, DaemonResponse, SessionKind, WorkerLaunchSpec};
 use super::worker::run_worker;
 
 const RUNNING_PROCESS_SERVICE_NAME: &str = "clud";
@@ -67,13 +65,7 @@ pub fn experimental_enabled(args: &Args) -> bool {
         || args.transcript.is_some()
         || repeat_enabled
         || args.experimental_daemon_centralized
-        || env_truthy(ENV_FEATURE_FLAG)
-}
-
-fn env_truthy(name: &str) -> bool {
-    std::env::var(name)
-        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+        || crate::env::EnvKey::CludExperimentalDaemon.flag()
 }
 
 /// Whether a `clud daemon <subcommand>` may start a daemon.
