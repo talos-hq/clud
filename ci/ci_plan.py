@@ -41,8 +41,6 @@ from ci.workflow_plan_dsl import (
     parse_needs_json,
     write_typed_plan,
 )
-from src.clud import _env as clud_env
-from src.clud._env import EnvKey
 
 
 class CiMode(Enum):
@@ -594,7 +592,7 @@ def compute_ci_ok_plan(needs: NeedsMap, *, verified: bool) -> CiOkPlan:
 
 
 def _cmd_preplan(out_path: str | None) -> int:
-    preplan = compute_static_preplan(clud_env.snapshot())
+    preplan = compute_static_preplan(os.environ)
     encoded = write_typed_plan(preplan, out_path, key="preplan")
     print(f"preplan={encoded}")
     return 0
@@ -604,15 +602,15 @@ def _cmd_plan(out_path: str | None) -> int:
     preplan = parse_needs_json(os.environ.get("PREPLAN_JSON", "{}"))
     inp = CiPlanInput(
         mode=parse_ci_mode(os.environ["CI_MODE"]),
-        event_name=clud_env.get(EnvKey.GITHUB_EVENT_NAME, "").strip(),
-        ref=clud_env.get(EnvKey.GITHUB_REF, "").strip(),
-        candidate_sha=clud_env.get(EnvKey.CANDIDATE_SHA, "").strip(),
-        source_ref=clud_env.require(EnvKey.SOURCE_REF).strip(),
+        event_name=os.environ.get("GITHUB_EVENT_NAME", "").strip(),
+        ref=os.environ.get("GITHUB_REF", "").strip(),
+        candidate_sha=os.environ.get("CANDIDATE_SHA", "").strip(),
+        source_ref=os.environ["SOURCE_REF"].strip(),
         pool_eligible=bool(preplan.get("pool_eligible", False)),
         dell_pool=bool(preplan.get("dell_pool", False)),
         dylints_changed=bool(preplan.get("dylints_changed", False)),
         skip_lint=_parse_bool(os.environ.get("SKIP_LINT", "false")),
-        reuse=_parse_bool(clud_env.get(EnvKey.REUSE, "false")),
+        reuse=_parse_bool(os.environ.get("REUSE", "false")),
         run_linux_integration=_parse_bool(os.environ.get("RUN_LINUX_INTEGRATION", "false")),
         run_linux_harness=_parse_bool(os.environ.get("RUN_LINUX_HARNESS", "false")),
         run_hosted_macos_arm=_parse_bool(os.environ.get("RUN_HOSTED_MACOS_ARM", "false")),
@@ -670,7 +668,7 @@ def _cmd_gate_plan(needs_path: Path, reuse_path: Path | None, out_path: Path) ->
         if text and text != "null":
             reuse_doc = json.loads(text)
     gate_plan = compute_ci_ok_gate_plan(
-        needs, reuse_doc=reuse_doc, push_sha=clud_env.get(EnvKey.GITHUB_SHA, "").strip()
+        needs, reuse_doc=reuse_doc, push_sha=os.environ.get("GITHUB_SHA", "").strip()
     )
     out_path.write_text(json.dumps(gate_plan, separators=(",", ":")) + "\n", encoding="utf-8")
     return 0
@@ -699,7 +697,7 @@ def main(argv: list[str] | None = None) -> int:
     ok_cmd.add_argument("--verified", action="store_true")
     args = parser.parse_args(argv)
 
-    out_path = clud_env.get(EnvKey.GITHUB_OUTPUT)
+    out_path = os.environ.get("GITHUB_OUTPUT")
     if args.command == "preplan":
         return _cmd_preplan(out_path)
     if args.command == "plan":

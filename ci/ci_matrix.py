@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import dataclass
 from enum import Enum
@@ -20,8 +21,6 @@ from pathlib import Path
 from ci.ci_types import JsonValue
 from ci.path_routing import RouteSelection, route_changed_files
 from ci.windows_sensitive import windows_reasons
-from src.clud import _env as clud_env
-from src.clud._env import EnvKey
 
 
 class CiEvent(Enum):
@@ -501,7 +500,7 @@ def auto_routing(event_name: str, changed_files: str) -> RouteSelection:
 
 
 def emit(outputs: dict[str, str]) -> None:
-    path = clud_env.get(EnvKey.GITHUB_OUTPUT)
+    path = os.environ.get("GITHUB_OUTPUT")
     lines = [f"{key}={value}" for key, value in outputs.items()]
     if path:
         with open(path, "a", encoding="utf-8") as handle:
@@ -512,22 +511,22 @@ def emit(outputs: dict[str, str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--event-name", default=clud_env.get(EnvKey.EVENT_NAME, ""))
-    parser.add_argument("--dispatch-tier", default=clud_env.get(EnvKey.DISPATCH_TIER, ""))
-    parser.add_argument("--pr-labels", default=clud_env.get(EnvKey.PR_LABELS, ""))
-    parser.add_argument("--candidate-sha", default=clud_env.get(EnvKey.CANDIDATE_SHA, ""))
-    parser.add_argument("--event-sha", default=clud_env.get(EnvKey.EVENT_SHA, ""))
+    parser.add_argument("--event-name", default=os.environ.get("EVENT_NAME", ""))
+    parser.add_argument("--dispatch-tier", default=os.environ.get("DISPATCH_TIER", ""))
+    parser.add_argument("--pr-labels", default=os.environ.get("PR_LABELS", ""))
+    parser.add_argument("--candidate-sha", default=os.environ.get("CANDIDATE_SHA", ""))
+    parser.add_argument("--event-sha", default=os.environ.get("EVENT_SHA", ""))
     parser.add_argument(
         "--provenance-verified",
-        default=clud_env.get(EnvKey.PROVENANCE_VERIFIED, "false"),
+        default=os.environ.get("PROVENANCE_VERIFIED", "false"),
     )
     parser.add_argument(
         "--skip-hosted-macos",
-        default=clud_env.get(EnvKey.SKIP_HOSTED_MACOS, "false"),
+        default=os.environ.get("SKIP_HOSTED_MACOS", "false"),
     )
     parser.add_argument(
         "--changed-files",
-        default=clud_env.get(EnvKey.CHANGED_FILES, ""),
+        default=os.environ.get("CHANGED_FILES", ""),
         help="File listing the PR's changed paths, one per line (pull_request only).",
     )
     parser.add_argument(
