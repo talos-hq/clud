@@ -436,13 +436,20 @@ def test_a_shard_that_did_not_filter_fails_instead_of_running_everything(
 
 
 def test_the_unit_job_is_a_matrix_over_exactly_the_declared_shards() -> None:
+    from ci import ci_plan
+
     text = CI_YML.read_text(encoding="utf-8")
+    gate_block = text.split("\n  post-linux-build-gate:\n", 1)[1].split(
+        "\n  test-linux-x64-unit:\n", 1
+    )[0]
+    assert "unit_shards: ${{ steps.gate.outputs.unit_shards }}" in gate_block
+
     block = text.split("\n  test-linux-x64-unit:\n", 1)[1].split(
         "\n  test-linux-x64-integration:\n", 1
     )[0]
-    listed = re.search(r"^        shard: \[([^\]]+)\]$", block, re.MULTILINE)
-    assert listed, "test-linux-x64-unit has no shard matrix"
-    assert tuple(part.strip() for part in listed.group(1).split(",")) == LINUX_X64_UNIT_SHARDS
+    assert "shard: ${{ fromJSON(needs.post-linux-build-gate.outputs.unit_shards) }}" in block
+    assert ci_plan._HOSTED_UNIT_SHARDS == LINUX_X64_UNIT_SHARDS
+    assert ci_plan._PY_UNIT_SHARDS == tuple(s for s in LINUX_X64_UNIT_SHARDS if s != "rust")
     assert "shard: ${{ matrix.shard }}" in block
     assert "suite: unit" in block
     assert "fail-fast: false" in block

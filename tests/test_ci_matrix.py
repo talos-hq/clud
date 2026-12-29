@@ -960,8 +960,9 @@ def test_default_branch_reuse_skips_validation_but_never_the_cache_writers() -> 
     assert "--mode enforce" in static
     assert "--mode shadow" not in static
 
-    # Verified reuse on hosted main push skips validation (`skip_unit_reuse=True`)
-    # but NEVER skips cache writers (`run_lint=True`, `run_build_linux_x64=True`).
+    # Verified reuse on non-full main push skips validation (`skip_unit_reuse=True`)
+    # and duplicate Lint (`skip_lint_reuse=True`) while keeping `build-linux-x64`
+    # as the default-branch cache writer (#3602).
     reused = compute_ci_plan(
         CiPlanInput(
             mode=CiMode.MINIMAL,
@@ -980,9 +981,10 @@ def test_default_branch_reuse_skips_validation_but_never_the_cache_writers() -> 
         )
     )
     assert reused.skip_unit_reuse is True
-    assert reused.run_lint is True
+    assert reused.skip_lint_reuse is True
+    assert reused.run_lint is False
     assert reused.run_build_linux_x64 is True
-    # Fail-closed: when reuse is false, validation is never skipped.
+    # Fail-closed: when reuse is false, validation and Lint are never skipped.
     not_reused = compute_ci_plan(
         CiPlanInput(
             mode=CiMode.MINIMAL,
@@ -1001,6 +1003,8 @@ def test_default_branch_reuse_skips_validation_but_never_the_cache_writers() -> 
         )
     )
     assert not_reused.skip_unit_reuse is False
+    assert not_reused.skip_lint_reuse is False
+    assert not_reused.run_lint is True
 
 
 def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() -> None:
@@ -1438,13 +1442,15 @@ def test_linux_x64_publishes_the_bundle_when_any_tests_need_it() -> None:
     assert "default: false" in inline_input
     inline_condition = "if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}"
     for step in (
-        "Set up Linux native window runtime",
-        "Install pinned GitLab CLI for secret acceptance",
         "Stage local test bundle",
         "Run unit suite",
+        "Verify unit suite executed tests (TEST-001 / TEST-002)",
     ):
         assert f"- name: {step}\n        {inline_condition}" in reusable
-    assert '"$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard all' in reusable
+    # #3602: Dell runs ONLY the fast Rust unit shard inline (~2m) while hosted
+    # ubuntu-24.04 runs the 3 sharded Python unit jobs (py1of3..py3of3).
+    assert '"$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard rust' in reusable
+    assert '"$VENV_PY" -m ci.suite_check --suite unit --shard rust --logs-dir logs' in reusable
     assert 'CLUD_TEST_NO_SECRET_UI: "1"' in reusable
     assert 'CLUD_TEST_REQUIRE_SECRET_CONSUMER: "1"' in reusable
     assert reusable.index("- name: Run unit suite") < reusable.index("- name: Pack bundle")
@@ -1948,7 +1954,7 @@ def test_default_branch_reuse_uses_forge_pool_labels_not_retired_runner_var() ->
     static = _job_block(text, "static")
     assert "FORGE_POOL_LABELS: ${{ vars.FORGE_POOL_LABELS }}" in static
     assert "DELL_POOL: ${{ fromJSON(steps.preplan.outputs.preplan).dell_pool }}" in static
-    # When Dell pool is active, reuse does not skip unit via reuse flag (inline unit handles it).
+    # Verified reuse skips unit tests and duplicate non-full Lint on Dell and hosted (#3602).
     dell_reused = compute_ci_plan(
         CiPlanInput(
             mode=CiMode.MINIMAL,
@@ -1966,8 +1972,10 @@ def test_default_branch_reuse_uses_forge_pool_labels_not_retired_runner_var() ->
             run_hosted_macos_arm=False,
         )
     )
-    assert dell_reused.skip_unit_reuse is False
-    # When hosted fallback runs on main push, verified reuse skips test-linux-x64-unit.
+    assert dell_reused.skip_unit_reuse is True
+    assert dell_reused.skip_lint_reuse is True
+    assert dell_reused.run_lint is False
+    # Hosted fallback on main push also skips test-linux-x64-unit and duplicate Lint.
     hosted_reused = compute_ci_plan(
         CiPlanInput(
             mode=CiMode.MINIMAL,
@@ -1986,6 +1994,8 @@ def test_default_branch_reuse_uses_forge_pool_labels_not_retired_runner_var() ->
         )
     )
     assert hosted_reused.skip_unit_reuse is True
+    assert hosted_reused.skip_lint_reuse is True
+    assert hosted_reused.run_lint is False
 
 
 class WorkflowDoc(dict[str, object]):

@@ -59,8 +59,19 @@ def test_dev_and_test_dependency_profiles_match_rust_035() -> None:
     assert dev["package"]["*"] == {"debug": False, "opt-level": 0, "codegen-units": 256}
     for hot in ("blake3", "constant_time_eq", "arrayvec", "sha2", "cpufeatures"):
         assert dev["package"][hot] == {"opt-level": 3}, hot
+    for hot_opt2 in ("rusqlite", "flate2", "regex", "tree-sitter"):
+        assert dev["package"][hot_opt2] == {"opt-level": 2}, hot_opt2
     # RUST-041: `[profile.test]` inherits `[profile.dev]` with no redundant overrides.
     assert "test" not in profiles
+
+
+def test_nextest_ci_profile_is_configured() -> None:
+    """CMP-05 (#3602): `.config/nextest.toml` defines compact CI output and JUnit."""
+    cfg = tomllib.loads((ROOT / ".config" / "nextest.toml").read_text(encoding="utf-8"))
+    ci_profile = cfg["profile"]["ci"]
+    assert ci_profile["status-level"] == "fail"
+    assert ci_profile["final-status-level"] == "slow"
+    assert ci_profile["junit"]["path"] == "junit-ci.xml"
 
 
 def test_standalone_ci_attestations_replaces_retired_local_gate_toml() -> None:
@@ -102,6 +113,7 @@ def test_every_mode_runs_the_tools_through_soldr_lint(
     py_lint_calls: list[int] = []
     monkeypatch.setattr("ci.env.activate", lambda: None)
     monkeypatch.setattr("ci.env.soldr_path", lambda: "soldr")
+    monkeypatch.setattr(lint, "fp_check", lambda *_a, **_kw: None)
     monkeypatch.setattr(lint, "run", lambda argv: direct.append(argv[1:]) or 0)
     monkeypatch.setattr(lint, "run_py_lint", lambda: py_lint_calls.append(1) or 0)
     monkeypatch.setattr(lint, "run_soldr_lint", lambda argv: ran.append(argv[1:]) or 0)
@@ -134,3 +146,45 @@ def test_ruff_and_shellcheck_are_pinned_once_in_the_soldr_lint_table() -> None:
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert "ruff>=" not in pyproject
     assert "shellcheck-py" not in pyproject
+
+
+def test_zccache_fp_cache_hit_miss_and_no_cache_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Client-side `zccache fp` skips unchanged full lint runs and supports `--no-cache`."""
+    marks: list[bool] = []
+    ran: list[list[str]] = []
+    monkeypatch.setattr("ci.env.activate", lambda: None)
+    monkeypatch.setattr("ci.env.soldr_path", lambda: "soldr")
+    monkeypatch.setattr(lint, "run", lambda _argv: 0)
+    monkeypatch.setattr(lint, "run_py_lint", lambda: 0)
+    monkeypatch.setattr(lint, "_run_repo_guards", lambda: 0)
+    monkeypatch.setattr(lint, "run_soldr_lint", lambda argv: ran.append(argv[1:]) or 0)
+    monkeypatch.setattr(lint, "fp_mark", lambda success, *_a, **_kw: marks.append(success))
+
+    # Cache hit (rc == 1) skips lint completely.
+    monkeypatch.setattr(lint, "fp_check", lambda *_a, **_kw: 1)
+    assert lint.main([]) == 0
+    assert ran == []
+    assert marks == []
+
+    # `--no-cache` bypasses fp_check even when cache would hit.
+    assert lint.main(["--no-cache"]) == 0
+    assert ran == [["lint", "rust", "--check"]]
+    assert marks == []
+
+    # Cache miss (rc == 0) runs lint and records mark-success.
+    ran.clear()
+    monkeypatch.setattr(lint, "fp_check", lambda *_a, **_kw: 0)
+    assert lint.main([]) == 0
+    assert ran == [["lint", "rust", "--check"]]
+    assert marks == [True]
+
+    # Failed run on cache miss records mark-failure.
+    marks.clear()
+    monkeypatch.setattr(lint, "run_soldr_lint", lambda _argv: 1)
+    assert lint.main([]) == 1
+    assert marks == [False]
+
+    gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert ".cache/" in gitignore

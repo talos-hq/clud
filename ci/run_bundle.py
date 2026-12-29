@@ -484,7 +484,11 @@ def run_harnesses(bundle: Path, manifest: dict, env: dict[str, str]) -> int:
     for harness in harnesses:
         if not harness.is_file():
             continue
-        argv = [str(harness)]
+        # #3602 (CMP-06): pass `--quiet` to Rust libtest harnesses so passing
+        # tests print compact progress dots instead of 6,500+ verbose `... ok`
+        # lines (>85% log reduction) while preserving `failures:` and
+        # `test result:` summaries parsed by `suite_check.py`.
+        argv = [str(harness), "--quiet"]
         # Mirrors ci/test.py:138-139 -- the Rust suite is not parallel-safe on
         # Windows (shared console/PTY state).
         from ci.platforms import is_windows

@@ -51,6 +51,7 @@ coverage-*.xml
 *.pyd
 
 # Temp
+.cache/
 .tmp/
 .tmplog/
 *.log

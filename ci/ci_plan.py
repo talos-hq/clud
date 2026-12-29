@@ -114,6 +114,7 @@ class CiPlan:
     pool_eligible: bool
     dylints_changed: bool
     skip_lint: bool
+    skip_lint_reuse: bool
     skip_unit_reuse: bool
     run_cache_maint: bool
     run_lint_pool: bool
@@ -180,6 +181,7 @@ class PostLinuxBuildGatePlan:
     allow_integration: bool
     allow_harness: bool
     source_ref: str
+    unit_shards: tuple[str, ...]
     integration_runner: str
     harness_runner: str
     timeout_unit: int
@@ -293,9 +295,18 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
 
     is_main_push = event is WorkflowEvent.PUSH and inp.ref == "refs/heads/main"
     is_candidate = bool(inp.candidate_sha.strip())
-    skip_unit_reuse = is_main_push and inp.reuse and (not inp.dell_pool)
+    # Verified default-branch reuse (#3602): applies on both Dell pool and
+    # hosted fallback so tree-identical main pushes reuse merge_group unit
+    # coverage instead of re-running unit tests.
+    skip_unit_reuse = is_main_push and (not is_candidate) and inp.reuse
+    # Non-full tree-identical main pushes reuse the merge_group Lint verdict
+    # (verified live by ci-lint gate via --default-branch-reuse) instead of
+    # queueing a duplicate Lint run. Full / candidate / nightly runs always lint.
+    skip_lint_reuse = (
+        is_main_push and (not is_candidate) and inp.reuse and inp.mode is not CiMode.FULL
+    )
 
-    run_lint = not inp.skip_lint
+    run_lint = (not inp.skip_lint) and (not skip_lint_reuse)
     run_integration = inp.mode in (CiMode.EXTENDED, CiMode.FULL) or inp.run_linux_integration
     run_harness = inp.mode in (CiMode.EXTENDED, CiMode.FULL) or inp.run_linux_harness
     run_windows_x64 = inp.mode in (CiMode.EXTENDED, CiMode.FULL, CiMode.WINDOWS)
@@ -310,6 +321,7 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         pool_eligible=inp.pool_eligible,
         dylints_changed=inp.dylints_changed,
         skip_lint=inp.skip_lint,
+        skip_lint_reuse=skip_lint_reuse,
         skip_unit_reuse=skip_unit_reuse,
         run_cache_maint=is_main_push and (not is_candidate),
         run_lint_pool=run_lint,
@@ -388,8 +400,11 @@ def evaluate_pre_build_gate(needs: NeedsMap, *, forge_pool_labels: str) -> PoolB
     linux_x64 = _runner_output(pool_out, "linux_x64")
     linux_x64_pool = is_self_hosted_labels(linux_x64)
     skip_unit_reuse = bool(plan.get("skip_unit_reuse", False))
+    # #3602: Dell pool runs ONLY fast Rust unit tests (~2m) inline; hosted
+    # ubuntu-24.04 runs the 3 sharded Python unit jobs (py1of3..py3of3)
+    # concurrently so the 21m serial Python suite never blocks the Dell pool.
     run_inline_unit = linux_x64_pool and (not skip_unit_reuse)
-    run_hosted_unit = (not linux_x64_pool) and (not skip_unit_reuse)
+    run_hosted_unit = not skip_unit_reuse
     publish_bundle = (
         run_hosted_unit
         or bool(plan.get("run_test_linux_x64_integration", False))
@@ -424,6 +439,10 @@ def evaluate_pre_build_gate(needs: NeedsMap, *, forge_pool_labels: str) -> PoolB
     )
 
 
+_PY_UNIT_SHARDS: tuple[str, ...] = ("py1of3", "py2of3", "py3of3")
+_HOSTED_UNIT_SHARDS: tuple[str, ...] = ("rust", "py1of3", "py2of3", "py3of3")
+
+
 def evaluate_post_linux_build_gate(needs: NeedsMap) -> PostLinuxBuildGatePlan:
     static_ok = need_result(needs, "static") is NeedResult.SUCCESS
     pre_ok = need_result(needs, "pre-build-gate") is NeedResult.SUCCESS
@@ -431,11 +450,13 @@ def evaluate_post_linux_build_gate(needs: NeedsMap) -> PostLinuxBuildGatePlan:
     plan = need_plan(needs, "static")
     pre_plan = need_plan(needs, "pre-build-gate")
     ready = static_ok and pre_ok and build_ok
+    linux_x64_pool = bool(pre_plan.get("linux_x64_pool", False))
     return PostLinuxBuildGatePlan(
         allow_unit=ready and bool(pre_plan.get("run_hosted_linux_x64_unit", False)),
         allow_integration=ready and bool(plan.get("run_test_linux_x64_integration", False)),
         allow_harness=ready and bool(plan.get("run_test_linux_x64_harness", False)),
         source_ref=str(plan.get("source_ref") or ""),
+        unit_shards=_PY_UNIT_SHARDS if linux_x64_pool else _HOSTED_UNIT_SHARDS,
         integration_runner=str(pre_plan.get("linux_x64_integration") or '"ubuntu-24.04"'),
         harness_runner=str(pre_plan.get("linux_x64_harness") or '"ubuntu-24.04"'),
         timeout_unit=int(cast(int, plan.get("timeout_linux_x64_unit", 20))),
@@ -457,22 +478,30 @@ def evaluate_post_macos_arm_gate(needs: NeedsMap) -> PostMacosArmGatePlan:
     )
 
 
-_HOSTED_UNIT_SHARD_NAMES: frozenset[str] = frozenset(
+_PY_UNIT_SHARD_NAMES: frozenset[str] = frozenset(
     {
-        "Test linux-x64 (unit) (rust) / x86_64-unknown-linux-gnu unit",
         "Test linux-x64 (unit) (py1of3) / x86_64-unknown-linux-gnu unit",
         "Test linux-x64 (unit) (py2of3) / x86_64-unknown-linux-gnu unit",
         "Test linux-x64 (unit) (py3of3) / x86_64-unknown-linux-gnu unit",
     }
 )
+_DELL_UNIT_REUSE_JOB_NAMES: frozenset[str] = _PY_UNIT_SHARD_NAMES | {
+    "Build linux-x64 / x86_64-unknown-linux-gnu",
+}
+_HOSTED_UNIT_SHARD_NAMES: frozenset[str] = _PY_UNIT_SHARD_NAMES | {
+    "Test linux-x64 (unit) (rust) / x86_64-unknown-linux-gnu unit",
+}
 
 
 # stringly: edge
-def _hosted_unit_reuse_verified(reuse_doc: object, push_sha: str) -> bool:
+def _hosted_unit_reuse_verified(
+    reuse_doc: object, push_sha: str, *, linux_x64_pool: bool = False
+) -> bool:
     if not isinstance(reuse_doc, Mapping):
         return False
     doc = cast(Mapping[str, object], reuse_doc)
-    if doc.get("reuse") is not True or doc.get("event") != "push":
+    event_val = doc.get("event_name") if "event_name" in doc else doc.get("event")
+    if doc.get("reuse") is not True or event_val != "push":
         return False
     if push_sha and doc.get("sha") != push_sha:
         return False
@@ -487,7 +516,8 @@ def _hosted_unit_reuse_verified(reuse_doc: object, push_sha: str) -> bool:
         name = row.get("name")
         if isinstance(name, str) and row.get("conclusion") == "success":
             proved.add(name)
-    return _HOSTED_UNIT_SHARD_NAMES <= proved
+    required_names = _DELL_UNIT_REUSE_JOB_NAMES if linux_x64_pool else _HOSTED_UNIT_SHARD_NAMES
+    return required_names <= proved
 
 
 @dataclass(frozen=True)
@@ -527,9 +557,9 @@ def compute_ci_ok_gate_plan(
         "build-linux-x64",
         "post-linux-build-gate",
     ]
-    skip_unit = bool(pre_plan.get("linux_x64_pool", False)) or (
-        bool(plan.get("skip_unit_reuse", False))
-        and _hosted_unit_reuse_verified(reuse_doc, push_sha)
+    linux_x64_pool = bool(pre_plan.get("linux_x64_pool", False))
+    skip_unit = bool(plan.get("skip_unit_reuse", False)) and _hosted_unit_reuse_verified(
+        reuse_doc, push_sha, linux_x64_pool=linux_x64_pool
     )
     if not skip_unit:
         required.append("test-linux-x64-unit")
@@ -611,7 +641,17 @@ def _cmd_gate(stage_raw: str, out_path: str | None) -> int:
         print(f"plan={encoded}")
         return 0
     if stage is CiGateStage.POST_LINUX_BUILD:
-        encoded = write_typed_plan(evaluate_post_linux_build_gate(needs), out_path)
+        res_post = evaluate_post_linux_build_gate(needs)
+        encoded = write_typed_plan(res_post, out_path)
+        append_github_file(
+            out_path,
+            [
+                GithubFileEntry(
+                    "unit_shards",
+                    json.dumps(list(res_post.unit_shards), separators=(",", ":")),
+                )
+            ],
+        )
         print(f"plan={encoded}")
         return 0
     encoded = write_typed_plan(evaluate_post_macos_arm_gate(needs), out_path)

@@ -55,10 +55,9 @@ on:
         default: true
       run-unit-tests:
         description: >-
-          Run the full native Linux x64 unit suite inline in this job instead
-          of uploading a bundle for downstream unit shards. Used on the
-          self-hosted Dell pool to eliminate the bundle pack/upload/download/
-          unpack roundtrip over WAN.
+          Run the fast native Linux x64 Rust unit shard (`--shard rust`) inline
+          in this job on the self-hosted Dell pool while hosted `ubuntu-24.04`
+          runs the sharded Python unit suite (`py1of3..py3of3`) concurrently.
         required: false
         type: boolean
         default: false
@@ -366,22 +365,9 @@ jobs:
           --profile ${{ inputs.profile }}
           --symbols-dir dist-debuginfo
 
-      # Self-hosted Dell Linux x64 fast path: run the entire unit suite inline
-      # right after compiling instead of packing, uploading, queuing 4 shards,
-      # and downloading the bundle over WAN.
-      - name: Set up Linux native window runtime
-        if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}
-        uses: ./.github/actions/setup-linux-gui-runtime
-
-      - name: Install pinned GitLab CLI for secret acceptance
-        if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}
-        shell: bash
-        run: >-
-          "$VENV_PY" -m ci.install_glab
-          --target "${{ inputs.target }}"
-          --destination "$RUNNER_TEMP/clud-glab"
-          --github-env "$GITHUB_ENV"
-
+      # Self-hosted Dell Linux x64 fast path (#3602): run ONLY the fast Rust
+      # unit shard (~2m) inline right after compiling while hosted ubuntu-24.04
+      # executes the sharded Python unit suite (py1of3..py3of3) concurrently.
       - name: Stage local test bundle
         if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}
         shell: bash
@@ -430,12 +416,12 @@ jobs:
           done
           export PATH="$shim_dir:$PATH"
           unset CLUD_USE_SOLDR_SHIMS CARGO_TERM_COLOR RUSTC_WRAPPER
-          "$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard all
+          "$VENV_PY" -m ci.run_bundle --bundle bundle --suite unit --shard rust
 
       - name: Verify unit suite executed tests (TEST-001 / TEST-002)
         if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}
         shell: bash
-        run: '"$VENV_PY" -m ci.suite_check --suite unit --shard all --logs-dir logs'
+        run: '"$VENV_PY" -m ci.suite_check --suite unit --shard rust --logs-dir logs'
 
       - name: Pack bundle
         if: ${{ fromJSON(steps.plan.outputs.plan).publish_test_bundle }}
