@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -18,15 +20,25 @@ class _GitOutput:
         yield self.stdout
 
 
-TOOL_DIR = Path(__file__).resolve().parents[1] / "crates" / "clud-bin" / "assets" / "tools" / "git"
+TOOL_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "crates"
+    / "clud-bin"
+    / "assets"
+    / "tools"
+    / "git"
+    / "state.py"
+)
 
 
-def _load():
-    if str(TOOL_DIR) not in sys.path:
-        sys.path.insert(0, str(TOOL_DIR))
-    import state  # pyright: ignore[reportMissingImports]
-
-    return state
+def _load() -> Any:
+    spec = importlib.util.spec_from_file_location("clud_test_git_state_tool", TOOL_PATH)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 state = _load()

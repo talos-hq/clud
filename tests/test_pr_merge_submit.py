@@ -64,7 +64,9 @@ def fake_gh(
 def test_queue_submits_exact_head_without_auto_merge(submitter, monkeypatch):
     calls = fake_gh(monkeypatch, submitter)
     assert submitter.submit("talos-hq/clud", 2226, SHA) == "enqueued"
-    assert any("expectedHeadOid" in " ".join(args) and f"sha={SHA}" in args for args in calls)
+    assert any(
+        any("expectedHeadOid" in arg for arg in args) and f"sha={SHA}" in args for args in calls
+    )
     assert any("base=release/x" in args for args in calls)
     assert not any("merge" in args and "pr" in args for args in calls)
 

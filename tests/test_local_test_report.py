@@ -382,6 +382,8 @@ def test_sigkill_is_preserved_by_tool_entrypoint(monkeypatch, tmp_path):
             "import os, signal; os.kill(os.getpid(), signal.SIGKILL)",
         ],
         capture_output=True,
+        encoding="utf-8",
+        errors="replace",
         env=os.environ.copy(),
     )
     assert result.returncode == -signal.SIGKILL
@@ -597,6 +599,8 @@ def test_default_tool_runner_reports_validation(monkeypatch, tmp_path, exit_code
             f"raise SystemExit({exit_code})",
         ],
         capture_output=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
     )
     assert result.returncode == exit_code
@@ -638,6 +642,8 @@ def test_native_no_deadline_can_be_cancelled(tmp_path):
                 program,
             ],
             capture_output=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=1,
         )
     assert marker.exists(), "the cancellation must reach a running validation"

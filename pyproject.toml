@@ -101,9 +101,10 @@ test = [
 ]
 dev = [
     { include-group = "test" },
-    # pyrighter v0.3.0 fixes pyright 1.1.414's `**/.*` auto-exclude bug so
-    # `.github/scripts/` and `.codex/hooks/` stay covered without pinning 1.40.0.
-    "pyrighter @ https://github.com/forge-ci/pyrighter/releases/download/v0.3.0/pyrighter-0.3.0-py3-none-any.whl",
+    # pyrighter v0.4.0 adds AST safety rules (subprocess encoding, os.system,
+    # space-joined CLI args, KeyboardInterrupt handling, file length, etc.) on
+    # top of v0.3.0's `**/.*` auto-exclude fix.
+    "pyrighter @ https://github.com/forge-ci/pyrighter/releases/download/v0.4.0/pyrighter-0.4.0-py3-none-any.whl",
     "cmake>=3.26",
 ]
 # soldr is intentionally NOT a Python dev dep — install it via ./install
@@ -134,8 +135,9 @@ testpaths = ["tests"]
 # inserts the repo root — not `tests/` — onto sys.path. That breaks the
 # top-level `import _subprocess_helpers` in tests/integration/conftest.py, which
 # aborts collection of BOTH the unit and integration lanes on every platform.
-# Put `tests/` on sys.path explicitly so the bare helper imports resolve.
-pythonpath = ["tests"]
+# Put `.`, `src/`, and `tests/` on sys.path explicitly so package and helper
+# imports resolve without per-test `sys.path.insert(...)` mutations.
+pythonpath = [".", "src", "tests"]
 # Any single test that runs longer than this is considered hung; pytest-timeout
 # will interrupt it and dump a stack trace pointing at the exact line. Without
 # this, a stuck subprocess call (e.g. stderr.readline() on Windows when the

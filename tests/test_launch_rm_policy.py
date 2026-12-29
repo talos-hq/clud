@@ -114,8 +114,8 @@ def test_codex_user_developer_instructions_are_preserved(tmp_path: Path) -> None
 @pytest.mark.parametrize("backend", ["claude", "codex"])
 def test_land_bias_dry_run_and_opt_out(tmp_path: Path, backend: str) -> None:
     command = plan(tmp_path, backend=backend)
-    assert "Land the work" in " ".join(command)
-    assert "Land the work" not in " ".join(plan(tmp_path, "--no-land", backend=backend))
+    assert any("Land the work" in arg for arg in command)
+    assert all("Land the work" not in arg for arg in plan(tmp_path, "--no-land", backend=backend))
 
 
 @pytest.mark.parametrize("backend", ["claude", "codex"])

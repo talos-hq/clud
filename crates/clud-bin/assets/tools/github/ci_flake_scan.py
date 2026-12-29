@@ -201,6 +201,8 @@ def resolve_repo(explicit: str | None) -> str:
             capture_output=True,
             stderr=PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=GH_TIMEOUT,
         )
     except (OSError, TimeoutError, TimeoutExpired) as exc:
@@ -222,6 +224,8 @@ def run_gh_json(prefix: tuple[str, ...] | list[str], args: list[str]) -> JsonVal
             capture_output=True,
             stderr=PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=GH_TIMEOUT,
         )
     except (OSError, TimeoutError, TimeoutExpired) as exc:

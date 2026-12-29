@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import shlex
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -97,7 +98,7 @@ class Api:
 
     def __call__(self, *args):
         self.calls.append(args)
-        joined = " ".join(args)
+        joined = shlex.join(args)
         if "--method" in args and "/merge" in joined:
             return {"merged": True, "sha": MERGE_SHA} if self.merge_ok else None
         if "query=" in joined:

@@ -228,6 +228,8 @@ def provenance_repo(tmp_path):
             stdout=PIPE,
             stderr=PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
         ).stdout.strip()
 
@@ -299,7 +301,14 @@ def test_actual_ci_provenance_guard(provenance_repo, field, value, success):
     path, env, script, commits = provenance_repo
     env[field] = commits.get(value, value)
     result = RunningProcess.run(
-        ["bash", "-c", script], cwd=path, env=env, stdout=PIPE, stderr=PIPE, text=True
+        ["bash", "-c", script],
+        cwd=path,
+        env=env,
+        stdout=PIPE,
+        stderr=PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert (result.returncode == 0) is success, result.stdout + result.stderr
 

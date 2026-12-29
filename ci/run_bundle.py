@@ -31,6 +31,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import sys
 import threading
@@ -417,7 +418,7 @@ def run_in_terminal(
                 break
         else:
             message = (
-                f"::error::{' '.join(argv)} did not finish within "
+                f"::error::{shlex.join(argv)} did not finish within "
                 f"{effective_timeout:.0f}s inside the pseudo-terminal"
             )
             with _OUTPUT_LOCK:

@@ -164,6 +164,8 @@ def _run_git(args: list[str], cwd: Path) -> GitOutput:
         capture_output=True,
         stderr=PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
     )
     return GitOutput(returncode=proc.returncode, stdout=str(proc.stdout or ""))

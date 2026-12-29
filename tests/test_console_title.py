@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import json
 import shutil
-import sys
 import tempfile
 from pathlib import Path
 
@@ -36,12 +35,7 @@ import pytest
 
 from ci.platforms import IS_WINDOWS
 from tests import process
-
-_TESTS_DIR = Path(__file__).resolve().parent
-if str(_TESTS_DIR) not in sys.path:
-    sys.path.insert(0, str(_TESTS_DIR))
-
-from test_hello import CLUD, copied_clud_env  # type: ignore[import-not-found]  # noqa: E402
+from tests.test_hello import CLUD, copied_clud_env
 
 
 def _run_clud_in_dir(*args: str, cwd: Path) -> process.CompletedProcess[str]:

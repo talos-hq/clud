@@ -53,10 +53,18 @@ pub(crate) const BRIDGE_MCP_REQUIREMENT: &str = "mcp>=2.1";
 
 /// The bridge's Python package, embedded so a native binary with no wheel can
 /// still run it. `src/clud/` stays the one source of these files.
-const BRIDGE_SOURCES: [(&str, &str); 5] = [
+const BRIDGE_SOURCES: [(&str, &str); 7] = [
     (
         "__init__.py",
         include_str!("../../../../src/clud/__init__.py"),
+    ),
+    (
+        "_mcp_helpers.py",
+        include_str!("../../../../src/clud/_mcp_helpers.py"),
+    ),
+    (
+        "_mcp_sessions.py",
+        include_str!("../../../../src/clud/_mcp_sessions.py"),
     ),
     (
         "backend_protocol.py",

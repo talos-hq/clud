@@ -150,6 +150,8 @@ def test_ci_ok_attempt_runs_standalone_in_sparse_checkout(tmp_path: Path) -> Non
         [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(tmp_path)!r}); {probe}"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"

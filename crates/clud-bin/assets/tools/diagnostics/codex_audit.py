@@ -18,6 +18,112 @@ import secrets
 import shlex
 import sys
 from collections import Counter
+from dataclasses import dataclass
+from enum import Enum
+
+
+class ToolName(Enum):
+    WAIT = "wait"
+    WAIT_AGENT = "wait_agent"
+    SLEEP = "sleep"
+    WRITE_STDIN = "write_stdin"
+    EXEC_COMMAND = "exec_command"
+    EXEC = "exec"
+    OTHER = "other"
+
+
+class CallCategory(Enum):
+    WAIT = "wait"
+    READ = "read"
+    STATE_PROBE = "state_probe"
+    VALIDATION = "validation"
+    OTHER = "other"
+
+    # stringly: edge
+    def to_wire(self) -> str:
+        return self.value
+
+
+class SimpleProgram(Enum):
+    CAT = "cat"
+    HEAD = "head"
+    TAIL = "tail"
+    RG = "rg"
+    GREP = "grep"
+    SED = "sed"
+    GIT = "git"
+    GH = "gh"
+    BOSN = "bosn"
+    SOLDR = "soldr"
+    OTHER = "other"
+
+
+class AuditEventKind(Enum):
+    TURN = "turn"
+    COMPACTION = "compaction"
+    MALFORMED = "malformed"
+    CALL = "call"
+    RESULT = "result"
+
+
+class ReportKey(Enum):
+    LARGEST_OUTPUT_BYTES = "largest_output_bytes"
+    SCHEMA_VERSION = "schema_version"
+    OTHER = "other"
+
+
+_WAIT_TOOL_NAMES = frozenset(
+    {ToolName.WAIT, ToolName.WAIT_AGENT, ToolName.SLEEP, ToolName.WRITE_STDIN}
+)
+_READ_PROGRAMS = frozenset({SimpleProgram.CAT, SimpleProgram.HEAD, SimpleProgram.TAIL})
+
+
+def parse_tool_name(raw: object) -> ToolName:
+    if not isinstance(raw, str):
+        return ToolName.OTHER
+    for member in ToolName:
+        if member is not ToolName.OTHER and member.value == raw:
+            return member
+    return ToolName.OTHER
+
+
+def parse_simple_program(raw: str) -> SimpleProgram:
+    for member in SimpleProgram:
+        if member is not SimpleProgram.OTHER and member.value == raw:
+            return member
+    return SimpleProgram.OTHER
+
+
+@dataclass(frozen=True)
+class AuditEvent:
+    kind: AuditEventKind
+    call_id: object = None
+    payload_a: object = None
+    payload_b: object = None
+
+
+# pyrighter: edge
+def parse_is_text_block(item: object) -> bool:
+    return isinstance(item, dict) and item.get("type") in {"input_text", "output_text", "text"}
+
+
+def parse_nested_bucket(raw: str) -> str:
+    return raw if raw in {"exec_command", "write_stdin"} else "other"
+
+
+def parse_report_key(key: str) -> ReportKey:
+    if key == "largest_output_bytes":
+        return ReportKey.LARGEST_OUTPUT_BYTES
+    if key == "schema_version":
+        return ReportKey.SCHEMA_VERSION
+    return ReportKey.OTHER
+
+
+def parse_call_category_kind(raw: str) -> CallCategory:
+    for member in CallCategory:
+        if member is not CallCategory.OTHER and member.value == raw:
+            return member
+    return CallCategory.OTHER
 
 MAX_ROW_BYTES = 16 * 1024 * 1024
 MAX_TRACKED = 100_000
@@ -59,22 +165,22 @@ def fingerprint(salt, value):
 
 
 def category(name, arguments):
-    if name in {"wait", "wait_agent", "sleep", "write_stdin"}:
-        return "wait"
+    if parse_tool_name(name) in _WAIT_TOOL_NAMES:
+        return CallCategory.WAIT.to_wire()
     if "tools.write_stdin(" in arguments or "tools.clock__" in arguments:
-        return "wait"
+        return CallCategory.WAIT.to_wire()
     if READ.search(arguments):
-        return "read"
+        return CallCategory.READ.to_wire()
     if re.search(r"\b(?:git status|gh run|bosn ci show)\b", arguments):
-        return "state_probe"
+        return CallCategory.STATE_PROBE.to_wire()
     if re.search(r"\b(?:test|pytest|nextest|clippy|lint)\b", arguments):
-        return "validation"
-    return "other"
+        return CallCategory.VALIDATION.to_wire()
+    return CallCategory.OTHER.to_wire()
 
 
 def simple_command_identity(name, arguments, salt):
     """Recognize only direct, simple argv; compound shell syntax remains unknown."""
-    if name != "exec_command":
+    if parse_tool_name(name) is not ToolName.EXEC_COMMAND:
         return None, None
     try:
         obj = json.loads(arguments)
@@ -84,22 +190,12 @@ def simple_command_identity(name, arguments, salt):
         argv = shlex.split(command)
     except (ValueError, TypeError, RecursionError):
         return None, None
-    if not argv or argv[0] not in {
-        "cat",
-        "head",
-        "tail",
-        "rg",
-        "grep",
-        "sed",
-        "git",
-        "gh",
-        "bosn",
-        "soldr",
-    }:
+    prog = parse_simple_program(argv[0]) if argv else SimpleProgram.OTHER
+    if not argv or prog is SimpleProgram.OTHER:
         return None, None
     command_shape = fingerprint(salt, "program\0" + argv[0])
     target = None
-    if argv[0] in {"cat", "head", "tail"} and len(argv) == 2 and not argv[-1].startswith("-"):
+    if prog in _READ_PROGRAMS and len(argv) == 2 and not argv[-1].startswith("-"):
         value = argv[-1]
         workdir = obj.get("workdir")
         if value.startswith("/"):
@@ -112,9 +208,10 @@ def simple_command_identity(name, arguments, salt):
 
 
 def static_command_identities(name, arguments, salt):
-    if name == "exec_command":
+    tool_kind = parse_tool_name(name)
+    if tool_kind is ToolName.EXEC_COMMAND:
         yield simple_command_identity(name, arguments, salt)
-    elif name == "exec":
+    elif tool_kind is ToolName.EXEC:
         # Static mentions are not proof that a JS branch actually executed.
         pattern = r'tools\.exec_command\(\s*\{\s*cmd\s*:\s*("(?:\\.|[^"\\])*")'
         for index, match in enumerate(re.finditer(pattern, arguments)):
@@ -170,7 +267,7 @@ def text_output(value):
     for item in value:
         if isinstance(item, str):
             text = item
-        elif isinstance(item, dict) and item.get("type") in {"input_text", "output_text", "text"}:
+        elif parse_is_text_block(item):
             text = item.get("text")
         else:
             unknown = True
@@ -182,52 +279,75 @@ def text_output(value):
     return "".join(parts), unknown
 
 
-def events(row):
-    """Yield bounded event kinds; retain no transcript content in the final report."""
+# pyrighter: edge  # stringly: edge
+def events(row: object) -> list[AuditEvent]:
+    """Return bounded event kinds; retain no transcript content in the final report."""
     if not isinstance(row, dict):
-        yield ("malformed",)
-        return
+        return [AuditEvent(AuditEventKind.MALFORMED)]
     kind = row.get("type")
     if kind == "turn_context":
-        yield ("turn",)
-        return
+        return [AuditEvent(AuditEventKind.TURN)]
     if kind == "compacted" or (kind == "system" and row.get("subtype") == "compact_boundary"):
-        yield ("compaction",)
-        return
+        return [AuditEvent(AuditEventKind.COMPACTION)]
     if kind == "response_item":
         item = row.get("payload")
         if not isinstance(item, dict):
-            yield ("malformed",)
-            return
+            return [AuditEvent(AuditEventKind.MALFORMED)]
         item_type = item.get("type")
         if item_type in {"custom_tool_call", "function_call"}:
-            yield (
-                "call",
-                item.get("call_id"),
-                item.get("name"),
-                item.get("input", item.get("arguments")),
-            )
-        elif item_type in {"custom_tool_call_output", "function_call_output"}:
-            yield ("result", item.get("call_id"), item.get("output"), item.get("id"))
-        return
-    yield from claude_events(row)
+            return [
+                AuditEvent(
+                    AuditEventKind.CALL,
+                    item.get("call_id"),
+                    item.get("name"),
+                    item.get("input", item.get("arguments")),
+                )
+            ]
+        if item_type in {"custom_tool_call_output", "function_call_output"}:
+            return [
+                AuditEvent(
+                    AuditEventKind.RESULT,
+                    item.get("call_id"),
+                    item.get("output"),
+                    item.get("id"),
+                )
+            ]
+        return []
+    return claude_events(row)
 
 
-def claude_events(row):
-    if row.get("type") not in {"assistant", "user"}:
-        return
+# pyrighter: edge  # stringly: edge
+def claude_events(row: object) -> list[AuditEvent]:
+    if not isinstance(row, dict) or row.get("type") not in {"assistant", "user"}:
+        return []
     message = row.get("message")
     if not isinstance(message, dict) or not isinstance(message.get("content"), list):
-        return
+        return []
+    out: list[AuditEvent] = []
     for index, item in enumerate(message["content"]):
         if not isinstance(item, dict):
-            yield ("malformed",)
+            out.append(AuditEvent(AuditEventKind.MALFORMED))
         elif item.get("type") == "tool_use":
-            yield ("call", item.get("id"), item.get("name"), item.get("input"))
+            out.append(
+                AuditEvent(
+                    AuditEventKind.CALL,
+                    item.get("id"),
+                    item.get("name"),
+                    item.get("input"),
+                )
+            )
         elif item.get("type") == "tool_result":
             row_id = row.get("uuid")
             result_id = f"{row_id}:{index}" if isinstance(row_id, str) else None
-            yield ("result", item.get("tool_use_id"), item.get("content"), result_id)
+            out.append(
+                AuditEvent(
+                    AuditEventKind.RESULT,
+                    item.get("tool_use_id"),
+                    item.get("content"),
+                    result_id,
+                )
+            )
+    return out
 
 
 def analyze(rows, *, salt=None):
@@ -302,13 +422,19 @@ def analyze(rows, *, salt=None):
     previous_shape = None
     for row in rows:
         for event in events(row):
-            if event[0] in {"turn", "compaction", "malformed"}:
+            if event.kind in {
+                AuditEventKind.TURN,
+                AuditEventKind.COMPACTION,
+                AuditEventKind.MALFORMED,
+            }:
                 result[
-                    {"turn": "turns", "compaction": "compactions", "malformed": "malformed_rows"}[
-                        event[0]
-                    ]
+                    {
+                        AuditEventKind.TURN: "turns",
+                        AuditEventKind.COMPACTION: "compactions",
+                        AuditEventKind.MALFORMED: "malformed_rows",
+                    }[event.kind]
                 ] += 1
-            elif event[0] == "call":
+            elif event.kind is AuditEventKind.CALL:
                 before = result["tool_calls"]
                 record_call(
                     event,
@@ -320,13 +446,13 @@ def analyze(rows, *, salt=None):
                     read_targets,
                     uncertain_calls,
                 )
-                if result["tool_calls"] > before:
-                    shape, call_category = calls[fingerprint(salt, event[1])]
+                if result["tool_calls"] > before and isinstance(event.call_id, str):
+                    shape, call_category = calls[fingerprint(salt, event.call_id)]
                     observe_pair(previous_shape, shape, call_category, seen_pairs, result)
                     previous_shape = shape
                 elif result["tracking_truncated"]:
                     previous_shape = None
-            elif event[0] == "result":
+            elif event.kind is AuditEventKind.RESULT:
                 record_result(
                     event, salt, result, calls, seen_results, read_states, uncertain_calls
                 )
@@ -350,7 +476,7 @@ def observe_pair(previous, shape, call_category, seen_pairs, result):
 def record_call(
     event, salt, result, calls, seen_shapes, command_shapes, read_targets, uncertain_calls
 ):
-    _, call_id, name, arguments = event
+    call_id, name, arguments = event.call_id, event.payload_a, event.payload_b
     if not isinstance(call_id, str) or not isinstance(name, str):
         result["malformed_rows"] += 1
         return
@@ -376,7 +502,7 @@ def record_call(
     call_category = category(name, arguments)
     for command_identity in static_command_identities(name, arguments, salt):
         observe_identity(command_identity, result, command_shapes, read_targets)
-    if name == "exec":
+    if parse_tool_name(name) is ToolName.EXEC:
         count_nested_mentions(arguments, result)
     calls[identity] = (shape, call_category)
     result["tool_calls"] += 1
@@ -396,7 +522,7 @@ def count_nested_mentions(arguments, result):
             result["nested_mentions_truncated"] = True
             break
         nested = match.group(1)
-        bucket = nested if nested in {"exec_command", "write_stdin"} else "other"
+        bucket = parse_nested_bucket(nested)
         result["nested_tool_mentions"][bucket] += 1
 
 
@@ -429,7 +555,7 @@ def is_replayed_result(
 
 
 def record_result(event, salt, result, calls, seen_results, read_states, uncertain_calls):
-    _, call_id, raw, result_id = event
+    call_id, raw, result_id = event.call_id, event.payload_a, event.payload_b
     if not isinstance(call_id, str):
         result["malformed_rows"] += 1
         return
@@ -466,9 +592,9 @@ def record_result(event, salt, result, calls, seen_results, read_states, uncerta
     call = calls.get(call_identity)
     if call is None:
         result["unmatched_results"] += 1
-    if call and call[1] == "wait":
+    if call and parse_call_category_kind(call[1]) is CallCategory.WAIT:
         result["wait_observations"]["unknown" if incomplete else wait_observation(text)] += 1
-    if call and call[1] == "read":
+    if call and parse_call_category_kind(call[1]) is CallCategory.READ:
         record_read(call_identity, text, incomplete or not result_id, salt, read_states)
 
 
@@ -501,7 +627,7 @@ def record_read(call_identity, text, incomplete, salt, read_states):
 def finalize_reads(calls, read_states, result, uncertain_calls):
     previous = {}
     for call_identity, (shape, call_category) in calls.items():
-        if call_category != "read":
+        if parse_call_category_kind(call_category) is not CallCategory.READ:
             continue
         state = read_states.get(call_identity)
         digest = (
@@ -547,13 +673,14 @@ class SafeParser(argparse.ArgumentParser):
 def merge_report(total, report):
     """Combine counts from independent transcripts using the fixed audit schema."""
     for key, value in report.items():
+        key_kind = parse_report_key(key)
         if isinstance(value, dict):
             merge_report(total[key], value)
         elif isinstance(value, bool):
             total[key] |= value
-        elif key == "largest_output_bytes":
+        elif key_kind is ReportKey.LARGEST_OUTPUT_BYTES:
             total[key] = max(total[key], value)
-        elif isinstance(value, int) and key != "schema_version":
+        elif isinstance(value, int) and key_kind is not ReportKey.SCHEMA_VERSION:
             total[key] += value
 
 

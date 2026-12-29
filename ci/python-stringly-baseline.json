@@ -1,9 +1,6 @@
 {
   "_comment": "Python stringly-typed closed-set ratchet (#3550, ported from forge-ci/soldr#5131). Counts may only go down; new files start at 0. Regenerate with `python .github/scripts/lint_stringly.py --update-baseline`.",
   "files": {
-    ".github/scripts/forge_artifact_transfer.py": {
-      "STR001": 10
-    },
     ".github/scripts/lint_stringly.py": {
       "OK": 1
     },
@@ -40,14 +37,8 @@
     "ci/check_wheel_modes.py": {
       "STR001": 1
     },
-    "ci/docker/l4_sudo_matrix/guest_suite.py": {
-      "STR001": 24
-    },
     "ci/env.py": {
       "STR001": 2
-    },
-    "ci/forge_env.py": {
-      "STR001": 20
     },
     "ci/grind_tool_stats.py": {
       "STR001": 3
@@ -62,9 +53,6 @@
       "STR001": 2
     },
     "ci/macos_provisioning_retry.py": {
-      "STR001": 5
-    },
-    "ci/macos_test_tiers.py": {
       "STR001": 5
     },
     "ci/platforms/__init__.py": {
@@ -115,23 +103,14 @@
     "crates/clud-bin/assets/tools/code/ast_grep.py": {
       "STR001": 1
     },
-    "crates/clud-bin/assets/tools/code/outline.py": {
-      "STR001": 20
-    },
     "crates/clud-bin/assets/tools/computer_use/ensure.py": {
       "STR001": 11
-    },
-    "crates/clud-bin/assets/tools/diagnostics/codex_audit.py": {
-      "STR001": 27
     },
     "crates/clud-bin/assets/tools/diagnostics/transcript_report.py": {
       "STR001": 7
     },
     "crates/clud-bin/assets/tools/docker/docker_build_soldr.py": {
       "STR001": 2
-    },
-    "crates/clud-bin/assets/tools/docker/docker_recover.py": {
-      "STR001": 13
     },
     "crates/clud-bin/assets/tools/edit/edit.py": {
       "STR001": 18
@@ -148,17 +127,8 @@
     "crates/clud-bin/assets/tools/github/issue_context.py": {
       "STR001": 13
     },
-    "crates/clud-bin/assets/tools/github/pr_context.py": {
-      "STR001": 16
-    },
-    "crates/clud-bin/assets/tools/github/pr_merge_watch.py": {
-      "STR001": 47
-    },
     "crates/clud-bin/assets/tools/github/pr_status.py": {
       "STR001": 1
-    },
-    "crates/clud-bin/assets/tools/github/run_watch.py": {
-      "STR001": 19
     },
     "crates/clud-bin/assets/tools/grind/detect_gate.py": {
       "STR001": 9

@@ -82,7 +82,14 @@ _DRAFT_GUARD_RE = re.compile(
 def _gh_json(argv: list[str]) -> object | None:
     try:
         res = RunningProcess.run(
-            ["gh", *argv], stdout=PIPE, stderr=PIPE, text=True, timeout=30, check=False
+            ["gh", *argv],
+            stdout=PIPE,
+            stderr=PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
         )
     except (TimeoutExpired, OSError):
         return None

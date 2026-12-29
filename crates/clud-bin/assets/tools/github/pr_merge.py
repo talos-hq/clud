@@ -56,7 +56,13 @@ def gh_command(*args: str) -> str:
     """Run a single bounded gh command without retrying a mutation."""
     try:
         result = RunningProcess.run(
-            ["gh", *args], capture_output=True, stderr=PIPE, text=True, timeout=60
+            ["gh", *args],
+            capture_output=True,
+            stderr=PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
         )
     except (TimeoutError, TimeoutExpired) as exc:
         raise SubmitError("gh timed out; inspect the PR before retrying") from exc

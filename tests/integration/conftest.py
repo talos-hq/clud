@@ -17,9 +17,6 @@ from tests import process
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 
-# Make ci.env importable so we can reuse its MSVC-forcing env on Windows.
-sys.path.insert(0, str(ROOT))
-
 
 def _cargo_argv(subcommand: list[str]) -> list[str]:
     """Return the cargo argv, pinning the MSVC toolchain on Windows.

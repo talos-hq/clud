@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 import time
 from dataclasses import dataclass
@@ -54,12 +55,12 @@ def log(message: str) -> None:
 def run(
     command: list[str], *, timeout: int | float = 60, **kwargs: Any
 ) -> process.CompletedProcess[Any]:
-    log(f"  $ {' '.join(command)}")
+    log(f"  $ {shlex.join(command)}")
     return process.run(command, check=True, timeout=timeout, **kwargs)
 
 
 def run_capture(command: list[str], *, timeout: int | float = 60) -> str:
-    log(f"  $ {' '.join(command)}")
+    log(f"  $ {shlex.join(command)}")
     result = process.run(
         command,
         check=True,

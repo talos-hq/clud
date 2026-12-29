@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import sys
 import time
@@ -304,7 +305,7 @@ class Harness:
             timeout=60,
         )
         if result.returncode != 0:
-            raise RuntimeError(f"git {' '.join(args)} failed: {result.stdout}{result.stderr}")
+            raise RuntimeError(f"git {shlex.join(args)} failed: {result.stdout}{result.stderr}")
         return (result.stdout or "").strip()
 
     def make_repo(self) -> None:

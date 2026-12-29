@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from dataclasses import dataclass
 from typing import TypeAlias
@@ -84,10 +85,17 @@ class Result:
 def _run(argv: list[str], timeout: float = TIMEOUT) -> Result:
     try:
         res = RunningProcess.run(
-            argv, capture_output=True, stderr=PIPE, text=True, timeout=timeout, check=False
+            argv,
+            capture_output=True,
+            stderr=PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
         )
     except (TimeoutError, TimeoutExpired):
-        return Result(124, "", f"{' '.join(argv)} timed out after {timeout}s")
+        return Result(124, "", f"{shlex.join(argv)} timed out after {timeout}s")
     except FileNotFoundError:
         return Result(127, "", f"{argv[0]}: command not found")
     return Result(res.returncode, res.stdout or "", res.stderr or "")

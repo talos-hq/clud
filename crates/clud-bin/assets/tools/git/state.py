@@ -65,7 +65,14 @@ class GitOutput(NamedTuple):
 def git(*args: str) -> GitOutput:
     try:
         res = RunningProcess.run(
-            ["git", *args], capture_output=True, stderr=PIPE, text=True, timeout=TIMEOUT, check=False
+            ["git", *args],
+            capture_output=True,
+            stderr=PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=TIMEOUT,
+            check=False,
         )
     except (TimeoutError, TimeoutExpired):
         return GitOutput(124, "")

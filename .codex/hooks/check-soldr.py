@@ -129,6 +129,8 @@ def read_stdin_bounded() -> str:  # noqa: C901
                     out.put(None)
                     return
                 out.put(chunk)
+        except KeyboardInterrupt:
+            raise
         except BaseException as exc:  # pragma: no cover - defensive fallback path
             out.put(exc)
 

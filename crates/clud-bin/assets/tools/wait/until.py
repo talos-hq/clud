@@ -94,6 +94,8 @@ def run_once(command: str, timeout: float) -> RunOutput:
             capture_output=True,
             stderr=PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
     except (TimeoutError, TimeoutExpired):

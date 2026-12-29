@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from running_process import PIPE, RunningProcess
+
 ROOT = Path(__file__).resolve().parents[2]
 WATCHER = ROOT / "crates/clud-bin/assets/tools/github/pr_merge_watch.py"
 spec = importlib.util.spec_from_file_location("gh_watch_harness_watcher", WATCHER)
@@ -143,9 +145,6 @@ if os.environ.get("GH_WATCH_CONTROLLED_SESSION") == "1":
 
 def actual_watchdog_result():
     """Exercise clud's real resumable-tool wrapper with a local blocked uv fixture."""
-    sys.path.insert(0, str(ROOT))
-    from tests import process
-
     fake_bin = Path.cwd() / "watchdog-bin"
     fake_bin.mkdir()
     uv = fake_bin / "uv"
@@ -156,7 +155,7 @@ def actual_watchdog_result():
         PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
         CLUD_TEST_TOOL_COMMAND_TIMEOUT_MS="100",
     )
-    result = process.run(
+    result = RunningProcess.run(
         [
             os.environ["GH_WATCH_CLUD_BINARY"],
             "tool",
@@ -169,11 +168,14 @@ def actual_watchdog_result():
         ],
         env=env,
         capture_output=True,
+        stderr=PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=10,
     )
-    sys.stdout.write(result.stdout)
-    sys.stderr.write(result.stderr)
+    sys.stdout.write(result.stdout or "")
+    sys.stderr.write(result.stderr or "")
     return result.returncode
 
 

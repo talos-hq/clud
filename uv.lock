@@ -219,7 +219,7 @@ dev = [
     { name = "mcp", marker = "platform_machine != 'ARM64' or sys_platform != 'win32'", specifier = ">=2.1" },
     { name = "prooft", git = "https://github.com/forge-ci/prooft?rev=a129070b29dfc05fddd4efe39fb151e584c03451" },
     { name = "psutil", specifier = ">=5.9" },
-    { name = "pyrighter", url = "https://github.com/forge-ci/pyrighter/releases/download/v0.3.0/pyrighter-0.3.0-py3-none-any.whl" },
+    { name = "pyrighter", url = "https://github.com/forge-ci/pyrighter/releases/download/v0.4.0/pyrighter-0.4.0-py3-none-any.whl" },
     { name = "pytest", specifier = ">=8.0.0" },
     { name = "pytest-cov", specifier = ">=6.0.0" },
     { name = "pytest-timeout", specifier = ">=2.3.0" },
@@ -865,13 +865,13 @@ crypto = [
 
 [[package]]
 name = "pyrighter"
-version = "0.3.0"
-source = { url = "https://github.com/forge-ci/pyrighter/releases/download/v0.3.0/pyrighter-0.3.0-py3-none-any.whl" }
+version = "0.4.0"
+source = { url = "https://github.com/forge-ci/pyrighter/releases/download/v0.4.0/pyrighter-0.4.0-py3-none-any.whl" }
 dependencies = [
     { name = "nodejs-wheel-binaries" },
 ]
 wheels = [
-    { url = "https://github.com/forge-ci/pyrighter/releases/download/v0.3.0/pyrighter-0.3.0-py3-none-any.whl", hash = "sha256:8cde38262837f45e35e9af9e5ab7dde501341b698aad6bd39c1b9df1f37b4a7f" },
+    { url = "https://github.com/forge-ci/pyrighter/releases/download/v0.4.0/pyrighter-0.4.0-py3-none-any.whl", hash = "sha256:7f4463ba1c9fd0f69a3907c1116f061dc6485a9ead24355c70b90fd27f2f2dd6" },
 ]
 
 [package.metadata]

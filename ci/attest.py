@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -341,7 +342,7 @@ def exec_lane(
     base = dict(os.environ if environ is None else environ)
     libs = dylint_libraries() if libraries is None else libraries
     for step in steps:
-        print(f"+ [{name}] ({step.cwd}) {' '.join(step.argv)}", flush=True)
+        print(f"+ [{name}] ({step.cwd}) {shlex.join(step.argv)}", flush=True)
         outcome = _guarded_step(name, step, step.environment(base), libs)
         if outcome.problem:
             print(f"attest: lane {name}: {outcome.problem}; it stamps nothing", file=sys.stderr)
@@ -406,7 +407,7 @@ def run_remote_soldr_host_lint(todo: Sequence[str], log_dir: Path = LOG_DIR) -> 
     started = time.monotonic()
     argv = ["soldr", "lint", "rust", "--check", "--cross-dylint"]
     print(
-        f"attest: paired soldr remote lint for {', '.join(covered)}: {' '.join(argv)}",
+        f"attest: paired soldr remote lint for {', '.join(covered)}: {shlex.join(argv)}",
         flush=True,
     )
     proc = RunningProcess(argv, cwd=ROOT, env=_remote_soldr_env(os.environ))
@@ -646,7 +647,7 @@ def _print_lanes(table: dict[str, tuple[Step, ...]]) -> int:
     for name, steps in table.items():
         print(name)
         for step in steps:
-            print(f"  ({step.cwd}) {' '.join(step.argv)}")
+            print(f"  ({step.cwd}) {shlex.join(step.argv)}")
     return 0
 
 

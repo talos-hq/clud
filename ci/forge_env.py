@@ -70,6 +70,15 @@ class Trust(Enum):
     def to_wire(self) -> str:
         return self.value
 
+    @classmethod
+    # stringly: edge
+    def from_wire(cls, raw: str) -> Trust | None:
+        cleaned = raw.strip().lower()
+        for member in cls:
+            if member.value == cleaned:
+                return member
+        return None
+
 
 class CacheMode(Enum):
     NODE = "node"
@@ -79,6 +88,70 @@ class CacheMode(Enum):
     # stringly: edge
     def to_wire(self) -> str:
         return self.value
+
+    @classmethod
+    # stringly: edge
+    def from_wire(cls, raw: str) -> CacheMode | None:
+        cleaned = raw.strip().lower()
+        for member in cls:
+            if member.value == cleaned:
+                return member
+        return None
+
+
+class GitHubEventKind(Enum):
+    PULL_REQUEST = "pull_request"
+    PULL_REQUEST_TARGET = "pull_request_target"
+    OTHER = "other"
+
+
+class RunnerEnvironment(Enum):
+    GITHUB_HOSTED = "github-hosted"
+    OTHER = "other"
+
+
+class LeaseSkipReason(Enum):
+    NO_LEASE = "no-lease"
+    NO_LEASE_CLASS = "no-lease-class"
+    OTHER = "other"
+
+
+def parse_github_event_kind(raw: str) -> GitHubEventKind:
+    cleaned = raw.strip()
+    if cleaned == "pull_request":
+        return GitHubEventKind.PULL_REQUEST
+    if cleaned == "pull_request_target":
+        return GitHubEventKind.PULL_REQUEST_TARGET
+    return GitHubEventKind.OTHER
+
+
+def parse_runner_environment(raw: str) -> RunnerEnvironment:
+    return (
+        RunnerEnvironment.GITHUB_HOSTED
+        if raw.strip().lower() == "github-hosted"
+        else RunnerEnvironment.OTHER
+    )
+
+
+def parse_lease_skip_reason(raw: str) -> LeaseSkipReason:
+    cleaned = raw.strip()
+    if cleaned == "no-lease":
+        return LeaseSkipReason.NO_LEASE
+    if cleaned == "no-lease-class":
+        return LeaseSkipReason.NO_LEASE_CLASS
+    return LeaseSkipReason.OTHER
+
+
+def parse_env_flag_one(raw: str | None) -> bool:
+    return (raw or "").strip() == "1"
+
+
+def parse_is_forge_pool_label(label: str) -> bool:
+    return label in {"forge-pool", "forge-quick"}
+
+
+def parse_is_cargo_home_key(key: str) -> bool:
+    return key == "CARGO_HOME"
 
 
 @dataclass(frozen=True)
@@ -194,18 +267,21 @@ def _fork_from_event_payload(env: Mapping[str, str]) -> bool:
 
 
 def _is_fork_pr(env: Mapping[str, str]) -> bool:
-    if env.get("FORGE_NODE_CACHE_TRUST", "").strip().lower() == "fork":
+    if Trust.from_wire(env.get("FORGE_NODE_CACHE_TRUST", "")) is Trust.FORK:
         return True
-    if env.get("FORGE_PR_IS_FORK", "").strip() == "1":
+    if parse_env_flag_one(env.get("FORGE_PR_IS_FORK")):
         return True
-    event_name = env.get("GITHUB_EVENT_NAME", "").strip()
-    if event_name == "pull_request_target":
+    event_kind = parse_github_event_kind(env.get("GITHUB_EVENT_NAME", ""))
+    if event_kind is GitHubEventKind.PULL_REQUEST_TARGET:
         return True
-    return event_name == "pull_request" and _fork_from_event_payload(env)
+    return event_kind is GitHubEventKind.PULL_REQUEST and _fork_from_event_payload(env)
 
 
 def _is_forge_ci(env: Mapping[str, str]) -> bool:
-    if env.get("RUNNER_ENVIRONMENT", "").strip().lower() == "github-hosted":
+    if (
+        parse_runner_environment(env.get("RUNNER_ENVIRONMENT", ""))
+        is RunnerEnvironment.GITHUB_HOSTED
+    ):
         return False
     for key, value in env.items():
         if key.startswith("FORGE_NODE_CACHE") and value.strip():
@@ -224,7 +300,7 @@ def _is_forge_ci(env: Mapping[str, str]) -> bool:
         return True
     labels = {label.lower() for label in _parse_labels(env.get("RUNNER_LABELS", ""))}
     return any(
-        label in {"forge-pool", "forge-quick"} or label.startswith(("lease:", "lease-"))
+        parse_is_forge_pool_label(label) or label.startswith(("lease:", "lease-"))
         for label in labels
     )
 
@@ -232,11 +308,14 @@ def _is_forge_ci(env: Mapping[str, str]) -> bool:
 def _is_leased(env: Mapping[str, str], *, forge_ci: bool) -> bool:
     if not forge_ci:
         return False
-    if env.get("FORGE_REPO_CACHE_SKIPPED", "").strip() == "no-lease":
+    if parse_lease_skip_reason(env.get("FORGE_REPO_CACHE_SKIPPED", "")) is LeaseSkipReason.NO_LEASE:
         return False
-    if env.get("FORGE_NODE_CACHE_TRUST_FALLBACK", "").strip() == "no-lease-class":
+    if (
+        parse_lease_skip_reason(env.get("FORGE_NODE_CACHE_TRUST_FALLBACK", ""))
+        is LeaseSkipReason.NO_LEASE_CLASS
+    ):
         return False
-    if env.get("FORGE_LEASE_ID", "").strip() or env.get("FORGE_REPO_CACHE", "").strip() == "1":
+    if env.get("FORGE_LEASE_ID", "").strip() or parse_env_flag_one(env.get("FORGE_REPO_CACHE")):
         return True
     labels = _parse_labels(env.get("RUNNER_LABELS", ""))
     return any(label.lower().startswith(("lease:", "lease-")) for label in labels)
@@ -247,15 +326,16 @@ def _resolve_trust(env: Mapping[str, str], *, forge_ci: bool, is_fork: bool) -> 
         return Trust.FORK
     if not forge_ci:
         return Trust.HOSTED
-    raw = env.get("FORGE_NODE_CACHE_TRUST", "").strip().lower()
-    if raw == "trusted":
-        return Trust.TRUSTED
-    if raw == "internal":
-        return Trust.INTERNAL
-    if raw == "fork":
-        return Trust.FORK
-    if env.get("FORGE_NODE_CACHE") == "1":
-        return Trust.INTERNAL if env.get("GITHUB_EVENT_NAME") == "pull_request" else Trust.TRUSTED
+    parsed = Trust.from_wire(env.get("FORGE_NODE_CACHE_TRUST", ""))
+    if parsed in (Trust.TRUSTED, Trust.INTERNAL, Trust.FORK):
+        return parsed
+    if parse_env_flag_one(env.get("FORGE_NODE_CACHE")):
+        return (
+            Trust.INTERNAL
+            if parse_github_event_kind(env.get("GITHUB_EVENT_NAME", ""))
+            is GitHubEventKind.PULL_REQUEST
+            else Trust.TRUSTED
+        )
     return Trust.INTERNAL
 
 
@@ -440,7 +520,7 @@ def _heal_cargo_registry(
 ) -> tuple[EnvEntry, ...]:
     """Scan Cargo registry/src dirs for corrupt half-extracted crates (#3291, CL-05)."""
     relocated_cargo = next(
-        (entry.value for entry in relocations if entry.key == "CARGO_HOME"),
+        (entry.value for entry in relocations if parse_is_cargo_home_key(entry.key)),
         None,
     )
     candidates: list[Path] = []
@@ -474,8 +554,11 @@ def _heal_cargo_registry(
 
 
 def _zccache_mount_only(env: Mapping[str, str], trust: Trust) -> bool:
-    raw_trust = env.get("FORGE_NODE_CACHE_TRUST", "").strip().lower()
-    if raw_trust not in ("trusted", "internal") or trust not in (Trust.TRUSTED, Trust.INTERNAL):
+    raw_trust = Trust.from_wire(env.get("FORGE_NODE_CACHE_TRUST", ""))
+    if raw_trust not in (Trust.TRUSTED, Trust.INTERNAL) or trust not in (
+        Trust.TRUSTED,
+        Trust.INTERNAL,
+    ):
         return False
     return _writable_dir(env.get("ZCCACHE_CACHE_DIR")) is not None
 
@@ -675,7 +758,7 @@ def attach_dylint(
                 _link(path, dest)
         (runner_temp / DYLINT_ATTACHED).touch()
         return True
-    except BaseException as exc:
+    except Exception as exc:
         print(f"::warning::forge_env: could not attach Dylint trees: {exc}")
         return False
 
@@ -773,7 +856,9 @@ def _acquire_node_slot(
     *,
     trust: Trust,
 ) -> SlotAcquisition:
-    cache_enabled = env.get("FORGE_NODE_CACHE") == "1" and bool(env.get("SOLDR_CACHE_DIR"))
+    cache_enabled = parse_env_flag_one(env.get("FORGE_NODE_CACHE")) and bool(
+        env.get("SOLDR_CACHE_DIR")
+    )
     full_runner_slot = cache_enabled and _has_runner_cache_dirs(env)
     pr_clone_slot = (not full_runner_slot) and _zccache_mount_only(env, trust)
     runner_slot = full_runner_slot or pr_clone_slot
@@ -886,7 +971,7 @@ def _probe_impl(
     leased = _is_leased(env, forge_ci=forge_ci)
     trust = _resolve_trust(env, forge_ci=forge_ci, is_fork=is_fork)
 
-    cache_disabled = env.get("FORGE_CACHE_DISABLE", "").strip() == "1"
+    cache_disabled = parse_env_flag_one(env.get("FORGE_CACHE_DISABLE"))
     slot_acq = SlotAcquisition(None, "disabled")
     relocations: tuple[EnvEntry, ...] = ()
     if not cache_disabled and forge_ci and trust is not Trust.FORK:
@@ -961,7 +1046,7 @@ def probe(
 
 def _shared_host_cache_active(env: Mapping[str, str], domain: Path) -> bool:
     """Return True when setup-soldr already preserved the host's shared /opt/forge-cache."""
-    if env.get("FORGE_NODE_CACHE", "").strip() != "1":
+    if not parse_env_flag_one(env.get("FORGE_NODE_CACHE")):
         return False
     soldr_dir = _writable_dir(env.get("SOLDR_CACHE_DIR"))
     zccache_dir = _writable_dir(env.get("ZCCACHE_CACHE_DIR"))
@@ -975,7 +1060,7 @@ def _shared_host_cache_active(env: Mapping[str, str], domain: Path) -> bool:
 def select_moves_cache(env: Mapping[str, str]) -> bool:
     """Whether ``select`` will move the cache dirs, so a running daemon must stop first."""
     raw_root = env.get("FORGE_CACHE_ROOT", "").strip()
-    if env.get("FORGE_CACHE_MODE", "").strip() != "node" or not raw_root:
+    if CacheMode.from_wire(env.get("FORGE_CACHE_MODE", "")) is not CacheMode.NODE or not raw_root:
         return False
     return not _shared_host_cache_active(env, Path(raw_root))
 
@@ -989,7 +1074,7 @@ def select(env: Mapping[str, str]) -> Path | None:
     directories active (e.g., ``setup-soldr >= #774`` on Dell runners), keep
     them intact instead of re-extracting SDKs into a nested subdirectory.
     """
-    if env.get("FORGE_CACHE_MODE", "").strip() != "node":
+    if CacheMode.from_wire(env.get("FORGE_CACHE_MODE", "")) is not CacheMode.NODE:
         print(f"forge_env: select skipped (mode={env.get('FORGE_CACHE_MODE', 'unset')})")
         return None
     raw_root = env.get("FORGE_CACHE_ROOT", "").strip()
