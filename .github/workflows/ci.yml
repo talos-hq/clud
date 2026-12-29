@@ -1060,6 +1060,8 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
+    env:
+      RUN_PRECHECK: ${{ fromJSON(needs.static.outputs.plan || '{}').run_build_linux_x64 }}
     outputs:
       plan: ${{ steps.verify.outputs.plan }}
     needs:
@@ -1188,7 +1190,7 @@ jobs:
       # Run the full repository scan with builds in the queue. Check results
       # still verifies lint evidence independently for every attested PR.
       - name: Policy precheck (ci-lint)
-        if: steps.superseded.outputs.superseded != 'true' && fromJSON(needs.static.outputs.plan || '{}').run_build_linux_x64
+        if: steps.superseded.outputs.superseded != 'true' && env.RUN_PRECHECK == 'true'
         env:
           PYTHONPATH: .ci-lint
         run: uv run --no-project --python 3.13 --with pyyaml python -m ci_lint precheck --local --repo .
