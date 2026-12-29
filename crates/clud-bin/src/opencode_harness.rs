@@ -145,7 +145,7 @@ fn configure_limits(model: &mut Value, context: Option<u32>) -> Result<(), Strin
     Ok(())
 }
 
-fn append_instructions(config: &mut Value, extra: &[String]) -> Result<(), String> {
+fn append_instructions(config: &mut Value, extra: &[String]) -> Result<(), &'static str> {
     if extra.is_empty() {
         return Ok(());
     }
@@ -157,8 +157,9 @@ fn append_instructions(config: &mut Value, extra: &[String]) -> Result<(), Strin
         .as_array_mut()
         .ok_or("OpenCode config instructions must be a JSON array")?;
     for path in extra {
-        if !list.iter().any(|item| item.as_str() == Some(path.as_str())) {
-            list.push(json!(path));
+        let value = Value::String(path.clone());
+        if !list.contains(&value) {
+            list.push(value);
         }
     }
     Ok(())
@@ -206,7 +207,7 @@ fn configure(
     config["model"] = json!(format!("clud/{wire}"));
     config["small_model"] = json!(format!("clud/{wire}"));
     config["enabled_providers"] = json!(["clud"]);
-    append_instructions(&mut config, extra_instructions)?;
+    append_instructions(&mut config, extra_instructions).map_err(str::to_string)?;
     serde_json::to_string(&config).map_err(|_| "could not encode OpenCode configuration".into())
 }
 

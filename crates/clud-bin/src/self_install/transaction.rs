@@ -399,25 +399,22 @@ fn copy_and_hash(
     reader: &mut impl Read,
     writer: &mut impl Write,
     limit: u64,
-) -> Result<(String, u64), String> {
+) -> io::Result<(String, u64)> {
     let mut sink = HashingWriter::new(writer);
     let mut count = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .map_err(|error| error.to_string())?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
         count = count
             .checked_add(read as u64)
-            .ok_or("executable too large")?;
+            .ok_or_else(|| io::Error::other("executable too large"))?;
         if count > limit {
-            return Err("executable exceeds size limit".into());
+            return Err(io::Error::other("executable exceeds size limit"));
         }
-        sink.write_all(&buffer[..read])
-            .map_err(|error| error.to_string())?;
+        sink.write_all(&buffer[..read])?;
     }
     Ok(sink.finish())
 }
@@ -653,7 +650,8 @@ fn stage_published(asset: &ResolvedAsset, target: &mut File) -> Result<String, S
         let force_download = false;
         if !force_download && current_matches_asset(&current, asset)? {
             let mut source = File::open(current).map_err(|error| error.to_string())?;
-            let (digest, _) = copy_and_hash(&mut source, target, MAX_BINARY_BYTES)?;
+            let (digest, _) = copy_and_hash(&mut source, target, MAX_BINARY_BYTES)
+                .map_err(|error| error.to_string())?;
             return Ok(digest);
         }
     }
@@ -712,7 +710,8 @@ fn consume_published_reader(
             &mut reader.take(asset.size_bytes + 1),
             &mut wheel,
             MAX_WHEEL_BYTES,
-        )?;
+        )
+        .map_err(|error| error.to_string())?;
         if size != asset.size_bytes || digest != asset.sha256 {
             return Err("wheel size or digest mismatch".into());
         }
@@ -743,7 +742,8 @@ fn verify_direct_reader(
         &mut reader.take(asset.size_bytes + 1),
         target,
         MAX_BINARY_BYTES,
-    )?;
+    )
+    .map_err(|error| error.to_string())?;
     target.flush().map_err(|error| error.to_string())?;
     if size != asset.size_bytes || digest != asset.sha256 {
         return Err("release size or digest mismatch".into());
@@ -819,7 +819,8 @@ fn extract_wheel(wheel: File, target: &mut File, asset: &ResolvedAsset) -> Resul
                 &mut entry.by_ref().take(MAX_BINARY_BYTES + 1),
                 target,
                 MAX_BINARY_BYTES,
-            )?;
+            )
+            .map_err(|error| error.to_string())?;
             found = Some(digest);
         }
     }
@@ -893,22 +894,24 @@ fn verify_committed(
     destination: &Path,
     stage_fingerprint: &Fingerprint,
     digest: &str,
-) -> Result<(), String> {
+) -> io::Result<()> {
     if host::UNIX {
-        let meta = fs::symlink_metadata(destination).map_err(|error| error.to_string())?;
+        let meta = fs::symlink_metadata(destination)?;
         if !meta.is_file() || meta.file_type().is_symlink() {
-            return Err("committed executable is not a regular file".into());
+            return Err(io::Error::other(
+                "committed executable is not a regular file",
+            ));
         }
         if Fingerprint::of(&meta) != *stage_fingerprint {
-            return Err("committed executable identity changed".into());
+            return Err(io::Error::other("committed executable identity changed"));
         }
         Ok(())
     } else {
-        let (actual, _) = hash_path(destination, MAX_BINARY_BYTES)?;
+        let (actual, _) = hash_path(destination, MAX_BINARY_BYTES).map_err(io::Error::other)?;
         if actual == digest {
             Ok(())
         } else {
-            Err("committed executable digest changed".into())
+            Err(io::Error::other("committed executable digest changed"))
         }
     }
 }
@@ -949,6 +952,7 @@ fn commit(
         return Err(format!("activate staged clud: {error}"));
     }
     let verified = verify_committed(destination, stage_fingerprint, digest)
+        .map_err(|error| error.to_string())
         .and_then(|()| verify_version(destination, version));
     if let Err(error) = verified {
         if backup.exists() {

@@ -152,10 +152,12 @@ fn setup_with_a_product_is_the_same_command_as_install() {
     let (setup_exit, setup) = run(&fx, &[], &["setup", "hermes", "--dry-run"]);
     assert_eq!(install_exit, 0, "{install}");
     assert_eq!((install_exit, install), (setup_exit, setup.clone()));
-    assert!(
-        setup.contains("talos-hq/hermes-slim@main/slim/install.sh"),
-        "{setup}"
-    );
+    let expected_bootstrap = if clud::platform::host::WINDOWS {
+        "talos-hq/hermes-slim@main/slim/install.ps1"
+    } else {
+        "talos-hq/hermes-slim@main/slim/install.sh"
+    };
+    assert!(setup.contains(expected_bootstrap), "{setup}");
 }
 
 #[test]

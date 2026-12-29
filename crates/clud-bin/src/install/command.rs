@@ -270,23 +270,41 @@ const fn bootstrap_cache_filename(powershell: bool) -> &'static str {
     }
 }
 
-fn validate_bootstrap_body(url: &str, body: &[u8], powershell: bool) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootstrapBodyError {
+    Empty,
+    TooLarge,
+    InvalidUtf8,
+    MissingShebang,
+}
+
+impl BootstrapBodyError {
+    fn format_for(self, url: &str) -> String {
+        match self {
+            Self::Empty => format!("{url} returned an empty script"),
+            Self::TooLarge => {
+                format!("{url} is larger than the {MAX_BOOTSTRAP_BYTES}-byte bootstrap cap")
+            }
+            Self::InvalidUtf8 => format!("{url} is not a valid UTF-8 PowerShell script"),
+            Self::MissingShebang => format!("{url} is not a shell script (no shebang)"),
+        }
+    }
+}
+
+fn validate_bootstrap_body(body: &[u8], powershell: bool) -> Result<(), BootstrapBodyError> {
     if body.is_empty() {
-        return Err(format!("{url} returned an empty script"));
+        return Err(BootstrapBodyError::Empty);
     }
     if body.len() > MAX_BOOTSTRAP_BYTES {
-        return Err(format!(
-            "{url} is larger than the {MAX_BOOTSTRAP_BYTES}-byte bootstrap cap"
-        ));
+        return Err(BootstrapBodyError::TooLarge);
     }
     if powershell {
-        let text = std::str::from_utf8(body)
-            .map_err(|_| format!("{url} is not a valid UTF-8 PowerShell script"))?;
+        let text = std::str::from_utf8(body).map_err(|_| BootstrapBodyError::InvalidUtf8)?;
         if text.trim().is_empty() {
-            return Err(format!("{url} returned an empty script"));
+            return Err(BootstrapBodyError::Empty);
         }
     } else if !body.starts_with(b"#!") {
-        return Err(format!("{url} is not a shell script (no shebang)"));
+        return Err(BootstrapBodyError::MissingShebang);
     }
     Ok(())
 }
@@ -329,7 +347,7 @@ fn fetch_bootstrap(home: &Path, product: &Product, branch: &str) -> Result<PathB
         .take(MAX_BOOTSTRAP_BYTES as u64 + 1)
         .read_to_end(&mut body)
         .map_err(|error| format!("cannot read {url}: {error}"))?;
-    validate_bootstrap_body(&url, &body, powershell)?;
+    validate_bootstrap_body(&body, powershell).map_err(|error| error.format_for(&url))?;
     let directory = home
         .join(".clud")
         .join("cache")
@@ -583,20 +601,25 @@ mod tests {
 
     #[test]
     fn bootstrap_validation_enforces_shebang_for_shell_and_utf8_for_powershell() {
-        assert!(
-            validate_bootstrap_body("https://x/install.sh", b"#!/bin/sh\necho ok\n", false).is_ok()
+        assert!(validate_bootstrap_body(b"#!/bin/sh\necho ok\n", false).is_ok());
+        assert_eq!(
+            validate_bootstrap_body(b"echo no-shebang\n", false),
+            Err(BootstrapBodyError::MissingShebang)
         );
-        assert!(
-            validate_bootstrap_body("https://x/install.sh", b"echo no-shebang\n", false).is_err()
+        assert_eq!(
+            validate_bootstrap_body(b"", false),
+            Err(BootstrapBodyError::Empty)
         );
-        assert!(validate_bootstrap_body("https://x/install.sh", b"", false).is_err());
 
-        assert!(
-            validate_bootstrap_body("https://x/install.ps1", b"param([string]$Dir)\n", true)
-                .is_ok()
+        assert!(validate_bootstrap_body(b"param([string]$Dir)\n", true).is_ok());
+        assert_eq!(
+            validate_bootstrap_body(b"   \r\n", true),
+            Err(BootstrapBodyError::Empty)
         );
-        assert!(validate_bootstrap_body("https://x/install.ps1", b"   \r\n", true).is_err());
-        assert!(validate_bootstrap_body("https://x/install.ps1", &[0xff, 0xfe], true).is_err());
+        assert_eq!(
+            validate_bootstrap_body(&[0xff, 0xfe], true),
+            Err(BootstrapBodyError::InvalidUtf8)
+        );
         assert_eq!(bootstrap_cache_filename(false), "bootstrap.sh");
         assert_eq!(bootstrap_cache_filename(true), "bootstrap.ps1");
     }

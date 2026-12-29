@@ -279,7 +279,7 @@ fn already_pinned_dir(root: &Path, source: &Path, version: &str) -> Option<Versi
     let root_canon = fs::canonicalize(root).ok()?;
     let source_canon = fs::canonicalize(source).ok()?;
     let expected_exe = crate::shim_registry::file_name("clud");
-    if source_canon.file_name().and_then(|n| n.to_str()) != Some(expected_exe.as_str()) {
+    if source_canon.file_name() != Some(std::ffi::OsStr::new(&expected_exe)) {
         return None;
     }
     let image_dir = source_canon.parent()?;
