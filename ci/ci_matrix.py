@@ -21,6 +21,7 @@ from pathlib import Path
 from ci.ci_types import JsonValue
 from ci.path_routing import RouteSelection, route_changed_files
 from ci.windows_sensitive import windows_reasons
+from ci.workflow_plan_dsl import serialize_typed_plan
 
 
 class CiEvent(Enum):
@@ -88,6 +89,7 @@ class Mode(Enum):
     FULL = "full"
     WINDOWS = "windows"
     MACOS = "macos"
+    WINDOWS_MACOS = "windows+macos"
 
     # stringly: edge
     def to_wire(self) -> str:
@@ -242,10 +244,9 @@ def resolve_tier(  # noqa: C901
     if EXTENDED_TIER_LABEL in labels:
         return Mode.EXTENDED
     if WINDOWS_TIER_LABEL in labels and MACOS_TIER_LABEL in labels:
-        # One mode per run; both native sets together is what ci-full is for.
-        raise ValueError(
-            f"{WINDOWS_TIER_LABEL} and {MACOS_TIER_LABEL} together: use {FULL_TIER_LABEL}"
-        )
+        # Both Windows x64 and macOS lanes without escalating to Mode.FULL's
+        # windows-arm / linux-arm targets.
+        return Mode.WINDOWS_MACOS
     if WINDOWS_TIER_LABEL in labels:
         return Mode.WINDOWS
     if MACOS_TIER_LABEL in labels:
@@ -284,30 +285,52 @@ def with_auto_windows(tier: Mode, event_name: str, reasons: list[str]) -> Mode:
     `reasons` is `ci.windows_sensitive.windows_reasons` for the PR's changed
     files. Only a pull request is upgraded: the merge queue and `main` pushes
     stay `minimal`, because the PR run on the head SHA already proved Windows
-    and `CI OK` there required it. `macos` becomes `full`, the one mode with
-    both native sets (the same rule as `ci-windows` + `ci-macos`).
+    and `CI OK` there required it. `macos` becomes `windows+macos` (NOT `full`)
+    so cross-OS PRs never leak `windows-arm` or `linux-arm` lanes.
     """
     if _parse_ci_event(event_name) is not CiEvent.PULL_REQUEST or not reasons:
         return tier
     if tier is Mode.MINIMAL:
         return Mode.WINDOWS
     if tier is Mode.MACOS:
-        return Mode.FULL
+        return Mode.WINDOWS_MACOS
     return tier
 
 
 @dataclass(frozen=True)
 class PathRoutingResult:
     tier: Mode
+    run_windows_x64: bool
+    run_macos_arm_build: bool
+    run_macos_x64: bool
+    run_linux_arm: bool
+    run_windows_arm: bool
     run_integration: bool
     run_harness: bool
+
+
+@dataclass(frozen=True)
+class MatrixRoutingPlan:
+    """Structured JSON handoff emitted by `ci.ci_matrix` and parsed by `ci.ci_plan`."""
+
+    tier: Mode
+    run_windows_x64: bool
+    run_macos_arm_build: bool
+    run_macos_x64: bool
+    run_linux_arm: bool
+    run_windows_arm: bool
+    run_linux_integration: bool
+    run_linux_harness: bool
+    run_hosted_macos_arm: bool
 
 
 def apply_path_routing(tier: Mode, event_name: str, selection: RouteSelection) -> PathRoutingResult:
     """Apply TEST-004 path-sensitive OS and Linux-suite routing (#3402).
 
-    - Pull requests upgrade OS tiers when `selection.windows` or `selection.macos`
-      matched, and also enable cheap Dell Linux `integration`/`harness` suites.
+    - Pull requests add Windows x64 and/or macOS lanes when `selection.windows`
+      or `selection.macos` matched, combining into `Mode.WINDOWS_MACOS` rather
+      than escalating to `Mode.FULL` (so `windows-arm` and `linux-arm` are
+      strictly reserved for true `Mode.FULL` runs).
     - Merge groups preserve `minimal` (no native macOS/Windows upgrade; the PR
       head already proved those) while honoring path-sensitive Linux integration
       and harness selection from the queue commit diff.
@@ -322,15 +345,32 @@ def apply_path_routing(tier: Mode, event_name: str, selection: RouteSelection) -
             if effective is Mode.MINIMAL:
                 effective = Mode.MACOS
             elif effective in (Mode.WINDOWS, Mode.EXTENDED):
-                effective = Mode.FULL
+                effective = Mode.WINDOWS_MACOS
 
-    run_integration = effective in (Mode.EXTENDED, Mode.FULL)
-    run_harness = effective in (Mode.EXTENDED, Mode.FULL)
+    run_windows_x64 = effective in (Mode.EXTENDED, Mode.FULL, Mode.WINDOWS, Mode.WINDOWS_MACOS)
+    run_macos_arm_build = effective in (Mode.FULL, Mode.MACOS, Mode.WINDOWS_MACOS)
+    run_macos_x64 = effective in (Mode.FULL, Mode.MACOS, Mode.WINDOWS_MACOS)
+    run_linux_arm = effective is Mode.FULL
+    run_windows_arm = effective is Mode.FULL
+
+    run_integration = (tier in (Mode.EXTENDED, Mode.FULL)) or (
+        effective in (Mode.EXTENDED, Mode.FULL)
+    )
+    run_harness = (tier in (Mode.EXTENDED, Mode.FULL)) or (effective in (Mode.EXTENDED, Mode.FULL))
     if event in (CiEvent.PULL_REQUEST, CiEvent.MERGE_GROUP):
         run_integration = run_integration or bool(selection.integration)
         run_harness = run_harness or bool(selection.harness)
 
-    return PathRoutingResult(effective, run_integration, run_harness)
+    return PathRoutingResult(
+        tier=effective,
+        run_windows_x64=run_windows_x64,
+        run_macos_arm_build=run_macos_arm_build,
+        run_macos_x64=run_macos_x64,
+        run_linux_arm=run_linux_arm,
+        run_windows_arm=run_windows_arm,
+        run_integration=run_integration,
+        run_harness=run_harness,
+    )
 
 
 def _read_checkout_file(path: str) -> str | None:
@@ -364,6 +404,15 @@ def selected(tier: Mode | TargetTier) -> list[Target]:
         return [TARGETS[0], *(t for t in TARGETS if _is_windows_x64_target(t))]
     if tier is Mode.MACOS:
         return [TARGETS[0], *(t for t in TARGETS if t.triple.endswith("-apple-darwin"))]
+    if tier is Mode.WINDOWS_MACOS:
+        return [
+            TARGETS[0],
+            *(
+                t
+                for t in TARGETS
+                if _is_windows_x64_target(t) or t.triple.endswith("-apple-darwin")
+            ),
+        ]
     raise ValueError(f"unsupported CI tier: {tier}")
 
 
@@ -565,22 +614,29 @@ def main(argv: list[str] | None = None) -> int:
     selection = auto_routing(args.event_name, args.changed_files)
     routed = apply_path_routing(tier, args.event_name, selection)
     tier = routed.tier
-    run_linux_integration = routed.run_integration
-    run_linux_harness = routed.run_harness
     run_hosted_macos_arm = resolve_hosted_macos_arm(
         args.event_name,
         args.pr_labels,
         skip_hosted_macos=(args.skip_hosted_macos == "true"),
     )
+    routing_plan = MatrixRoutingPlan(
+        tier=routed.tier,
+        run_windows_x64=routed.run_windows_x64,
+        run_macos_arm_build=routed.run_macos_arm_build,
+        run_macos_x64=routed.run_macos_x64,
+        run_linux_arm=routed.run_linux_arm,
+        run_windows_arm=routed.run_windows_arm,
+        run_linux_integration=routed.run_integration,
+        run_linux_harness=routed.run_harness,
+        run_hosted_macos_arm=run_hosted_macos_arm,
+    )
     targets = selected(tier)
     emit(
         {
             "tier": tier.to_wire(),
+            "routing": serialize_typed_plan(routing_plan),
             "auto_windows": json.dumps(list(selection.windows), separators=(",", ":")),
             "auto_macos": json.dumps(list(selection.macos), separators=(",", ":")),
-            "run_linux_integration": "true" if run_linux_integration else "false",
-            "run_linux_harness": "true" if run_linux_harness else "false",
-            "run_hosted_macos_arm": "true" if run_hosted_macos_arm else "false",
             "build": json.dumps(build_matrix(targets), separators=(",", ":")),
             "test": json.dumps(exec_matrix(targets), separators=(",", ":")),
         }

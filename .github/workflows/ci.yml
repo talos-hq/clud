@@ -265,15 +265,15 @@ jobs:
       - name: Compute typed CI plan
         id: plan
         env:
-          CI_MODE: ${{ steps.mode.outputs.tier }}
+          ROUTING_JSON: ${{ steps.mode.outputs.routing }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           SOURCE_REF: ${{ steps.source.outputs.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PREPLAN_JSON: ${{ steps.preplan.outputs.preplan }}
           SKIP_LINT: ${{ steps.gate.outputs.skip_lint }}
           REUSE: ${{ steps.reuse.outputs.reuse }}
-          RUN_LINUX_INTEGRATION: ${{ steps.mode.outputs.run_linux_integration }}
-          RUN_LINUX_HARNESS: ${{ steps.mode.outputs.run_linux_harness }}
-          RUN_HOSTED_MACOS_ARM: ${{ steps.mode.outputs.run_hosted_macos_arm }}
         run: python -m ci.ci_plan plan
 
   # ------------------------------------------------------------ cache-maint --
@@ -390,7 +390,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
+          repository: ${{ fromJSON(needs.pre-lint-gate.outputs.plan).source_repo }}
           ref: ${{ fromJSON(needs.pre-lint-gate.outputs.plan).source_ref }}
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -403,8 +403,8 @@ jobs:
           # zackees/ci.yml#226. Separate key so the hosted entry stays pruned.
           prune-cache: ${{ !env.ACT }}
           enable-cache: ${{ runner.environment != 'self-hosted' }}
-          save-cache: ${{ runner.environment != 'self-hosted' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          cache-suffix: ${{ env.ACT && 'act-unpruned' || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || '') }}
+          save-cache: ${{ runner.environment != 'self-hosted' && fromJSON(needs.pre-lint-gate.outputs.plan).save_lint_cache }}
+          cache-suffix: ${{ env.ACT && 'act-unpruned' || fromJSON(needs.pre-lint-gate.outputs.plan).lint_cache_suffix }}
       - name: Sync lint tools
         run: uv sync --frozen --group dev --no-install-project --python 3.11
       - name: Type check and repo guards
@@ -632,7 +632,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
+          repository: ${{ fromJSON(needs.pre-build-gate.outputs.plan).source_repo }}
           ref: ${{ fromJSON(needs.pre-build-gate.outputs.plan).source_ref }}
       - name: Set up dylint crate test toolchain
         uses: ./.github/actions/setup-build

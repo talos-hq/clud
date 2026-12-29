@@ -169,8 +169,8 @@ def test_the_2827_test_would_have_selected_windows() -> None:
         ("pull_request", "ci-windows", ["x"], Mode.WINDOWS),
         ("pull_request", "ci-test", ["x"], Mode.EXTENDED),
         ("pull_request", "ci-full", ["x"], Mode.FULL),
-        # macOS + Windows needs both native sets: only full has them.
-        ("pull_request", "ci-macos", ["x"], Mode.FULL),
+        # macOS + Windows combines into windows+macos without leaking windows-arm/linux-arm.
+        ("pull_request", "ci-macos", ["x"], Mode.WINDOWS_MACOS),
         ("pull_request", "ci-macos", [], Mode.MACOS),
         # The queue and main pushes stay minimal: the PR already proved it.
         ("merge_group", "", ["x"], Mode.MINIMAL),
