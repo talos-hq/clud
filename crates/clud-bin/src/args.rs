@@ -2348,6 +2348,63 @@ pub enum SymbolsSubcommand {
     },
 }
 
+/// Arguments for `clud resurrect set-hint` (#3580).
+#[derive(clap::Args, Debug, Clone)]
+pub struct ResurrectSetHintArgs {
+    /// Opaque resurrect token to update (required unless `--batch-json` is set).
+    #[arg(
+        value_name = "TOKEN",
+        required_unless_present = "batch_json",
+        conflicts_with = "batch_json"
+    )]
+    pub token: Option<String>,
+    /// Batch-update hints from a JSON file containing an array of hint objects
+    /// (pass `-` to read from stdin).
+    #[arg(
+        long = "batch-json",
+        value_name = "PATH",
+        conflicts_with_all = [
+            "token",
+            "desktop_id",
+            "desktop_name",
+            "output_name",
+            "os_window_id",
+            "workspace_group",
+            "kitty_window_id",
+            "kitty_pid",
+            "pane_tag"
+        ]
+    )]
+    pub batch_json: Option<PathBuf>,
+    /// Virtual desktop / workspace identifier (e.g. KWin desktop UUID).
+    #[arg(long = "desktop-id", value_name = "ID")]
+    pub desktop_id: Option<String>,
+    /// Human-readable virtual desktop name (e.g. `Clud`, `FastLED`).
+    #[arg(long = "desktop-name", value_name = "NAME")]
+    pub desktop_name: Option<String>,
+    /// Display/monitor output name (e.g. `HDMI-A-1`, `DP-3`).
+    #[arg(long = "output-name", value_name = "OUT")]
+    pub output_name: Option<String>,
+    /// Terminal OS window identifier (distinct from tab/pane window ID).
+    #[arg(long = "os-window-id", value_name = "ID")]
+    pub os_window_id: Option<String>,
+    /// Logical workspace or window group label.
+    #[arg(long = "workspace-group", value_name = "GRP")]
+    pub workspace_group: Option<String>,
+    /// Kitty pane/window ID (`KITTY_WINDOW_ID`).
+    #[arg(long = "kitty-window-id", value_name = "ID")]
+    pub kitty_window_id: Option<String>,
+    /// Kitty host process PID (`KITTY_PID`).
+    #[arg(long = "kitty-pid", value_name = "PID")]
+    pub kitty_pid: Option<u32>,
+    /// Kitty resurrect pane tag (`KITTY_RESURRECT_TAG`).
+    #[arg(long = "pane-tag", value_name = "TAG")]
+    pub pane_tag: Option<String>,
+    /// Emit machine-readable JSON.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
 /// Subcommands under `clud resurrect`. See `crates/clud-bin/src/resurrect.rs` (#3286).
 #[derive(Subcommand, Debug, Clone)]
 pub enum ResurrectSubcommand {
@@ -2372,6 +2429,9 @@ pub enum ResurrectSubcommand {
         #[arg(value_name = "TOKEN")]
         token: String,
     },
+    /// Update terminal and virtual desktop placement hints on existing resurrect bindings (#3580).
+    #[command(name = "set-hint")]
+    SetHint(Box<ResurrectSetHintArgs>),
     /// Prune stale terminal resurrect bindings older than `--max-age-days`.
     Gc {
         /// Maximum age in days before a binding is pruned (default 30).

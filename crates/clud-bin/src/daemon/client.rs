@@ -1318,6 +1318,55 @@ pub fn gc_client_gc_terminal_sessions(state_dir: &Path, cutoff_unix: i64) -> io:
     }
 }
 
+/// #3580: merge terminal/compositor placement hint fields onto an existing
+/// resurrect binding via the daemon.
+pub fn gc_client_update_terminal_hint(
+    state_dir: &Path,
+    token: &str,
+    hint: &crate::gc::TerminalHint,
+    now_unix: Option<i64>,
+) -> io::Result<bool> {
+    match send_resurrect_gc(
+        state_dir,
+        GcOp::UpdateTerminalHint {
+            token: token.to_string(),
+            hint: Box::new(hint.clone()),
+            now_unix,
+        },
+    )? {
+        GcReply::TerminalSessionHintUpdatedOk { updated } => Ok(updated > 0),
+        GcReply::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected gc reply: {other:?}"))),
+    }
+}
+
+/// #3580: merge terminal/compositor placement hints for multiple tokens in a
+/// single daemon registry transaction.
+pub fn gc_client_update_terminal_hints_batch(
+    state_dir: &Path,
+    updates: &[(String, crate::gc::TerminalHint)],
+    now_unix: Option<i64>,
+) -> io::Result<usize> {
+    let payload_updates = updates
+        .iter()
+        .map(|(token, hint)| super::types::TerminalHintUpdate {
+            token: token.clone(),
+            hint: hint.clone(),
+        })
+        .collect();
+    match send_resurrect_gc(
+        state_dir,
+        GcOp::UpdateTerminalHintsBatch {
+            updates: payload_updates,
+            now_unix,
+        },
+    )? {
+        GcReply::TerminalSessionHintUpdatedOk { updated } => Ok(updated),
+        GcReply::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected gc reply: {other:?}"))),
+    }
+}
+
 #[cfg(test)]
 #[cfg(test)]
 #[path = "client_tests.rs"]

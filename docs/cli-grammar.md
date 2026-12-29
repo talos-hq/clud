@@ -162,10 +162,11 @@ clud-daemon-orphan-status = "orphan-status" , { OPTION } ;
 clud-symbols = "symbols" , { OPTION } , [ clud-symbols-install | clud-symbols-verify ] ;
 clud-symbols-install = "install" , { OPTION } ;
 clud-symbols-verify = "verify" , { OPTION } ;
-clud-resurrect = "resurrect" , { OPTION } , [ clud-resurrect-list | clud-resurrect-show | clud-resurrect-restore | clud-resurrect-gc ] ;
+clud-resurrect = "resurrect" , { OPTION } , [ clud-resurrect-list | clud-resurrect-show | clud-resurrect-restore | clud-resurrect-set-hint | clud-resurrect-gc ] ;
 clud-resurrect-list = "list" , { OPTION } ;
 clud-resurrect-show = "show" , { OPTION } , TOKEN ;
 clud-resurrect-restore = "restore" , { OPTION } , TOKEN ;
+clud-resurrect-set-hint = "set-hint" , { OPTION } , [ TOKEN ] ;
 clud-resurrect-gc = "gc" , { OPTION } ;
 clud-test = "test" , { OPTION } , ( clud-test-run | clud-test-capture | clud-test-stats ) ;
 clud-test-run = "run" , { OPTION } , { COMMAND } ;
@@ -2052,7 +2053,7 @@ clud resurrect [OPTIONS] [COMMAND]
 |---|---|---|---|
 | `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
 
-Subcommands (optional): `list`, `show`, `restore`, `gc`.
+Subcommands (optional): `list`, `show`, `restore`, `set-hint`, `gc`.
 
 ### `clud resurrect list`
 
@@ -2098,6 +2099,32 @@ clud resurrect restore [OPTIONS] <TOKEN>
 
 | Flag | Value | Default | Description |
 |---|---|---|---|
+| `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
+
+### `clud resurrect set-hint`
+
+Update terminal and virtual desktop placement hints on existing resurrect bindings (#3580)
+
+```text
+clud resurrect set-hint [OPTIONS] [TOKEN]
+```
+
+| Argument | Value | Default | Description |
+|---|---|---|---|
+| `TOKEN` | `<TOKEN>` |  | Opaque resurrect token to update (required unless `--batch-json` is set) Conflicts with `--batch-json`. |
+
+| Flag | Value | Default | Description |
+|---|---|---|---|
+| `--batch-json` | `<PATH>` |  | Batch-update hints from a JSON file containing an array of hint objects (pass `-` to read from stdin) Conflicts with `TOKEN`, `--desktop-id`, `--desktop-name`, `--output-name`, `--os-window-id`, `--workspace-group`, `--kitty-window-id`, `--kitty-pid`, `--pane-tag`. |
+| `--desktop-id` | `<ID>` |  | Virtual desktop / workspace identifier (e.g. KWin desktop UUID) |
+| `--desktop-name` | `<NAME>` |  | Human-readable virtual desktop name (e.g. `Clud`, `FastLED`) |
+| `--output-name` | `<OUT>` |  | Display/monitor output name (e.g. `HDMI-A-1`, `DP-3`) |
+| `--os-window-id` | `<ID>` |  | Terminal OS window identifier (distinct from tab/pane window ID) |
+| `--workspace-group` | `<GRP>` |  | Logical workspace or window group label. |
+| `--kitty-window-id` | `<ID>` |  | Kitty pane/window ID (`KITTY_WINDOW_ID`) |
+| `--kitty-pid` | `<PID>` |  | Kitty host process PID (`KITTY_PID`) |
+| `--pane-tag` | `<TAG>` |  | Kitty resurrect pane tag (`KITTY_RESURRECT_TAG`) |
+| `--json` | switch |  | Emit machine-readable JSON. |
 | `--dry-run` | switch |  | Print what would run (the launch plan as JSON) and exit. Global. |
 
 ### `clud resurrect gc`

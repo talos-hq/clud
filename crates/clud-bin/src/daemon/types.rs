@@ -592,6 +592,28 @@ pub(crate) enum GcOp {
     GcTerminalSessions {
         cutoff_unix: i64,
     },
+    /// #3580: merge terminal/compositor placement hint fields onto an existing
+    /// resurrect binding without clobbering unspecified fields.
+    UpdateTerminalHint {
+        token: String,
+        hint: Box<crate::gc::TerminalHint>,
+        #[serde(default)]
+        now_unix: Option<i64>,
+    },
+    /// #3580: merge terminal/compositor placement hints for multiple tokens in
+    /// one SQLite WAL write transaction; unknown tokens are ignored.
+    UpdateTerminalHintsBatch {
+        updates: Vec<TerminalHintUpdate>,
+        #[serde(default)]
+        now_unix: Option<i64>,
+    },
+}
+
+/// #3580: one `(token, hint)` entry in `GcOp::UpdateTerminalHintsBatch`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalHintUpdate {
+    pub token: String,
+    pub hint: crate::gc::TerminalHint,
 }
 
 /// Issue #135: payload carried by `DaemonResponse::Gc`. Mirrors what the
@@ -675,6 +697,11 @@ pub(crate) enum GcReply {
     /// #3286: payload for `GcOp::GcTerminalSessions`.
     TerminalSessionsGcOk {
         removed: usize,
+    },
+    /// #3580: ack for `UpdateTerminalHint` / `UpdateTerminalHintsBatch`.
+    TerminalSessionHintUpdatedOk {
+        #[serde(default)]
+        updated: usize,
     },
     Error {
         message: String,

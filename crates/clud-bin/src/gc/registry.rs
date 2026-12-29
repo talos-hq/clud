@@ -181,7 +181,8 @@ pub struct CreatedEntry {
     pub uid: Option<u32>,
 }
 
-/// Optional terminal coordinates captured alongside a resurrect binding (#3286).
+/// Optional terminal & compositor placement coordinates captured alongside a
+/// resurrect binding (#3286, #3580).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalHint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +191,62 @@ pub struct TerminalHint {
     pub kitty_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_window_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_group: Option<String>,
+}
+
+fn merge_option<T: Clone>(dst: &mut Option<T>, src: &Option<T>) {
+    if src.is_some() {
+        dst.clone_from(src);
+    }
+}
+
+impl TerminalHint {
+    /// Returns `true` when every optional coordinate field is `None`.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.kitty_window_id.is_none()
+            && self.kitty_pid.is_none()
+            && self.pane_tag.is_none()
+            && self.desktop_id.is_none()
+            && self.desktop_name.is_none()
+            && self.output_name.is_none()
+            && self.os_window_id.is_none()
+            && self.workspace_group.is_none()
+    }
+
+    /// Overlay non-`None` fields from `incoming` onto `self`, preserving any
+    /// existing fields where `incoming` is `None`.
+    pub fn merge_from(&mut self, incoming: &Self) {
+        merge_option(&mut self.kitty_window_id, &incoming.kitty_window_id);
+        merge_option(&mut self.kitty_pid, &incoming.kitty_pid);
+        merge_option(&mut self.pane_tag, &incoming.pane_tag);
+        merge_option(&mut self.desktop_id, &incoming.desktop_id);
+        merge_option(&mut self.desktop_name, &incoming.desktop_name);
+        merge_option(&mut self.output_name, &incoming.output_name);
+        merge_option(&mut self.os_window_id, &incoming.os_window_id);
+        merge_option(&mut self.workspace_group, &incoming.workspace_group);
+    }
+
+    /// Merge an optional existing hint with an optional incoming hint. Non-`None`
+    /// incoming fields win while `None` incoming fields preserve existing ones.
+    /// Returns `None` when the merged hint has no populated fields.
+    #[must_use]
+    pub fn merged(existing: Option<&Self>, incoming: Option<&Self>) -> Option<Self> {
+        let mut out = existing.cloned().unwrap_or_default();
+        if let Some(inc) = incoming {
+            out.merge_from(inc);
+        }
+        (!out.is_empty()).then_some(out)
+    }
 }
 
 /// One row from the `terminal_sessions` table (#3286): binds a stable terminal
@@ -274,6 +331,7 @@ fn merge_terminal_binding(
     binding: &TerminalSessionBinding,
 ) -> (bool, TerminalSessionBinding) {
     let mut merged = binding.clone();
+    merged.terminal_hint = merged.terminal_hint.filter(|hint| !hint.is_empty());
     let Some(prev) = existing else {
         return (true, merged);
     };
@@ -285,9 +343,8 @@ fn merge_terminal_binding(
     if merged.title.is_none() {
         merged.title = prev.title;
     }
-    if merged.terminal_hint.is_none() {
-        merged.terminal_hint = prev.terminal_hint;
-    }
+    merged.terminal_hint =
+        TerminalHint::merged(prev.terminal_hint.as_ref(), merged.terminal_hint.as_ref());
     if merged.provider.is_none() && prev.harness == merged.harness {
         merged.provider = prev.provider;
     }
@@ -298,6 +355,36 @@ fn merge_terminal_binding(
         merged.effort = prev.effort;
     }
     (false, merged)
+}
+
+fn apply_terminal_hint_in_tx(
+    tx: &Transaction<'_>,
+    token: &str,
+    hint: &TerminalHint,
+    updated_unix: i64,
+) -> rusqlite::Result<bool> {
+    let Some(raw) = tx
+        .query_row(
+            "SELECT binding_json FROM terminal_sessions WHERE token = ?1",
+            [token],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let Ok(mut row) = serde_json::from_slice::<TerminalSessionBinding>(&raw) else {
+        return Ok(false);
+    };
+    row.terminal_hint = TerminalHint::merged(row.terminal_hint.as_ref(), Some(hint));
+    row.updated_unix = row.updated_unix.max(updated_unix);
+    let bytes = serde_json::to_vec(&row)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    tx.execute(
+        "UPDATE terminal_sessions SET binding_json = ?2, updated_unix = ?3 WHERE token = ?1",
+        rusqlite::params![token, bytes.as_slice(), row.updated_unix],
+    )?;
+    Ok(true)
 }
 
 fn merge_conversation_update(
@@ -625,6 +712,48 @@ impl Registry {
         Ok(inserted)
     }
 
+    /// #3580: merge `hint` into an existing `terminal_sessions` binding keyed by
+    /// `token`. Non-`None` incoming fields override stored fields while `None`
+    /// fields preserve existing values. Returns `Ok(false)` if `token` does not
+    /// exist.
+    pub fn update_terminal_session_hint(
+        &self,
+        token: &str,
+        hint: &TerminalHint,
+        updated_unix: i64,
+    ) -> Result<bool, GcError> {
+        let conn = self.lock_conn()?;
+        let updated = conn.write_txn(self.busy_timeout, |tx| {
+            apply_terminal_hint_in_tx(tx, token, hint, updated_unix)
+        })?;
+        Ok(updated)
+    }
+
+    /// #3580: merge terminal/compositor placement hints for multiple tokens in
+    /// one SQLite WAL write transaction. Unknown tokens are ignored cleanly
+    /// without failing the batch. Returns the count of distinct existing
+    /// bindings updated.
+    pub fn update_terminal_session_hints_batch(
+        &self,
+        updates: &[(String, TerminalHint)],
+        updated_unix: i64,
+    ) -> Result<usize, GcError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.lock_conn()?;
+        let updated = conn.write_txn(self.busy_timeout, |tx| {
+            let mut updated_tokens = std::collections::HashSet::new();
+            for (token, hint) in updates {
+                if apply_terminal_hint_in_tx(tx, token, hint, updated_unix)? {
+                    updated_tokens.insert(token.as_str());
+                }
+            }
+            Ok(updated_tokens.len())
+        })?;
+        Ok(updated)
+    }
+
     /// #3286: look up one `terminal_sessions` binding by `token`.
     pub fn get_terminal_session(
         &self,
@@ -861,4 +990,155 @@ pub(in crate::gc) fn schema_version(registry: &Registry) -> Result<u64, GcError>
         |row| row.get(0),
     )?;
     Ok(v)
+}
+
+#[cfg(test)]
+mod terminal_hint_tests {
+    use super::*;
+
+    fn test_binding(
+        token: &str,
+        hint: Option<TerminalHint>,
+        updated_unix: i64,
+    ) -> TerminalSessionBinding {
+        TerminalSessionBinding {
+            token: token.to_string(),
+            harness: "claude".to_string(),
+            provider: Some("claude".to_string()),
+            model: Some("opus".to_string()),
+            effort: None,
+            safe: false,
+            cwd: "/tmp/proj".to_string(),
+            conversation_id: Some("conv-1".to_string()),
+            title: Some("Work".to_string()),
+            terminal_hint: hint,
+            created_unix: 1_000,
+            updated_unix,
+            last_pid: Some(1234),
+        }
+    }
+
+    #[test]
+    fn issue_3580_legacy_terminal_hint_json_deserializes_with_none_defaults() {
+        let legacy = r#"{"kitty_window_id":"12","kitty_pid":5173,"pane_tag":"pane-a"}"#;
+        let hint: TerminalHint = serde_json::from_str(legacy).expect("legacy json must parse");
+        assert_eq!(hint.kitty_window_id.as_deref(), Some("12"));
+        assert_eq!(hint.kitty_pid, Some(5173));
+        assert_eq!(hint.pane_tag.as_deref(), Some("pane-a"));
+        assert_eq!(hint.desktop_id, None);
+        assert_eq!(hint.desktop_name, None);
+        assert_eq!(hint.output_name, None);
+        assert_eq!(hint.os_window_id, None);
+        assert_eq!(hint.workspace_group, None);
+        assert!(!hint.is_empty());
+        assert!(TerminalHint::default().is_empty());
+    }
+
+    #[test]
+    fn issue_3580_upsert_and_set_hint_merge_without_clobbering_desktop_fields() {
+        let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let reg = Registry::open_at(&dir.path().join("data.sqlite3")).unwrap();
+
+        let initial_hint = TerminalHint {
+            kitty_window_id: Some("7".into()),
+            kitty_pid: Some(4200),
+            pane_tag: None,
+            desktop_id: Some("Desktop_4".into()),
+            desktop_name: Some("Clud".into()),
+            output_name: Some("DP-3".into()),
+            os_window_id: Some("os-win-1".into()),
+            workspace_group: Some("dev".into()),
+        };
+        assert!(reg
+            .upsert_terminal_session(&test_binding("tok-merge", Some(initial_hint), 1_000))
+            .unwrap());
+
+        // Partial launch upsert only knows kitty_window_id/kitty_pid; desktop fields must survive.
+        let partial_launch_hint = TerminalHint {
+            kitty_window_id: Some("9".into()),
+            kitty_pid: Some(4300),
+            ..TerminalHint::default()
+        };
+        assert!(!reg
+            .upsert_terminal_session(&test_binding("tok-merge", Some(partial_launch_hint), 1_100))
+            .unwrap());
+
+        let after_upsert = reg.get_terminal_session("tok-merge").unwrap().unwrap();
+        let merged_hint = after_upsert
+            .terminal_hint
+            .expect("hint must remain present");
+        assert_eq!(merged_hint.kitty_window_id.as_deref(), Some("9"));
+        assert_eq!(merged_hint.kitty_pid, Some(4300));
+        assert_eq!(merged_hint.desktop_id.as_deref(), Some("Desktop_4"));
+        assert_eq!(merged_hint.desktop_name.as_deref(), Some("Clud"));
+        assert_eq!(merged_hint.output_name.as_deref(), Some("DP-3"));
+        assert_eq!(merged_hint.os_window_id.as_deref(), Some("os-win-1"));
+        assert_eq!(merged_hint.workspace_group.as_deref(), Some("dev"));
+
+        // Single update_terminal_session_hint overrides only specified fields.
+        let single_update = TerminalHint {
+            desktop_id: Some("Desktop_2".into()),
+            desktop_name: Some("NixOS & Hermes".into()),
+            ..TerminalHint::default()
+        };
+        assert!(reg
+            .update_terminal_session_hint("tok-merge", &single_update, 1_200)
+            .unwrap());
+        assert!(!reg
+            .update_terminal_session_hint("tok-unknown", &single_update, 1_200)
+            .unwrap());
+
+        let after_single = reg.get_terminal_session("tok-merge").unwrap().unwrap();
+        let h2 = after_single.terminal_hint.unwrap();
+        assert_eq!(h2.desktop_id.as_deref(), Some("Desktop_2"));
+        assert_eq!(h2.desktop_name.as_deref(), Some("NixOS & Hermes"));
+        assert_eq!(h2.output_name.as_deref(), Some("DP-3"));
+        assert_eq!(h2.kitty_window_id.as_deref(), Some("9"));
+        assert_eq!(after_single.updated_unix, 1_200);
+
+        // Batch update updates existing tokens and cleanly ignores unknown ones.
+        assert!(reg
+            .upsert_terminal_session(&test_binding("tok-second", None, 1_050))
+            .unwrap());
+        let batch = vec![
+            (
+                "tok-merge".to_string(),
+                TerminalHint {
+                    output_name: Some("HDMI-A-1".into()),
+                    ..TerminalHint::default()
+                },
+            ),
+            (
+                "tok-missing".to_string(),
+                TerminalHint {
+                    desktop_name: Some("Ghost".into()),
+                    ..TerminalHint::default()
+                },
+            ),
+            (
+                "tok-second".to_string(),
+                TerminalHint {
+                    desktop_id: Some("Desktop_5".into()),
+                    desktop_name: Some("FastLED".into()),
+                    workspace_group: Some("firmware".into()),
+                    ..TerminalHint::default()
+                },
+            ),
+        ];
+        assert_eq!(
+            reg.update_terminal_session_hints_batch(&batch, 1_300)
+                .unwrap(),
+            2
+        );
+        let row1 = reg.get_terminal_session("tok-merge").unwrap().unwrap();
+        let row1_hint = row1.terminal_hint.unwrap();
+        assert_eq!(row1_hint.output_name.as_deref(), Some("HDMI-A-1"));
+        assert_eq!(row1_hint.desktop_name.as_deref(), Some("NixOS & Hermes"));
+
+        let row2 = reg.get_terminal_session("tok-second").unwrap().unwrap();
+        let row2_hint = row2.terminal_hint.unwrap();
+        assert_eq!(row2_hint.desktop_id.as_deref(), Some("Desktop_5"));
+        assert_eq!(row2_hint.desktop_name.as_deref(), Some("FastLED"));
+        assert_eq!(row2_hint.workspace_group.as_deref(), Some("firmware"));
+    }
 }

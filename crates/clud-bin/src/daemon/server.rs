@@ -891,6 +891,7 @@ fn gc_reply_op(reply: &GcReply) -> &'static str {
         GcReply::TerminalSessionOk { .. } => "terminal_session_ok",
         GcReply::TerminalSessionsOk { .. } => "terminal_sessions_ok",
         GcReply::TerminalSessionsGcOk { .. } => "terminal_sessions_gc_ok",
+        GcReply::TerminalSessionHintUpdatedOk { .. } => "terminal_session_hint_updated_ok",
         GcReply::Error { .. } => "error",
     }
 }
@@ -905,7 +906,8 @@ fn should_journal_reply(reply: &GcReply) -> bool {
         GcReply::CreatedRowsOk { .. }
         | GcReply::TerminalSessionUpsertOk { .. }
         | GcReply::TerminalSessionOk { .. }
-        | GcReply::TerminalSessionsOk { .. } => false,
+        | GcReply::TerminalSessionsOk { .. }
+        | GcReply::TerminalSessionHintUpdatedOk { .. } => false,
         GcReply::TerminalSessionsGcOk { removed } => *removed > 0,
         GcReply::ListOk { .. } | GcReply::RepoVisitOk | GcReply::RepoVisitsOk { .. } => false,
     }
@@ -2328,6 +2330,176 @@ mod tests {
             call(GcOp::GcTerminalSessions { cutoff_unix: 2_000 }),
             GcReply::TerminalSessionsGcOk { removed: 1 }
         ));
+    }
+
+    fn issue_3580_test_binding(token: &str) -> crate::gc::TerminalSessionBinding {
+        crate::gc::TerminalSessionBinding {
+            token: token.into(),
+            harness: "claude".into(),
+            provider: Some("claude".into()),
+            model: Some("opus".into()),
+            effort: None,
+            safe: false,
+            cwd: "/tmp/proj".into(),
+            conversation_id: Some("conv-1".into()),
+            title: None,
+            terminal_hint: Some(crate::gc::TerminalHint {
+                kitty_window_id: Some("11".into()),
+                kitty_pid: Some(8080),
+                ..crate::gc::TerminalHint::default()
+            }),
+            created_unix: 1_000,
+            updated_unix: 1_000,
+            last_pid: Some(42),
+        }
+    }
+
+    fn issue_3580_call_gc(
+        state_dir: &Path,
+        workers: &Arc<WorkerRegistry>,
+        tx: &mpsc::Sender<RegistryMsg>,
+        op: super::super::types::GcOp,
+    ) -> GcReply {
+        let json = serde_json::to_string(&op).unwrap();
+        let req = DaemonRequest::Gc {
+            payload: serde_json::from_str(&json).unwrap(),
+        };
+        match dispatch_daemon_request(state_dir, workers, Some(tx), req) {
+            DaemonResponse::Gc { reply } => reply,
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn issue_3580_terminal_hint_single_round_trip_through_the_daemon() {
+        use super::super::types::GcOp;
+        let _guard = gc_event_test_lock();
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let workers = Arc::new(WorkerRegistry::default());
+        let tx = test_gc_worker(tmp.path());
+        let call = |op: GcOp| issue_3580_call_gc(tmp.path(), &workers, &tx, op);
+
+        assert!(matches!(
+            call(GcOp::UpsertTerminalSession {
+                binding: Box::new(issue_3580_test_binding("tok-rpc-1")),
+            }),
+            GcReply::TerminalSessionUpsertOk { inserted: true }
+        ));
+        assert!(matches!(
+            call(GcOp::UpdateTerminalHint {
+                token: "tok-rpc-1".into(),
+                hint: Box::new(crate::gc::TerminalHint {
+                    desktop_id: Some("Desktop_4".into()),
+                    desktop_name: Some("Clud".into()),
+                    output_name: Some("DP-3".into()),
+                    ..crate::gc::TerminalHint::default()
+                }),
+                now_unix: Some(1_100),
+            }),
+            GcReply::TerminalSessionHintUpdatedOk { updated: 1 }
+        ));
+        assert!(matches!(
+            call(GcOp::UpdateTerminalHint {
+                token: "tok-rpc-missing".into(),
+                hint: Box::new(crate::gc::TerminalHint {
+                    desktop_id: Some("Desktop_9".into()),
+                    ..crate::gc::TerminalHint::default()
+                }),
+                now_unix: Some(1_100),
+            }),
+            GcReply::TerminalSessionHintUpdatedOk { updated: 0 }
+        ));
+        assert!(matches!(
+            call(GcOp::UpdateTerminalConversation {
+                token: "tok-rpc-1".into(),
+                conversation_id: "conv-after-hook".into(),
+                cwd: Some("/tmp/proj".into()),
+                harness: Some("claude".into()),
+                title: Some("Post hook".into()),
+                now_unix: Some(1_300),
+            }),
+            GcReply::TerminalSessionUpsertOk { inserted: false }
+        ));
+
+        let GcReply::TerminalSessionOk {
+            binding: Some(row1),
+        } = call(GcOp::GetTerminalSession {
+            token: "tok-rpc-1".into(),
+        })
+        else {
+            panic!("expected tok-rpc-1 binding");
+        };
+        assert_eq!(row1.conversation_id.as_deref(), Some("conv-after-hook"));
+        let hint1 = row1.terminal_hint.expect("hint must persist across hook");
+        assert_eq!(hint1.desktop_id.as_deref(), Some("Desktop_4"));
+        assert_eq!(hint1.desktop_name.as_deref(), Some("Clud"));
+        assert_eq!(hint1.output_name.as_deref(), Some("DP-3"));
+        assert_eq!(hint1.kitty_window_id.as_deref(), Some("11"));
+        assert_eq!(hint1.kitty_pid, Some(8080));
+    }
+
+    #[test]
+    fn issue_3580_terminal_hint_batch_round_trip_through_the_daemon() {
+        use super::super::types::{GcOp, TerminalHintUpdate};
+        let _guard = gc_event_test_lock();
+        let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let workers = Arc::new(WorkerRegistry::default());
+        let tx = test_gc_worker(tmp.path());
+        let call = |op: GcOp| issue_3580_call_gc(tmp.path(), &workers, &tx, op);
+
+        for tok in ["tok-rpc-1", "tok-rpc-2"] {
+            assert!(matches!(
+                call(GcOp::UpsertTerminalSession {
+                    binding: Box::new(issue_3580_test_binding(tok)),
+                }),
+                GcReply::TerminalSessionUpsertOk { inserted: true }
+            ));
+        }
+        let batch = vec![
+            TerminalHintUpdate {
+                token: "tok-rpc-1".into(),
+                hint: crate::gc::TerminalHint {
+                    workspace_group: Some("dev".into()),
+                    ..crate::gc::TerminalHint::default()
+                },
+            },
+            TerminalHintUpdate {
+                token: "tok-rpc-unknown".into(),
+                hint: crate::gc::TerminalHint {
+                    desktop_name: Some("Ignored".into()),
+                    ..crate::gc::TerminalHint::default()
+                },
+            },
+            TerminalHintUpdate {
+                token: "tok-rpc-2".into(),
+                hint: crate::gc::TerminalHint {
+                    desktop_id: Some("Desktop_5".into()),
+                    desktop_name: Some("FastLED".into()),
+                    os_window_id: Some("os-win-2".into()),
+                    ..crate::gc::TerminalHint::default()
+                },
+            },
+        ];
+        assert!(matches!(
+            call(GcOp::UpdateTerminalHintsBatch {
+                updates: batch,
+                now_unix: Some(1_200),
+            }),
+            GcReply::TerminalSessionHintUpdatedOk { updated: 2 }
+        ));
+        let GcReply::TerminalSessionOk {
+            binding: Some(row2),
+        } = call(GcOp::GetTerminalSession {
+            token: "tok-rpc-2".into(),
+        })
+        else {
+            panic!("expected tok-rpc-2 binding");
+        };
+        let hint2 = row2.terminal_hint.expect("batch hint must persist");
+        assert_eq!(hint2.desktop_id.as_deref(), Some("Desktop_5"));
+        assert_eq!(hint2.desktop_name.as_deref(), Some("FastLED"));
+        assert_eq!(hint2.os_window_id.as_deref(), Some("os-win-2"));
+        assert_eq!(hint2.kitty_window_id.as_deref(), Some("11"));
     }
 
     #[test]

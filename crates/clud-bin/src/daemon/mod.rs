@@ -84,6 +84,7 @@ pub use client::{
     gc_client_insert_created, gc_client_list, gc_client_list_repo_visits,
     gc_client_list_terminal_sessions, gc_client_purge, gc_client_query_created,
     gc_client_reconcile, gc_client_record_repo_visit, gc_client_update_terminal_conversation,
+    gc_client_update_terminal_hint, gc_client_update_terminal_hints_batch,
     gc_client_upsert_terminal_session, is_incompatible_daemon_error,
     print_incompatible_daemon_error, probe_live_daemon_binary, try_handoff_kill_to_daemon,
     try_request_orphan_reap, ForegroundClientLease, GcPurgeOutcome, LiveDaemonBinary,

@@ -1988,6 +1988,37 @@ fn process_op(
             }
         }
 
+        GcOp::UpdateTerminalHint {
+            token,
+            hint,
+            now_unix: provided,
+        } => {
+            let stamp = provided.unwrap_or_else(now_unix);
+            match registry.update_terminal_session_hint(&token, &hint, stamp) {
+                Ok(updated) => GcReply::TerminalSessionHintUpdatedOk {
+                    updated: usize::from(updated),
+                },
+                Err(e) => GcReply::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+
+        GcOp::UpdateTerminalHintsBatch {
+            updates,
+            now_unix: provided,
+        } => {
+            let stamp = provided.unwrap_or_else(now_unix);
+            let pairs: Vec<(String, crate::gc::TerminalHint)> =
+                updates.into_iter().map(|u| (u.token, u.hint)).collect();
+            match registry.update_terminal_session_hints_batch(&pairs, stamp) {
+                Ok(updated) => GcReply::TerminalSessionHintUpdatedOk { updated },
+                Err(e) => GcReply::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+
         GcOp::ListRepoVisits => match registry.list_repo_visits() {
             Ok(rows) => GcReply::RepoVisitsOk { rows },
             Err(e) => GcReply::Error {

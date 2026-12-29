@@ -11,13 +11,14 @@
 //! `crate::sqlite_open`) when `--no-daemon`, the daemon is unavailable, or
 //! `CLUD_DATA_DB` overrides the DB path.
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::args::{Args, Command, ResurrectSubcommand};
+use crate::args::{Args, Command, ResurrectSetHintArgs, ResurrectSubcommand};
 use crate::backend::{Backend, HarnessSelection, ModelProvider, ResolvedLaunchTarget};
 use crate::gc::{
     default_data_db_path, GcError, Registry, TerminalHint, TerminalSessionBinding, ENV_DATA_DB,
@@ -246,21 +247,79 @@ pub fn gc_bindings(
     with_locked_registry(None, |reg| reg.gc_terminal_sessions(cutoff_unix))
 }
 
-/// Read terminal metadata hints from the current environment (e.g., Kitty).
+/// Merge terminal/compositor placement hint fields onto an existing binding
+/// (daemon first, direct SQLite WAL fallback when the daemon is unreachable).
+pub fn update_hint(
+    state_dir: Option<&Path>,
+    no_daemon: bool,
+    token: &str,
+    hint: &TerminalHint,
+) -> Result<bool, GcError> {
+    let stamp = now_unix();
+    if should_use_daemon(no_daemon) {
+        if let Some(dir) = state_dir_for(state_dir) {
+            match crate::daemon::gc_client_update_terminal_hint(&dir, token, hint, Some(stamp)) {
+                Ok(updated) => return Ok(updated),
+                Err(error) if is_daemon_unreachable(&error) => {}
+                Err(error) => return Err(GcError::Io(error.to_string())),
+            }
+        }
+    }
+    with_locked_registry(None, |reg| {
+        reg.update_terminal_session_hint(token, hint, stamp)
+    })
+}
+
+/// Merge terminal/compositor placement hints for multiple tokens in a single
+/// transaction (daemon first, direct SQLite WAL fallback when unreachable).
+pub fn update_hints_batch(
+    state_dir: Option<&Path>,
+    no_daemon: bool,
+    updates: &[(String, TerminalHint)],
+) -> Result<usize, GcError> {
+    let stamp = now_unix();
+    if should_use_daemon(no_daemon) {
+        if let Some(dir) = state_dir_for(state_dir) {
+            match crate::daemon::gc_client_update_terminal_hints_batch(&dir, updates, Some(stamp)) {
+                Ok(updated) => return Ok(updated),
+                Err(error) if is_daemon_unreachable(&error) => {}
+                Err(error) => return Err(GcError::Io(error.to_string())),
+            }
+        }
+    }
+    with_locked_registry(None, |reg| {
+        reg.update_terminal_session_hints_batch(updates, stamp)
+    })
+}
+
+fn trim_non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+pub(crate) fn terminal_hint_from_env_lookup(
+    mut get: impl FnMut(&str) -> Option<String>,
+) -> Option<TerminalHint> {
+    let hint = TerminalHint {
+        kitty_window_id: trim_non_empty(get("KITTY_WINDOW_ID")),
+        kitty_pid: trim_non_empty(get("KITTY_PID")).and_then(|v| v.parse::<u32>().ok()),
+        pane_tag: trim_non_empty(get("KITTY_RESURRECT_TAG")),
+        desktop_id: trim_non_empty(get("CLUD_DESKTOP_ID")),
+        desktop_name: trim_non_empty(get("CLUD_DESKTOP_NAME")),
+        output_name: trim_non_empty(get("CLUD_OUTPUT_NAME")),
+        os_window_id: trim_non_empty(get("CLUD_OS_WINDOW_ID")),
+        workspace_group: trim_non_empty(get("CLUD_WORKSPACE_GROUP")),
+    };
+    (!hint.is_empty()).then_some(hint)
+}
+
+/// Read terminal & virtual desktop placement hints from the current environment
+/// (Kitty + `CLUD_DESKTOP_*` / `CLUD_OUTPUT_NAME` / `CLUD_OS_WINDOW_ID` /
+/// `CLUD_WORKSPACE_GROUP`).
 #[must_use]
 pub fn current_terminal_hint() -> Option<TerminalHint> {
-    let kitty_window_id = non_empty_env("KITTY_WINDOW_ID");
-    let kitty_pid = non_empty_env("KITTY_PID").and_then(|v| v.parse::<u32>().ok());
-    let pane_tag = non_empty_env("KITTY_RESURRECT_TAG");
-    if kitty_window_id.is_none() && kitty_pid.is_none() && pane_tag.is_none() {
-        None
-    } else {
-        Some(TerminalHint {
-            kitty_window_id,
-            kitty_pid,
-            pane_tag,
-        })
-    }
+    terminal_hint_from_env_lookup(non_empty_env)
 }
 
 /// True when `args` represents an interactive foreground agent launch that
@@ -903,6 +962,63 @@ fn run_list(state_dir: Option<&Path>, no_daemon: bool, json: bool) -> i32 {
     0
 }
 
+fn push_optional_field(lines: &mut Vec<String>, label: &str, value: Option<&str>) {
+    if let Some(v) = value {
+        lines.push(format!("{label:<16} {v}"));
+    }
+}
+
+pub(crate) fn format_show_lines(binding: &TerminalSessionBinding) -> Vec<String> {
+    let mut lines = vec![
+        format!("token:           {}", binding.token),
+        format!("harness:         {}", binding.harness),
+        format!(
+            "provider:        {}",
+            binding.provider.as_deref().unwrap_or("-")
+        ),
+        format!(
+            "model:           {}",
+            binding.model.as_deref().unwrap_or("-")
+        ),
+        format!(
+            "effort:          {}",
+            binding.effort.as_deref().unwrap_or("-")
+        ),
+        format!("safe:            {}", binding.safe),
+        format!("cwd:             {}", binding.cwd),
+        format!(
+            "conversation_id: {}",
+            binding.conversation_id.as_deref().unwrap_or("-")
+        ),
+        format!(
+            "title:           {}",
+            binding.title.as_deref().unwrap_or("-")
+        ),
+        format!("updated_unix:    {}", binding.updated_unix),
+    ];
+    if let Some(hint) = binding.terminal_hint.as_ref().filter(|h| !h.is_empty()) {
+        push_optional_field(&mut lines, "desktop_id:", hint.desktop_id.as_deref());
+        push_optional_field(&mut lines, "desktop_name:", hint.desktop_name.as_deref());
+        push_optional_field(&mut lines, "output_name:", hint.output_name.as_deref());
+        push_optional_field(&mut lines, "os_window_id:", hint.os_window_id.as_deref());
+        push_optional_field(
+            &mut lines,
+            "workspace_group:",
+            hint.workspace_group.as_deref(),
+        );
+        push_optional_field(
+            &mut lines,
+            "kitty_window_id:",
+            hint.kitty_window_id.as_deref(),
+        );
+        if let Some(pid) = hint.kitty_pid {
+            lines.push(format!("kitty_pid:       {pid}"));
+        }
+        push_optional_field(&mut lines, "pane_tag:", hint.pane_tag.as_deref());
+    }
+    lines
+}
+
 fn run_show(state_dir: Option<&Path>, no_daemon: bool, token: &str, json: bool) -> i32 {
     let binding = match get_binding(state_dir, no_daemon, token) {
         Ok(Some(binding)) => binding,
@@ -925,31 +1041,169 @@ fn run_show(state_dir: Option<&Path>, no_daemon: bool, token: &str, json: bool) 
         }
         return 0;
     }
-    println!("token:           {}", binding.token);
-    println!("harness:         {}", binding.harness);
-    println!(
-        "provider:        {}",
-        binding.provider.as_deref().unwrap_or("-")
-    );
-    println!(
-        "model:           {}",
-        binding.model.as_deref().unwrap_or("-")
-    );
-    println!(
-        "effort:          {}",
-        binding.effort.as_deref().unwrap_or("-")
-    );
-    println!("safe:            {}", binding.safe);
-    println!("cwd:             {}", binding.cwd);
-    println!(
-        "conversation_id: {}",
-        binding.conversation_id.as_deref().unwrap_or("-")
-    );
-    println!(
-        "title:           {}",
-        binding.title.as_deref().unwrap_or("-")
-    );
-    println!("updated_unix:    {}", binding.updated_unix);
+    for line in format_show_lines(&binding) {
+        println!("{line}");
+    }
+    0
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct BatchHintEntry {
+    token: String,
+    #[serde(default)]
+    kitty_window_id: Option<String>,
+    #[serde(default)]
+    kitty_pid: Option<u32>,
+    #[serde(default)]
+    pane_tag: Option<String>,
+    #[serde(default)]
+    desktop_id: Option<String>,
+    #[serde(default)]
+    desktop_name: Option<String>,
+    #[serde(default)]
+    output_name: Option<String>,
+    #[serde(default)]
+    os_window_id: Option<String>,
+    #[serde(default)]
+    workspace_group: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SetHintSingleOutput<'a> {
+    token: &'a str,
+    updated: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SetHintBatchOutput {
+    updated: usize,
+    requested: usize,
+}
+
+pub(crate) fn parse_batch_hint_json(raw: &str) -> Result<Vec<(String, TerminalHint)>, String> {
+    let entries: Vec<BatchHintEntry> =
+        serde_json::from_str(raw).map_err(|e| format!("invalid batch hint JSON: {e}"))?;
+    let mut updates = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let token = entry.token.trim().to_string();
+        if token.is_empty() {
+            continue;
+        }
+        let hint = TerminalHint {
+            kitty_window_id: trim_non_empty(entry.kitty_window_id),
+            kitty_pid: entry.kitty_pid,
+            pane_tag: trim_non_empty(entry.pane_tag),
+            desktop_id: trim_non_empty(entry.desktop_id),
+            desktop_name: trim_non_empty(entry.desktop_name),
+            output_name: trim_non_empty(entry.output_name),
+            os_window_id: trim_non_empty(entry.os_window_id),
+            workspace_group: trim_non_empty(entry.workspace_group),
+        };
+        if !hint.is_empty() {
+            updates.push((token, hint));
+        }
+    }
+    Ok(updates)
+}
+
+fn read_batch_hint_input(path: &Path) -> Result<String, String> {
+    if path == Path::new("-") {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed reading batch hint JSON from stdin: {e}"))?;
+        Ok(buf)
+    } else {
+        std::fs::read_to_string(path).map_err(|e| format!("failed reading {}: {e}", path.display()))
+    }
+}
+
+fn run_set_hint_batch(state_dir: Option<&Path>, no_daemon: bool, path: &Path, json: bool) -> i32 {
+    let raw = match read_batch_hint_input(path) {
+        Ok(raw) => raw,
+        Err(msg) => {
+            eprintln!("[clud] resurrect set-hint: {msg}");
+            return 1;
+        }
+    };
+    let updates = match parse_batch_hint_json(&raw) {
+        Ok(updates) => updates,
+        Err(msg) => {
+            eprintln!("[clud] resurrect set-hint: {msg}");
+            return 1;
+        }
+    };
+    let requested = updates.len();
+    let updated = match update_hints_batch(state_dir, no_daemon, &updates) {
+        Ok(count) => count,
+        Err(error) => {
+            eprintln!("[clud] resurrect set-hint failed: {error}");
+            return 1;
+        }
+    };
+    if json {
+        let out = SetHintBatchOutput { updated, requested };
+        match serde_json::to_string_pretty(&out) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("[clud] json error: {error}");
+                return 1;
+            }
+        }
+    } else {
+        println!("Updated terminal hints for {updated} of {requested} binding(s).");
+    }
+    0
+}
+
+fn run_set_hint(state_dir: Option<&Path>, no_daemon: bool, set_args: ResurrectSetHintArgs) -> i32 {
+    if let Some(path) = set_args.batch_json.as_deref() {
+        return run_set_hint_batch(state_dir, no_daemon, path, set_args.json);
+    }
+    let Some(token) = trim_non_empty(set_args.token) else {
+        eprintln!("[clud] resurrect set-hint: token is required");
+        return 1;
+    };
+    let hint = TerminalHint {
+        kitty_window_id: trim_non_empty(set_args.kitty_window_id),
+        kitty_pid: set_args.kitty_pid,
+        pane_tag: trim_non_empty(set_args.pane_tag),
+        desktop_id: trim_non_empty(set_args.desktop_id),
+        desktop_name: trim_non_empty(set_args.desktop_name),
+        output_name: trim_non_empty(set_args.output_name),
+        os_window_id: trim_non_empty(set_args.os_window_id),
+        workspace_group: trim_non_empty(set_args.workspace_group),
+    };
+    if hint.is_empty() {
+        eprintln!("[clud] resurrect set-hint: at least one hint flag is required");
+        return 1;
+    }
+    let updated = match update_hint(state_dir, no_daemon, &token, &hint) {
+        Ok(updated) => updated,
+        Err(error) => {
+            eprintln!("[clud] resurrect set-hint failed: {error}");
+            return 1;
+        }
+    };
+    if !updated {
+        eprintln!("[clud] resurrect token not found: {token}");
+        return 1;
+    }
+    if set_args.json {
+        let out = SetHintSingleOutput {
+            token: &token,
+            updated,
+        };
+        match serde_json::to_string_pretty(&out) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("[clud] json error: {error}");
+                return 1;
+            }
+        }
+    } else {
+        println!("Updated terminal hint for {token}.");
+    }
     0
 }
 
@@ -989,20 +1243,28 @@ pub fn run(args: &Args, subcommand: Option<ResurrectSubcommand>) -> i32 {
     let no_daemon = args.no_daemon;
     match subcommand {
         None => {
-            println!("Usage: clud resurrect <list|show|restore|gc>");
+            println!("Usage: clud resurrect <list|show|restore|set-hint|gc>");
             println!();
             println!("Subcommands:");
-            println!("  list [--json]                   List stored terminal resurrect bindings");
-            println!("  show <TOKEN> [--json]           Inspect one resurrect binding");
-            println!("  restore <TOKEN>                 Restore the session bound to <TOKEN>");
             println!(
-                "  gc [--max-age-days <N>] [--json] Prune bindings older than N days (default {DEFAULT_GC_MAX_AGE_DAYS})"
+                "  list [--json]                       List stored terminal resurrect bindings"
+            );
+            println!("  show <TOKEN> [--json]               Inspect one resurrect binding");
+            println!("  restore <TOKEN>                     Restore the session bound to <TOKEN>");
+            println!(
+                "  set-hint <TOKEN|--batch-json PATH>  Update terminal/desktop placement hints"
+            );
+            println!(
+                "  gc [--max-age-days <N>] [--json]    Prune bindings older than N days (default {DEFAULT_GC_MAX_AGE_DAYS})"
             );
             0
         }
         Some(ResurrectSubcommand::List { json }) => run_list(state_dir, no_daemon, json),
         Some(ResurrectSubcommand::Show { token, json }) => {
             run_show(state_dir, no_daemon, &token, json)
+        }
+        Some(ResurrectSubcommand::SetHint(set_args)) => {
+            run_set_hint(state_dir, no_daemon, *set_args)
         }
         Some(ResurrectSubcommand::Gc { max_age_days, json }) => {
             run_gc(state_dir, no_daemon, max_age_days, json)

@@ -30,6 +30,7 @@ fn sample_binding(
             kitty_window_id: Some("12".to_string()),
             kitty_pid: Some(5173),
             pane_tag: None,
+            ..TerminalHint::default()
         }),
         created_unix: updated_unix,
         updated_unix,
@@ -759,4 +760,185 @@ fn issue_3301_build_launch_plan_populates_resurrect_token_for_antigravity_and_cl
     let agy_plan =
         crate::command::build_launch_plan(&agy_args, crate::backend::Backend::Antigravity, "agy");
     assert_eq!(agy_plan.resurrect_token.as_deref(), Some("tok-plan-agy"));
+}
+
+#[test]
+fn issue_3580_terminal_hint_env_capture_reads_kitty_and_desktop_vars() {
+    let empty = terminal_hint_from_env_lookup(|_| None);
+    assert!(empty.is_none());
+
+    let hint = terminal_hint_from_env_lookup(|key| match key {
+        "KITTY_WINDOW_ID" => Some("42".into()),
+        "KITTY_PID" => Some("9001".into()),
+        "KITTY_RESURRECT_TAG" => Some("pane-alpha".into()),
+        "CLUD_DESKTOP_ID" => Some("Desktop_4".into()),
+        "CLUD_DESKTOP_NAME" => Some("Clud".into()),
+        "CLUD_OUTPUT_NAME" => Some("DP-3".into()),
+        "CLUD_OS_WINDOW_ID" => Some("os-7".into()),
+        "CLUD_WORKSPACE_GROUP" => Some("infra".into()),
+        _ => None,
+    })
+    .expect("env lookup must populate hint");
+
+    assert_eq!(hint.kitty_window_id.as_deref(), Some("42"));
+    assert_eq!(hint.kitty_pid, Some(9001));
+    assert_eq!(hint.pane_tag.as_deref(), Some("pane-alpha"));
+    assert_eq!(hint.desktop_id.as_deref(), Some("Desktop_4"));
+    assert_eq!(hint.desktop_name.as_deref(), Some("Clud"));
+    assert_eq!(hint.output_name.as_deref(), Some("DP-3"));
+    assert_eq!(hint.os_window_id.as_deref(), Some("os-7"));
+    assert_eq!(hint.workspace_group.as_deref(), Some("infra"));
+}
+
+#[test]
+fn issue_3580_set_hint_cli_parses_single_and_batch_modes() {
+    let single = parse(&[
+        "clud",
+        "resurrect",
+        "set-hint",
+        "tok-desk-1",
+        "--desktop-id",
+        "Desktop_4",
+        "--desktop-name",
+        "Clud",
+        "--output-name",
+        "HDMI-A-1",
+        "--os-window-id",
+        "os-win-9",
+        "--workspace-group",
+        "core",
+        "--kitty-window-id",
+        "14",
+        "--kitty-pid",
+        "7777",
+        "--pane-tag",
+        "pane-main",
+        "--json",
+    ]);
+    match single.command {
+        Some(Command::Resurrect {
+            subcommand: Some(ResurrectSubcommand::SetHint(set_args)),
+        }) => {
+            assert_eq!(set_args.token.as_deref(), Some("tok-desk-1"));
+            assert!(set_args.batch_json.is_none());
+            assert_eq!(set_args.desktop_id.as_deref(), Some("Desktop_4"));
+            assert_eq!(set_args.desktop_name.as_deref(), Some("Clud"));
+            assert_eq!(set_args.output_name.as_deref(), Some("HDMI-A-1"));
+            assert_eq!(set_args.os_window_id.as_deref(), Some("os-win-9"));
+            assert_eq!(set_args.workspace_group.as_deref(), Some("core"));
+            assert_eq!(set_args.kitty_window_id.as_deref(), Some("14"));
+            assert_eq!(set_args.kitty_pid, Some(7777));
+            assert_eq!(set_args.pane_tag.as_deref(), Some("pane-main"));
+            assert!(set_args.json);
+        }
+        other => panic!("unexpected parsed command: {other:?}"),
+    }
+
+    let batch = parse(&[
+        "clud",
+        "resurrect",
+        "set-hint",
+        "--batch-json",
+        "-",
+        "--json",
+    ]);
+    match batch.command {
+        Some(Command::Resurrect {
+            subcommand: Some(ResurrectSubcommand::SetHint(set_args)),
+        }) => {
+            assert!(set_args.token.is_none());
+            assert_eq!(
+                set_args.batch_json.as_deref(),
+                Some(std::path::Path::new("-"))
+            );
+            assert!(set_args.json);
+        }
+        other => panic!("unexpected parsed batch command: {other:?}"),
+    }
+}
+
+#[test]
+fn issue_3580_set_hint_and_show_list_json_round_trip_with_desktop_metadata() {
+    let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let db = dir.path().join("data.sqlite3");
+    let cwd = canonical_cwd(dir.path());
+
+    let b1 = sample_binding("tok-desk-a", "claude", &cwd, Some("conv-a"), 1_000);
+    let b2 = sample_binding("tok-desk-b", "antigravity", &cwd, Some("conv-b"), 1_010);
+    with_locked_registry(Some(&db), |reg| {
+        reg.upsert_terminal_session(&b1)?;
+        reg.upsert_terminal_session(&b2)?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Parse typed batch JSON payload and apply directly to the registry.
+    let batch_payload = r#"[
+        {
+            "token": "tok-desk-a",
+            "desktop_id": "Desktop_4",
+            "desktop_name": "Clud",
+            "output_name": "DP-3",
+            "os_window_id": "os-1",
+            "workspace_group": "agents"
+        },
+        {
+            "token": "tok-nonexistent",
+            "desktop_id": "Desktop_9"
+        },
+        {
+            "token": "tok-desk-b",
+            "desktop_id": "Desktop_5",
+            "desktop_name": "FastLED"
+        }
+    ]"#;
+    let parsed_updates = parse_batch_hint_json(batch_payload).expect("batch json must parse");
+    let count = with_locked_registry(Some(&db), |reg| {
+        reg.update_terminal_session_hints_batch(&parsed_updates, 2_000)
+    })
+    .unwrap();
+    assert_eq!(count, 2);
+
+    // Subsequent hook conversation update must preserve compositor desktop placement.
+    with_locked_registry(Some(&db), |reg| {
+        reg.update_terminal_session_conversation(
+            "tok-desk-a",
+            "conv-a-next",
+            Some(&cwd),
+            Some("claude"),
+            Some("Updated title"),
+            2_100,
+        )
+    })
+    .unwrap();
+
+    let rows = with_locked_registry(Some(&db), Registry::list_terminal_sessions).unwrap();
+    let list_json = serde_json::to_string(&rows).unwrap();
+    let decoded_rows: Vec<TerminalSessionBinding> = serde_json::from_str(&list_json).unwrap();
+    let row_a = decoded_rows
+        .iter()
+        .find(|r| r.token == "tok-desk-a")
+        .expect("tok-desk-a must be listed");
+    assert_eq!(row_a.conversation_id.as_deref(), Some("conv-a-next"));
+    let hint_a = row_a.terminal_hint.as_ref().expect("hint must serialize");
+    assert_eq!(hint_a.desktop_id.as_deref(), Some("Desktop_4"));
+    assert_eq!(hint_a.desktop_name.as_deref(), Some("Clud"));
+    assert_eq!(hint_a.output_name.as_deref(), Some("DP-3"));
+    assert_eq!(hint_a.os_window_id.as_deref(), Some("os-1"));
+    assert_eq!(hint_a.workspace_group.as_deref(), Some("agents"));
+    // Original kitty coords preserved too.
+    assert_eq!(hint_a.kitty_window_id.as_deref(), Some("12"));
+    assert_eq!(hint_a.kitty_pid, Some(5173));
+
+    // Verify human `show` output renders desktop fields when present.
+    let rendered_lines = format_show_lines(row_a);
+    let rendered = rendered_lines.join("\n");
+    assert!(
+        rendered.contains("desktop_id:      Desktop_4"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("desktop_name:    Clud"), "{rendered}");
+    assert!(rendered.contains("output_name:     DP-3"), "{rendered}");
+    assert!(rendered.contains("os_window_id:    os-1"), "{rendered}");
+    assert!(rendered.contains("workspace_group: agents"), "{rendered}");
 }
