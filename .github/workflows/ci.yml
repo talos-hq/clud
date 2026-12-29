@@ -358,6 +358,7 @@ jobs:
     outputs:
       plan: ${{ steps.gate.outputs.plan }}
       runner-labels: ${{ steps.gate.outputs.runner_labels }}
+      cache_key_pr: ${{ steps.gate.outputs.cache_key_pr }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -404,7 +405,7 @@ jobs:
           prune-cache: ${{ !env.ACT }}
           enable-cache: ${{ runner.environment != 'self-hosted' }}
           save-cache: ${{ runner.environment != 'self-hosted' && fromJSON(needs.pre-lint-gate.outputs.plan).save_lint_cache }}
-          cache-suffix: ${{ env.ACT && 'act-unpruned' || fromJSON(needs.pre-lint-gate.outputs.plan).lint_cache_suffix }}
+          cache-suffix: ${{ env.ACT && 'act-unpruned' || needs.pre-lint-gate.outputs.cache_key_pr }}
       - name: Sync lint tools
         run: uv sync --frozen --group dev --no-install-project --python 3.11
       - name: Type check and repo guards
