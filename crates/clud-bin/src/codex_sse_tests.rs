@@ -1494,3 +1494,34 @@ fn policy_client_message_is_explicitly_non_retryable_and_sanitized() {
     assert!(generic_msg.contains("--claude"), "{generic_msg}");
     assert!(!generic_msg.contains("cyber_policy"), "{generic_msg}");
 }
+
+#[test]
+fn context_length_exceeded_client_message_matches_anthropic_prompt_too_long_contract() {
+    let secret = "SECRET_UPSTREAM_CONTEXT_PROSE_3596";
+    let frame = json!({
+        "type": "response.failed",
+        "response": {
+            "error": {
+                "type": "invalid_request",
+                "code": "context_length_exceeded",
+                "message": secret
+            },
+            "request_id": "req_ctx_contract_3596"
+        }
+    });
+    let failure = InBandFailure::from_upstream(&frame);
+    assert_eq!(failure.kind, ProviderKind::InvalidRequestError);
+    assert_eq!(failure.category, Category::ContextLength);
+    assert_eq!(failure.code, Some(ErrorCode::ContextLengthExceeded));
+
+    let msg = failure.client_message();
+    assert!(
+        msg.contains("prompt is too long"),
+        "must match Claude Code reactive overflow marker: {msg}"
+    );
+    assert!(
+        msg.contains("context is too long"),
+        "must preserve backwards-compatible bridge wording: {msg}"
+    );
+    assert!(!msg.contains(secret), "{msg}");
+}

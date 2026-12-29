@@ -33,6 +33,7 @@ pub(super) enum Reason {
     Read,
     ReadTimeout,
     PrematureEof,
+    ExhaustedCooldown,
     Unknown,
 }
 
@@ -123,6 +124,13 @@ pub(super) enum Event {
         trace: TraceFields,
         conversation_scope: String,
         reason: Option<Reason>,
+    },
+    ContextRecovery {
+        #[serde(flatten)]
+        trace: TraceFields,
+        conversation_scope: String,
+        #[serde(flatten)]
+        report: crate::codex_pipeline::ContextRecoveryReport,
     },
     InBandUpstreamFailure {
         ts_ms: u64,

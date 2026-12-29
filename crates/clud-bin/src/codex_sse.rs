@@ -221,6 +221,7 @@ struct ThinkingState {
 
 #[path = "codex_sse_error.rs"]
 mod error;
+pub(crate) use error::CONTEXT_LENGTH_EXCEEDED_MESSAGE;
 pub use error::{Category, ErrorCode, InBandFailure, ProviderKind};
 
 #[derive(Debug, Default, serde::Deserialize)]

@@ -22,6 +22,7 @@ use crate::codex_history::{ConversationHistory, HistoryError};
 use crate::codex_model::ModelSpec;
 use crate::codex_sse::{
     ErrorCode, FrameDecoder, InBandFailure, ProviderKind, SseFrame, StreamTranslator,
+    CONTEXT_LENGTH_EXCEEDED_MESSAGE,
 };
 use crate::codex_translate::{
     default_model_spec, translate_bytes, CompactResponse, CompactionError, ResponsesRequest,
@@ -349,8 +350,7 @@ impl PipelineError {
                 let mut message = match failure.class() {
                     FailureClass::Exhausted => QUOTA_EXHAUSTED_MESSAGE.to_string(),
                     _ if failure.is_context_length_exceeded() => {
-                        "upstream rejected this request because its context is too long"
-                            .to_string()
+                        CONTEXT_LENGTH_EXCEEDED_MESSAGE.to_string()
                     }
                     _ if failure.is_model_not_found() => {
                         "upstream rejected the selected Codex model. Update clud or choose a model available to this account".to_string()
@@ -384,6 +384,16 @@ impl PipelineError {
             }
         }
     }
+}
+
+/// Render the sanitized client-facing message for an exhausted account, with
+/// an optional humanized reset countdown (#774, #3589).
+pub(crate) fn quota_exhausted_message(resets_in: Option<Duration>) -> String {
+    let mut message = QUOTA_EXHAUSTED_MESSAGE.to_string();
+    if let Some(resets) = resets_in {
+        message.push_str(&format!("; retry in {}", humanize(resets)));
+    }
+    message
 }
 
 /// Render a duration the way a person reads a clock, not a counter.
@@ -1291,6 +1301,7 @@ pub enum InputKind {
     FunctionCallOutput,
     Reasoning,
     Compaction,
+    Other,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1307,18 +1318,24 @@ pub struct RequestShape {
     has_service_tier: bool,
 }
 
-fn translated_request_shape(request: &crate::codex_translate::ResponsesRequest) -> RequestShape {
-    use crate::codex_translate::InputItem;
+fn input_kind_from_value(item: &serde_json::Value) -> InputKind {
+    match response_item_kind(item) {
+        "message" => InputKind::Message,
+        "function_call" => InputKind::FunctionCall,
+        "function_call_output" => InputKind::FunctionCallOutput,
+        "reasoning" => InputKind::Reasoning,
+        "compaction" => InputKind::Compaction,
+        _ => InputKind::Other,
+    }
+}
+
+fn request_shape_for_input(
+    request: &crate::codex_translate::ResponsesRequest,
+    upstream_input: &[serde_json::Value],
+) -> RequestShape {
     let mut input_kinds = BTreeMap::new();
-    for item in &request.input {
-        let kind = match item {
-            InputItem::Message { .. } => InputKind::Message,
-            InputItem::FunctionCall { .. } => InputKind::FunctionCall,
-            InputItem::FunctionCallOutput { .. } => InputKind::FunctionCallOutput,
-            InputItem::Reasoning { .. } => InputKind::Reasoning,
-            InputItem::Compaction { .. } => InputKind::Compaction,
-        };
-        *input_kinds.entry(kind).or_insert(0) += 1;
+    for item in upstream_input {
+        *input_kinds.entry(input_kind_from_value(item)).or_insert(0) += 1;
     }
     RequestShape {
         top_level_fields: &[
@@ -1335,7 +1352,7 @@ fn translated_request_shape(request: &crate::codex_translate::ResponsesRequest) 
             "prompt_cache_key",
             "service_tier",
         ],
-        input_count: request.input.len(),
+        input_count: upstream_input.len(),
         input_kinds,
         tool_count: request.tools.as_ref().map_or(0, Vec::len),
         has_instructions: request.instructions.is_some(),
@@ -1346,21 +1363,267 @@ fn translated_request_shape(request: &crate::codex_translate::ResponsesRequest) 
     }
 }
 
+/// Disposition of pre-output `context_length_exceeded` recovery (#3596).
+/// Fixed enum variants only; never carries user or provider text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextRecoveryOutcome {
+    CompactedSucceeded,
+    CompactedRetryFailed,
+    SkippedEmptyPrefix,
+    SkippedAlreadyCompacted,
+    CompactFailed,
+}
+
+/// Bounded telemetry emitted whenever pre-output `context_length_exceeded` is
+/// evaluated during a turn (#3596).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContextRecoveryReport {
+    pub outcome: ContextRecoveryOutcome,
+    pub history_items_before: usize,
+    pub compact_items_after: usize,
+    pub retry_input_count: usize,
+}
+
+struct PreparedInput {
+    request: ResponsesRequest,
+    tool_names: HashMap<String, String>,
+    translated_input: Vec<serde_json::Value>,
+}
+
 struct PreparedTurn {
     request: ResponsesRequest,
     tool_names: HashMap<String, String>,
     request_shape: RequestShape,
     upstream_input: Vec<serde_json::Value>,
     turn_input: Vec<serde_json::Value>,
+    pending_suffix_len: usize,
     pending_outputs_recovered: usize,
 }
 
+fn is_pre_output_context_length_failure(outcome: &AttemptOutcome) -> bool {
+    !outcome.visible
+        && (outcome
+            .pre_output_failure
+            .as_ref()
+            .is_some_and(UpstreamError::is_context_length_exceeded)
+            || matches!(
+                outcome
+                    .in_band_failure
+                    .as_ref()
+                    .and_then(|failure| failure.code),
+                Some(ErrorCode::ContextLengthExceeded)
+            ))
+}
+
+fn is_already_compacted_history(
+    history: &ConversationHistory,
+    snapshot: &[serde_json::Value],
+) -> bool {
+    if snapshot.is_empty() {
+        return false;
+    }
+    history.compaction_retry_failed()
+        || snapshot
+            .iter()
+            .all(|item| response_item_kind(item) == "compaction")
+}
+
+fn earliest_unresolved_call_index(items: &[serde_json::Value]) -> Option<usize> {
+    let mut unresolved: HashMap<&str, std::collections::VecDeque<usize>> = HashMap::new();
+    let mut earliest_unidentified: Option<usize> = None;
+    for (idx, item) in items.iter().enumerate() {
+        match response_item_kind(item) {
+            "function_call" => {
+                if let Some(id) = call_id(item) {
+                    unresolved.entry(id).or_default().push_back(idx);
+                } else {
+                    earliest_unidentified.get_or_insert(idx);
+                }
+            }
+            "function_call_output" => {
+                if let Some(id) = call_id(item) {
+                    if let Some(positions) = unresolved.get_mut(id) {
+                        positions.pop_front();
+                        if positions.is_empty() {
+                            unresolved.remove(id);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    unresolved
+        .values()
+        .filter_map(|positions| positions.front().copied())
+        .chain(earliest_unidentified)
+        .min()
+}
+
+/// Split an empty-history replay into `(prior_prefix, pending_turn_input)`
+/// when a valid non-empty prior history prefix precedes the current pending
+/// suffix (#3596). Developer messages stay with `pending_turn_input`.
+fn split_empty_history_prefix(
+    upstream_input: &[serde_json::Value],
+    pending_suffix_len: usize,
+) -> Option<(Vec<serde_json::Value>, Vec<serde_json::Value>)> {
+    let (developer, non_dev): (Vec<_>, Vec<_>) =
+        upstream_input.iter().cloned().partition(is_developer_item);
+    if pending_suffix_len == 0 || pending_suffix_len >= non_dev.len() {
+        return None;
+    }
+    let mut split = non_dev.len() - pending_suffix_len;
+    if let Some(earliest_call) = earliest_unresolved_call_index(&non_dev[..split]) {
+        split = earliest_call;
+    }
+    if split == 0 {
+        return None;
+    }
+    let prior_prefix = &non_dev[..split];
+    if validate_canonical_history(prior_prefix).is_err() {
+        return None;
+    }
+    let mut pending_turn = developer;
+    pending_turn.extend_from_slice(&non_dev[split..]);
+    Some((prior_prefix.to_vec(), pending_turn))
+}
+
+struct RecoveryPlan {
+    prior_history: Vec<serde_json::Value>,
+    pending_turn_input: Option<Vec<serde_json::Value>>,
+}
+
+struct StreamTarget<'a> {
+    message_id: &'a str,
+    cancel: &'a AtomicBool,
+    sink: &'a mut dyn FnMut(&str) -> Result<(), UpstreamError>,
+}
+
+enum ContextRecoveryPlan {
+    Compact(RecoveryPlan),
+    Skip {
+        outcome: ContextRecoveryOutcome,
+        history_items_before: usize,
+    },
+}
+
+fn plan_context_recovery(
+    history: Option<&ConversationHistory>,
+    upstream_input: &[serde_json::Value],
+    pending_suffix_len: usize,
+) -> ContextRecoveryPlan {
+    let Some(history) = history else {
+        return ContextRecoveryPlan::Skip {
+            outcome: ContextRecoveryOutcome::SkippedEmptyPrefix,
+            history_items_before: 0,
+        };
+    };
+    let snapshot = history.snapshot();
+    if snapshot.is_empty() {
+        return match split_empty_history_prefix(upstream_input, pending_suffix_len) {
+            Some((prior_history, pending_turn)) => ContextRecoveryPlan::Compact(RecoveryPlan {
+                prior_history,
+                pending_turn_input: Some(pending_turn),
+            }),
+            None => ContextRecoveryPlan::Skip {
+                outcome: ContextRecoveryOutcome::SkippedEmptyPrefix,
+                history_items_before: 0,
+            },
+        };
+    }
+    if is_already_compacted_history(history, &snapshot) {
+        return ContextRecoveryPlan::Skip {
+            outcome: ContextRecoveryOutcome::SkippedAlreadyCompacted,
+            history_items_before: snapshot.len(),
+        };
+    }
+    ContextRecoveryPlan::Compact(RecoveryPlan {
+        prior_history: snapshot,
+        pending_turn_input: None,
+    })
+}
+
+struct AttemptMeta {
+    model: String,
+    effort: Option<&'static str>,
+    request_shape: RequestShape,
+    orphaned_outputs_repaired: usize,
+    pending_outputs_recovered: usize,
+}
+
+fn finish_attempt(
+    outcome: AttemptOutcome,
+    meta: AttemptMeta,
+    turn_input: &[serde_json::Value],
+    history: Option<&mut ConversationHistory>,
+    sink: &mut dyn FnMut(&str) -> Result<(), UpstreamError>,
+) -> Result<StreamSummary, PipelineError> {
+    if let Some(error) = outcome.pre_output_failure {
+        return Err(PipelineError::Upstream(error));
+    }
+    // #3278: when an in-band provider failure arrives before any visible
+    // output was emitted, propagate it as a typed `PipelineError::Provider`
+    // so the bridge returns the real HTTP error status instead of committing
+    // HTTP 200 SSE.
+    if !outcome.visible && outcome.in_band_provider_failure {
+        return Err(PipelineError::Provider(pre_output_provider_failure(
+            &outcome.deferred_frames,
+            outcome.in_band_failure,
+            meta.request_shape,
+        )));
+    }
+    emit_deferred_frames(&outcome.deferred_frames, sink)?;
+    if outcome.in_band_provider_failure {
+        return Ok(StreamSummary {
+            model: meta.model,
+            effort: meta.effort,
+            usage: outcome.usage,
+            orphaned_outputs_repaired: meta.orphaned_outputs_repaired,
+            pending_outputs_recovered: meta.pending_outputs_recovered,
+            terminal_account_failure: outcome.terminal_account_failure,
+            authentication_failure: outcome.authentication_failure,
+            in_band_failure: outcome.in_band_failure,
+            request_shape: meta.request_shape,
+            output_items: Vec::new(),
+            history_append_rejected: false,
+        });
+    }
+    let history_append_rejected = if outcome.response_incomplete {
+        false
+    } else {
+        match history {
+            Some(history) => record_successful_turn(history, turn_input, &outcome.output_items)?,
+            None => false,
+        }
+    };
+    Ok(StreamSummary {
+        model: meta.model,
+        effort: meta.effort,
+        usage: outcome.usage,
+        orphaned_outputs_repaired: meta.orphaned_outputs_repaired,
+        pending_outputs_recovered: meta.pending_outputs_recovered,
+        terminal_account_failure: outcome.terminal_account_failure,
+        authentication_failure: outcome.authentication_failure,
+        in_band_failure: outcome.in_band_failure,
+        request_shape: meta.request_shape,
+        output_items: if outcome.response_incomplete {
+            Vec::new()
+        } else {
+            outcome.output_items
+        },
+        history_append_rejected,
+    })
+}
+
 type CompactFailureObserver = std::sync::Arc<dyn Fn(&PipelineError) + Send + Sync>;
+type ContextRecoveryObserver = std::sync::Arc<dyn Fn(ContextRecoveryReport) + Send + Sync>;
 
 pub struct Pipeline<C: CredentialSource> {
     client: UpstreamClient<C>,
     default_model: ModelSpec,
     compact_failure_observer: Option<CompactFailureObserver>,
+    context_recovery_observer: Option<ContextRecoveryObserver>,
 }
 
 impl<C: CredentialSource> std::fmt::Debug for Pipeline<C> {
@@ -1378,6 +1641,7 @@ impl<C: CredentialSource> Pipeline<C> {
             client,
             default_model: default_model_spec(),
             compact_failure_observer: None,
+            context_recovery_observer: None,
         }
     }
 
@@ -1400,6 +1664,22 @@ impl<C: CredentialSource> Pipeline<C> {
     ) -> Self {
         self.compact_failure_observer = Some(std::sync::Arc::new(observer));
         self
+    }
+
+    /// Observe pre-output `context_length_exceeded` recovery decisions and
+    /// outcomes so the bridge can emit bounded forensic telemetry (#3596).
+    pub fn with_context_recovery_observer(
+        mut self,
+        observer: impl Fn(ContextRecoveryReport) + Send + Sync + 'static,
+    ) -> Self {
+        self.context_recovery_observer = Some(std::sync::Arc::new(observer));
+        self
+    }
+
+    fn report_context_recovery(&self, report: ContextRecoveryReport) {
+        if let Some(observer) = &self.context_recovery_observer {
+            observer(report);
+        }
     }
 
     /// Build a typed compact request from canonical history, send it through
@@ -1569,12 +1849,13 @@ impl<C: CredentialSource> Pipeline<C> {
     fn compact_or_surface_context_overflow(
         &self,
         request: &ResponsesRequest,
-        history: Vec<serde_json::Value>,
+        prior_history: Vec<serde_json::Value>,
         cancel: &AtomicBool,
         first: AttemptOutcome,
         request_shape: RequestShape,
     ) -> Result<Vec<serde_json::Value>, PipelineError> {
-        match self.compact_history(request, history, cancel) {
+        let history_items_before = prior_history.len();
+        match self.compact_history(request, prior_history, cancel) {
             Ok(output) => Ok(output),
             Err(PipelineError::Upstream(UpstreamError::Cancelled)) => {
                 Err(PipelineError::Upstream(UpstreamError::Cancelled))
@@ -1583,15 +1864,97 @@ impl<C: CredentialSource> Pipeline<C> {
                 if let Some(observer) = &self.compact_failure_observer {
                     observer(&compact_error);
                 }
+                self.report_context_recovery(ContextRecoveryReport {
+                    outcome: ContextRecoveryOutcome::CompactFailed,
+                    history_items_before,
+                    compact_items_after: 0,
+                    retry_input_count: 0,
+                });
                 Err(pre_output_context_length_error(first, request_shape))
             }
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
-    )]
+    fn recover_from_context_overflow(
+        &self,
+        prepared: PreparedTurn,
+        first: AttemptOutcome,
+        plan: RecoveryPlan,
+        history: &mut ConversationHistory,
+        target: StreamTarget<'_>,
+    ) -> Result<StreamSummary, PipelineError> {
+        let history_items_before = plan.prior_history.len();
+        let compact_output = self.compact_or_surface_context_overflow(
+            &prepared.request,
+            plan.prior_history,
+            target.cancel,
+            first,
+            prepared.request_shape,
+        )?;
+        let compact_items_after = compact_output.len();
+        history
+            .replace_history(&compact_output)
+            .map_err(history_error)?;
+        let mut turn_input = plan.pending_turn_input.unwrap_or(prepared.turn_input);
+        let repaired = repair_orphaned_outputs(&mut turn_input, &compact_output);
+        // #3278: keep developer instructions ahead of compacted history so the
+        // prefix matches `#2551` on the following turn.
+        let (developer, rest): (Vec<_>, Vec<_>) =
+            turn_input.iter().cloned().partition(is_developer_item);
+        let mut upstream_input = developer;
+        append_pending_input(&mut upstream_input, &compact_output);
+        append_pending_input(&mut upstream_input, &rest);
+        // Re-validate: the check at assembly ran against the pre-compaction
+        // history, so it says nothing about the input actually being sent now.
+        validate_continuation_input(&upstream_input, &[])?;
+
+        let retry_input_count = upstream_input.len();
+        let retry_request_shape = request_shape_for_input(&prepared.request, &upstream_input);
+        let retry = match self.stream_attempt(
+            &prepared.request,
+            Some(&upstream_input),
+            target.message_id,
+            target.cancel,
+            target.sink,
+            prepared.tool_names,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if !matches!(error, PipelineError::Upstream(UpstreamError::Cancelled)) {
+                    self.report_context_recovery(ContextRecoveryReport {
+                        outcome: ContextRecoveryOutcome::CompactedRetryFailed,
+                        history_items_before,
+                        compact_items_after,
+                        retry_input_count,
+                    });
+                }
+                return Err(error);
+            }
+        };
+        if is_pre_output_context_length_failure(&retry) {
+            history.mark_compaction_retry_failed();
+        }
+        let outcome = if retry.pre_output_failure.is_some() || retry.in_band_provider_failure {
+            ContextRecoveryOutcome::CompactedRetryFailed
+        } else {
+            ContextRecoveryOutcome::CompactedSucceeded
+        };
+        self.report_context_recovery(ContextRecoveryReport {
+            outcome,
+            history_items_before,
+            compact_items_after,
+            retry_input_count,
+        });
+        let meta = AttemptMeta {
+            model: prepared.request.model,
+            effort: prepared.request.reasoning.as_ref().map(|r| r.effort),
+            request_shape: retry_request_shape,
+            orphaned_outputs_repaired: repaired,
+            pending_outputs_recovered: prepared.pending_outputs_recovered,
+        };
+        finish_attempt(retry, meta, &turn_input, Some(history), target.sink)
+    }
+
     fn stream_inner(
         &self,
         request_body: &[u8],
@@ -1600,98 +1963,24 @@ impl<C: CredentialSource> Pipeline<C> {
         sink: &mut dyn FnMut(&str) -> Result<(), UpstreamError>,
         mut history: Option<&mut ConversationHistory>,
     ) -> Result<StreamSummary, PipelineError> {
-        let PreparedTurn {
-            request,
-            tool_names,
-            request_shape,
-            mut upstream_input,
-            turn_input,
-            pending_outputs_recovered,
-        } = self.prepare_turn(request_body, history.as_deref_mut())?;
-        let model = request.model.clone();
-        let effort = request.reasoning.as_ref().map(|r| r.effort);
-
+        let prepared = self.prepare_turn(request_body, history.as_deref_mut())?;
         let first = self.stream_attempt(
-            &request,
-            Some(&upstream_input),
+            &prepared.request,
+            Some(&prepared.upstream_input),
             message_id,
             cancel,
             sink,
-            tool_names.clone(),
+            prepared.tool_names.clone(),
         )?;
-        let should_recover = !first.visible
-            && (first
-                .pre_output_failure
-                .as_ref()
-                .is_some_and(UpstreamError::is_context_length_exceeded)
-                || matches!(
-                    first
-                        .in_band_failure
-                        .as_ref()
-                        .and_then(|failure| failure.code),
-                    Some(ErrorCode::ContextLengthExceeded)
-                ))
-            && history
-                .as_ref()
-                .is_some_and(|history| !history.snapshot().is_empty());
-        if !should_recover {
-            if let Some(error) = first.pre_output_failure {
-                return Err(PipelineError::Upstream(error));
-            }
-            // #3278: when an in-band provider failure arrives before any
-            // visible output was emitted, propagate it as a typed
-            // `PipelineError::Provider` so the bridge returns the real HTTP
-            // error status instead of committing HTTP 200 SSE.
-            if !first.visible && first.in_band_provider_failure {
-                return Err(PipelineError::Provider(pre_output_provider_failure(
-                    &first.deferred_frames,
-                    first.in_band_failure,
-                    request_shape,
-                )));
-            }
-            emit_deferred_frames(&first.deferred_frames, sink)?;
-            if first.in_band_provider_failure {
-                return Ok(StreamSummary {
-                    model,
-                    effort,
-                    usage: first.usage,
-                    orphaned_outputs_repaired: 0,
-                    pending_outputs_recovered,
-                    terminal_account_failure: first.terminal_account_failure,
-                    authentication_failure: first.authentication_failure,
-                    in_band_failure: first.in_band_failure,
-                    request_shape,
-                    output_items: Vec::new(),
-                    history_append_rejected: false,
-                });
-            }
-            let history_append_rejected = if first.response_incomplete {
-                false
-            } else {
-                match history {
-                    Some(history) => {
-                        record_successful_turn(history, &turn_input, &first.output_items)?
-                    }
-                    None => false,
-                }
-            };
-            return Ok(StreamSummary {
-                model,
-                effort,
-                usage: first.usage,
+        if !is_pre_output_context_length_failure(&first) {
+            let meta = AttemptMeta {
+                model: prepared.request.model,
+                effort: prepared.request.reasoning.as_ref().map(|r| r.effort),
+                request_shape: prepared.request_shape,
                 orphaned_outputs_repaired: 0,
-                pending_outputs_recovered,
-                terminal_account_failure: first.terminal_account_failure,
-                authentication_failure: first.authentication_failure,
-                in_band_failure: first.in_band_failure,
-                request_shape,
-                output_items: if first.response_incomplete {
-                    Vec::new()
-                } else {
-                    first.output_items
-                },
-                history_append_rejected,
-            });
+                pending_outputs_recovered: prepared.pending_outputs_recovered,
+            };
+            return finish_attempt(first, meta, &prepared.turn_input, history, sink);
         }
 
         // The request's first failure produced no Anthropic-visible output. Only
@@ -1700,88 +1989,41 @@ impl<C: CredentialSource> Pipeline<C> {
         // and surface the original context_length_exceeded error so the
         // harness can trigger its own compaction instead of wedging on a
         // synthetic 502 (#3590).
-        let compact_output = self.compact_or_surface_context_overflow(
-            &request,
-            history
-                .as_ref()
-                .expect("guarded by should_recover")
-                .snapshot(),
-            cancel,
-            first,
-            request_shape.clone(),
-        )?;
-        let history = history.expect("canonical history requires a history store");
-        history
-            .replace_history(&compact_output)
-            .map_err(history_error)?;
-        let mut turn_input = turn_input;
-        let repaired = repair_orphaned_outputs(&mut turn_input, &compact_output);
-        // #3278: keep developer instructions ahead of compacted history so the
-        // prefix matches `#2551` on the following turn.
-        let (developer, rest): (Vec<_>, Vec<_>) =
-            turn_input.iter().cloned().partition(is_developer_item);
-        upstream_input = developer;
-        append_pending_input(&mut upstream_input, &compact_output);
-        append_pending_input(&mut upstream_input, &rest);
-        // Re-validate: the check at assembly ran against the pre-compaction
-        // history, so it says nothing about the input actually being sent now.
-        validate_continuation_input(&upstream_input, &[])?;
-        let retry = self.stream_attempt(
-            &request,
-            Some(&upstream_input),
-            message_id,
-            cancel,
-            sink,
-            tool_names,
-        )?;
-        if let Some(error) = retry.pre_output_failure {
-            return Err(PipelineError::Upstream(error));
+        match plan_context_recovery(
+            history.as_deref(),
+            &prepared.upstream_input,
+            prepared.pending_suffix_len,
+        ) {
+            ContextRecoveryPlan::Skip {
+                outcome,
+                history_items_before,
+            } => {
+                self.report_context_recovery(ContextRecoveryReport {
+                    outcome,
+                    history_items_before,
+                    compact_items_after: 0,
+                    retry_input_count: 0,
+                });
+                Err(pre_output_context_length_error(
+                    first,
+                    prepared.request_shape,
+                ))
+            }
+            ContextRecoveryPlan::Compact(plan) => {
+                let history = history.expect("compact plan requires a history store");
+                self.recover_from_context_overflow(
+                    prepared,
+                    first,
+                    plan,
+                    history,
+                    StreamTarget {
+                        message_id,
+                        cancel,
+                        sink,
+                    },
+                )
+            }
         }
-        if !retry.visible && retry.in_band_provider_failure {
-            return Err(PipelineError::Provider(pre_output_provider_failure(
-                &retry.deferred_frames,
-                retry.in_band_failure,
-                request_shape,
-            )));
-        }
-        emit_deferred_frames(&retry.deferred_frames, sink)?;
-        if retry.in_band_provider_failure {
-            return Ok(StreamSummary {
-                model,
-                effort,
-                usage: retry.usage,
-                orphaned_outputs_repaired: repaired,
-                pending_outputs_recovered,
-                terminal_account_failure: retry.terminal_account_failure,
-                authentication_failure: retry.authentication_failure,
-                in_band_failure: retry.in_band_failure,
-                request_shape,
-                output_items: Vec::new(),
-                history_append_rejected: false,
-            });
-        }
-        let history_append_rejected = if retry.response_incomplete {
-            false
-        } else {
-            record_successful_turn(history, &turn_input, &retry.output_items)?
-        };
-        Ok(StreamSummary {
-            model,
-            effort,
-            usage: retry.usage,
-            orphaned_outputs_repaired: repaired,
-            pending_outputs_recovered,
-            terminal_account_failure: retry.terminal_account_failure,
-            authentication_failure: retry.authentication_failure,
-            in_band_failure: retry.in_band_failure,
-            request_shape,
-            output_items: if retry.response_incomplete {
-                Vec::new()
-            } else {
-                retry.output_items
-            },
-            history_append_rejected,
-        })
     }
 
     /// Same path, aggregated into a single Anthropic `Message`.
@@ -1866,8 +2108,12 @@ impl<C: CredentialSource> Pipeline<C> {
                 .and_then(ConversationHistory::proxy_replay_start),
         )
         .map_err(PipelineError::Translate)?;
-        let (request, tool_names, request_shape, mut translated_input) =
-            self.prepare(&replay.body)?;
+        let pending_suffix_len = replay.pending_input.len();
+        let PreparedInput {
+            request,
+            tool_names,
+            mut translated_input,
+        } = self.prepare(&replay.body)?;
         let (upstream_input, turn_input, recovered) = match history {
             Some(history) => {
                 // #3277: map sanitized/provisional downstream tool_use_ids back
@@ -1907,12 +2153,14 @@ impl<C: CredentialSource> Pipeline<C> {
             }
             None => (translated_input.clone(), translated_input, 0),
         };
+        let request_shape = request_shape_for_input(&request, &upstream_input);
         Ok(PreparedTurn {
             request,
             tool_names,
             request_shape,
             upstream_input,
             turn_input,
+            pending_suffix_len,
             pending_outputs_recovered: recovered + replay.recovered_outputs,
         })
     }
@@ -1950,24 +2198,15 @@ impl<C: CredentialSource> Pipeline<C> {
 
     /// Translate the request before a history-aware caller assembles its
     /// canonical upstream transcript.
-    #[allow(clippy::type_complexity)]
-    fn prepare(
-        &self,
-        request_body: &[u8],
-    ) -> Result<
-        (
-            ResponsesRequest,
-            std::collections::HashMap<String, String>,
-            RequestShape,
-            Vec<serde_json::Value>,
-        ),
-        PipelineError,
-    > {
+    fn prepare(&self, request_body: &[u8]) -> Result<PreparedInput, PipelineError> {
         let (request, tool_names) = self.prepare_request(request_body)?;
-        let request_shape = translated_request_shape(&request);
         let translated_input = crate::codex_translate::input_items_as_values(&request.input)
             .map_err(PipelineError::Translate)?;
-        Ok((request, tool_names, request_shape, translated_input))
+        Ok(PreparedInput {
+            request,
+            tool_names,
+            translated_input,
+        })
     }
 }
 
@@ -3621,6 +3860,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
                     .expect_err("empty compact output must surface original context overflow");
                 assert_eq!(err.http_status(), 400);
                 assert!(err.is_context_length_exceeded(), "{err:?}");
+                assert!(err.client_message().contains("prompt is too long"));
                 assert!(err.client_message().contains("context is too long"));
                 assert_eq!(*observed.lock().unwrap(), vec![true]);
                 assert_eq!(history.snapshot(), before);
@@ -3628,5 +3868,35 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
             })
             .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn split_empty_history_prefix_handles_plain_single_and_trailing_tool_turns() {
+        let dev = json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "sys"}]});
+        let u1 = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "u1"}]});
+        let a1 = json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a1"}]});
+        let u2 = json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "u2"}]});
+        let fc =
+            json!({"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"});
+        let fco = json!({"type": "function_call_output", "call_id": "c1", "output": "ok"});
+
+        // Single user turn (even with developer item) has no compactable prefix.
+        assert!(split_empty_history_prefix(&[dev.clone(), u1.clone()], 1).is_none());
+
+        // Plain multi-turn keeps developer item with pending suffix and compacts prior turns.
+        let (prior, pending) =
+            split_empty_history_prefix(&[dev.clone(), u1.clone(), a1.clone(), u2.clone()], 1)
+                .expect("multi-turn prefix");
+        assert_eq!(prior, vec![u1.clone(), a1.clone()]);
+        assert_eq!(pending, vec![dev.clone(), u2.clone()]);
+
+        // Trailing unresolved tool_call + tool_output backs up split before function_call.
+        let (prior_tool, pending_tool) = split_empty_history_prefix(
+            &[dev.clone(), u1.clone(), a1.clone(), fc.clone(), fco.clone()],
+            1,
+        )
+        .expect("trailing tool prefix");
+        assert_eq!(prior_tool, vec![u1, a1]);
+        assert_eq!(pending_tool, vec![dev, fc, fco]);
     }
 }

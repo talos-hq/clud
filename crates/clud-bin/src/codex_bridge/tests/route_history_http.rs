@@ -94,10 +94,25 @@ fn unified_failover_bounce_preserves_codex_reasoning() {
     assert_eq!(deepseek.requests().len(), 3);
 }
 
+fn transient_429() -> Vec<u8> {
+    let body = r#"{"error":{"code":"rate_limit_exceeded"}}"#;
+    format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
 #[test]
 fn unified_codex_429_and_return_preserve_reasoning_without_proxy_failover() {
-    let codex =
-        FakeResponses::start_with_responses(vec![Some(reasoning_reply()), Some(limited()), None]);
+    let codex = FakeResponses::start_with_responses(vec![
+        Some(reasoning_reply()),
+        Some(transient_429()),
+        Some(transient_429()),
+        Some(transient_429()),
+        Some(transient_429()),
+        None,
+    ]);
     let claude = FakeResponses::start();
     let deepseek = FakeResponses::start();
     let bridge = BridgeHandle::start(unified_config(&claude, &codex, &deepseek)).unwrap();

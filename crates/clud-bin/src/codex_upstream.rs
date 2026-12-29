@@ -777,6 +777,29 @@ impl UpstreamTarget {
             format!("{trimmed}/v1/images/generations")
         }
     }
+
+    /// Non-secret SHA-256 fingerprint of this target's active upstream
+    /// credential identity (`base_url`, `account_id`, `authorization`).
+    ///
+    /// Scopes the local exhaustion cooldown fuse (#3589) so re-authenticating
+    /// or switching accounts immediately invalidates a cached exhaustion
+    /// without retaining raw credentials in bridge state.
+    pub(crate) fn credential_fingerprint(&self) -> [u8; 32] {
+        let mut hasher = kernal_api::hash::Sha256Hasher::new();
+        hasher.update((self.base_url.len() as u64).to_le_bytes());
+        hasher.update(self.base_url.as_bytes());
+        match self.account_id.as_deref() {
+            Some(account_id) => {
+                hasher.update([1]);
+                hasher.update((account_id.len() as u64).to_le_bytes());
+                hasher.update(account_id.as_bytes());
+            }
+            None => hasher.update([0]),
+        }
+        hasher.update((self.authorization.len() as u64).to_le_bytes());
+        hasher.update(self.authorization.as_bytes());
+        *hasher.finalize().as_bytes()
+    }
 }
 
 /// Neither the bearer nor the endpoint appears here: error snapshots and log
