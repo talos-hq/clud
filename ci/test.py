@@ -20,6 +20,8 @@ from ci import platforms as host_platform
 from ci import process, tracked_files
 from ci.aliases import materialize as materialize_aliases
 from ci.ci_types import EnvDict
+from ci.run_bundle import PYTEST_WORKERS_ENV, pytest_xdist_args
+from src.clud import _env as clud_env
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -222,22 +224,28 @@ def run_host_tier(env: dict[str, str], pytest_args: list[str]) -> int:
         return 1
     if _tracked_files_changed(tracked_before, during="the Rust library tests"):
         return 1
+    tier0_env = host_tier_env(env)
     pytest_cmd = [
         sys.executable,
         "-m",
         "pytest",
         "-m",
         "not integration and not daemon",
+        *pytest_xdist_args(tier0_env, pytest_args),
         *pytest_args,
     ]
-    return 0 if _pytest_ok(run(pytest_cmd, env=host_tier_env(env))) else 1
+    return 0 if _pytest_ok(run(pytest_cmd, env=tier0_env)) else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     from ci.env import activate, suite_env
 
+    # Preserve caller's worker-count override across `suite_env()` scrubbing.
+    raw_workers = clud_env.snapshot().get(PYTEST_WORKERS_ENV)
     activate()
     env = suite_env()
+    if raw_workers is not None:
+        env[PYTEST_WORKERS_ENV] = raw_workers
 
     argv = list(sys.argv[1:] if argv is None else argv)
     if HOST_TIER_FLAG in argv:
@@ -290,7 +298,15 @@ def _run_suites(env: dict[str, str], argv: list[str]) -> int:
             return 1
 
         # Python unit tests (skip integration by default)
-        pytest_cmd = [sys.executable, "-m", "pytest", "-m", "not integration", *pytest_args]
+        pytest_cmd = [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-m",
+            "not integration",
+            *pytest_xdist_args(pytest_env, pytest_args),
+            *pytest_args,
+        ]
         if not _pytest_ok(run(pytest_cmd, env=pytest_env)):
             return 1
 
@@ -319,6 +335,7 @@ def _run_suites(env: dict[str, str], argv: list[str]) -> int:
             "-m",
             "integration",
             "-v",
+            *pytest_xdist_args(int_env, pytest_args),
             *pytest_args,
         ]
         rc = process.run(int_cmd, cwd=ROOT, env=int_env, timeout=1800).returncode

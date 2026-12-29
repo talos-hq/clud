@@ -165,7 +165,7 @@ def compute_build_target_plan(inp: BuildTargetPlanInput) -> BuildTargetPlan:
     is_linux_runner = runner_os is RunnerOs.LINUX
     self_hosted_linux = self_hosted and is_linux_runner
 
-    build_wheel = inp.bundle or has_wheel
+    build_wheel = has_wheel or (inp.bundle and inp.publish_bundle)
     use_webterm_cache = build_wheel and (is_windows or is_macos)
     is_main_push = event is WorkflowEvent.PUSH and inp.ref == "refs/heads/main"
     setup_local_uv_cache = has_runner_labels and self_hosted_linux

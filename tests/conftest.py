@@ -49,6 +49,8 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     them themselves before the run. Missing or read-only builds are skipped,
     and so is the exact installer candidate artifact (#1718).
     """
+    if hasattr(session.config, "workerinput"):
+        return
     suffix = ".exe" if IS_WINDOWS else ""
     value = os.environ.get("CLUD_TEST_BINARY")
     clud = Path(value) if value else _REPO_ROOT / "target" / "debug" / f"clud{suffix}"
@@ -176,8 +178,16 @@ def scale_timeout_markers(items: list[pytest.Item]) -> None:
             item.add_marker(stretched, append=False)
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Classify Tier 1 tests; skip integration tests unless CLUD_INTEGRATION_TESTS=1."""
+    if IS_WINDOWS:
+        for item in items:
+            if isinstance(item, pytest.Function) and {
+                "installer_target",
+                "windows_install",
+            }.intersection(item.fixturenames):
+                item.add_marker(pytest.mark.xdist_group("windows_user_install"))
     mark_binary_tests_daemon(items)
     scale_timeout_markers(items)
     if os.environ.get("CLUD_INTEGRATION_TESTS", "").lower() in {"1", "true", "yes"}:

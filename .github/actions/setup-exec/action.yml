@@ -135,6 +135,13 @@ runs:
           return "$rc"
         }
 
+        save_debs() {
+          cp /var/cache/apt/archives/*.deb "$debs"/ 2>/dev/null || true
+          if compgen -G "$debs/*.deb" >/dev/null; then
+            echo "debs=true" >> "$GITHUB_OUTPUT"
+          fi
+        }
+
         install_local() {
           local phase="$1"
           run_phase "$phase" sudo timeout 300 apt-get "${apt_opts[@]}" install -y --no-install-recommends --no-download "${pkgs[@]}"
@@ -145,7 +152,13 @@ runs:
           if install_local offline-install-cached; then
             exit 0
           fi
-          echo "::warning::cached GUI runtime packages were incomplete or incompatible; clearing stale .debs and using the mirror"
+          # An image refresh can invalidate just one package. Let APT reuse
+          # matching archives before discarding the whole cache (#3631).
+          if run_phase apt-repair sudo timeout 90 apt-get "${apt_opts[@]}" install -y --no-install-recommends --download-only "${pkgs[@]}" && install_local offline-install-repaired; then
+            save_debs
+            exit 0
+          fi
+          echo "::warning::GUI package repair failed; refreshing from the mirror"
           sudo rm -f /var/cache/apt/archives/*.deb
           rm -f "$debs"/*.deb
         fi
@@ -162,10 +175,7 @@ runs:
         fi
 
         install_local offline-install-fetched
-        cp /var/cache/apt/archives/*.deb "$debs"/ 2>/dev/null || true
-        if compgen -G "$debs/*.deb" >/dev/null; then
-          echo "debs=true" >> "$GITHUB_OUTPUT"
-        fi
+        save_debs
 
     - name: Save Linux native window runtime packages
       if: >-

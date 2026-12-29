@@ -345,12 +345,12 @@ def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
     assert re.fullmatch(r"forge-ci/ci\.yml@[0-9a-f]{40}", pin), pin
     sha = pin.removeprefix("forge-ci/ci.yml@")
     text = CI_YML.read_text(encoding="utf-8")
-    precheck = f"uvx --from git+https://github.com/{pin} ci-lint precheck --local --repo ."
-    gate_cmd = f"uvx --from git+https://github.com/{pin} ci-lint gate"
     # `CI OK` always runs; an attested PR skips `lint`, so the check cannot live there.
     ci_ok = _job_block(text, "ci-ok")
-    assert precheck in ci_ok
-    assert gate_cmd in ci_ok
+    assert f"repository: forge-ci/ci.yml\n          ref: {sha}" in ci_ok
+    assert "path: .ci-lint" in ci_ok
+    assert "ci_lint precheck --local --repo ." in ci_ok
+    assert "--with ./.ci-lint ci-lint gate" in ci_ok
     assert "ci-lint precheck" not in _job_block(text, "lint")
     janitor = _job_block(text, "queue-cache-janitor")
     assert "auto-tag" in janitor

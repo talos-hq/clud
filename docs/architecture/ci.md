@@ -456,8 +456,7 @@ cached passes (#3482).
 
 `py-static` declares every tracked file as input, because the repo guards scan
 the whole tree. Its pass is therefore reused only on an identical tree. Unit/UI
-tests of the `dylints/*` crates run in the hosted-only `dylint-crates` job, which
-no attestation can skip. Each lane that passes adds one
+tests of the `dylints/*` crates run in the hosted-only `dylint-crates` job when builds run. Each lane that passes adds one
 `Ci-Attestation:` trailer per gate, bound to the tree and parents. The
 `CI mode` job's "Verify lint attestations" step runs `ci-lint local-gate verify
 --repo . --trust --github-output` against the base's standalone
@@ -465,6 +464,12 @@ no attestation can skip. Each lane that passes adds one
 merge group) carries a valid `Ci-Attestation:` trailer for every gate mapped to
 `ci.yml:lint`, `skip_lint` is set to `true` and both `lint-pool` and `lint` are skipped; `CI OK`
 independently re-verifies the trailers via `--attested-workflow ci.yml`.
+
+On routine same-repository pull requests, verified lint also defers runner
+selection, builds, Dylint crate tests and bundle-dependent tests to the required
+merge group (#3631). The proof covers lint alone. The queue builds and tests
+the merged tree even when it reuses lint. Explicit CI coverage labels retain
+the requested PR lanes. Any failure or cancellation remains visible to CI OK.
 
 Missing or stale proof exits 0 with `skip_lint=false` so CI cleanly runs `lint`
 in full on the Dell self-hosted pool; malformed or tampered trailers fail closed.

@@ -5,12 +5,14 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
+from src.clud import _env as clud_env
 from tests import process
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -379,15 +381,32 @@ def clud_binary() -> Path:
     return _find_clud()
 
 
-def _scan_for_clud_zombies() -> list[dict]:
-    """Scan the system for orphaned CLUD-spawned processes."""
+def _find_scan_zombies_binary() -> Path | None:
+    """Return the local ``scan_zombies`` helper binary if built, else ``None``."""
     ext = ".exe" if IS_WINDOWS else ""
     candidates = [
         # MSVC-pinned builds put artifacts under target/<triple>/debug.
         ROOT / "target" / "x86_64-pc-windows-msvc" / "debug" / "examples" / f"scan_zombies{ext}",
         ROOT / "target" / "debug" / "examples" / f"scan_zombies{ext}",
     ]
-    scan_bin = next((p for p in candidates if p.is_file()), None)
+    return next((p for p in candidates if p.is_file()), None)
+
+
+def _should_scan_zombies() -> bool:
+    """Return True only when local host-wide zombie scanning is safe and available.
+
+    Skipping the scan (and its 0.2s settle sleep) when ``scan_zombies`` is
+    absent avoids ~68s of wasted sleeps across CI exec bundles, and skipping
+    under ``PYTEST_XDIST_WORKER`` prevents cross-worker false positives (#3569).
+    """
+    if clud_env.snapshot().get("PYTEST_XDIST_WORKER"):
+        return False
+    return _find_scan_zombies_binary() is not None
+
+
+def _scan_for_clud_zombies() -> list[dict]:
+    """Scan the system for orphaned CLUD-spawned processes."""
+    scan_bin = _find_scan_zombies_binary()
     if scan_bin is None:
         return []
     try:
@@ -404,6 +423,23 @@ def _scan_for_clud_zombies() -> list[dict]:
         return orphans
     except Exception:
         return []
+
+
+def _run_post_test_cleanup(tmp_path: Path, clud_binary: Path) -> list[str]:
+    """Stop daemons below ``tmp_path`` and optionally scan for host zombies."""
+    failures: list[str] = []
+    try:
+        stop_daemons_below(tmp_path, clud_binary)
+    except AssertionError as error:
+        failures.append(f"daemon teardown failed:\n{error}")
+
+    if _should_scan_zombies():
+        time.sleep(0.2)  # brief settle time for process cleanup
+        orphans = _scan_for_clud_zombies()
+        if orphans:
+            details = "\n".join(f"  {orphan['line']}" for orphan in orphans)
+            failures.append(f"CLUD zombie processes detected after test:\n{details}")
+    return failures
 
 
 @pytest.fixture(scope="session")
@@ -435,18 +471,6 @@ def _clean_daemons_and_check_no_zombies_after_test(
         _daemon_cleanup_roots.append(tmp_path)
     yield
 
-    failures = []
-    try:
-        stop_daemons_below(tmp_path, clud_binary)
-    except AssertionError as error:
-        failures.append(f"daemon teardown failed:\n{error}")
-
-    import time
-
-    time.sleep(0.2)  # brief settle time for process cleanup
-    orphans = _scan_for_clud_zombies()
-    if orphans:
-        details = "\n".join(f"  {orphan['line']}" for orphan in orphans)
-        failures.append(f"CLUD zombie processes detected after test:\n{details}")
+    failures = _run_post_test_cleanup(tmp_path, clud_binary)
     if failures:
         pytest.fail("\n\n".join(failures))

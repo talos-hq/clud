@@ -153,3 +153,73 @@ def test_ci_ok_attempt_runs_standalone_in_sparse_checkout(tmp_path: Path) -> Non
         check=False,
     )
     assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"
+
+
+def test_ensure_clean_tmpdir_guards_against_git_polluted_tempdir(tmp_path: Path) -> None:
+    """Regression (#3638): `suite_env()` must redirect away from a `.git`-polluted TMPDIR."""
+    import tempfile
+
+    from ci import env as ci_env
+
+    cleanup_root: Path | None = None
+    if ci_env._has_git_ancestor(tmp_path):
+        clean_base = next(
+            (
+                candidate
+                for candidate in (Path("/var/tmp"), Path("/dev/shm"))
+                if candidate.is_dir() and not ci_env._has_git_ancestor(candidate)
+            ),
+            None,
+        )
+        if clean_base is None:
+            pytest.skip("no .git-free directory available on host")
+        base = Path(tempfile.mkdtemp(prefix="clud-tmpdir-guard-", dir=str(clean_base)))
+        cleanup_root = base
+    else:
+        base = tmp_path
+
+    try:
+        polluted_dir = base / "polluted-dir"
+        (polluted_dir / ".git").mkdir(parents=True)
+        nested = polluted_dir / "nested" / "work"
+        nested.mkdir(parents=True)
+
+        polluted_file = base / "polluted-file"
+        polluted_file.mkdir()
+        (polluted_file / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+
+        clean = base / "clean-root"
+        clean.mkdir()
+
+        assert ci_env._has_git_ancestor(nested)
+        assert ci_env._has_git_ancestor(polluted_file)
+        assert not ci_env._has_git_ancestor(clean)
+
+        # Polluted TMPDIR falls back past polluted candidate to the clean candidate.
+        env = {"TMPDIR": str(nested), "TEMP": str(nested), "TMP": str(nested)}
+        chosen = ci_env.ensure_clean_tmpdir(env, candidates=(polluted_file, clean))
+        expected = clean / ci_env._clean_tmpdir_name()
+        assert chosen == expected
+        assert expected.is_dir()
+        assert not expected.is_symlink()
+        assert env == {"TMPDIR": str(expected), "TEMP": str(expected), "TMP": str(expected)}
+
+        # Pre-existing symlink target inside a candidate root is rejected.
+        symlink_root = base / "symlink-root"
+        symlink_root.mkdir()
+        try:
+            (symlink_root / ci_env._clean_tmpdir_name()).symlink_to(polluted_dir)
+        except OSError:
+            pass
+        else:
+            sym_env = {"TMPDIR": str(nested), "TEMP": str(nested), "TMP": str(nested)}
+            chosen_sym = ci_env.ensure_clean_tmpdir(sym_env, candidates=(symlink_root, clean))
+            assert chosen_sym == expected
+
+        # Already-clean TMPDIR is left untouched.
+        clean_env = {"TMPDIR": str(clean), "TEMP": str(clean), "TMP": str(clean)}
+        assert ci_env.ensure_clean_tmpdir(clean_env, candidates=(polluted_dir,)) is None
+        assert clean_env["TMPDIR"] == str(clean)
+    finally:
+        if cleanup_root is not None:
+            shutil.rmtree(cleanup_root, ignore_errors=True)

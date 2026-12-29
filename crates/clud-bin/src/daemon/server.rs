@@ -53,6 +53,14 @@ fn current_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn accept_loop_idle_sleep(test_mode: bool) -> Duration {
+    if test_mode {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_millis(50)
+    }
+}
+
 fn spawn_tool_installer() {
     let _ = thread::Builder::new()
         .name("clud-tool-install".to_string())
@@ -296,7 +304,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
     // #933: a daemon's base environment is the OS/login environment, not the
     // shell that won daemon auto-start. Refresh it on admissions and on this
     // timer; each worker receives an immutable admission snapshot.
-    super::login_env::start_refreshing(Arc::clone(&shutdown_requested));
+    super::login_env::start_refreshing(Arc::clone(&shutdown_requested), runtime_config.test_mode);
     // #548: one host environment pass, shared. The proc sampler and the
     // periodic orphan sweep both need the `RUNNING_PROCESS_ORIGINATOR` /
     // daemon-marker populations, and each used to take its own full-host
@@ -530,14 +538,14 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
                     shutdown_requested.store(true, Ordering::SeqCst);
                     break;
                 }
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(accept_loop_idle_sleep(runtime_config.test_mode));
             }
             Err(err) => {
                 if shutdown_requested.load(Ordering::SeqCst) {
                     break;
                 }
                 eprintln!("[clud] daemon listener accept failed: {}", err);
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(accept_loop_idle_sleep(runtime_config.test_mode));
             }
         }
     }

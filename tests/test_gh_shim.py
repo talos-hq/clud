@@ -686,7 +686,9 @@ class _FakeBroker:
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
 
     def close(self) -> None:
         self.server.shutdown()
@@ -782,7 +784,9 @@ def test_a_broker_that_holds_a_read_forever_costs_one_bounded_wait(tmp_path: Pat
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    ).start()
     alias = _alias(tmp_path)
     real_gh = tmp_path / "real-gh"
     real_gh.write_text('#!/bin/sh\necho "real-gh $*"\n', encoding="utf-8")
