@@ -466,7 +466,7 @@ merge group) carries a valid `Ci-Attestation:` trailer for every gate mapped to
 independently re-verifies the trailers via `--attested-workflow ci.yml`.
 
 On routine same-repository pull requests, verified lint also defers runner
-selection, builds, Dylint crate tests and bundle-dependent tests to the required
+selection, the policy precheck, builds, Dylint crate tests and bundle-dependent tests to the required
 merge group (#3631). The proof covers lint alone. The queue builds and tests
 the merged tree even when it reuses lint. Explicit CI coverage labels retain
 the requested PR lanes. Any failure or cancellation remains visible to CI OK.

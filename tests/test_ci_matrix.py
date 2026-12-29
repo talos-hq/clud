@@ -350,6 +350,13 @@ def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
     assert f"repository: forge-ci/ci.yml\n          ref: {sha}" in ci_ok
     assert "path: .ci-lint" in ci_ok
     assert "ci_lint precheck --local --repo ." in ci_ok
+    precheck, verify = ci_ok.split("- name: Check results", 1)
+    assert (
+        "fromJSON(needs.static.outputs.plan).run_build_linux_x64"
+        in precheck.split("- name: Policy precheck (ci-lint)", 1)[1]
+    )
+    assert "run_build_linux_x64" not in verify
+    assert "--attested-workflow ci.yml" in verify
     assert "--with ./.ci-lint ci-lint gate" in ci_ok
     assert "ci-lint precheck" not in _job_block(text, "lint")
     janitor = _job_block(text, "queue-cache-janitor")
