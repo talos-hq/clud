@@ -703,13 +703,13 @@ def test_ci_ok_uses_shallow_ci_lint_checkout_instead_of_uvx_git_clone() -> None:
     assert "--with ./.ci-lint" not in ci_ok
 
 
-def test_setup_build_pins_setup_soldr_v0_9_89() -> None:
-    """#3633: setup-build pins forge-ci/setup-soldr v0.9.89 (9fa267bd) for SOLDR_VERDICT_DIR."""
+def test_setup_build_matches_soldr_queue_bootstrap() -> None:
+    """Use the same verified dev bootstrap as the Soldr queue."""
     repo_root = Path(__file__).resolve().parents[1]
     action_yml = (repo_root / ".github" / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"
     )
-    assert "uses: forge-ci/setup-soldr@9fa267bd942a54e44b60fbdf7204fb1fe454da72" in action_yml
+    assert "uses: forge-ci/setup-soldr@ba33200475ec848f809e1ca3e278e8c40513d0cc" in action_yml
 
 
 def test_verified_queue_needs_both_unit_suites_without_packaging() -> None:
@@ -768,3 +768,17 @@ def test_main_reuses_only_an_exact_verified_queue_run() -> None:
         compute_ci_ok_gate_plan(needs, reuse_doc=doc, push_sha="b" * 40)
     for candidate in (replace(inp, candidate_sha=sha), replace(inp, mode=CiMode.FULL)):
         assert compute_ci_plan(candidate).run_build_linux_x64
+
+
+def test_queue_uses_private_home_and_preserves_shared_toolchains() -> None:
+    workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    rust = workflow.split("\n  queue-rust:\n", 1)[1].split("\n  queue-python:", 1)[0]
+    assert 'ci-tests: "true"' in rust
+    private = rust.index('HOME=$(mktemp -d "$RUNNER_TEMP/clud-home.XXXXXX")')
+    for key in ("SOLDR_HOME", "CARGO_HOME", "RUSTUP_HOME"):
+        assert rust.index(f"export {key}=") < private
+    assert private < rust.index("export HOME") < rust.index("soldr cargo test --locked")
+    ci_ok = workflow.split("\n  ci-ok:\n", 1)[1].split("\n  auto-tag:", 1)[0]
+    assert ci_ok.count("uses: actions/checkout@") == 2
+    assert ci_ok.index("Checkout verified source") < ci_ok.index("python -m ci.ci_ok_attempt")
+    assert workflow.count("!/ci_lint/tests/") == 3

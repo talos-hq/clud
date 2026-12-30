@@ -201,10 +201,10 @@ jobs:
           path: .ci-lint
           filter: blob:none
           persist-credentials: false
-          sparse-checkout: ci_lint
-      - name: Prune ci-lint tests
-        if: ${{ fromJSON(steps.preplan.outputs.preplan).need_ci_lint }}
-        run: rm -rf .ci-lint/ci_lint/tests
+          sparse-checkout: |
+            /ci_lint/
+            !/ci_lint/tests/
+          sparse-checkout-cone-mode: false
       # Client-optional lint attestation verification (forge-ci/ci.yml#613, #621, #623):
       # reads `ci-attestations.yml` from the PR/queue base. Missing or stale
       # attestations exit 0 with `skip_lint=false` so CI cleanly runs `lint` on
@@ -330,6 +330,7 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
           strategy: native
+          ci-tests: "true"
           soldr-token: ${{ github.token }}
           s3-access-key: ${{ secrets.SOLDR_S3_CACHE_ACCESS_KEY }}
           s3-secret-key: ${{ secrets.SOLDR_S3_CACHE_SECRET_KEY }}
@@ -339,7 +340,15 @@ jobs:
           save-cache: "false"
           save-cache-remote: "false"
       - name: Run workspace library tests
-        run: soldr cargo test --locked --workspace --lib -- --skip tier1_
+        run: |
+          # As in _build-target, installer tests require a private HOME.
+          # Keep Soldr, Cargo and rustup on their configured cache roots.
+          export SOLDR_HOME="${SOLDR_HOME:-$HOME/.soldr}"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          HOME=$(mktemp -d "$RUNNER_TEMP/clud-home.XXXXXX")
+          export HOME
+          soldr cargo test --locked --workspace --lib -- --skip tier1_
       - name: Release Forge node cache
         if: always()
         env:
@@ -1193,13 +1202,14 @@ jobs:
       contents: read
       actions: read
     steps:
-      - name: Checkout attempt verifier
+      - name: Checkout verified source
         if: always()
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: .ci-attempt
+          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ fromJSON(needs.static.outputs.plan || '{}').source_ref || github.sha }}
+          fetch-depth: 0
           filter: blob:none
-          sparse-checkout: ci
           persist-credentials: false
       - name: Expose python on PATH
         if: always()
@@ -1214,7 +1224,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           ALLOW_SUPERSEDED: ${{ !inputs.candidate_sha }}
-          PYTHONPATH: .ci-attempt
         run: python -m ci.ci_ok_attempt
       # cache-maint is NOT listed in this job's `needs:`. It is not a gate: it
       # runs only on a default-branch push, and its own step is skipped unless
@@ -1239,15 +1248,6 @@ jobs:
             echo "Superseded by $newer newer run(s) on $HEAD_SHA; their CI OK is the verdict." >>"$GITHUB_STEP_SUMMARY"
             echo "superseded=true" >>"$GITHUB_OUTPUT"
           fi
-      - name: Checkout verified source
-        if: steps.superseded.outputs.superseded != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ fromJSON(needs.static.outputs.plan || '{}').source_ref || github.sha }}
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
       - name: Checkout ci-lint
         if: steps.superseded.outputs.superseded != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
