@@ -310,6 +310,16 @@ def test_route_timings_only_prefer_a_faster_recent_client(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("paired", [False, True])
 def test_opt_in_attestation_records_actual_route(tmp_path, monkeypatch, paired) -> None:
+    # A no-op runner can start and finish within the same Windows clock tick.
+    clock = 100.0
+    monkeypatch.setattr(push.time, "monotonic", lambda: clock)
+
+    def run(cmd):
+        nonlocal clock
+        if "ci.attest" in cmd:
+            clock += 2.5
+        return 0
+
     monkeypatch.setattr(
         push, "_out", lambda argv: push.CommandOutput(0, "feat/x" if "rev-parse" in argv else "")
     )
@@ -321,14 +331,15 @@ def test_opt_in_attestation_records_actual_route(tmp_path, monkeypatch, paired) 
     assert (
         push.main(
             ["--prove-only"],
-            run=lambda cmd: 0,
+            run=run,
             env=_env.child_env({"SOLDR_REMOTE_BUILD": "1"}),
             repo_root=tmp_path,
         )
         == 0
     )
     samples = push.RouteTimings(tmp_path / "timings" / "rust")
-    assert samples.seconds("paired-fallback" if paired else "local") is not None
+    assert samples.seconds("paired-fallback" if paired else "local") == 2.5
+    assert samples.seconds("local" if paired else "paired-fallback") is None
 
 
 @pytest.mark.parametrize("fresh", [True, False])
