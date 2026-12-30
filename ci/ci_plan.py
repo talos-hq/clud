@@ -684,8 +684,9 @@ def _parse_routing_bool(routing: PlanObject, key: str) -> bool | None:
 
 
 def _cmd_plan(out_path: str | None) -> int:
-    preplan = parse_needs_json(os.environ.get("PREPLAN_JSON", "{}"))
-    routing_raw = os.environ.get("ROUTING_JSON", "").strip()
+    env = os.environ.copy()
+    preplan = parse_needs_json(env.get("PREPLAN_JSON", "{}"))
+    routing_raw = env.get("ROUTING_JSON", "").strip()
     if not routing_raw:
         raise ValueError("ROUTING_JSON is required (structured JSON output from ci.ci_matrix)")
     routing = PlanObject(parse_needs_json(routing_raw))
@@ -694,19 +695,19 @@ def _cmd_plan(out_path: str | None) -> int:
         raise ValueError(f"ROUTING_JSON missing string 'tier': {routing_raw!r}")
     inp = CiPlanInput(
         mode=parse_ci_mode(raw_tier),
-        event_name=os.environ.get("GITHUB_EVENT_NAME", "").strip(),
-        ref=os.environ.get("GITHUB_REF", "").strip(),
-        candidate_sha=os.environ.get("CANDIDATE_SHA", "").strip(),
-        source_ref=os.environ["SOURCE_REF"].strip(),
-        repository=os.environ.get("GITHUB_REPOSITORY", "").strip(),
-        pr_head_repo=os.environ.get("PR_HEAD_REPO", "").strip(),
-        pr_number=os.environ.get("PR_NUMBER", "").strip(),
+        event_name=env.get("GITHUB_EVENT_NAME", "").strip(),
+        ref=env.get("GITHUB_REF", "").strip(),
+        candidate_sha=env.get("CANDIDATE_SHA", "").strip(),
+        source_ref=env["SOURCE_REF"].strip(),
+        repository=env.get("GITHUB_REPOSITORY", "").strip(),
+        pr_head_repo=env.get("PR_HEAD_REPO", "").strip(),
+        pr_number=env.get("PR_NUMBER", "").strip(),
         pool_eligible=bool(preplan.get("pool_eligible", False)),
         dell_pool=bool(preplan.get("dell_pool", False)),
         dylints_changed=bool(preplan.get("dylints_changed", False)),
-        skip_lint=_parse_bool(os.environ.get("SKIP_LINT", "false")),
-        reuse=_parse_bool(os.environ.get("REUSE", "false")),
-        queue_reuse=_parse_bool(os.environ.get("QUEUE_REUSE", "false")),
+        skip_lint=_parse_bool(env.get("SKIP_LINT", "false")),
+        reuse=_parse_bool(env.get("REUSE", "false")),
+        queue_reuse=_parse_bool(env.get("QUEUE_REUSE", "false")),
         run_linux_integration=bool(_parse_routing_bool(routing, "run_linux_integration") or False),
         run_linux_harness=bool(_parse_routing_bool(routing, "run_linux_harness") or False),
         run_hosted_macos_arm=bool(_parse_routing_bool(routing, "run_hosted_macos_arm") or False),

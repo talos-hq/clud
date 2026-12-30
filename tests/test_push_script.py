@@ -15,6 +15,7 @@ from collections.abc import Sequence
 import pytest
 
 from ci import push
+from src.clud import _env
 
 
 def _argv(steps: list[push.Step]) -> list[str]:
@@ -314,6 +315,9 @@ def test_automatic_attestation_records_actual_route(tmp_path, monkeypatch, paire
     monkeypatch.setattr(push, "pending_lanes", lambda root, names: ["rust"])
     monkeypatch.setattr(push, "soldr_is_paired", lambda env: paired)
     monkeypatch.setattr(push, "find_remote_gate", lambda root, env: None)
-    assert push.main(["--prove-only"], run=lambda cmd: 0, env={}, repo_root=tmp_path) == 0
+    assert (
+        push.main(["--prove-only"], run=lambda cmd: 0, env=_env.child_env({}), repo_root=tmp_path)
+        == 0
+    )
     samples = push.RouteTimings(tmp_path / "timings" / "rust")
     assert samples.seconds("forge" if paired else "local") is not None
