@@ -11,14 +11,11 @@
     ./push --dry-run        print the steps and run nothing
 
 The single entrypoint /grind workers and humans use to publish a change
-(talos-hq/clud#2873). When `soldr` is paired with Forge CI
-(`~/.soldr/forge-ci-registration` or `~/.soldr/forge-ci/credential.json`),
-`./push` enables paired remote soldr attestation (`SOLDR_REMOTE_BUILD=1` and
-`ci.attest --remote-soldr`) so host Clippy, Dylint and rustfmt execute on the
-paired Forge CI worker, with automatic local fallback. When `remote-gate.py`
-is available and supports this repository, `./push` also mirrors soldr's Dell
-fleet offload (`remote-gate.py auto <repo> --prooft`), falling back locally on
-exit 75 (`EX_TEMPFAIL`).
+(talos-hq/clud#2873). When `remote-gate.py` supports this repository,
+`./push` compares local completion times with the Dell fleet prooft gate.
+Exit 75 (`EX_TEMPFAIL`) triggers a fallback. Paired Soldr execution
+requires explicit `SOLDR_REMOTE_BUILD=1` because a v1 receipt alone
+requires repeating the lane locally to prove all target checks.
 
 Set `SOLDR_PUSH_LOCAL=1` (or pass `--local`) to force local execution, or
 `SOLDR_REMOTE_GATE_HOST=<host>` to target a specific fleet host instead of
@@ -54,6 +51,7 @@ from ci.ci_types import EnvDict
 ROOT = Path(__file__).resolve().parents[1]
 REPO_SLUG = "talos-hq/clud"
 PROOFT = "git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451"
+REMOTE_BUILD_ENABLED = "1"
 RUST_LANE = "rust"
 HOST_LANES = ("py-static", RUST_LANE)
 CROSS_LANES: tuple[str, ...] = ()
@@ -156,7 +154,7 @@ def attest_environment(env: Mapping[str, str], *, use_remote_soldr: bool) -> Env
     """Environment for child steps: enable paired soldr remote builds when requested."""
     out = EnvDict(env)
     if use_remote_soldr:
-        out.setdefault("SOLDR_REMOTE_BUILD", "1")
+        out.setdefault("SOLDR_REMOTE_BUILD", REMOTE_BUILD_ENABLED)
         out["CLUD_ATTEST_SOLDR_REMOTE"] = "1"
     else:
         out.pop("CLUD_ATTEST_SOLDR_REMOTE", None)
@@ -385,7 +383,11 @@ def _select_route(
     gate = find_remote_gate(root, environ)
     if gate and not remote_gate_supports_repo(gate):
         gate = None
-    paired = RUST_LANE in pending and soldr_is_paired(environ)
+    paired = (
+        RUST_LANE in pending
+        and environ.get("SOLDR_REMOTE_BUILD") == REMOTE_BUILD_ENABLED
+        and soldr_is_paired(environ)
+    )
     if timings and not environ.get("SOLDR_REMOTE_GATE_HOST"):
         # Compare the end-to-end paired strategy (including possible local
         # fallback) separately from the independent fleet prooft worker.

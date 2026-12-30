@@ -784,7 +784,7 @@ def test_queue_uses_private_home_and_preserves_shared_toolchains() -> None:
     )
     ci_ok = workflow.split("\n  ci-ok:\n", 1)[1].split("\n  auto-tag:", 1)[0]
     assert ci_ok.count("uses: actions/checkout@") == 2
-    assert ci_ok.index("Checkout verified source") < ci_ok.index("python -m ci.ci_ok_attempt")
+    assert ci_ok.index("Checkout verified source") < ci_ok.index("python -P -m ci.ci_ok_attempt")
     assert workflow.count("!/ci_lint/tests/") == 3
 
 

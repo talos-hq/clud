@@ -49,7 +49,7 @@ def test_final_gate_uses_shared_source_and_independent_skip_proofs() -> None:
     text = CI_YML.read_text(encoding="utf-8")
     gate = text.split("\n  ci-ok:\n", 1)[1]
     assert "ci_lint gate" in gate
-    assert "python -m ci.ci_plan gate-plan" in gate
+    assert "python -P -m ci.ci_plan gate-plan" in gate
     assert "--needs needs.json --reuse reuse-check.json --out gate-plan.json" in gate
     assert "--plan gate-plan.json" in gate
     assert "--attested-workflow ci.yml" in gate
@@ -331,9 +331,9 @@ def test_workflow_binds_dispatch_and_labels_to_mode():
     assert "candidate_sha:" in text
     assert "CANDIDATE_SHA: ${{ inputs.candidate_sha }}" in text
     assert "EVENT_SHA: ${{ github.sha }}" in text
-    assert "run: python -m ci.ci_matrix" in text
+    assert "run: python -P -m ci.ci_matrix" in text
     assert "plan: ${{ steps.plan.outputs.plan }}" in text
-    assert "python -m ci.ci_plan plan" in text
+    assert "python -P -m ci.ci_plan plan" in text
     assert "--plan gate-plan.json" in text
 
 

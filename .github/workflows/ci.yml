@@ -75,13 +75,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           filter: blob:none
+          ref: ${{ github.event.merge_group.base_sha }}
           sparse-checkout: ci
           persist-credentials: false
       - name: Cancel
         env:
           GH_TOKEN: ${{ github.token }}
-        # python-name-lint: allow-next-line -- soldrix-quick ships system Python
-        run: python3 -m ci.cancel_superseded
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$BASE_SHA" ]] || exit 1
+          # python-name-lint: allow-next-line -- soldrix-quick ships system Python
+          python3 -m ci.cancel_superseded
 
   # ---------------------------------------------------------------- static --
   # Root Stage-1 planner on forge-quick (ZERO `needs:`). Runs pure-stdlib
@@ -182,6 +187,24 @@ jobs:
           git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-files.txt"
           echo "CHANGED_FILES=$RUNNER_TEMP/changed-files.txt" >> "$GITHUB_ENV"
           wc -l < "$RUNNER_TEMP/changed-files.txt"
+      - name: Select reviewed CI helpers
+        id: reviewed-helpers
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          # Keep candidate files as data. Python -P excludes the checkout from imports.
+          helpers="$GITHUB_WORKSPACE"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::invalid CI base SHA'; exit 1; }
+            if ! git cat-file -e "$BASE_SHA^{commit}"; then
+              git fetch --no-tags --quiet "https://github.com/$GITHUB_REPOSITORY" "$BASE_SHA"
+            fi
+            helpers=$(mktemp -d "$RUNNER_TEMP/ci-reviewed.XXXXXXXX")
+            git archive "$BASE_SHA" -- ci/ | tar -x -C "$helpers"
+            test -f "$helpers/ci/ci_plan.py"
+          fi
+          echo "PYTHONPATH=$helpers" >> "$GITHUB_ENV"
       - name: Compute static pre-step flags
         id: preplan
         env:
@@ -191,7 +214,7 @@ jobs:
           IS_FORK: ${{ github.event.repository.fork }}
           FORGE_POOL_LABELS: ${{ vars.FORGE_POOL_LABELS }}
           CLUD_LINUX_X64_POOL_MODE: ${{ vars.CLUD_LINUX_X64_POOL_MODE }}
-        run: python -m ci.ci_plan preplan
+        run: python -P -m ci.ci_plan preplan
       - name: Checkout ci-lint
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ fromJSON(steps.preplan.outputs.preplan).need_ci_lint }}
@@ -249,7 +272,7 @@ jobs:
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           PROVENANCE_VERIFIED: ${{ env.PROVENANCE_VERIFIED }}
           SKIP_HOSTED_MACOS: ${{ inputs.skip_hosted_macos && 'true' || 'false' }}
-        run: python -m ci.ci_matrix
+        run: python -P -m ci.ci_matrix
       - name: Check exact queue results on main
         id: queue-proof
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.candidate_sha
@@ -286,7 +309,7 @@ jobs:
               --required-job 'Test linux-x64 (unit) (rust) / x86_64-unknown-linux-gnu unit'
             )
           fi
-          PYTHONPATH=.ci-lint python -m ci_lint reuse-check "${args[@]}"
+          PYTHONPATH=.ci-lint python -P -m ci_lint reuse-check "${args[@]}"
       - name: Compute typed CI plan
         id: plan
         env:
@@ -300,7 +323,7 @@ jobs:
           SKIP_LINT: ${{ steps.gate.outputs.skip_lint }}
           REUSE: ${{ steps.reuse.outputs.reuse }}
           QUEUE_REUSE: ${{ steps.queue-proof.outputs.reuse }}
-        run: python -m ci.ci_plan plan
+        run: python -P -m ci.ci_plan plan
 
   queue-rust:
     needs: static
@@ -399,6 +422,23 @@ jobs:
         with:
           enable-cache: false
           save-cache: "false"
+      - name: Require all five typed workflow contracts
+        env:
+          PYTHONPATH: .ci-lint
+        run: |
+          set -euo pipefail
+          result=$(mktemp "$RUNNER_TEMP/workflow-contracts.XXXXXX")
+          uv run --no-project --python 3.13 --with pyyaml --with pytest==9.0.3 python -P -m pytest \
+            --noconftest -p no:cacheprovider -c "$(mktemp "$RUNNER_TEMP/contracts.XXXXXX.ini")" -q --junitxml="$result" \
+            tests/test_workflow_gate_expressions.py::test_migrated_workflows_have_zero_gen043f_violations_and_zero_needs_review
+          # Missing policy imports produce skips with a successful pytest exit.
+          python -I - "$result" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          suite = ET.parse(sys.argv[1])
+          if len(suite.findall(".//testcase")) != 5 or suite.find(".//skipped") is not None:
+              raise SystemExit("Expected five executed workflow contracts")
+          PY
       - name: Check queue policy
         run: PYTHONPATH=.ci-lint uv run --no-project --python 3.13 --with pyyaml python -P -m ci_lint precheck --local --repo .
 
@@ -1214,6 +1254,25 @@ jobs:
       - name: Expose python on PATH
         if: always()
         run: command -v python >/dev/null 2>&1 || { mkdir -p "$RUNNER_TEMP/bin" && ln -sf "$(command -v python3)" "$RUNNER_TEMP/bin/python" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"; }  # python-name-lint: allow
+      - name: Select reviewed CI helpers
+        if: always()
+        id: reviewed-helpers
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          # Keep candidate files as data. Python -P excludes the checkout from imports.
+          helpers="$GITHUB_WORKSPACE"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::invalid CI base SHA'; exit 1; }
+            if ! git cat-file -e "$BASE_SHA^{commit}"; then
+              git fetch --no-tags --quiet "https://github.com/$GITHUB_REPOSITORY" "$BASE_SHA"
+            fi
+            helpers=$(mktemp -d "$RUNNER_TEMP/ci-reviewed.XXXXXXXX")
+            git archive "$BASE_SHA" -- ci/ | tar -x -C "$helpers"
+            test -f "$helpers/ci/ci_plan.py"
+          fi
+          echo "PYTHONPATH=$helpers" >> "$GITHUB_ENV"
       # Inspect the entire current attempt, including jobs absent from needs.
       # Hard failures always fail even on a superseded run; cancelled jobs are
       # treated as no-evidence when a newer run of this workflow exists on the
@@ -1224,7 +1283,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           ALLOW_SUPERSEDED: ${{ !inputs.candidate_sha }}
-        run: python -m ci.ci_ok_attempt
+        run: python -P -m ci.ci_ok_attempt
       # cache-maint is NOT listed in this job's `needs:`. It is not a gate: it
       # runs only on a default-branch push, and its own step is skipped unless
       # a lockfile changed. Listing it would put a `skipped` result into the
@@ -1296,7 +1355,7 @@ jobs:
         if: steps.superseded.outputs.superseded != 'true' && env.RUN_PRECHECK == 'true'
         env:
           PYTHONPATH: .ci-lint
-        run: uv run --no-project --python 3.13 --with pyyaml python -m ci_lint precheck --local --repo .
+        run: uv run --no-project --python 3.13 --with pyyaml python -P -m ci_lint precheck --local --repo .
       - name: Check results
         id: verify
         if: steps.superseded.outputs.superseded != 'true'
@@ -1314,12 +1373,12 @@ jobs:
           fi
           printf '%s\n' "$RESULTS" >needs.json
           printf '%s\n' "${REUSE_EVIDENCE:-null}" >reuse-check.json
-          python -m ci.ci_plan gate-plan \
+          python -P -m ci.ci_plan gate-plan \
             --needs needs.json --reuse reuse-check.json --out gate-plan.json
           PYTHONPATH=.ci-lint python -P -m ci_lint gate \
             --repo . --plan gate-plan.json --attested-workflow ci.yml --needs needs.json \
             --default-branch-reuse reuse-check.json --event "$GITHUB_EVENT_PATH"
-          python -m ci.ci_plan ci-ok-plan \
+          python -P -m ci.ci_plan ci-ok-plan \
             --needs needs.json --verified
 
   auto-tag:

@@ -31,7 +31,7 @@ def test_ci_ok_wires_attempt_verifier_without_github_script() -> None:
     guard = next(s for s in steps if s.get("name") == "Reject failed jobs in this run attempt")
     assert guard["if"] == "always()"
     assert guard["env"]["ALLOW_SUPERSEDED"] == "${{ !inputs.candidate_sha }}"
-    assert "python -m ci.ci_ok_attempt" in str(guard["run"])
+    assert "python -P -m ci.ci_ok_attempt" in str(guard["run"])
 
 
 def _config(
