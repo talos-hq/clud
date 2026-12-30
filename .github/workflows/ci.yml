@@ -628,6 +628,7 @@ jobs:
         env:
           CLUD_LINT_STATIC_DONE: "1"
         run: |
+          set -euo pipefail
           log="$RUNNER_TEMP/soldr-lint.log"
           if ! soldr lint rust --check --cross-dylint 2>&1 | tee "$log"; then
             grep -q "lost the connection to the soldr daemon" "$log" || exit 1
