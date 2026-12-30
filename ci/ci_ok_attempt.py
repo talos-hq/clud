@@ -112,9 +112,9 @@ class RepoJsonFetcher(Protocol):
     def __call__(self, path: str, /) -> JsonValue: ...
 
 
-def _as_api_object(raw: JsonValue) -> ApiObject:
+def as_api_object(raw: object) -> ApiObject:
     if isinstance(raw, dict):
-        return ApiObject(raw)
+        return ApiObject(cast(dict[str, JsonValue], raw))
     return ApiObject()
 
 
@@ -167,7 +167,7 @@ def paginate_items(
     collected: list[ApiObject] = []
     page = 1
     while True:
-        payload = _as_api_object(fetch(f"{repo_path}{sep}per_page={PER_PAGE}&page={page}"))
+        payload = as_api_object(fetch(f"{repo_path}{sep}per_page={PER_PAGE}&page={page}"))
         raw_items = payload.get(item_key)
         if not isinstance(raw_items, list) or not raw_items:
             break
@@ -185,7 +185,7 @@ def _find_newer_run_ids(
 ) -> list[int]:
     if not config.allow_superseded or not config.head_sha:
         return []
-    current_run = _as_api_object(fetch(f"actions/runs/{config.run_id}"))
+    current_run = as_api_object(fetch(f"actions/runs/{config.run_id}"))
     workflow_id = current_run.get("workflow_id")
     if workflow_id is None:
         return []

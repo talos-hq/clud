@@ -40,6 +40,7 @@ import argparse
 import os
 import re
 import shlex
+import statistics
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -53,7 +54,8 @@ from ci.ci_types import EnvDict
 ROOT = Path(__file__).resolve().parents[1]
 REPO_SLUG = "talos-hq/clud"
 PROOFT = "git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451"
-HOST_LANES = ("py-static", "rust")
+RUST_LANE = "rust"
+HOST_LANES = ("py-static", RUST_LANE)
 CROSS_LANES: tuple[str, ...] = ()
 PROTECTED = ("main", "master")
 EX_TEMPFAIL = 75
@@ -156,6 +158,9 @@ def attest_environment(env: Mapping[str, str], *, use_remote_soldr: bool) -> Env
     if use_remote_soldr:
         out.setdefault("SOLDR_REMOTE_BUILD", "1")
         out["CLUD_ATTEST_SOLDR_REMOTE"] = "1"
+    else:
+        out.pop("CLUD_ATTEST_SOLDR_REMOTE", None)
+        out.pop("SOLDR_REMOTE_BUILD", None)
     return out
 
 
@@ -234,43 +239,54 @@ def _step(
 
 
 @dataclass(frozen=True)
+class RouteSample:
+    at: float
+    duration: float
+
+
+@dataclass(frozen=True)
 class RouteTimings:
-    """Recent successful cold-lane wall times, scoped to this clone."""
+    """Median of up to three successful runs for the same outstanding lanes."""
 
     directory: Path
 
-    def seconds(self, route: str) -> float | None:
-        path = self.directory / route
+    def _recent(self, route: str) -> list[RouteSample]:
+        now = time.time()
         try:
-            if not 0 <= time.time() - path.stat().st_mtime < 86400:
-                return None
-            value = float(path.read_text(encoding="utf-8"))
-            return value if 0 < value < 86400 else None
+            lines = (self.directory / route).read_text(encoding="utf-8").splitlines()
+            pairs = (line.split() for line in lines[-3:])
+            samples = (RouteSample(float(at), float(duration)) for at, duration in pairs)
+            return [s for s in samples if 0 <= now - s.at < 86400 and 0 < s.duration < 86400]
         except (OSError, ValueError):
-            return None
+            return []
+
+    def seconds(self, route: str) -> float | None:
+        durations = [s.duration for s in self._recent(route)]
+        return statistics.median(durations) if durations else None
 
     def record(self, route: str, started: float) -> None:
         from ci.forge_env import _write_text_atomic
 
+        samples = self._recent(route)[-2:]
+        samples.append(RouteSample(time.time(), time.monotonic() - started))
         try:
-            _write_text_atomic(self.directory / route, str(time.monotonic() - started))
+            body = "".join(f"{s.at} {s.duration}\n" for s in samples)
+            _write_text_atomic(self.directory / route, body)
         except OSError as exc:
             print(f"push: cannot save timing: {exc}", file=sys.stderr)
 
-    def prefer_local(self) -> bool:
-        local = self.seconds("local")
-        forge = self.seconds("forge")
-        return local is not None and forge is not None and local <= forge
+    def faster(self, candidate: str, default: str) -> bool:
+        first = self.seconds(candidate)
+        other = self.seconds(default)
+        return first is not None and other is not None and first <= other
 
 
 def _offload_remote_gate(
+    remote_gate: Path,
     root: Path,
     environ: Mapping[str, str],
     runner: Callable[[Sequence[str]], int],
 ) -> int | None:
-    remote_gate = find_remote_gate(root, environ)
-    if remote_gate is None or not remote_gate_supports_repo(remote_gate):
-        return None
     code = runner(remote_gate_argv(remote_gate, root, environ))
     if code == EX_TEMPFAIL:
         outcome: OutcomeKind = classify_outcome(code, worker_fault=True)
@@ -348,25 +364,36 @@ def main(
 
 @dataclass(frozen=True)
 class AttestationRoute:
-    bypass: bool
     timings: RouteTimings | None
+    gate: Path | None = None
+    paired: bool = False
 
 
 def _select_route(
     ns: argparse.Namespace, root: Path, environ: Mapping[str, str]
 ) -> AttestationRoute:
-    bypass = should_bypass_remote(local=ns.local, dry_run=ns.dry_run, env=environ)
     timings = None
+    pending = list(HOST_LANES)
     if not ns.dry_run and (root / "ci-attestations.yml").is_file():
         pending = pending_lanes(root, HOST_LANES)
         if not pending:
-            bypass = True
-        else:
-            timings = RouteTimings(ledger_dir(root) / "timings" / "-".join(pending))
-            if not environ.get("SOLDR_REMOTE_GATE_HOST") and timings.prefer_local():
-                bypass = True
-                print("push: recent local attestation was faster than Forge")
-    return AttestationRoute(bypass, timings)
+            return AttestationRoute(None)
+        timings = RouteTimings(ledger_dir(root) / "timings" / "-".join(pending))
+    if should_bypass_remote(local=ns.local, dry_run=ns.dry_run, env=environ):
+        return AttestationRoute(timings)
+
+    gate = find_remote_gate(root, environ)
+    if gate and not remote_gate_supports_repo(gate):
+        gate = None
+    paired = RUST_LANE in pending and soldr_is_paired(environ)
+    if timings and not environ.get("SOLDR_REMOTE_GATE_HOST"):
+        # Compare the end-to-end paired strategy (including possible local
+        # fallback) separately from the independent fleet prooft worker.
+        if paired and timings.faster("local", "paired-fallback"):
+            paired = False
+        if gate and timings.faster("paired-fallback" if paired else "local", "fleet"):
+            gate = None
+    return AttestationRoute(timings, gate, paired)
 
 
 def _publish(
@@ -377,30 +404,31 @@ def _publish(
     run: Callable[[Sequence[str]], int] | None,
 ) -> int:
     route = _select_route(ns, root, environ)
-    bypass = route.bypass
     timings = route.timings
-    use_remote_soldr = (not bypass) and soldr_is_paired(environ)
+    use_remote_soldr = route.paired
     child_env = attest_environment(environ, use_remote_soldr=use_remote_soldr)
     runner: Callable[[Sequence[str]], int] = (
         (lambda cmd: _step(cmd, env=child_env)) if run is None else run
     )
 
-    offloaded = False
+    fleet_start: float | None = None
 
     def timed(cmd: Sequence[str]) -> int:
-        nonlocal offloaded
+        nonlocal fleet_start
         start = time.monotonic()
         code = runner(cmd)
         if code == 0 and timings:
             if "--prooft" in cmd:
-                offloaded = True
-                timings.record("forge", start)
-            elif "ci.attest" in cmd and not offloaded:
-                timings.record("forge" if use_remote_soldr else "local", start)
+                fleet_start = start
+            elif "ci.attest" in cmd:
+                if fleet_start is not None:
+                    timings.record("fleet", fleet_start)
+                else:
+                    timings.record("paired-fallback" if use_remote_soldr else "local", start)
         return code
 
-    if not bypass:
-        abort = _offload_remote_gate(root, environ, timed)
+    if route.gate:
+        abort = _offload_remote_gate(route.gate, root, environ, timed)
         if abort is not None:
             return abort
     if use_remote_soldr:

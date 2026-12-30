@@ -291,18 +291,19 @@ def test_remote_gate_support_is_found_in_whichever_module_holds_the_table(
 
 def test_route_timings_only_prefer_a_faster_recent_client(tmp_path, monkeypatch) -> None:
     samples = push.RouteTimings(tmp_path)
-    assert not samples.prefer_local()
+    assert not samples.faster("local", "fleet")
     monkeypatch.setattr(push.time, "monotonic", lambda: 100.0)
     samples.record("local", 95)
-    samples.record("forge", 90)
-    assert samples.prefer_local()
-    samples.record("forge", 99)
-    assert not samples.prefer_local()
-    (tmp_path / "forge").write_text("broken")
-    assert not samples.prefer_local()
-    samples.record("forge", 90)
+    samples.record("fleet", 90)
+    assert samples.faster("local", "fleet")
+    samples.record("fleet", 99)
+    samples.record("fleet", 99)
+    assert not samples.faster("local", "fleet")
+    (tmp_path / "fleet").write_text("broken")
+    assert not samples.faster("local", "fleet")
+    samples.record("fleet", 90)
     monkeypatch.setattr(push.time, "time", lambda: (tmp_path / "local").stat().st_mtime + 90000)
-    assert not samples.prefer_local()
+    assert not samples.faster("local", "fleet")
 
 
 @pytest.mark.parametrize("paired", [False, True])
@@ -320,4 +321,82 @@ def test_automatic_attestation_records_actual_route(tmp_path, monkeypatch, paire
         == 0
     )
     samples = push.RouteTimings(tmp_path / "timings" / "rust")
-    assert samples.seconds("forge" if paired else "local") is not None
+    assert samples.seconds("paired-fallback" if paired else "local") is not None
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_local_or_fresh_proof_blocks_inherited_delegation(tmp_path, monkeypatch, fresh) -> None:
+    (tmp_path / "ci-attestations.yml").touch()
+    monkeypatch.setattr(push, "pending_lanes", lambda root, names: [] if fresh else ["rust"])
+    monkeypatch.setattr(push, "ledger_dir", lambda root: tmp_path)
+    monkeypatch.setattr(push, "find_remote_gate", lambda *_: pytest.fail("unexpected offload"))
+    monkeypatch.setattr(push, "soldr_is_paired", lambda *_: pytest.fail("unexpected pairing"))
+    inherited = {"CLUD_ATTEST_SOLDR_REMOTE": "1", "SOLDR_REMOTE_BUILD": "1"}
+    seen = []
+
+    def step(cmd, *, env):
+        seen.append(cmd)
+        assert "--remote-soldr" not in cmd
+        assert "CLUD_ATTEST_SOLDR_REMOTE" not in env
+        assert env.get("SOLDR_REMOTE_BUILD") != "1"
+        return 0
+
+    monkeypatch.setattr(push, "_step", step)
+    args = push._parse_args(["--prove-only"] if fresh else ["--local", "--prove-only"])
+    assert push._publish(args, "feat/x", tmp_path, inherited, None) == 0
+    assert len(seen) == 1
+    assert inherited["SOLDR_REMOTE_BUILD"] == "1"
+
+
+def test_route_timings_ignore_isolated_outlier_and_expire_individually(tmp_path, monkeypatch):
+    samples = push.RouteTimings(tmp_path)
+    monkeypatch.setattr(push.time, "monotonic", lambda: 100)
+    monkeypatch.setattr(push.time, "time", lambda: 100)
+    samples.record("local", 96)
+    samples.record("local", 94)
+    monkeypatch.setattr(push.time, "time", lambda: 900)
+    samples.record("local", 10)
+    assert samples.seconds("local") == 6
+    monkeypatch.setattr(push.time, "time", lambda: 86600)
+    assert samples.seconds("local") == 90
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_compare_only_available_routes_for_pending_work(tmp_path, monkeypatch, available):
+    (tmp_path / "ci-attestations.yml").touch()
+    monkeypatch.setattr(push, "ledger_dir", lambda root: tmp_path)
+    monkeypatch.setattr(push, "pending_lanes", lambda root, names: ["rust"])
+    monkeypatch.setattr(push, "find_remote_gate", lambda *_: tmp_path / "gate")
+    monkeypatch.setattr(push, "remote_gate_supports_repo", lambda _: True)
+    monkeypatch.setattr(push, "soldr_is_paired", lambda _: available)
+    samples = push.RouteTimings(tmp_path / "timings" / "rust")
+    for route, elapsed in [("local", 30), ("fleet", 60), ("paired-fallback", 5)]:
+        samples.record(route, push.time.monotonic() - elapsed)
+    seen = []
+    ns = push._parse_args(["--prove-only"])
+    assert not push._publish(ns, "feat/x", tmp_path, {}, lambda cmd: seen.append(cmd) or 0)
+    assert len(seen) == 1
+    assert ("--remote-soldr" in seen[0]) == available
+
+
+@pytest.mark.parametrize(
+    ("worker", "verify", "record"), [(0, 1, None), (0, 0, "fleet"), (75, 0, "local")]
+)
+def test_time_only_successfully_verified_offload(tmp_path, monkeypatch, worker, verify, record):
+    (tmp_path / "ci-attestations.yml").touch()
+    monkeypatch.setattr(push, "ledger_dir", lambda root: tmp_path)
+    monkeypatch.setattr(push, "pending_lanes", lambda root, names: ["py-static"])
+    monkeypatch.setattr(push, "find_remote_gate", lambda *_: tmp_path / "gate")
+    monkeypatch.setattr(push, "remote_gate_supports_repo", lambda _: True)
+    monkeypatch.setattr(push, "soldr_is_paired", lambda _: pytest.fail("unexpected Rust pairing"))
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        return worker if "--prooft" in cmd else verify
+
+    ns = push._parse_args(["--prove-only"])
+    assert push._publish(ns, "feat/x", tmp_path, {}, run) == verify
+    assert len(calls) == 2
+    timings = tmp_path / "timings" / "py-static"
+    assert {p.name for p in timings.glob("*")} == ({record} if record else set())
