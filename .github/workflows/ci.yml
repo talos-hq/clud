@@ -100,6 +100,9 @@ jobs:
       pull-requests: read
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
+      # ci-lint gate reads this independently of our typed plan and
+      # re-verifies the head against the base policy before accepting a skip.
+      skip_lint: ${{ steps.gate.outputs.skip_lint }}
       reuse: ${{ steps.reuse.outputs.reuse }}
       reuse_evidence: ${{ steps.reuse.outputs.evidence_json }}
       would_reuse: ${{ steps.reuse.outputs.would_reuse }}
@@ -120,7 +123,7 @@ jobs:
             ci-attestations.yml
             pyproject.toml
             Cargo.toml
-            .github/workflows/ci.yml
+            .github/workflows/
             ci/
             tests/
           sparse-checkout-cone-mode: false
@@ -182,6 +185,7 @@ jobs:
       - name: Compute static pre-step flags
         id: preplan
         env:
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           IS_FORK: ${{ github.event.repository.fork }}
@@ -212,6 +216,7 @@ jobs:
           VERIFY_ATTESTATIONS: ${{ fromJSON(steps.preplan.outputs.preplan).verify_attestations }}
           GITHUB_TOKEN: ${{ github.token }}
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
           if [ "$VERIFY_ATTESTATIONS" != "true" ]; then
@@ -222,7 +227,26 @@ jobs:
               git fetch --no-tags --quiet origin "refs/pull/${BASH_REMATCH[1]}/head" || true
             fi
           fi
-          PYTHONPATH=.ci-lint python -m ci_lint local-gate verify --repo . --trust --github-output
+          # #3633: load_workflows_at(repo, base_sha) needs every base workflow
+          # blob plus a YAML parser (PyYAML or yq); forge-quick ships stdlib
+          # python + uv only, so hydrate missing workflow blobs and run with
+          # --with pyyaml when no YAML parser is preinstalled.
+          if [ -n "${BASE_SHA:-}" ]; then
+            if ! git cat-file -e "$BASE_SHA^{commit}"; then
+              git fetch --no-tags --quiet origin "$BASE_SHA" || git fetch --no-tags --quiet "https://github.com/$GITHUB_REPOSITORY" "$BASE_SHA"
+            fi
+            mapfile -t missing_blobs < <(git ls-tree -r "$BASE_SHA" -- .github/workflows | awk '{print $3}' | git --no-lazy-fetch cat-file --batch-check='%(objectname) %(objecttype)' | awk '$2 == "missing" {print $1}' || true)
+            if [ "${#missing_blobs[@]}" -gt 0 ]; then
+              git fetch --no-tags --quiet origin "${missing_blobs[@]}" || git fetch --no-tags --quiet "https://github.com/$GITHUB_REPOSITORY" "${missing_blobs[@]}" || true
+            fi
+          fi
+          if python -c "import importlib.util, shutil, sys; sys.exit(0 if (importlib.util.find_spec('yaml') or shutil.which('yq')) else 1)"; then
+            PYTHONPATH=.ci-lint python -m ci_lint local-gate verify --repo . --trust --github-output
+          elif python -c "import shutil, sys; sys.exit(0 if shutil.which('uv') else 1)"; then
+            PYTHONPATH=.ci-lint uv run --no-project --python "$(command -v python)" --with pyyaml python -m ci_lint local-gate verify --repo . --trust --github-output
+          else
+            PYTHONPATH=.ci-lint python -m ci_lint local-gate verify --repo . --trust --github-output
+          fi
       - name: Resolve CI mode and candidate SHA
         id: mode
         env:
@@ -350,7 +374,7 @@ jobs:
   pre-lint-gate:
     name: Gate Lint lane
     needs: [static, cache-maint, lint-pool]
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_build_linux_x64 }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     env:
@@ -594,7 +618,7 @@ jobs:
   pre-build-gate:
     name: Gate Build and Dylint lanes
     needs: [static, cache-maint, pool-builds]
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_build_linux_x64 }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     env:
@@ -707,7 +731,7 @@ jobs:
   post-linux-build-gate:
     name: Gate Linux x64 test lanes
     needs: [static, pre-build-gate, build-linux-x64]
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_build_linux_x64 }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     env:
@@ -852,7 +876,7 @@ jobs:
   post-macos-arm-gate:
     name: Gate hosted macOS ARM test lane
     needs: [static, build-macos-arm]
-    if: ${{ always() && !cancelled() }}
+    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_build_linux_x64 }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     env:
@@ -1039,6 +1063,8 @@ jobs:
   ci-ok:
     name: CI OK
     if: always()
+    env:
+      RUN_PRECHECK: ${{ fromJSON(needs.static.outputs.plan || '{}').run_build_linux_x64 }}
     outputs:
       plan: ${{ steps.verify.outputs.plan }}
     needs:
@@ -1125,6 +1151,20 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - name: Checkout ci-lint
+        if: steps.superseded.outputs.superseded != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: forge-ci/ci.yml
+          ref: 80df3bd5d81d5c3ccf9a825f33eeaa7e55e65ba6
+          path: .ci-lint
+          filter: blob:none
+          persist-credentials: false
+          sparse-checkout: |
+            /ci_lint/
+            !/ci_lint/tests/
+            /pyproject.toml
+          sparse-checkout-cone-mode: false
       - name: Set up uv
         if: steps.superseded.outputs.superseded != 'true'
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -1150,9 +1190,13 @@ jobs:
               echo 'No job was skipped; every selected job ran in full.'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+      # Run the full repository scan with builds in the queue. Check results
+      # still verifies lint evidence independently for every attested PR.
       - name: Policy precheck (ci-lint)
-        if: steps.superseded.outputs.superseded != 'true'
-        run: uvx --from git+https://github.com/forge-ci/ci.yml@80df3bd5d81d5c3ccf9a825f33eeaa7e55e65ba6 ci-lint precheck --local --repo .
+        if: steps.superseded.outputs.superseded != 'true' && env.RUN_PRECHECK == 'true'
+        env:
+          PYTHONPATH: .ci-lint
+        run: uv run --no-project --python 3.13 --with pyyaml python -m ci_lint precheck --local --repo .
       - name: Check results
         id: verify
         if: steps.superseded.outputs.superseded != 'true'
@@ -1172,7 +1216,7 @@ jobs:
           printf '%s\n' "${REUSE_EVIDENCE:-null}" >reuse-check.json
           uv run --no-project --python '>=3.11' python -m ci.ci_plan gate-plan \
             --needs needs.json --reuse reuse-check.json --out gate-plan.json
-          uvx --from git+https://github.com/forge-ci/ci.yml@80df3bd5d81d5c3ccf9a825f33eeaa7e55e65ba6 ci-lint gate \
+          uv run --no-project --python 3.13 --with ./.ci-lint ci-lint gate \
             --repo . --plan gate-plan.json --attested-workflow ci.yml --needs needs.json \
             --default-branch-reuse reuse-check.json --event "$GITHUB_EVENT_PATH"
           uv run --no-project --python '>=3.11' python -m ci.ci_plan ci-ok-plan \

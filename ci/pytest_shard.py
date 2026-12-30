@@ -150,4 +150,24 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         config.hook.pytest_deselected(items=dropped)
     items[:] = kept
     total = len(kept) + len(dropped)
-    print(f"{applied_marker(spec)} {len(kept)} of {total} tests", flush=True)
+    if not hasattr(config, "workerinput"):
+        print(f"{applied_marker(spec)} {len(kept)} of {total} tests", flush=True)
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_node_collection_finished(node: object, ids: list[str]) -> None:
+    """Announce the shard marker once on the xdist controller stdout (#3565).
+
+    Under pytest-xdist, `pytest_collection_modifyitems` runs only inside worker
+    processes whose collection-time stdout is captured by execnet and never
+    reaches `logs/pytest-<suite>.log`. Emitting `applied_marker(spec)` here
+    keeps `ci/run_bundle.py::shard_filter_held()` fail-closed on sharded lanes.
+    """
+    config = getattr(node, "config", None)
+    if config is None:
+        return
+    spec = config.getoption(SHARD_OPTION)
+    if not spec or getattr(config, "_clud_shard_announced", False):
+        return
+    config._clud_shard_announced = True
+    print(f"{applied_marker(spec)} {len(ids)} tests", flush=True)

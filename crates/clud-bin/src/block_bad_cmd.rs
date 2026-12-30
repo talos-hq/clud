@@ -8462,6 +8462,59 @@ mod tests {
         }
     }
 
+    struct StallHintEnvGuard {
+        saved: Vec<(crate::env::EnvKey, Option<std::ffi::OsString>)>,
+        _override_lock: std::sync::MutexGuard<'static, ()>,
+        _home_lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl StallHintEnvGuard {
+        fn isolated(home: &Path) -> Self {
+            use crate::env::EnvKey;
+
+            let _home_lock = crate::test_env::home_lock();
+            let _override_lock = OVERRIDE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let cleared = [
+                EnvKey::CludDaemonStateDir,
+                EnvKey::CludHookHome,
+                EnvKey::CludUnsafeMode,
+                EnvKey::CludAllowAllCmds,
+                EnvKey::CludCmdGate,
+                EnvKey::CludCmdGateAuto,
+                EnvKey::CludStallHint,
+                EnvKey::CludBoardHookDeliver,
+                EnvKey::CludBoardId,
+                EnvKey::CludBadCmdOverride,
+                EnvKey::CludRepeatCallLimit,
+            ];
+            let mut saved = Vec::with_capacity(cleared.len() + 2);
+            for key in [EnvKey::Home, EnvKey::Userprofile] {
+                saved.push((key, key.get_os()));
+                key.set_var(home);
+            }
+            for key in cleared {
+                saved.push((key, key.get_os()));
+                key.remove_var();
+            }
+            Self {
+                saved,
+                _override_lock,
+                _home_lock,
+            }
+        }
+    }
+
+    impl Drop for StallHintEnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                match value {
+                    Some(v) => key.set_var(v),
+                    None => key.remove_var(),
+                }
+            }
+        }
+    }
+
     fn run_stall_event(event: &str, payload: &Value) -> (Option<Value>, i32) {
         let inv = HookInvocation {
             event: event.to_string(),
@@ -8481,7 +8534,12 @@ mod tests {
     #[test]
     fn stall_hint_pre_tool_use_merges_and_never_denies() {
         let dir = TemporaryDirectory::new().unwrap();
-        let cwd = dir.path().to_string_lossy().into_owned();
+        let home = dir.path().join("home");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let _env = StallHintEnvGuard::isolated(&home);
+        let cwd = work.to_string_lossy().into_owned();
         let sid = format!("test-stall-hint-claude-{}", std::process::id());
         let _ = run_stall_event("SessionEnd", &json!({ "session_id": sid }));
 
@@ -8564,7 +8622,12 @@ mod tests {
     #[test]
     fn stall_hint_post_tool_use_failure_streak_and_verify_reset() {
         let dir = TemporaryDirectory::new().unwrap();
-        let cwd = dir.path().to_string_lossy().into_owned();
+        let home = dir.path().join("home");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let _env = StallHintEnvGuard::isolated(&home);
+        let cwd = work.to_string_lossy().into_owned();
         let sid = format!("test-stall-hint-fail-{}", std::process::id());
         let _ = run_stall_event("SessionEnd", &json!({ "session_id": sid }));
 
@@ -8612,7 +8675,12 @@ mod tests {
     #[test]
     fn stall_hint_antigravity_pre_tool_use_translates_reason() {
         let dir = TemporaryDirectory::new().unwrap();
-        let cwd = dir.path().to_string_lossy().into_owned();
+        let home = dir.path().join("home");
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let _env = StallHintEnvGuard::isolated(&home);
+        let cwd = work.to_string_lossy().into_owned();
         let agy_sid = format!("test-stall-hint-agy-{}", std::process::id());
         let _ = run_stall_event("SessionEnd", &json!({ "conversationId": agy_sid }));
 

@@ -355,8 +355,10 @@ def test_install_gui_runtime_preinstalled_fast_path_skips_apt(tmp_path: Path) ->
 
 
 @pytest.mark.skipif(not IS_LINUX, reason="Linux runner bash contract")
-def test_install_gui_runtime_purges_stale_debs_and_logs_all_fallback_phases(
+@pytest.mark.parametrize("repair", [True, False])
+def test_install_gui_runtime_repairs_partial_cache_before_purging_stale_debs(
     tmp_path: Path,
+    repair: bool,
 ) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -405,6 +407,8 @@ def test_install_gui_runtime_purges_stale_debs_and_logs_all_fallback_phases(
     debs_dir.mkdir(parents=True)
     stale_deb = debs_dir / "stale-ubuntu24.deb"
     stale_deb.write_bytes(b"stale")
+    if repair:
+        (state_dir / "updated").touch()
 
     env = dict(os.environ)
     env["HOME"] = str(home_dir)
@@ -420,9 +424,15 @@ def test_install_gui_runtime_purges_stale_debs_and_logs_all_fallback_phases(
         check=False,
     )
     assert result.returncode == 0, result.stderr
+    if repair:
+        assert "gui-apt-phase: offline-install-repaired exit=0" in result.stdout
+        assert "apt-index-refresh" not in result.stdout
+        assert stale_deb.exists()
+        return
     assert not stale_deb.exists(), "stale cached .deb must be removed after failed offline install"
     assert "rm -f /var/cache/apt/archives/" in sudo_log.read_text(encoding="utf-8")
     assert "gui-apt-phase: offline-install-cached exit=100" in result.stdout
+    assert "gui-apt-phase: apt-repair exit=100" in result.stdout
     assert "gui-apt-phase: apt-index-refresh exit=0" in result.stdout
     assert "gui-apt-phase: apt-acquire exit=0" in result.stdout
     assert "gui-apt-phase: offline-install-fetched exit=0" in result.stdout

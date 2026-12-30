@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
 from ci.ci_types import EnvDict
+from src.clud import _env as clud_env
+from src.clud._env import EnvKey
 from tests import process
 from tests.metered_consent import consent
 
-SESSION = "loop-plan-mode-1844"
 DENIED = "loop-plan-mode"
+
+
+@dataclass(frozen=True)
+class _LoopDaemon:
+    binary: str
+    env: EnvDict
 
 
 @dataclass(frozen=True)
@@ -24,18 +31,13 @@ class _LoopWorld:
     binary: str
     env: EnvDict
     repo: Path
+    session_id: str
 
 
-@pytest.fixture
-def loop_world(tmp_path: Path) -> Iterator[_LoopWorld]:
-    binary = os.environ.get("CLUD_TEST_BINARY") or shutil.which("clud")
+def _isolated_env(home: Path, state_dir: Path) -> _LoopDaemon:
+    binary = clud_env.get(EnvKey.CLUD_TEST_BINARY) or shutil.which("clud")
     assert binary, "build the clud test binary first"
-    home = tmp_path / "home"
-    home.mkdir()
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    (repo / ".git").mkdir()
-    env = EnvDict(os.environ)
+    env = EnvDict(clud_env.snapshot())
     for name in tuple(env):
         if name.startswith("CLUD_"):
             env.pop(name)
@@ -44,7 +46,7 @@ def loop_world(tmp_path: Path) -> Iterator[_LoopWorld]:
             "HOME": str(home),
             "USERPROFILE": str(home),
             "CLUD_HOOK_HOME": str(home),
-            "CLUD_DAEMON_STATE_DIR": str(tmp_path / "state"),
+            "CLUD_DAEMON_STATE_DIR": str(state_dir),
             "CLUD_DAEMON_TEST_MODE": "1",
             "CLUD_INTEGRATION_TESTS": "1",
             "CLUD_NO_UNLOCK": "1",
@@ -52,31 +54,58 @@ def loop_world(tmp_path: Path) -> Iterator[_LoopWorld]:
             "SOLDR_BROKER_AUTOSPAWN": "0",
         }
     )
+    return _LoopDaemon(binary=binary, env=env)
+
+
+@pytest.fixture(scope="module")
+def loop_daemon(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_LoopDaemon]:
+    root = tmp_path_factory.mktemp("loop-plan-mode-daemon")
+    home = root / "home"
+    home.mkdir()
+    daemon = _isolated_env(home, root / "state")
     try:
         started = process.run(
-            [binary, "daemon", "api-info", "--json"],
-            env=env,
+            [daemon.binary, "daemon", "api-info", "--json"],
+            env=daemon.env,
             capture_output=True,
             text=True,
             timeout=60,
         )
         assert started.returncode == 0, started.stdout + started.stderr
-        yield _LoopWorld(binary=binary, env=env, repo=repo)
+        yield daemon
     finally:
         process.run(
-            [binary, "daemon", "stop"],
-            env=env,
+            [daemon.binary, "daemon", "stop"],
+            env=daemon.env,
             capture_output=True,
             text=True,
             timeout=30,
         )
 
 
+@pytest.fixture
+def loop_world(loop_daemon: _LoopDaemon, tmp_path: Path) -> _LoopWorld:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    return _LoopWorld(
+        binary=loop_daemon.binary,
+        env=EnvDict(loop_daemon.env),
+        repo=repo,
+        session_id=f"loop-plan-mode-{uuid4().hex[:12]}",
+    )
+
+
 def _hook(world: _LoopWorld, event: str, **fields: object) -> process.CompletedProcess[str]:
     return process.run(
         [world.binary, "__cmd-scan", "--event", event],
         input=json.dumps(
-            {"session_id": SESSION, "cwd": str(world.repo), "hook_event_name": event, **fields}
+            {
+                "session_id": world.session_id,
+                "cwd": str(world.repo),
+                "hook_event_name": event,
+                **fields,
+            }
         ),
         env=world.env,
         cwd=world.repo,
@@ -180,20 +209,24 @@ def test_session_end_releases_the_loop_marker(loop_world: _LoopWorld) -> None:
 
 
 @pytest.mark.parametrize("allowed", [False, True])
-def test_openrouter_launch_carries_explicit_plan_mode_choice(
-    loop_world: _LoopWorld, allowed: bool
-) -> None:
+def test_openrouter_launch_carries_explicit_plan_mode_choice(tmp_path: Path, allowed: bool) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    daemon = _isolated_env(home, tmp_path / "state")
     result = process.run(
         [
-            loop_world.binary,
+            daemon.binary,
             "--openrouter",
             "--model",
             "nvidia/nemotron-3-ultra-550b-a55b:free",
             "--dry-run",
             *(["--allow-plan-mode"] if allowed else []),
         ],
-        env=consent(loop_world.env, "openrouter"),
-        cwd=loop_world.repo,
+        env=consent(daemon.env, "openrouter"),
+        cwd=repo,
         capture_output=True,
         text=True,
         timeout=30,

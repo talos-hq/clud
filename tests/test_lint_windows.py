@@ -111,11 +111,13 @@ def test_every_mode_runs_the_tools_through_soldr_lint(
     ran: list[list[str]] = []
     direct: list[list[str]] = []
     py_lint_calls: list[int] = []
+    guard_calls: list[int] = []
     monkeypatch.setattr("ci.env.activate", lambda: None)
     monkeypatch.setattr("ci.env.soldr_path", lambda: "soldr")
     monkeypatch.setattr(lint, "fp_check", lambda *_a, **_kw: None)
     monkeypatch.setattr(lint, "run", lambda argv: direct.append(argv[1:]) or 0)
     monkeypatch.setattr(lint, "run_py_lint", lambda: py_lint_calls.append(1) or 0)
+    monkeypatch.setattr(lint, "_run_repo_guards", lambda: guard_calls.append(1) or 0)
     monkeypatch.setattr(lint, "run_soldr_lint", lambda argv: ran.append(argv[1:]) or 0)
     assert lint.main(args) == 0
     assert ran == expected
@@ -131,6 +133,7 @@ def test_every_mode_runs_the_tools_through_soldr_lint(
         [".github/scripts/lint_stringly.py"],
     ]
     assert py_lint_calls == [1]
+    assert guard_calls == [1]
     monkeypatch.setattr(lint, "run_soldr_lint", lambda _argv: 1)
     assert lint.main(args) == (1 if expected else 0)
 

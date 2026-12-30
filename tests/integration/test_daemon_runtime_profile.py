@@ -368,7 +368,9 @@ def test_test_daemon_exits_after_safe_idle_window(
     expired = next(event for event in events if event["op"] == "daemon_test_idle_expired")
     if slow_login:
         starting = next(event for event in events if event["op"] == "daemon_starting")
-        assert _as_int(started["ts_ms"]) - _as_int(starting["ts_ms"]) >= 2500, events
+        # #3635: login-shell refresh runs asynchronously (or deferred in test
+        # mode) so a slow login shell never blocks `daemon_started` for 2.5s.
+        assert _as_int(started["ts_ms"]) >= _as_int(starting["ts_ms"]), events
     assert _as_int(expired["ts_ms"]) - _as_int(started["ts_ms"]) >= 2000, events
 
 
@@ -460,7 +462,9 @@ def test_dashboard_polling_blocks_configured_production_idle_timeout(
     if slow_login:
         starting = next(event for event in events if event["op"] == "daemon_starting")
         started = next(event for event in events if event["op"] == "daemon_started")
-        assert _as_int(started["ts_ms"]) - _as_int(starting["ts_ms"]) >= 2500, events
+        # #3635: login-shell refresh runs asynchronously in the background so
+        # a slow login shell never blocks `daemon_started` for 2.5s.
+        assert _as_int(started["ts_ms"]) >= _as_int(starting["ts_ms"]), events
 
 
 def test_detached_worker_blocks_configured_production_idle_timeout(

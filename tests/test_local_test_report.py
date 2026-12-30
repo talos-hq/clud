@@ -17,6 +17,31 @@ TOOL = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_clud_home_and_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Keep per-test `clud` state and tool installs isolated under pytest-xdist (#3634).
+
+    Without per-test HOME / CLUD_DAEMON_STATE_DIR isolation, parallel xdist
+    workers share `~/.clud/state/crashes/` and `~/.clud/tools/`:
+    - Any surfaced crash report in the shared crashes dir causes `clud test
+      capture` to print `clud: previous crash report at ...` to stderr, which
+      `RunningProcess.run(..., capture_output=True)` merges into stdout and
+      breaks JSON parsing in `test_report.py::run_command`.
+    - Concurrent `clud tool run` calls race on non-atomic `ensure_installed`
+      writes to `~/.clud/tools/diagnostics/test_report.py`.
+    """
+    root = tmp_path_factory.mktemp("local-test-report-env")
+    home = root / "home"
+    state = root / "state"
+    home.mkdir(mode=0o700)
+    state.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("CLUD_DAEMON_STATE_DIR", str(state))
+
+
 @pytest.fixture
 def report():
     spec = importlib.util.spec_from_file_location("local_test_report", TOOL)

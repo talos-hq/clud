@@ -92,6 +92,15 @@ def build_contract() -> CiWorkflowContract:
             ),
         ),
         job_gates=(
+            *(
+                JobGateExpectation(job, when_gated(CI_PLAN.field(lambda p: p.run_build_linux_x64)))
+                for job in (
+                    "pre-lint-gate",
+                    "pre-build-gate",
+                    "post-linux-build-gate",
+                    "post-macos-arm-gate",
+                )
+            ),
             JobGateExpectation(
                 "cache-maint", when_plan(CI_PLAN.field(lambda p: p.run_cache_maint))
             ),
@@ -183,8 +192,18 @@ def build_contract() -> CiWorkflowContract:
             ),
             WithInputExpectation(
                 "test-linux-x64-integration",
+                "runner-labels",
+                POST_LINUX_BUILD_GATE.field(lambda p: p.integration_runner).as_gha(),
+            ),
+            WithInputExpectation(
+                "test-linux-x64-integration",
                 "timeout-minutes",
                 POST_LINUX_BUILD_GATE.field(lambda p: p.timeout_integration).as_gha(),
+            ),
+            WithInputExpectation(
+                "test-linux-x64-harness",
+                "runner-labels",
+                POST_LINUX_BUILD_GATE.field(lambda p: p.harness_runner).as_gha(),
             ),
             WithInputExpectation(
                 "test-linux-x64-harness",

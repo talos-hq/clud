@@ -682,8 +682,10 @@ def _static_block() -> str:
 
 def test_ci_consumes_every_policy_job_output() -> None:
     static = _static_block()
+    outputs = static.split("    outputs:", 1)[1].split("    steps:", 1)[0]
     for job in _policy().jobs:
         name = job.split(":", 1)[1]
+        assert f"skip_{name}: ${{{{ steps.gate.outputs.skip_{name} }}}}" in outputs, job
         assert f"SKIP_{name.upper()}: ${{{{ steps.gate.outputs.skip_{name} }}}}" in static, job
     assert "# ci-plan: ci/ci_plan.py::CiPlan" in CI_YML
 

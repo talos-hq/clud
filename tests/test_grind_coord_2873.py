@@ -17,6 +17,7 @@ import importlib.util
 import json
 import shutil
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -94,105 +95,164 @@ def test_template_passes_with_a_single_slot_and_no_fixups() -> None:
     assert findings == [], [f.text() for f in findings]
 
 
-MUTANTS = {
+@dataclass(frozen=True)
+class _Mutant:
+    old: str
+    new: str
+    rule: str
+    only: tuple[str, ...] | None = None
+
+
+MUTANTS: dict[str, _Mutant] = {
     # The 2026-11-20 storm: every interim watcher return started a fixer.
-    "watch_storm": (
+    "watch_storm": _Mutant(
         "  if (pr.get(task).watches >= POLICY.maxWatches) "
         "return settle(task, verdict === 'queued' ? 'left_in_queue' : 'stuck')\n",
         "",
         "GS106",
+        ("wait_storm",),
     ),
     # Two builds in one checkout crashed zccache and timed out the lock.
-    "parallel_workers": (
+    # Launch two ready tasks simultaneously via Promise.all so GS102 triggers
+    # deterministically on the first tick instead of relying on a 2 ms timer race.
+    "parallel_workers": _Mutant(
         "if (next && inFlight < POLICY.maxInFlight) { await runTask(next); continue }",
-        "if (next && inFlight < POLICY.maxInFlight) { runTask(next); await nextEvent(); continue }",
+        "if (next && inFlight < POLICY.maxInFlight) { "
+        "const second = ready()[1]; "
+        "await Promise.all(second ? [runTask(next), runTask(second)] : [runTask(next)]); "
+        "continue }",
         "GS102",
+        ("happy",),
     ),
-    "no_in_flight_cap": ("next && inFlight < POLICY.maxInFlight", "next", "GS103"),
-    "fixups_last": (
+    "no_in_flight_cap": _Mutant(
+        "next && inFlight < POLICY.maxInFlight",
+        "next",
+        "GS103",
+        ("slow_queue",),
+    ),
+    "fixups_last": _Mutant(
         "  if (fixQueue.length) { await runFixup(fixQueue.shift()); continue }",
         "  if (fixQueue.length && !ready().length) { await runFixup(fixQueue.shift()); continue }",
         "GS104",
+        ("fix_while_producing",),
     ),
-    "fixups_dropped": (
+    "fixups_dropped": _Mutant(
         "  if (fixQueue.length) { await runFixup(fixQueue.shift()); continue }",
         "",
         "GS104",
+        ("red_check",),
     ),
-    "stale_refixed": (
+    "stale_refixed": _Mutant(
         "if ((r.head_sha && r.head_sha !== p.head) || p.fixed.has(key)) {",
         "if (false) {",
         "GS113",
+        ("stale_report", "fix_no_change"),
     ),
-    "no_cleanup": ("  if (dirty && !halted) { await cleanup(); continue }", "", "GS105"),
-    "chaperone_on_session_model": (
+    "no_cleanup": _Mutant(
+        "  if (dirty && !halted) { await cleanup(); continue }",
+        "",
+        "GS105",
+        ("dirty_checkout",),
+    ),
+    "chaperone_on_session_model": _Mutant(
         "model: POLICY.chaperoneModel, schema: WATCH",
         "schema: WATCH",
         "GS107",
+        ("happy",),
     ),
-    "background_wait": (
+    "background_wait": _Mutant(
         "never run_in_background: you get no completion notification",
         "run it with run_in_background",
         "GS107",
+        ("happy",),
     ),
-    "worktree_worker": (
+    "worktree_worker": _Mutant(
         "{ label, phase: 'Produce', agentType: 'grind-worker'",
         "{ label, phase: 'Produce', isolation: 'worktree', agentType: 'grind-worker'",
         "GW003",
+        None,
     ),
-    "ignores_dependencies": ("t.after.every(d => status.get(d) === 'merged')", "true", "GS108"),
-    "nondeterministic": (
+    "ignores_dependencies": _Mutant(
+        "t.after.every(d => status.get(d) === 'merged')",
+        "true",
+        "GS108",
+        ("happy",),
+    ),
+    "nondeterministic": _Mutant(
         "const A = args || {}",
         "const A = args || {}; const T0 = Date.now()",
         "GW002",
+        None,
     ),
     # The regression DD-237 records: a PR left in the queue re-marked unstarted.
-    "requeue_left_in_queue": (
+    "requeue_left_in_queue": _Mutant(
         "verdict === 'queued' ? 'left_in_queue' : 'stuck'",
         "verdict === 'queued' ? 'queued' : 'stuck'",
         "GS112",
+        ("queue_storm",),
     ),
-    "same_head_refixed": ("|| p.fixed.has(key)) {", ") {", "GS113"),
-    "covered_open_counts_as_merged": (
+    "same_head_refixed": _Mutant("|| p.fixed.has(key)) {", ") {", "GS113", ("fix_no_change",)),
+    "covered_open_counts_as_merged": _Mutant(
         "if (r.status === 'covered' && r.covered_state !== 'merged')",
         "if (false)",
         "GS108",
+        ("covered_open",),
     ),
-    "fix_settles_without_fixing": (
+    "fix_settles_without_fixing": _Mutant(
         "    } else if (p.fixups >= POLICY.maxFixups) {",
         "    } else if (true) {",
         "GS104",
+        ("red_check",),
     ),
-    "unwatched_fix": (
+    "unwatched_fix": _Mutant(
         "p.head = r.head_sha; rewatch(f.task) }",
         "p.head = r.head_sha; settle(f.task, 'stuck') }",
         "GS109",
+        ("red_check",),
     ),
-    "drops_report": (
+    "drops_report": _Mutant(
         "  report.push({ task: taskId, status: final, "
         "pr: pr.get(taskId) && pr.get(taskId).url })\n",
         "",
         "GS110",
+        ("happy",),
     ),
-    "lost_wakeup": ("returned nothing' } }); notify() })", "returned nothing' } }) })", "GS111"),
-    "no_meta": ("export const meta = {", "const meta = {", "GW001"),
-    "unknown_role": ("agentType: 'grind-chaperone'", "agentType: 'general-purpose'", "GW004"),
-    "nested_workflow": (
+    "lost_wakeup": _Mutant(
+        "returned nothing' } }); notify() })",
+        "returned nothing' } }) })",
+        "GS111",
+        ("happy",),
+    ),
+    "no_meta": _Mutant("export const meta = {", "const meta = {", "GW001", None),
+    "unknown_role": _Mutant(
+        "agentType: 'grind-chaperone'",
+        "agentType: 'general-purpose'",
+        "GW004",
+        None,
+    ),
+    "nested_workflow": _Mutant(
         "phase('Finish')\n",
         "phase('Finish')\nawait workflow('grind-run')\n",
         "GW005",
+        None,
     ),
 }
 
 
 @pytest.mark.parametrize("name", sorted(MUTANTS))
 def test_linter_catches_each_broken_coordinator(tmp_path: Path, name: str) -> None:
-    old, new, rule = MUTANTS[name]
+    mutant = MUTANTS[name]
+    old, new, rule, only = mutant.old, mutant.new, mutant.rule, mutant.only
     src = TEMPLATE.read_text(encoding="utf-8")
     assert old in src, f"mutant {name} no longer applies; update it with the template"
-    script = tmp_path / f"{name}.js"
-    script.write_text(src.replace(old, new), encoding="utf-8")
-    rules = {f.rule for f in _lint(script, _args())}
+    mutated = src.replace(old, new)
+    if only is None:
+        findings = LW.static_findings(mutated)
+    else:
+        script = tmp_path / f"{name}.js"
+        script.write_text(mutated, encoding="utf-8")
+        findings = _lint(script, _args(), only=list(only))
+    rules = {f.rule for f in findings}
     assert rule in rules, f"{name}: expected {rule}, got {sorted(rules)}"
 
 

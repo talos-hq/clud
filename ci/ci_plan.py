@@ -84,6 +84,7 @@ class StaticPreplan:
     """Internal Stage-0 step flags inside `ci.yml:static`."""
 
     need_ci_lint: bool
+    requested_coverage: bool
     verify_attestations: bool
     check_default_branch_reuse: bool
     dell_pool: bool
@@ -109,6 +110,7 @@ class CiPlanInput:
     repository: str = ""
     pr_head_repo: str = ""
     pr_number: str = ""
+    requested_coverage: bool = False
     run_windows_x64: bool | None = None
     run_macos_arm_build: bool | None = None
     run_macos_x64: bool | None = None
@@ -292,6 +294,9 @@ def compute_static_preplan(env: Mapping[str, str]) -> StaticPreplan:
     )
     return StaticPreplan(
         need_ci_lint=need_ci_lint,
+        requested_coverage=any(
+            label.startswith("ci-") for label in env.get("PR_LABELS", "").split(",")
+        ),
         verify_attestations=verify_attestations,
         check_default_branch_reuse=check_default_branch_reuse,
         dell_pool=dell_pool,
@@ -345,6 +350,17 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         else inp.mode in (CiMode.FULL, CiMode.MACOS, CiMode.WINDOWS_MACOS)
     )
     is_pr = event is WorkflowEvent.PULL_REQUEST
+    # Lint evidence is verified again by CI OK. It does not prove a build:
+    # the required merge group owns builds and bundle consumers for routine PRs.
+    run_builds = not (
+        is_pr
+        and inp.skip_lint
+        and not is_candidate
+        and not inp.requested_coverage
+        and inp.mode is not CiMode.FULL
+        and bool(inp.repository)
+        and inp.pr_head_repo == inp.repository
+    )
     source_repo = (inp.pr_head_repo.strip() if is_pr else "") or inp.repository.strip()
     pr_num = inp.pr_number.strip()
     lint_cache_suffix = f"pr-{pr_num}" if pr_num else ""
@@ -363,16 +379,16 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         run_cache_maint=is_main_push and (not is_candidate),
         run_lint_pool=run_lint,
         run_lint=run_lint,
-        run_dylint_crates=inp.dylints_changed,
-        run_build_linux_x64=True,
-        run_test_linux_x64_integration=run_integration,
-        run_test_linux_x64_harness=run_harness,
-        run_windows_x64=run_windows_x64,
-        run_macos_arm_build=run_macos_arm_build,
-        run_hosted_macos_arm=inp.run_hosted_macos_arm,
-        run_linux_arm=run_linux_arm,
-        run_windows_arm=run_windows_arm,
-        run_macos_x64=run_macos_x64,
+        run_dylint_crates=run_builds and inp.dylints_changed,
+        run_build_linux_x64=run_builds,
+        run_test_linux_x64_integration=run_builds and run_integration,
+        run_test_linux_x64_harness=run_builds and run_harness,
+        run_windows_x64=run_builds and run_windows_x64,
+        run_macos_arm_build=run_builds and run_macos_arm_build,
+        run_hosted_macos_arm=run_builds and inp.run_hosted_macos_arm,
+        run_linux_arm=run_builds and run_linux_arm,
+        run_windows_arm=run_builds and run_windows_arm,
+        run_macos_x64=run_builds and run_macos_x64,
         run_auto_tag=is_main_push and (not is_candidate),
         run_nightly_report=event is WorkflowEvent.SCHEDULE,
         run_release_drift_alarm=(not is_candidate)
@@ -431,12 +447,11 @@ def evaluate_pre_build_gate(needs: NeedsMap, *, forge_pool_labels: str) -> PoolB
     plan = need_plan(needs, "static")
     pool_out = need_outputs(needs, "pool-builds")
 
-    pool_eligible = bool(plan.get("pool_eligible", False))
-    shared_pool_runner = (
-        forge_pool_labels.strip()
-        if (pool_eligible and forge_pool_labels.strip())
-        else '"ubuntu-24.04"'
-    )
+    # #3633: keep Dell forge-pool dedicated to Rust builds and unattested Lint;
+    # run all 6 Linux integration + harness shards on hosted ubuntu-24.04 (2s
+    # startup, matching test-linux-x64-unit) instead of starving the 3-host pool.
+    _ = forge_pool_labels
+    hosted_linux_runner = '"ubuntu-24.04"'
     linux_x64 = _runner_output(pool_out, "linux_x64")
     linux_x64_pool = is_self_hosted_labels(linux_x64)
     skip_unit_reuse = bool(plan.get("skip_unit_reuse", False))
@@ -468,8 +483,8 @@ def evaluate_pre_build_gate(needs: NeedsMap, *, forge_pool_labels: str) -> PoolB
         allow_build_macos_x64=base_ok and bool(plan.get("run_macos_x64", False)),
         dylint_crates=_runner_output(pool_out, "dylint_crates"),
         linux_x64=linux_x64,
-        linux_x64_integration=shared_pool_runner,
-        linux_x64_harness=shared_pool_runner,
+        linux_x64_integration=hosted_linux_runner,
+        linux_x64_harness=hosted_linux_runner,
         windows_x64=_runner_output(pool_out, "windows_x64"),
         macos_arm=_runner_output(pool_out, "macos_arm"),
         linux_arm=_runner_output(pool_out, "linux_arm"),
@@ -589,21 +604,23 @@ def compute_ci_ok_gate_plan(
     plan = need_plan(needs, "static")
     pre_plan = need_plan(needs, "pre-build-gate")
 
-    required: list[str] = [
-        "static",
-        "pool-builds",
-        "pre-lint-gate",
-        "lint",
-        "pre-build-gate",
-        "build-linux-x64",
-        "post-linux-build-gate",
-    ]
-    linux_x64_pool = bool(pre_plan.get("linux_x64_pool", False))
-    skip_unit = bool(plan.get("skip_unit_reuse", False)) and _hosted_unit_reuse_verified(
-        reuse_doc, push_sha, linux_x64_pool=linux_x64_pool
-    )
-    if not skip_unit:
-        required.append("test-linux-x64-unit")
+    required = ["static", "lint"]
+    if plan.get("run_build_linux_x64") is not False or plan.get("skip_lint") is not True:
+        required.extend(
+            [
+                "pool-builds",
+                "pre-lint-gate",
+                "pre-build-gate",
+                "build-linux-x64",
+                "post-linux-build-gate",
+            ]
+        )
+        linux_x64_pool = bool(pre_plan.get("linux_x64_pool", False))
+        skip_unit = bool(plan.get("skip_unit_reuse", False)) and _hosted_unit_reuse_verified(
+            reuse_doc, push_sha, linux_x64_pool=linux_x64_pool
+        )
+        if not skip_unit:
+            required.append("test-linux-x64-unit")
     for entry in _CONDITIONAL_REQUIRED_JOBS:
         if bool(plan.get(entry.flag, False)):
             required.extend(entry.jobs)
@@ -665,6 +682,7 @@ def _cmd_plan(out_path: str | None) -> int:
         source_ref=os.environ["SOURCE_REF"].strip(),
         repository=os.environ.get("GITHUB_REPOSITORY", "").strip(),
         pr_head_repo=os.environ.get("PR_HEAD_REPO", "").strip(),
+        requested_coverage=preplan.get("requested_coverage") is not False,
         pr_number=os.environ.get("PR_NUMBER", "").strip(),
         pool_eligible=bool(preplan.get("pool_eligible", False)),
         dell_pool=bool(preplan.get("dell_pool", False)),

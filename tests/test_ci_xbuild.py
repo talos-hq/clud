@@ -319,7 +319,7 @@ def test_windows_wheel_resolves_cargo_target_dir_for_binaries_and_companion(
         seen["target_dir"] = kwargs["target_dir"]
         return wheel
 
-    monkeypatch.setattr(build_wheel, "build_windows_wheel_from_binaries", fake_build)
+    monkeypatch.setattr(build_wheel, "build_wheel_from_binaries", fake_build)
     monkeypatch.setattr(build_wheel, "verify_wheel_scripts", lambda _wheel: 0)
     monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
     from ci import webterm_wheel
@@ -327,7 +327,7 @@ def test_windows_wheel_resolves_cargo_target_dir_for_binaries_and_companion(
     monkeypatch.setattr(
         webterm_wheel,
         "add_companion",
-        lambda _wheel, companion, _target: seen.update(companion=companion),
+        lambda _wheel, companion, _target, **_kw: seen.update(companion=companion),
     )
 
     args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
@@ -379,10 +379,10 @@ def test_cmd_wheel_skips_webterm_compile_on_verified_cache_hit(monkeypatch, tmp_
     monkeypatch.setattr(xbuild, "_rustc_version_fingerprint", lambda _env: "rustc 1.98.1")
     monkeypatch.setattr(xbuild, "run", lambda argv, _env: commands.append(argv) or 0)
     monkeypatch.setattr(xbuild, "_project_version", lambda: "2.0.0")
-    monkeypatch.setattr(build_wheel, "build_windows_wheel_from_binaries", lambda **_kw: wheel)
+    monkeypatch.setattr(build_wheel, "build_wheel_from_binaries", lambda **_kw: wheel)
     monkeypatch.setattr(build_wheel, "verify_wheel_scripts", lambda _wheel: 0)
     monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
-    monkeypatch.setattr(webterm_wheel, "add_companion", lambda *_args: None)
+    monkeypatch.setattr(webterm_wheel, "add_companion", lambda *_args, **_kw: None)
 
     args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
     assert xbuild.cmd_wheel(args) == 0
@@ -417,12 +417,12 @@ def test_cmd_wheel_honors_webterm_target_dir_override(monkeypatch, tmp_path) -> 
         seen.webterm_cargo_target_dir = env.get("CARGO_TARGET_DIR")
         return 0
 
-    def record_companion(_wheel, companion: Path, _target) -> None:
+    def record_companion(_wheel, companion: Path, _target, **_kw) -> None:
         seen.companion = companion
 
     monkeypatch.setattr(xbuild, "run", fake_run)
     monkeypatch.setattr(xbuild, "_project_version", lambda: "2.0.0")
-    monkeypatch.setattr(build_wheel, "build_windows_wheel_from_binaries", lambda **_kw: wheel)
+    monkeypatch.setattr(build_wheel, "build_wheel_from_binaries", lambda **_kw: wheel)
     monkeypatch.setattr(build_wheel, "verify_wheel_scripts", lambda _wheel: 0)
     monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
     monkeypatch.setattr(webterm_wheel, "add_companion", record_companion)
