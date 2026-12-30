@@ -38,7 +38,7 @@ from typing import Any
 from running_process import RunningProcess
 
 from ci import process
-from ci.attest_steps import REPORT_ENV, step_report_problem
+from ci.attest_steps import REPORT_ENV, LintLog, dylint_outputs, verified_gates
 from ci.ci_types import EnvDict
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -315,17 +315,35 @@ def _run_step(step: Step, env: dict[str, str]) -> StepRun:
     return StepRun(returncode=_wait_rc(proc), lines=lines)
 
 
+def _lint_evidence(
+    report: Path, log: LintLog, output: Sequence[str], libraries: frozenset[str]
+) -> GuardedStepRun:
+    try:
+        gates = verified_gates(report, POLICY)
+        lines = log.read(output)
+        sections = dylint_outputs(gates, lines)
+    except (OSError, ValueError) as exc:
+        return GuardedStepRun(0, f"invalid Soldr lint evidence ({exc})")
+    for section in sections:
+        problem = dylint_pass_problem(section.lines, libraries)
+        if problem:
+            return GuardedStepRun(
+                0, f"{section.target}: {problem}", any(_VERDICT_REPLAY in line for line in lines)
+            )
+    return GuardedStepRun(0, None)
+
+
 def _lint_attempt(step: Step, env: dict[str, str], libraries: frozenset[str]) -> GuardedStepRun:
     # Every run and retry owns a new report. An inherited file cannot attest HEAD.
     with TemporaryDirectory(prefix="clud-lint-") as scratch:
         report = Path(scratch).resolve() / "steps.json"
-        result = _run_step(step, {**env, REPORT_ENV: str(report)})
+        # Only the outer lint process may use porcelain. Soldr scrubs the
+        # switch before running cargo children and frames their captured logs.
+        log = LintLog.begin(env)
+        result = _run_step(step, {**env, REPORT_ENV: str(report), "SOLDR_PORCELAIN": "1"})
         if result.returncode:
             return GuardedStepRun(result.returncode, None)
-        problem = dylint_pass_problem(result.lines, libraries) or step_report_problem(
-            report, POLICY
-        )
-        return GuardedStepRun(0, problem, any(_VERDICT_REPLAY in line for line in result.lines))
+        return _lint_evidence(report, log, result.lines, libraries)
 
 
 def _guarded_step(
@@ -443,6 +461,8 @@ def _run_paired(
 ) -> LaneBatch:
     env = _remote_soldr_env(os.environ)
     env[REPORT_ENV] = str(report)
+    env["SOLDR_PORCELAIN"] = "1"
+    lint_log = LintLog.begin(env)
     proc = RunningProcess(argv, cwd=ROOT, env=env)
     lines: list[str] = []
     with log.open("w", encoding="utf-8", errors="replace") as handle:
@@ -481,9 +501,7 @@ def _run_paired(
         if name == "rust":
             # A v1 receipt path says nothing about target coverage. Only the
             # local fallback emits a complete report from this invocation.
-            problem = step_report_problem(report, POLICY) or dylint_pass_problem(
-                lines, dylint_libraries()
-            )
+            problem = _lint_evidence(report, lint_log, lines, dylint_libraries()).problem
             if problem:
                 print(
                     f"attest: remote-soldr rust rejected ({problem}); falling back to lane",

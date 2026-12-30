@@ -359,7 +359,20 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
     verified = inp.skip_lint and not is_candidate and bool(inp.repository)
     queue_tests = verified and event is WorkflowEvent.MERGE_GROUP
     verified_pr = verified and is_pr and inp.pr_head_repo == inp.repository
-    run_builds = not (verified_pr or queue_tests or queue_reuse)
+    # #3677: the queue owns all selected coverage deferred by an attested PR.
+    # Its direct Rust and Python jobs always own the Linux unit suites.
+    selected = any(
+        (
+            run_integration,
+            run_harness,
+            run_windows_x64,
+            run_macos_arm_build,
+            run_linux_arm,
+            run_windows_arm,
+            run_macos_x64,
+        )
+    )
+    run_builds = not (verified_pr or (queue_tests and not selected) or queue_reuse)
     source_repo = (inp.pr_head_repo.strip() if is_pr else "") or inp.repository.strip()
     pr_num = inp.pr_number.strip()
     lint_cache_suffix = f"pr-{pr_num}" if pr_num else ""
@@ -456,12 +469,12 @@ def evaluate_pre_build_gate(needs: NeedsMap, *, forge_pool_labels: str) -> PoolB
     hosted_linux_runner = '"ubuntu-24.04"'
     linux_x64 = _runner_output(pool_out, "linux_x64")
     linux_x64_pool = is_self_hosted_labels(linux_x64)
-    skip_unit_reuse = bool(plan.get("skip_unit_reuse", False))
+    units_covered = bool(plan.get("skip_unit_reuse", False) or plan.get("run_queue_tests", False))
     # #3602: Dell pool runs ONLY fast Rust unit tests (~2m) inline; hosted
     # ubuntu-24.04 runs the 3 sharded Python unit jobs (py1of3..py3of3)
     # concurrently so the 21m serial Python suite never blocks the Dell pool.
-    run_inline_unit = linux_x64_pool and (not skip_unit_reuse)
-    run_hosted_unit = not skip_unit_reuse
+    run_inline_unit = linux_x64_pool and not units_covered
+    run_hosted_unit = not units_covered
     publish_bundle = (
         run_hosted_unit
         or bool(plan.get("run_test_linux_x64_integration", False))
@@ -641,7 +654,7 @@ def compute_ci_ok_gate_plan(
         skip_unit = bool(plan.get("skip_unit_reuse", False)) and _hosted_unit_reuse_verified(
             reuse_doc, push_sha, linux_x64_pool=linux_x64_pool
         )
-        if not skip_unit:
+        if not skip_unit and plan.get("run_queue_tests") is not True:
             required.append("test-linux-x64-unit")
     for entry in _CONDITIONAL_REQUIRED_JOBS:
         if bool(plan.get(entry.flag, False)):

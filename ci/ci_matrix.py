@@ -13,11 +13,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+from ci.ci_ok_attempt import ApiObject, as_api_object, config_from_env, fetch_repo_json
 from ci.ci_types import JsonValue
 from ci.path_routing import RouteSelection, route_changed_files
 from ci.windows_sensitive import windows_reasons
@@ -96,11 +99,12 @@ class Mode(Enum):
         return self.value
 
 
+QUEUE_BASE_BRANCH = "main"
 FULL_TIER_LABEL = "ci-full"
 EXTENDED_TIER_LABEL = "ci-test"
 #: Windows iteration mode (#1310, #1652): the routine Linux x64 lanes plus the
-#: Windows x64 build and suites. `CI OK` gates on all of them. There is no merge
-#: queue, so `main`'s push run is the only test of the merged tree; see
+#: Windows x64 build and suites. `CI OK` gates on all of them. Attested PRs defer
+#: this coverage to the merge group. See
 #: docs/architecture/ci.md#current-ci-selection.
 WINDOWS_TIER_LABEL = "ci-windows"
 #: macOS iteration mode: the routine Linux x64 lanes plus both Darwin builds
@@ -224,11 +228,9 @@ def resolve_tier(  # noqa: C901
     # The nightly native run on main (#1849): every lane, no labels to read.
     if event is CiEvent.SCHEDULE:
         return Mode.FULL
-    # A merge-queue group gets the lanes a main push gets (#2125): native
-    # coverage stays on the nightly run, ci-full labels and releases.
-    if event in (CiEvent.PUSH, CiEvent.MERGE_GROUP):
+    if event is CiEvent.PUSH:
         return Mode.MINIMAL
-    if event is not CiEvent.PULL_REQUEST:
+    if event not in (CiEvent.PULL_REQUEST, CiEvent.MERGE_GROUP):
         raise ValueError(f"unsupported CI event: {event_name}")
     labels = {label.strip() for label in pr_labels.split(",") if label.strip()}
     if FULL_TIER_LABEL in labels or LEGACY_FULL_TIER_LABEL in labels:
@@ -269,14 +271,14 @@ def resolve_hosted_macos_arm(
     - nightly `schedule`
     - manual `workflow_dispatch` (when `skip_hosted_macos` is false; Auto Release
       sets `skip_hosted_macos: true` and uses its consolidated Tier 3 job)
-    - `pull_request` explicitly opted in with the `ci-macos` label
+    - PRs and merge groups explicitly opted in with the `ci-macos` label
     """
     if skip_hosted_macos:
         return False
     event = _parse_ci_event(event_name)
     if event in (CiEvent.SCHEDULE, CiEvent.WORKFLOW_DISPATCH):
         return True
-    if event is CiEvent.PULL_REQUEST:
+    if event in (CiEvent.PULL_REQUEST, CiEvent.MERGE_GROUP):
         labels = {label.strip() for label in pr_labels.split(",") if label.strip()}
         return MACOS_TIER_LABEL in labels
     return False
@@ -286,10 +288,7 @@ def with_auto_windows(tier: Mode, event_name: str, reasons: list[str]) -> Mode:
     """Add the Windows x64 lanes a path-sensitive PR needs (DD-224).
 
     `reasons` is `ci.windows_sensitive.windows_reasons` for the PR's changed
-    files. Only a pull request is upgraded: the merge queue and `main` pushes
-    stay `minimal`, because the PR run on the head SHA already proved Windows
-    and `CI OK` there required it. `macos` becomes `windows+macos` (NOT `full`)
-    so cross-OS PRs never leak `windows-arm` or `linux-arm` lanes.
+    files. The queue must run the native lanes deferred by an attested PR.
     """
     if _parse_ci_event(event_name) is not CiEvent.PULL_REQUEST or not reasons:
         return tier
@@ -327,16 +326,16 @@ class MatrixRoutingPlan:
     run_hosted_macos_arm: bool
 
 
-def apply_path_routing(tier: Mode, event_name: str, selection: RouteSelection) -> PathRoutingResult:
+def apply_path_routing(
+    tier: Mode, event_name: str, selection: RouteSelection, *, macos_label: bool = False
+) -> PathRoutingResult:
     """Apply TEST-004 path-sensitive OS and Linux-suite routing (#3402).
 
     - Pull requests add Windows x64 and/or macOS lanes when `selection.windows`
       or `selection.macos` matched, combining into `Mode.WINDOWS_MACOS` rather
       than escalating to `Mode.FULL` (so `windows-arm` and `linux-arm` are
       strictly reserved for true `Mode.FULL` runs).
-    - Merge groups preserve `minimal` (no native macOS/Windows upgrade; the PR
-      head already proved those) while honoring path-sensitive Linux integration
-      and harness selection from the queue commit diff.
+    - Merge groups use the same rules on the final queue diff and PR labels.
     - Other events (`push`, `schedule`, `workflow_dispatch`) follow their tier.
     """
     event = _parse_ci_event(event_name)
@@ -344,7 +343,7 @@ def apply_path_routing(tier: Mode, event_name: str, selection: RouteSelection) -
     if event is CiEvent.PULL_REQUEST:
         if selection.windows:
             effective = with_auto_windows(effective, event_name, list(selection.windows))
-        if selection.macos:
+        if selection.macos or macos_label:
             if effective is Mode.MINIMAL:
                 effective = Mode.MACOS
             elif effective in (Mode.WINDOWS, Mode.EXTENDED):
@@ -539,16 +538,56 @@ def auto_routing(event_name: str, changed_files: str) -> RouteSelection:
     if not changed_files:
         raise ValueError(f"a {event_name} run needs --changed-files (CHANGED_FILES)")
     selection = changed_file_routing(changed_files)
-    if event is CiEvent.PULL_REQUEST:
-        for reason in selection.windows:
-            print(f"::notice title=Windows lanes auto-selected::{reason}")
-        for reason in selection.macos:
-            print(f"::notice title=macOS lanes auto-selected::{reason}")
+    for reason in selection.windows:
+        print(f"::notice title=Windows lanes auto-selected::{reason}")
+    for reason in selection.macos:
+        print(f"::notice title=macOS lanes auto-selected::{reason}")
     for reason in selection.integration:
         print(f"::notice title=Linux integration auto-selected::{reason}")
     for reason in selection.harness:
         print(f"::notice title=Linux harness auto-selected::{reason}")
     return selection
+
+
+def _label_names(pull: ApiObject) -> str:
+    raw = pull.get("labels")
+    if not isinstance(raw, list):
+        raise ValueError("missing queue PR labels")
+    names: list[str] = []
+    for item in raw:
+        name = as_api_object(item).get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("invalid queue PR label")
+        names.append(name)
+    return ",".join(names)
+
+
+def queue_labels(env: Mapping[str, str]) -> str:
+    """Resolve labels only for a single squash commit directly atop the event base.
+
+    A stacked group, or main moving during the REST lookup, can leave the final
+    PR's labels incomplete. In either case run every selectable PR suite.
+    """
+    ref = env["MERGE_REF"]
+    base = env["MERGE_BASE"]
+    parents = env["MERGE_PARENTS"]
+    match = re.fullmatch(r"refs/heads/gh-readonly-queue/main/pr-([1-9][0-9]*)-([0-9a-f]{40})", ref)
+    if not match or not re.fullmatch(r"[0-9a-f]{40}", base):
+        raise ValueError("invalid queue ref or base")
+    all_labels = ",".join((EXTENDED_TIER_LABEL, WINDOWS_TIER_LABEL, MACOS_TIER_LABEL))
+    if parents != base or match[2] != base:
+        return all_labels
+    config = config_from_env(env)
+    if not config.token:
+        raise ValueError("missing queue token")
+    pull = fetch_repo_json(config, f"pulls/{match[1]}")
+    target = as_api_object(pull.get("base"))
+    if pull.get("number") != int(match[1]) or target.get("ref") != QUEUE_BASE_BRANCH:
+        raise ValueError("queue PR identity mismatch")
+    labels = _label_names(pull)
+    if target.get("sha") != base:
+        return all_labels
+    return labels
 
 
 def emit(outputs: dict[str, str]) -> None:
@@ -562,23 +601,24 @@ def emit(outputs: dict[str, str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    env = os.environ.copy()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--event-name", default=os.environ.get("EVENT_NAME", ""))
-    parser.add_argument("--dispatch-tier", default=os.environ.get("DISPATCH_TIER", ""))
-    parser.add_argument("--pr-labels", default=os.environ.get("PR_LABELS", ""))
-    parser.add_argument("--candidate-sha", default=os.environ.get("CANDIDATE_SHA", ""))
-    parser.add_argument("--event-sha", default=os.environ.get("EVENT_SHA", ""))
+    parser.add_argument("--event-name", default=env.get("EVENT_NAME", ""))
+    parser.add_argument("--dispatch-tier", default=env.get("DISPATCH_TIER", ""))
+    parser.add_argument("--pr-labels", default=env.get("PR_LABELS", ""))
+    parser.add_argument("--candidate-sha", default=env.get("CANDIDATE_SHA", ""))
+    parser.add_argument("--event-sha", default=env.get("EVENT_SHA", ""))
     parser.add_argument(
         "--provenance-verified",
-        default=os.environ.get("PROVENANCE_VERIFIED", "false"),
+        default=env.get("PROVENANCE_VERIFIED", "false"),
     )
     parser.add_argument(
         "--skip-hosted-macos",
-        default=os.environ.get("SKIP_HOSTED_MACOS", "false"),
+        default=env.get("SKIP_HOSTED_MACOS", "false"),
     )
     parser.add_argument(
         "--changed-files",
-        default=os.environ.get("CHANGED_FILES", ""),
+        default=env.get("CHANGED_FILES", ""),
         help="File listing the PR's changed paths, one per line (pull_request only).",
     )
     parser.add_argument(
@@ -606,6 +646,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    # A hosted merge group inherits the PR routing contract. Offline
+    # matrix callers without queue metadata retain their legacy behavior.
+    routing_event = args.event_name
+    if _parse_ci_event(args.event_name) is CiEvent.MERGE_GROUP and (
+        "MERGE_REF" in env or "EVENT_NAME" in env
+    ):
+        args.pr_labels = queue_labels(env)
+        routing_event = CiEvent.PULL_REQUEST.value
     tier = resolve_tier(
         args.event_name,
         args.dispatch_tier,
@@ -615,7 +663,12 @@ def main(argv: list[str] | None = None) -> int:
         args.provenance_verified == "true",
     )
     selection = auto_routing(args.event_name, args.changed_files)
-    routed = apply_path_routing(tier, args.event_name, selection)
+    routed = apply_path_routing(
+        tier,
+        routing_event,
+        selection,
+        macos_label=MACOS_TIER_LABEL in {label.strip() for label in args.pr_labels.split(",")},
+    )
     tier = routed.tier
     run_hosted_macos_arm = resolve_hosted_macos_arm(
         args.event_name,

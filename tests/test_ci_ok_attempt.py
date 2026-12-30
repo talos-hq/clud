@@ -287,3 +287,39 @@ def test_queue_proof_binds_live_jobs_to_one_run() -> None:
         with pytest.raises(ValueError, match="queue"):
             verify_queue_proof(proof, sha, "org/repo", fetch, now)
         live[-1] = {**rows[-1], "id": 4, "head_sha": sha, "completed_at": "2026-12-30T10:25:00Z"}
+
+    # CI OK binds the selected lanes. Also reject any failed or unrelated
+    # live job even if the four core job IDs still match.
+    native = {**live[0], "name": "Test Windows x64", "id": 101}
+    live.append(native)
+    verify_queue_proof(proof, sha, "org/repo", fetch, now)
+    for change in ({"conclusion": "failure"}, {"run_id": 42}, {"head_sha": "b" * 40}):
+        live[-1] = {**native, **change}
+        with pytest.raises(ValueError, match="queue"):
+            verify_queue_proof(proof, sha, "org/repo", fetch, now)
+
+
+def test_queue_routes_using_the_merge_group_and_reads_labels_only_in_queue() -> None:
+    import yaml
+
+    jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    static = jobs["static"]
+    assert static["permissions"]["pull-requests"] == "read"
+    steps = static["steps"]
+    mode = next(step for step in steps if step.get("id") == "mode")
+    assert mode["env"]["MERGE_REF"] == "${{ github.ref }}"
+    assert mode["env"]["MERGE_BASE"] == "${{ github.event.merge_group.base_sha }}"
+    assert (
+        mode["env"]["GH_TOKEN"] == "${{ github.event_name == 'merge_group' && github.token || '' }}"
+    )
+    assert any(
+        "MERGE_PARENTS=$(git show -s --format=%P HEAD)" in step.get("run", "")
+        for step in steps[: steps.index(mode)]
+    )
+    precheck = next(
+        step
+        for step in jobs["ci-ok"]["steps"]
+        if step.get("name", "").startswith("Policy precheck")
+    )
+    assert "run_queue_tests" in jobs["ci-ok"]["env"]["QUEUE_POLICY"]
+    assert "env.QUEUE_POLICY != 'true'" in precheck["if"]
