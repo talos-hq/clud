@@ -38,7 +38,7 @@ import shlex
 import shutil
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Generator, Mapping, MutableMapping
 from pathlib import Path
 from typing import TextIO
 
@@ -105,7 +105,9 @@ def _run_argv(argv: list[str]) -> list[str]:
 
 
 @contextlib.contextmanager
-def _linux_memory_limit(limit_bytes: int = LINUX_BUILD_AS_LIMIT_BYTES) -> Iterator[None]:
+def _linux_memory_limit(
+    limit_bytes: int = LINUX_BUILD_AS_LIMIT_BYTES,
+) -> Generator[None, None, None]:
     """Apply Linux's 13 GB virtual-memory cap via ``resource.setrlimit`` without a shell."""
     from ci.platforms import host_system
 
