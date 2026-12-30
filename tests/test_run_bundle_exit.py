@@ -201,7 +201,7 @@ def test_abrupt_pytest_exit_leaves_the_active_test_in_progress_log(
         run_pytest(
             "not integration",
             {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
-            ["-v", str(victim)],
+            ["-v", f"--confcutdir={tmp_path}", str(victim)],
             suite="unit",
         )
         == 1
@@ -241,7 +241,7 @@ def test_progress_journal_survives_the_repo_conftest_scrub(tmp_path: Path, monke
         run_pytest(
             "not integration",
             {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
-            ["-v", "-p", "tests.conftest", str(victim)],
+            ["-v", "-p", "tests.conftest", f"--confcutdir={tmp_path}", str(victim)],
             suite="unit",
         )
         == 0
