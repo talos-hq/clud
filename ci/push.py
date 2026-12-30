@@ -370,14 +370,18 @@ def _publish(
         (lambda cmd: _step(cmd, env=child_env)) if run is None else run
     )
 
+    offloaded = False
+
     def timed(cmd: Sequence[str]) -> int:
+        nonlocal offloaded
         start = time.monotonic()
         code = runner(cmd)
         if code == 0 and timings:
             if "--prooft" in cmd:
+                offloaded = True
                 timings.record("forge", start)
-            elif "ci.attest" in cmd and bypass:
-                timings.record("local", start)
+            elif "ci.attest" in cmd and not offloaded:
+                timings.record("forge" if use_remote_soldr else "local", start)
         return code
 
     if not bypass:

@@ -10,7 +10,9 @@ same-repository PR runs only CI mode and CI OK, including when a matrix label
 is present. CI OK independently verifies the proof. A verified queue entry
 runs Linux library tests, isolated Python tests and policy checks in parallel
 on the merge commit. Each result is required. Product binaries, wheel
-packaging and bundle uploads stay out of these paths.
+packaging and bundle uploads stay out of these paths. On a minimal main push,
+reuse requires successful queue jobs and CI OK on the exact pushed SHA.
+The final gate rechecks each queue job against GitHub.
 
 Without a trusted proof, PRs and queue entries retain hosted lint, builds,
 path-sensitive checks and label selection. The `ci-test` label adds Linux

@@ -748,3 +748,22 @@ def test_attestation_overrides_pr_matrix_and_main_job_name_matches_proof() -> No
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
     assert "  lint:\n    name: lint\n" in workflow
     assert "--required-job 'lint'" in workflow
+
+
+def test_main_reuses_only_an_exact_verified_queue_run() -> None:
+    inp = replace(_plan_input(event_name="push", ref="refs/heads/main"), queue_reuse=True)
+    plan = compute_ci_plan(inp)
+    assert not plan.run_build_linux_x64 and not plan.run_lint
+    needs = {"static": {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}}}
+    sha = "a" * 40
+    doc = {"reuse": True, "event_name": "push", "ref": inp.ref, "sha": sha, "proving_sha": sha}
+    assert compute_ci_ok_gate_plan(needs, reuse_doc=doc, push_sha=sha)["required_jobs"] == [
+        "static",
+        "queue-rust",
+        "queue-python",
+        "queue-policy",
+    ]
+    with pytest.raises(ValueError, match="exact main commit"):
+        compute_ci_ok_gate_plan(needs, reuse_doc=doc, push_sha="b" * 40)
+    for candidate in (replace(inp, candidate_sha=sha), replace(inp, mode=CiMode.FULL)):
+        assert compute_ci_plan(candidate).run_build_linux_x64

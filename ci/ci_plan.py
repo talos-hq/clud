@@ -109,6 +109,7 @@ class CiPlanInput:
     repository: str = ""
     pr_head_repo: str = ""
     pr_number: str = ""
+    queue_reuse: bool = False
     run_windows_x64: bool | None = None
     run_macos_arm_build: bool | None = None
     run_macos_x64: bool | None = None
@@ -128,6 +129,7 @@ class CiPlan:
     skip_lint: bool
     skip_lint_reuse: bool
     skip_unit_reuse: bool
+    queue_reuse: bool
     run_queue_tests: bool
     run_cache_maint: bool
     run_lint_pool: bool
@@ -323,7 +325,10 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         is_main_push and (not is_candidate) and inp.reuse and inp.mode is not CiMode.FULL
     )
 
-    run_lint = (not inp.skip_lint) and (not skip_lint_reuse)
+    queue_reuse = (
+        is_main_push and not is_candidate and inp.queue_reuse and inp.mode is CiMode.MINIMAL
+    )
+    run_lint = not (inp.skip_lint or skip_lint_reuse or queue_reuse)
     run_integration = inp.mode in (CiMode.EXTENDED, CiMode.FULL) or inp.run_linux_integration
     run_harness = inp.mode in (CiMode.EXTENDED, CiMode.FULL) or inp.run_linux_harness
     run_windows_x64 = (
@@ -351,7 +356,7 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
     verified = inp.skip_lint and not is_candidate and bool(inp.repository)
     queue_tests = verified and event is WorkflowEvent.MERGE_GROUP
     verified_pr = verified and is_pr and inp.pr_head_repo == inp.repository
-    run_builds = not (verified_pr or queue_tests)
+    run_builds = not (verified_pr or queue_tests or queue_reuse)
     source_repo = (inp.pr_head_repo.strip() if is_pr else "") or inp.repository.strip()
     pr_num = inp.pr_number.strip()
     lint_cache_suffix = f"pr-{pr_num}" if pr_num else ""
@@ -367,6 +372,7 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         skip_lint=inp.skip_lint,
         skip_lint_reuse=skip_lint_reuse,
         skip_unit_reuse=skip_unit_reuse,
+        queue_reuse=queue_reuse,
         run_queue_tests=queue_tests,
         run_cache_maint=is_main_push and (not is_candidate),
         run_lint_pool=run_lint,
@@ -598,7 +604,20 @@ def compute_ci_ok_gate_plan(
     pre_plan = need_plan(needs, "pre-build-gate")
 
     required = ["static", "lint"]
-    if plan.get("run_build_linux_x64") is not False or plan.get("skip_lint") is not True:
+    # ci-lint gate rechecks each skipped queue job against GitHub by ID and SHA.
+    if plan.get("queue_reuse") is True:
+        evidence = cast(Mapping[str, object], reuse_doc) if isinstance(reuse_doc, Mapping) else {}
+        if not (
+            push_sha
+            and evidence.get("proving_sha") == push_sha
+            and evidence.get("sha") == push_sha
+            and evidence.get("ref") == "refs/heads/main"
+            and evidence.get("event_name") == "push"
+            and evidence.get("reuse") is True
+        ):
+            raise ValueError("queue reuse requires proof for the exact main commit")
+        required = ["static", "queue-rust", "queue-python", "queue-policy"]
+    elif plan.get("run_build_linux_x64") is not False or plan.get("skip_lint") is not True:
         required.extend(
             [
                 "pool-builds",
@@ -681,6 +700,7 @@ def _cmd_plan(out_path: str | None) -> int:
         dylints_changed=bool(preplan.get("dylints_changed", False)),
         skip_lint=_parse_bool(os.environ.get("SKIP_LINT", "false")),
         reuse=_parse_bool(os.environ.get("REUSE", "false")),
+        queue_reuse=_parse_bool(os.environ.get("QUEUE_REUSE", "false")),
         run_linux_integration=bool(_parse_routing_bool(routing, "run_linux_integration") or False),
         run_linux_harness=bool(_parse_routing_bool(routing, "run_linux_harness") or False),
         run_hosted_macos_arm=bool(_parse_routing_bool(routing, "run_hosted_macos_arm") or False),

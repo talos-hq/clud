@@ -56,7 +56,7 @@ def test_final_gate_uses_shared_source_and_independent_skip_proofs() -> None:
     assert "--default-branch-reuse reuse-check.json" in gate
     assert '--event "$GITHUB_EVENT_PATH"' in gate
     assert "REUSE_EVIDENCE: ${{ needs.static.outputs.reuse_evidence }}" in gate
-    assert "reuse_evidence: ${{ steps.reuse.outputs.evidence_json }}" in text
+    assert "steps.queue-proof.outputs.evidence_json || steps.reuse.outputs.evidence_json" in text
     assert "MINIMAL:" not in gate
     assert "for result in" not in gate
 

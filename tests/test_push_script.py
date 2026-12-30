@@ -302,3 +302,18 @@ def test_route_timings_only_prefer_a_faster_recent_client(tmp_path, monkeypatch)
     samples.record("forge", 90)
     monkeypatch.setattr(push.time, "time", lambda: (tmp_path / "local").stat().st_mtime + 90000)
     assert not samples.prefer_local()
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_automatic_attestation_records_actual_route(tmp_path, monkeypatch, paired) -> None:
+    monkeypatch.setattr(
+        push, "_out", lambda argv: push.CommandOutput(0, "feat/x" if "rev-parse" in argv else "")
+    )
+    (tmp_path / "ci-attestations.yml").touch()
+    monkeypatch.setattr(push, "ledger_dir", lambda root: tmp_path)
+    monkeypatch.setattr(push, "pending_lanes", lambda root, names: ["rust"])
+    monkeypatch.setattr(push, "soldr_is_paired", lambda env: paired)
+    monkeypatch.setattr(push, "find_remote_gate", lambda root, env: None)
+    assert push.main(["--prove-only"], run=lambda cmd: 0, env={}, repo_root=tmp_path) == 0
+    samples = push.RouteTimings(tmp_path / "timings" / "rust")
+    assert samples.seconds("forge" if paired else "local") is not None

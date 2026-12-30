@@ -104,7 +104,7 @@ jobs:
       # re-verifies the head against the base policy before accepting a skip.
       skip_lint: ${{ steps.gate.outputs.skip_lint }}
       reuse: ${{ steps.reuse.outputs.reuse }}
-      reuse_evidence: ${{ steps.reuse.outputs.evidence_json }}
+      reuse_evidence: ${{ steps.queue-proof.outputs.evidence_json || steps.reuse.outputs.evidence_json }}
       would_reuse: ${{ steps.reuse.outputs.would_reuse }}
       reuse_reason: ${{ steps.reuse.outputs.reason }}
       reuse_pr: ${{ steps.reuse.outputs.pr }}
@@ -286,6 +286,15 @@ jobs:
             )
           fi
           PYTHONPATH=.ci-lint python -m ci_lint reuse-check "${args[@]}"
+      - name: Check exact queue results on main
+        id: queue-proof
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.candidate_sha && steps.reuse.outputs.reuse != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PYTHONPATH: .ci-lint
+        run: |
+          python -P -m ci_lint reuse-check --workflow ci.yml --mode enforce --queue-evidence --github-output --out queue-proof.json \
+            --max-age-hours 12 --required-job queue-rust --required-job queue-python --required-job queue-policy --required-job 'CI OK'
       - name: Compute typed CI plan
         id: plan
         env:
@@ -298,6 +307,7 @@ jobs:
           PREPLAN_JSON: ${{ steps.preplan.outputs.preplan }}
           SKIP_LINT: ${{ steps.gate.outputs.skip_lint }}
           REUSE: ${{ steps.reuse.outputs.reuse }}
+          QUEUE_REUSE: ${{ steps.queue-proof.outputs.reuse }}
         run: python -m ci.ci_plan plan
 
   queue-rust:
@@ -1265,11 +1275,14 @@ jobs:
           RUN_URL: ${{ needs.static.outputs.reuse_run_url }}
           TREE: ${{ needs.static.outputs.reuse_tree }}
           REUSE: ${{ needs.static.outputs.reuse }}
+          QUEUE_REUSE: ${{ fromJSON(needs.static.outputs.plan || '{}').queue_reuse }}
         run: |
           {
             echo '### Default-branch verified reuse'
             printf '\nReuse: %s\n\nWould reuse: %s\n\nReason: %s\n\nPR: %s\n\nProving run: %s\n\nTree: %s\n' "$REUSE" "$WOULD_REUSE" "$REASON" "$PR" "$RUN_URL" "$TREE"
-            if [ "$REUSE" = "true" ]; then
+            if [ "$QUEUE_REUSE" = "true" ]; then
+              echo 'Verified Linux Rust, Python and policy results for this exact queue commit.'
+            elif [ "$REUSE" = "true" ]; then
               echo 'Validation jobs and duplicate non-full Lint were reused from merge_group; Build linux-x64 still ran as cache writer.'
             else
               echo 'No job was skipped; every selected job ran in full.'

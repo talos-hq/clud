@@ -224,7 +224,7 @@ def run_host_tier(env: dict[str, str], pytest_args: list[str]) -> int:
         return 1
     if _tracked_files_changed(tracked_before, during="the Rust library tests"):
         return 1
-    return run_host_python(env, pytest_args)
+    return 0 if _pytest_ok(run_host_python(env, pytest_args)) else 1
 
 
 def run_host_python(env: dict[str, str], pytest_args: list[str]) -> int:
@@ -239,7 +239,7 @@ def run_host_python(env: dict[str, str], pytest_args: list[str]) -> int:
         *pytest_xdist_args(tier0_env, pytest_args),
         *pytest_args,
     ]
-    return 0 if _pytest_ok(run(pytest_cmd, env=tier0_env)) else 1
+    return run(pytest_cmd, env=tier0_env)
 
 
 def main(argv: list[str] | None = None) -> int:
