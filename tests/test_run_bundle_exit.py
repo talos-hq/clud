@@ -543,6 +543,20 @@ def test_pytest_xdist_args_respects_opt_outs_and_caller_flags(monkeypatch) -> No
     assert run_bundle.pytest_xdist_args({}, []) == []
 
 
+def test_windows_integration_defaults_to_one_process(monkeypatch) -> None:
+    monkeypatch.setattr(run_bundle.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(host_platform, "is_windows", lambda: True)
+    monkeypatch.setattr(run_bundle, "_available_cpus", lambda: 8)
+    assert run_bundle.pytest_xdist_args({}, serial_on_windows=True) == []
+    assert run_bundle.pytest_xdist_args({})[-1] == "loadgroup"
+    assert run_bundle.pytest_xdist_args({"CLUD_PYTEST_WORKERS": "2"}, serial_on_windows=True) == [
+        "-n",
+        "2",
+        "--dist",
+        "loadgroup",
+    ]
+
+
 def test_run_pytest_places_xdist_args_after_durations_and_before_extra(monkeypatch) -> None:
     """run_pytest injects xdist args after --durations=25 and before caller extras."""
     captured: list[list[str]] = []

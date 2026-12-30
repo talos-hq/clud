@@ -335,7 +335,7 @@ def _run_suites(env: dict[str, str], argv: list[str]) -> int:
             "-m",
             "integration",
             "-v",
-            *pytest_xdist_args(int_env, pytest_args),
+            *pytest_xdist_args(int_env, pytest_args, serial_on_windows=True),
             *pytest_args,
         ]
         rc = process.run(int_cmd, cwd=ROOT, env=int_env, timeout=1800).returncode

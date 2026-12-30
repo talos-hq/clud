@@ -345,11 +345,17 @@ def _resolve_pytest_workers(env: Mapping[str, str]) -> str | None:
     return str(workers) if workers > 1 else None
 
 
-def pytest_xdist_args(env: Mapping[str, str], extra: Sequence[str] = ()) -> list[str]:
+def pytest_xdist_args(
+    env: Mapping[str, str], extra: Sequence[str] = (), *, serial_on_windows: bool = False
+) -> list[str]:
     """Return pytest-xdist worker flags for `run_pytest` and `ci/test.py` (#3565)."""
     if env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") in _PYTEST_AUTOLOAD_OFF:
         return []
     if _has_explicit_xdist_flag(extra):
+        return []
+    # Windows integration exercises real Job Object cleanup against a fixed
+    # deadline. Avoid competing process trees unless explicitly requested.
+    if serial_on_windows and host_platform.is_windows() and not env.get(PYTEST_WORKERS_ENV):
         return []
     if importlib.util.find_spec("xdist") is None:
         return []
@@ -849,7 +855,14 @@ def run_streamed(argv: list[str], env: dict[str, str], log_path: Path, *, echo: 
     return code if isinstance(code, int) else 1
 
 
-def run_pytest(marker: str, env: dict[str, str], extra: list[str], *, suite: str) -> int:
+def run_pytest(
+    marker: str,
+    env: dict[str, str],
+    extra: list[str],
+    *,
+    suite: str,
+    serial_on_windows: bool = False,
+) -> int:
     """Run pytest, teed to a log and also writing its own junit XML report.
 
     #1178: the Windows tee stopped at 27%, and pytest returned status 1 five
@@ -870,7 +883,7 @@ def run_pytest(marker: str, env: dict[str, str], extra: list[str], *, suite: str
         "junit_logging=all",
         "--durations=25",
         *pytest_timeout_args(env),
-        *pytest_xdist_args(env, extra),
+        *pytest_xdist_args(env, extra, serial_on_windows=serial_on_windows),
         *extra,
     ]
     child_env = dict(env)
@@ -1054,7 +1067,11 @@ def main(argv: list[str] | None = None) -> int:
     # `-v` prints each test name before it runs, so a hang is pinned to an exact
     # test rather than showing up as silent dead air before the job timeout.
     rc = run_pytest(
-        "integration", env, ["-v", *shard_pytest_args(shard, args.pytest_args)], suite="integration"
+        "integration",
+        env,
+        ["-v", *shard_pytest_args(shard, args.pytest_args)],
+        suite="integration",
+        serial_on_windows=True,
     )
     return 0 if report_pytest_exit(rc) and shard_filter_held(shard, "integration") else 1
 
