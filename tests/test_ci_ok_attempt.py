@@ -12,6 +12,7 @@ import pytest
 
 from ci import ci_ok_attempt as attempt
 from ci.ci_types import JsonValue
+from ci.queue_proof import verify_queue_proof
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 
@@ -271,10 +272,10 @@ def test_queue_proof_binds_live_jobs_to_one_run() -> None:
     from datetime import datetime
 
     now = datetime.fromisoformat("2026-12-30T11:00:00Z")
-    attempt.verify_queue_proof(proof, sha, "org/repo", fetch, now)
+    verify_queue_proof(proof, sha, "org/repo", fetch, now)
     for invalid in (rows[:-1], rows + rows[:1], [{**rows[0], "run_id": 42}, *rows[1:]]):
         with pytest.raises(ValueError, match="queue"):
-            attempt.verify_queue_proof({**proof, "jobs": invalid}, sha, "org/repo", fetch, now)
+            verify_queue_proof({**proof, "jobs": invalid}, sha, "org/repo", fetch, now)
     for change in (
         {"conclusion": "failure"},
         {"head_sha": "b" * 40},
@@ -284,5 +285,5 @@ def test_queue_proof_binds_live_jobs_to_one_run() -> None:
     ):
         live[-1] = {**live[-1], **change}
         with pytest.raises(ValueError, match="queue"):
-            attempt.verify_queue_proof(proof, sha, "org/repo", fetch, now)
+            verify_queue_proof(proof, sha, "org/repo", fetch, now)
         live[-1] = {**rows[-1], "id": 4, "head_sha": sha, "completed_at": "2026-12-30T10:25:00Z"}

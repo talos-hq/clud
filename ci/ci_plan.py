@@ -24,8 +24,8 @@ from enum import Enum
 from pathlib import Path
 from typing import cast
 
-from ci.ci_ok_attempt import verify_main_reuse
 from ci.ci_types import JsonValue
+from ci.queue_proof import verify_main_reuse
 from ci.run_tests_plan import TestSuite, compute_timeout_minutes
 from ci.workflow_plan_dsl import (
     GithubFileEntry,
