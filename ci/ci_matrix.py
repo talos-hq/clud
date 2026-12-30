@@ -568,8 +568,8 @@ def _label_names(pull: ApiObject) -> str:
 def queue_labels(env: Mapping[str, str]) -> str:
     """Resolve labels only for a single squash commit directly atop the event base.
 
-    A stacked group, or main moving during the REST lookup, can leave the final
-    PR's labels incomplete. In either case run every selectable PR suite.
+    A stacked group, a missing fetch or either branch moving during verification
+    can leave the PR's labels incomplete. Run every selectable suite in those cases.
     """
     ref = env["MERGE_REF"]
     base = env["MERGE_BASE"]
@@ -578,7 +578,8 @@ def queue_labels(env: Mapping[str, str]) -> str:
     if not match or not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ValueError("invalid queue ref or base")
     all_labels = ",".join((EXTENDED_TIER_LABEL, WINDOWS_TIER_LABEL, MACOS_TIER_LABEL))
-    if parents != base or match[2] != base:
+    fetched_head = env.get("MERGE_PR_HEAD", "")
+    if parents != base or match[2] != base or not re.fullmatch(r"[0-9a-f]{40}", fetched_head):
         return all_labels
     config = config_from_env(env)
     if not config.token:
@@ -588,7 +589,10 @@ def queue_labels(env: Mapping[str, str]) -> str:
     if pull.get("number") != int(match[1]) or target.get("ref") != QUEUE_BASE_BRANCH:
         raise ValueError("queue PR identity mismatch")
     labels = _label_names(pull)
-    if target.get("sha") != base:
+    # Compare the head from the same API snapshot as the labels against the
+    # pull ref fetched before GATE-008, without another mutable lookup.
+    head = as_api_object(pull.get("head"))
+    if target.get("sha") != base or head.get("sha") != fetched_head:
         return all_labels
     return labels
 
