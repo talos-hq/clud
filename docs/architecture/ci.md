@@ -1445,7 +1445,9 @@ wheel's `clud`: `objcopy --only-keep-debug` to `clud.debug`, `strip
 --strip-unneeded`, `objcopy --add-gnu-debuglink=clud.debug`. The sidecar
 keeps the static symbol table and the shipped ELF keeps its dynamic symbols.
 Shims use `--strip-debug`. The release checks reject shipped `.debug_*`
-sections and enforce a 20 MB cap on the x86_64 Linux wheel before PyPI upload.
+sections and enforce a 20 MiB cap on the x86_64 Linux wheel before PyPI upload.
+For that GNU target, `ci.xbuild.build_env` sets the release optimization level
+to `s` for both binary and wheel builds to limit code size.
 
 MSVC always writes `clud.pdb`. Apple gets `.dSYM` from
 `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed` in `ci/xbuild.py::build_env`,

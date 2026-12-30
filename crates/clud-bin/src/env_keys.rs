@@ -49,6 +49,7 @@ env_keys! {
     CargoHome = "CARGO_HOME": Path, foreign, internal, Standard, "Foreign variable `CARGO_HOME` read from or forwarded to external tools.";
     CargoIncremental = "CARGO_INCREMENTAL": String, foreign, internal, Standard, "Foreign variable `CARGO_INCREMENTAL` read from or forwarded to external tools.";
     CargoProfileDevDebug = "CARGO_PROFILE_DEV_DEBUG": String, foreign, internal, Standard, "Foreign variable `CARGO_PROFILE_DEV_DEBUG` read from or forwarded to external tools.";
+    CargoProfileReleaseOptLevel = "CARGO_PROFILE_RELEASE_OPT_LEVEL": String, foreign, internal, Standard, "Foreign variable `CARGO_PROFILE_RELEASE_OPT_LEVEL` read from or forwarded to external tools.";
     CargoProfileReleaseSplitDebuginfo = "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO": String, foreign, internal, Standard, "Foreign variable `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO` read from or forwarded to external tools.";
     CargoProfileTestDebug = "CARGO_PROFILE_TEST_DEBUG": String, foreign, internal, Standard, "Foreign variable `CARGO_PROFILE_TEST_DEBUG` read from or forwarded to external tools.";
     CargoTargetDir = "CARGO_TARGET_DIR": Path, foreign, internal, Standard, "Foreign variable `CARGO_TARGET_DIR` read from or forwarded to external tools.";

@@ -38,7 +38,7 @@ import shlex
 import shutil
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Generator, Mapping, MutableMapping
 from pathlib import Path
 from typing import TextIO
 
@@ -105,7 +105,9 @@ def _run_argv(argv: list[str]) -> list[str]:
 
 
 @contextlib.contextmanager
-def _linux_memory_limit(limit_bytes: int = LINUX_BUILD_AS_LIMIT_BYTES) -> Iterator[None]:
+def _linux_memory_limit(
+    limit_bytes: int = LINUX_BUILD_AS_LIMIT_BYTES,
+) -> Generator[None, None, None]:
     """Apply Linux's 13 GB virtual-memory cap via ``resource.setrlimit`` without a shell."""
     from ci.platforms import host_system
 
@@ -193,12 +195,19 @@ def _dedupe_soldr_build_env(target: str, strategy: str, env: dict[str, str]) -> 
 
 def build_env(target: str, strategy: str) -> EnvDict:
     from ci.env import build_env as base_env
+    from ci.workflow_plan_dsl import BuildTarget
 
     env = target_env(target, base_env())
     env["CARGO_BUILD_TARGET"] = target
     # Fresh-checkout CI has no prior incremental state to reuse; incremental
     # only costs compile time and target/ size here.
     env.setdefault("CARGO_INCREMENTAL", "0")
+    if BuildTarget.from_wire(target) is BuildTarget.LINUX_X64:
+        # Keep the binary and wheel builds on the same release profile.
+        # The stripped wheel exceeded the 20 MiB limit at opt-level 3.
+        from src.clud._env import EnvKey, child_env
+
+        env = EnvDict(child_env(env, values={EnvKey.CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"}))
     if target.endswith("-apple-darwin"):
         # REL-009: Apple ships a `.dSYM` sidecar. `[profile.release]` says
         # `off` for ELF's sake and a profile key cannot differ per target.
