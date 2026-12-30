@@ -47,14 +47,18 @@ class _Item:
         self.markers.append(marker.name)
 
 
-def test_modules_that_name_a_built_binary_are_marked_daemon(tmp_path: Path) -> None:
+@pytest.mark.parametrize("windows", [False, True])
+def test_modules_that_name_a_built_binary_are_marked_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool
+) -> None:
+    monkeypatch.setattr(conftest, "IS_WINDOWS", windows)
     binary = tmp_path / "test_runs_binary.py"
     binary.write_text(f"BIN = {ci_test._BINARY_ENV_VARS[0]!r}\n", encoding="utf-8")
     pure = tmp_path / "test_pure.py"
     pure.write_text("def test_x():\n    assert True\n", encoding="utf-8")
     items = [_Item(binary), _Item(pure)]
     conftest.mark_binary_tests_daemon(items)  # type: ignore[arg-type]
-    assert items[0].markers == ["daemon"]
+    assert items[0].markers == (["daemon", "xdist_group"] if windows else ["daemon"])
     assert items[1].markers == []
 
 

@@ -132,6 +132,10 @@ def mark_binary_tests_daemon(items: list[pytest.Item]) -> None:
     for item in items:
         if _runs_built_binary(Path(str(item.path))):
             item.add_marker(pytest.mark.daemon)
+            # Concurrent installers and launches of the same executable can
+            # race with Windows file sharing. Keep pure tests parallel.
+            if IS_WINDOWS:
+                item.add_marker(pytest.mark.xdist_group("windows_clud_binary"))
 
 
 MAX_SCALED_MARKER_TIMEOUT_SECS = 900.0
@@ -181,13 +185,6 @@ def scale_timeout_markers(items: list[pytest.Item]) -> None:
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Classify Tier 1 tests; skip integration tests unless CLUD_INTEGRATION_TESTS=1."""
-    if IS_WINDOWS:
-        for item in items:
-            if isinstance(item, pytest.Function) and {
-                "installer_target",
-                "windows_install",
-            }.intersection(item.fixturenames):
-                item.add_marker(pytest.mark.xdist_group("windows_user_install"))
     mark_binary_tests_daemon(items)
     scale_timeout_markers(items)
     if os.environ.get("CLUD_INTEGRATION_TESTS", "").lower() in {"1", "true", "yes"}:
