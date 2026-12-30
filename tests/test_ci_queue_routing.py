@@ -16,6 +16,7 @@ def queue_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MERGE_REF", f"refs/heads/gh-readonly-queue/main/pr-123-{base}")
     monkeypatch.setenv("MERGE_BASE", base)
     monkeypatch.setenv("MERGE_PARENTS", base)
+    monkeypatch.setenv("MERGE_PR_HEAD", "b" * 40)
     monkeypatch.setenv("GITHUB_REPOSITORY", "example/repo")
     monkeypatch.setenv("GITHUB_RUN_ID", "12")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
@@ -51,6 +52,7 @@ def test_merge_group_restores_queue_labels(
         assert path == "pulls/123"
         return ApiObject(
             number=123,
+            head={"sha": "b" * 40},
             base={"ref": "main", "sha": "a" * 40},
             labels=[{"name": label} for label in labels],
         )
@@ -95,6 +97,41 @@ def test_stacked_group_conservatively_selects_all_pr_suites(
     from ci import ci_matrix
 
     monkeypatch.setenv("MERGE_PARENTS", "b" * 40)
+    assert set(ci_matrix.queue_labels(_env.snapshot()).split(",")) == {
+        "ci-macos",
+        "ci-test",
+        "ci-windows",
+    }
+
+
+@pytest.mark.usefixtures("queue_env")
+@pytest.mark.parametrize(
+    ("fetched", "live"),
+    [
+        ("b" * 40, "c" * 40),
+        ("b" * 40, None),
+        (None, "b" * 40),
+        ("invalid", "invalid"),
+        ("b" * 39, "b" * 39),
+    ],
+)
+def test_unbound_queue_labels_cannot_reduce_coverage(
+    monkeypatch: pytest.MonkeyPatch, fetched: str | None, live: str | None
+) -> None:
+    from ci import ci_matrix
+    from ci.ci_ok_attempt import ApiObject
+
+    if fetched is None:
+        monkeypatch.delenv("MERGE_PR_HEAD")
+    else:
+        monkeypatch.setenv("MERGE_PR_HEAD", fetched)
+    response = ApiObject(
+        number=123,
+        head={"sha": live} if live is not None else {},
+        base={"ref": "main", "sha": "a" * 40},
+        labels=[],
+    )
+    monkeypatch.setattr(ci_matrix, "fetch_repo_json", lambda *_: response)
     assert set(ci_matrix.queue_labels(_env.snapshot()).split(",")) == {
         "ci-macos",
         "ci-test",

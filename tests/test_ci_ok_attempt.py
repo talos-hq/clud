@@ -321,5 +321,9 @@ def test_queue_routes_using_the_merge_group_and_reads_labels_only_in_queue() -> 
         for step in jobs["ci-ok"]["steps"]
         if step.get("name", "").startswith("Policy precheck")
     )
+    verify = next(step for step in steps if step.get("id") == "gate")
+    assert steps.index(verify) < steps.index(mode)
+    assert 'if git fetch --no-tags --quiet origin "refs/pull/' in verify["run"]
+    assert 'echo "MERGE_PR_HEAD=$(git rev-parse FETCH_HEAD)"' in verify["run"]
     assert "run_queue_tests" in jobs["ci-ok"]["env"]["QUEUE_POLICY"]
     assert "env.QUEUE_POLICY != 'true'" in precheck["if"]

@@ -121,7 +121,8 @@ jobs:
         with:
           repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.candidate_sha || github.sha }}
-          fetch-depth: 0
+          # Soldr #5937: only bound history where origin is the protected repository.
+          fetch-depth: ${{ github.event_name == 'pull_request' && !github.event.repository.private && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == 'main' && 12 || 0 }}
           filter: blob:none
           sparse-checkout: |
             ci.toml
@@ -181,7 +182,21 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
-          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$HEAD_SHA" ]] || exit 1
+          if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+            # A shallow merge base can hide changed files. Keep the bounded graph
+            # only for a linear stack on the exact reviewed base. Merge proofs
+            # also need both parents' history, even after an Update branch merge.
+            main=+refs/heads/main:refs/remotes/origin/main
+            git fetch --quiet --no-tags --filter=blob:none --depth=12 origin "$main"
+            if ! git merge-base --is-ancestor "$BASE_SHA" HEAD ||
+               ! git merge-base --is-ancestor "$BASE_SHA" refs/remotes/origin/main ||
+               ! merges=$(git rev-list --merges --max-count=1 "$BASE_SHA..HEAD") || [[ -n "$merges" ]]; then
+              git fetch --quiet --no-tags --filter=blob:none --depth=2147483647 origin "$main" "$HEAD_SHA"
+              git merge-base --is-ancestor "$BASE_SHA" refs/remotes/origin/main
+              git merge-base "$BASE_SHA" "$HEAD_SHA"
+            fi
+          elif ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             git fetch --no-tags --quiet "https://github.com/$GITHUB_REPOSITORY" "$BASE_SHA"
           fi
           if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
@@ -250,7 +265,11 @@ jobs:
           fi
           if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             if [[ "$QUEUE_REF" =~ pr-([0-9]+)-[0-9a-f]{40}$ ]]; then
-              git fetch --no-tags --quiet origin "refs/pull/${BASH_REMATCH[1]}/head" || true
+              if git fetch --no-tags --quiet origin "refs/pull/${BASH_REMATCH[1]}/head"; then
+                # Capture before policy hydration changes FETCH_HEAD. A later
+                # PR update must never supply a narrower set of labels.
+                echo "MERGE_PR_HEAD=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_ENV"
+              fi
             fi
           fi
           # Hydrate immutable base workflows in one fetch. The pinned verifier

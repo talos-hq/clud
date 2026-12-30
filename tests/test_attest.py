@@ -830,6 +830,23 @@ def test_a_changed_input_misses_the_ledger(repo: Path) -> None:
 
 
 @pytestmark_git
+def test_setup_build_pin_change_invalidates_rust_proof(repo: Path) -> None:
+    path = ".github/actions/setup-build/action.yml"
+    original = (ROOT / path).read_text(encoding="utf-8")
+    updated, count = re.subn(r"setup-soldr@[0-9a-f]{40}", "setup-soldr@" + "a" * 40, original)
+    assert count == 1
+    assert updated != original
+    _commit(repo, path, original, "initial setup")
+    ledger = repo / "ledger"
+    assert attest.attest(["rust"], root=repo, run=_Counting(), ledger_root=ledger) == 0
+    _commit(repo, path, updated, "change only the setup-soldr pin")
+    again = _Counting()
+    assert attest.attest(["rust"], root=repo, run=again, ledger_root=ledger) == 0
+    assert again.ran == ["rust"]
+    assert _stamps(repo) == {gate: "run" for gate in RUST_GATES}
+
+
+@pytestmark_git
 def test_a_stale_or_failed_ledger_entry_reruns(repo: Path) -> None:
     from prooft.ledger import DirLedger
 
