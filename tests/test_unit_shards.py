@@ -519,6 +519,10 @@ def test_shard_plugin_announces_marker_and_filters_under_xdist(
     from src.clud import _env as clud_env
 
     monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
+    # Nested pytest must not collect through the shared Windows Temp directory.
+    (tmp_path / "conftest.py").write_text(
+        "raise AssertionError('pytest escaped the synthetic suite')\n", encoding="utf-8"
+    )
     suite_dir = tmp_path / "suite"
     suite_dir.mkdir()
     ran_log = tmp_path / "ran.txt"
