@@ -171,8 +171,8 @@ def test_the_2827_test_would_have_selected_windows() -> None:
         # macOS + Windows combines into windows+macos without leaking windows-arm/linux-arm.
         ("pull_request", "ci-macos", ["x"], Mode.WINDOWS_MACOS),
         ("pull_request", "ci-macos", [], Mode.MACOS),
-        # The queue and main pushes stay minimal: the PR already proved it.
-        ("merge_group", "", ["x"], Mode.MINIMAL),
+        # The queue runs the native checks deferred by an attested PR.
+        ("merge_group", "", ["x"], Mode.WINDOWS),
         ("push", "", ["x"], Mode.MINIMAL),
     ],
 )
