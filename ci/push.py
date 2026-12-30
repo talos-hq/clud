@@ -346,9 +346,15 @@ def main(
     return _publish(ns, branch, root, environ, run)
 
 
+@dataclass(frozen=True)
+class AttestationRoute:
+    bypass: bool
+    timings: RouteTimings | None
+
+
 def _select_route(
     ns: argparse.Namespace, root: Path, environ: Mapping[str, str]
-) -> tuple[bool, RouteTimings | None]:
+) -> AttestationRoute:
     bypass = should_bypass_remote(local=ns.local, dry_run=ns.dry_run, env=environ)
     timings = None
     if not ns.dry_run and (root / "ci-attestations.yml").is_file():
@@ -360,7 +366,7 @@ def _select_route(
             if not environ.get("SOLDR_REMOTE_GATE_HOST") and timings.prefer_local():
                 bypass = True
                 print("push: recent local attestation was faster than Forge")
-    return bypass, timings
+    return AttestationRoute(bypass, timings)
 
 
 def _publish(
@@ -370,7 +376,9 @@ def _publish(
     environ: Mapping[str, str],
     run: Callable[[Sequence[str]], int] | None,
 ) -> int:
-    bypass, timings = _select_route(ns, root, environ)
+    route = _select_route(ns, root, environ)
+    bypass = route.bypass
+    timings = route.timings
     use_remote_soldr = (not bypass) and soldr_is_paired(environ)
     child_env = attest_environment(environ, use_remote_soldr=use_remote_soldr)
     runner: Callable[[Sequence[str]], int] = (

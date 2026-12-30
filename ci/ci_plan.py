@@ -593,6 +593,20 @@ _CONDITIONAL_REQUIRED_JOBS: tuple[_ConditionalRequiredJobs, ...] = (
 )
 
 
+# stringly: edge
+def _exact_main_proof(reuse_doc: object, push_sha: str) -> bool:
+    if not push_sha or not isinstance(reuse_doc, Mapping):
+        return False
+    evidence = cast(Mapping[str, object], reuse_doc)
+    return (
+        evidence.get("proving_sha") == push_sha
+        and evidence.get("sha") == push_sha
+        and evidence.get("ref") == "refs/heads/main"
+        and evidence.get("event_name") == "push"
+        and evidence.get("reuse") is True
+    )
+
+
 def compute_ci_ok_gate_plan(
     needs: NeedsMap,
     *,
@@ -606,15 +620,7 @@ def compute_ci_ok_gate_plan(
     required = ["static", "lint"]
     # ci-lint gate rechecks each skipped queue job against GitHub by ID and SHA.
     if plan.get("queue_reuse") is True:
-        evidence = cast(Mapping[str, object], reuse_doc) if isinstance(reuse_doc, Mapping) else {}
-        if not (
-            push_sha
-            and evidence.get("proving_sha") == push_sha
-            and evidence.get("sha") == push_sha
-            and evidence.get("ref") == "refs/heads/main"
-            and evidence.get("event_name") == "push"
-            and evidence.get("reuse") is True
-        ):
+        if not _exact_main_proof(reuse_doc, push_sha):
             raise ValueError("queue reuse requires proof for the exact main commit")
         required = ["static", "queue-rust", "queue-python", "queue-policy"]
     elif plan.get("run_build_linux_x64") is not False or plan.get("skip_lint") is not True:
