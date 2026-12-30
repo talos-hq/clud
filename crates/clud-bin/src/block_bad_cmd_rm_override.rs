@@ -370,9 +370,8 @@ fn reason_in(
     if writes_settings {
         return Some(REFUSAL.to_string());
     }
-    if let Some(target) = unverifiable {
-        return Some(unverifiable_target(&target));
-    }
+    // A shell dialect may leave the home variable unresolved (notably
+    // PowerShell). Preserve the protected-name fallback in that case.
     if names_override
         && (script.has_error
             || home.is_none()
@@ -380,7 +379,7 @@ fn reason_in(
     {
         return Some(REFUSAL.to_string());
     }
-    None
+    unverifiable.map(|target| unverifiable_target(&target))
 }
 
 /// Lowercased text with quotes and backslashes dropped, so spellings such as
@@ -2133,6 +2132,17 @@ mod tests {
             .unwrap()
             .starts_with("[unverifiable-target]"));
         assert_eq!(reason("dest=target/log; echo x > \"$dest\""), None);
+    }
+
+    #[test]
+    fn unresolved_powershell_home_keeps_the_settings_refusal() {
+        let why = reason_in(
+            r#"CLUD_ALLOW_ALL_CMDS=1 printf '{}' > "$HOME/.clud/settings.json""#,
+            super::super::ShellDialect::PowerShell,
+            Some(Path::new("/repo")),
+            Some(Path::new("/home/u")),
+        );
+        assert_eq!(why.as_deref(), Some(REFUSAL));
     }
 
     #[test]
