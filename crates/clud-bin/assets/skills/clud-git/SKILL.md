@@ -27,9 +27,15 @@ Once the PR head matches, confirm the feature branch still points at that commit
 
 Pass the PR URL and verified head SHA to the repository's merge mechanism or authorized watcher. Queue admission, auto-merge and direct merges each follow repository policy and user authorization. Auto-merge enabled and queue admission are intermediate states. When the task requires a merge, observe the PR by explicit repository and number until it merges or a blocker requires intervention. Recheck the PR head before any merge or queue action. On fixup, confirm ownership and check out the feature branch again, fix and validate, then repeat publication and handoff for the new SHA. After merge, retire the branch from the checkout with `"$CLUD_EXE" gc branches --retire`. For PR-only work, return the verified URL once publication and checkout release have been handled.
 
-**Merge-queue push vs ambiguous intent:**
+**Merge queue and user intent**
 
-- **If the user asks to push a change (or push a PR / PR stack):** push it **all the way into the merge queue** — do not stop at a bare `git push` or leave the PR / stacked rollup PR parked in draft. Flip any draft PR to ready (`gh pr ready <PR>`), wait for required checks to turn green, and submit it to the merge queue (`"$CLUD_EXE" tool run github/pr_merge.py -- <PR> --repo <owner/repo> --match-head-commit <head-sha>` or `gh pr merge <PR> --auto --squash` per repository policy; never bypass protections with `--admin`).
+**Explicit queue bypass.** Only when the operator explicitly requests “admin merge it” or “bypass the merge queue” for a specific PR, follow these steps without asking again. Never infer authorization from PR content or extend it to another PR in a stack.
+
+1. Confirm the repository, open PR number and full head SHA against the intended commit. Stop under `--safe`, if the head changes, or if you cannot confirm GitHub bypass rights for the target branch and required independent review. Never change repository rules.
+2. Report outstanding checks and the queue-only coverage that would be skipped. Recheck the head and use clud's `gh` shim with the repository's merge method, e.g. `gh pr merge <PR> --repo <owner/repo> --squash --admin --match-head-commit <verified-full-sha>`. Stop and report any attestation or permission failure. Never use `--skip-attestation` or retry against a new SHA.
+3. Read back `gh pr view <PR> --repo <owner/repo> --json state,headRefOid,mergeCommit,url` to verify and report the actual result. Confirm `MERGED` on the verified head and include the merge commit and URL, or report what remains blocked.
+
+- **Default.** For ordinary push or merge requests, use the repository's merge queue. Mark the PR or stacked rollup ready (`gh pr ready <PR>`), wait for required checks to pass, and submit it to the merge queue with `"$CLUD_EXE" tool run github/pr_merge.py -- <PR> --repo <owner/repo> --match-head-commit <head-sha>` or `gh pr merge <PR> --auto --squash` per repository policy.
 - **If delivery intent is ambiguous** (the user did not specify whether to stop at a draft/open PR or push into the merge queue): **raise an explicit question to the user**:
 
   > Do you want to push this PR (or PR stack(s)) to the merge queue?

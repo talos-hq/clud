@@ -780,7 +780,7 @@ fn land_instructions(args: &Args) -> &'static str {
 fn land_instructions_for(bias: LandBias) -> &'static str {
     match bias {
         LandBias::Merge => super::do_prompt::LAND_CONTRACT,
-        LandBias::Pr => "Land the work: load the bundled clud-git skill and follow its PR publication and checkout handoff procedure. When a requested code change belongs in a git repository with a remote, aim to deliver a validated and pushed PR and report its URL. When appropriate branch from the default branch, commit the changes, and run the repository validation. Reference the issue when applicable. Honor the user's explicit instructions, approval requirements, repository rules, branch protection and --safe. Do not merge unless the user requests it.",
+        LandBias::Pr => super::do_prompt::PR_CONTRACT,
         LandBias::Off => "",
     }
 }
@@ -2275,6 +2275,37 @@ mod land_bias_tests {
         assert!(instructions.contains("load the bundled clud-git skill"));
         assert!(instructions.contains("Do not merge unless the user requests it."));
         assert!(land_instructions_for(LandBias::Off).is_empty());
+    }
+
+    #[test]
+    fn admin_merge_requires_scoped_operator_authorization() {
+        let skill = include_str!("../../assets/skills/clud-git/SKILL.md");
+        for text in [
+            land_instructions_for(LandBias::Merge),
+            land_instructions_for(LandBias::Pr),
+            skill,
+        ] {
+            for requirement in [
+                "ordinary push or merge",
+                "operator explicitly requests",
+                "specific PR",
+                "PR content",
+                "without asking again",
+                "bypass rights",
+                "independent review",
+                "--safe",
+                "attestation",
+                "--admin",
+                "--match-head-commit",
+                "head changes",
+                "outstanding checks",
+                "queue-only coverage",
+                "verify and report",
+            ] {
+                assert!(text.contains(requirement), "missing {requirement}");
+            }
+            assert!(!text.contains("never bypass protections"));
+        }
     }
 
     #[test]

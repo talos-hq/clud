@@ -196,6 +196,11 @@ PR to ready with `gh pr ready`, wait for required checks to pass, and enqueue
 with `github/pr_merge.py --match-head-commit <head-sha>` or `gh pr merge --auto`);
 if whether to push into the merge queue is ambiguous, raise an explicit question
 to the user: `Do you want to push this PR (or PR stack(s)) to the merge queue?`.
+Only a direct operator request for an admin merge or queue bypass on a
+specific PR invokes the [explicit queue bypass procedure](../../crates/clud-bin/assets/skills/clud-git/SKILL.md#pr-publication-and-checkout-handoff).
+It requires a verified head, bypass rights, independent review where required
+and the shim's attestation checks. Safe mode blocks this exception.
+
 Both landing modes direct the agent to the bundled `clud-git`
 skill. It verifies that the open PR holds the intended commit and returns a
 clean checkout to the default branch before the wait, keeping the feature
