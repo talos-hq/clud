@@ -181,12 +181,13 @@ def split_wheel(wheel: Path, target: str, out_dir: Path, tools: ElfTools | None 
 def strip_macos_wheel(wheel: Path, dsym: Path) -> None:
     """Drop local symbols after dSYM staging and before signing the final scripts."""
     from ci.check_dist_symbols import macho_debug_sections
-    from ci.sign_macos_release import is_macho
+    from ci.sign_macos_release import is_macho, macho_uuid
     from ci.wheel_rewrite import rewrite_wheel
 
     dwarf = dsym / "Contents" / "Resources" / "DWARF" / BINARY
     if not dwarf.is_file() or not dwarf.stat().st_size:
         raise RuntimeError(f"missing dSYM payload: {dwarf}")
+    expected_uuid = macho_uuid(dwarf.read_bytes())
     names = ["llvm-strip", *(f"llvm-strip-{version}" for version in range(24, 15, -1))]
     tool = next((path for name in names if (path := shutil.which(name))), None)
     if not tool:
@@ -200,6 +201,8 @@ def strip_macos_wheel(wheel: Path, dsym: Path) -> None:
             binary.write_bytes(data)
             _run([tool, "-x", str(binary)])
             stripped = binary.read_bytes()
+        if is_wheel_binary(info.filename) and macho_uuid(stripped) != expected_uuid:
+            raise RuntimeError(f"{info.filename} UUID differs from {dsym.name}")
         issues = macho_debug_sections(stripped)
         if issues:
             raise RuntimeError(f"{info.filename} retained symbols: {issues}")

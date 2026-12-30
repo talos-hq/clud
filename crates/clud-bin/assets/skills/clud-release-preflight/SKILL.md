@@ -19,7 +19,7 @@ immutable-tag recovery belong to `clud-tag-release`.
    run the inexpensive release tests first.
 
    ```bash
-   .venv/bin/python -m pytest -q tests/test_check_wheel_size.py tests/test_symbols.py tests/test_check_windows_wheel.py tests/test_rel_009_pkg_007_rel_002_004.py tests/test_ci_xbuild.py tests/test_run_bundle_exit.py tests/test_unit_shards.py
+   .venv/bin/python -m pytest -q tests/test_check_wheel_size.py tests/test_symbols.py tests/test_sign_macos_release.py tests/test_check_windows_wheel.py tests/test_rel_009_pkg_007_rel_002_004.py tests/test_ci_xbuild.py tests/test_run_bundle_exit.py tests/test_unit_shards.py
    ```
 
 3. Run `.venv/bin/python -m ci.release_payload` once on that candidate.
