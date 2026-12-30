@@ -719,8 +719,6 @@ def test_verified_queue_needs_both_unit_suites_without_packaging() -> None:
     inp = replace(
         _plan_input(event_name="merge_group", skip_lint=True),
         repository="org/repo",
-        run_linux_harness=True,
-        run_windows_x64=True,
     )
     plan = compute_ci_plan(inp)
     assert not plan.run_build_linux_x64
@@ -737,6 +735,56 @@ def test_verified_queue_needs_both_unit_suites_without_packaging() -> None:
     ]
     assert compute_ci_plan(replace(inp, skip_lint=False)).run_lint
     assert compute_ci_plan(replace(inp, candidate_sha="a" * 40)).run_build_linux_x64
+
+
+@pytest.mark.parametrize(
+    ("selection", "expected"),
+    [
+        (_plan_input(run_linux_integration=True), "test-linux-x64-integration"),
+        (_plan_input(run_linux_harness=True), "test-linux-x64-harness"),
+        (replace(_plan_input(), run_windows_x64=True), "test-windows-x64"),
+        (replace(_plan_input(), run_linux_arm=True), "test-linux-arm"),
+        (replace(_plan_input(), run_windows_arm=True), "test-windows-arm"),
+        (replace(_plan_input(), run_macos_x64=True), "test-macos-x64"),
+        (replace(_plan_input(), run_macos_arm_build=True), "post-macos-arm-gate"),
+        (_plan_input(run_hosted_macos_arm=True, mode=CiMode.MACOS), "test-macos-arm"),
+    ],
+)
+def test_verified_queue_keeps_selected_coverage_without_duplicate_units(
+    selection: CiPlanInput, expected: str
+) -> None:
+    inp = replace(selection, repository="org/repo", pr_head_repo="org/repo", skip_lint=True)
+    pr = compute_ci_plan(inp)
+    assert not any(value for key, value in vars(pr).items() if key.startswith("run_"))
+    plan = compute_ci_plan(replace(inp, event_name="merge_group", dylints_changed=True))
+    assert plan.run_queue_tests
+    assert plan.run_pre_build_gate
+    assert plan.run_build_linux_x64
+    assert not plan.run_lint
+    needs = {
+        "static": {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}},
+        "pool-builds": {"result": "success", "outputs": {"linux_x64": '["self-hosted"]'}},
+        "cache-maint": {"result": "skipped"},
+    }
+    needs["lint-pool"] = {"result": "skipped"}
+    assert not evaluate_pre_lint_gate(needs).allow_lint
+    pre = evaluate_pre_build_gate(needs, forge_pool_labels="")
+    assert pre.linux_x64_pool
+    assert pre.allow_build_linux_x64
+    assert not pre.run_inline_unit_tests
+    assert not pre.run_hosted_linux_x64_unit
+    needs["pre-build-gate"] = {"result": "success", "outputs": {"plan": serialize_typed_plan(pre)}}
+    needs["build-linux-x64"] = {"result": "success"}
+    post = evaluate_post_linux_build_gate(needs)
+    assert not post.allow_unit
+    assert post.allow_harness == inp.run_linux_harness
+    assert post.allow_integration == inp.run_linux_integration
+    assert pre.publish_linux_x64_bundle == (inp.run_linux_harness or inp.run_linux_integration)
+    required = compute_ci_ok_gate_plan(needs)["required_jobs"]
+    assert isinstance(required, list)
+    assert expected in required
+    assert "test-linux-x64-unit" not in required
+    assert {"queue-rust", "queue-python", "queue-policy", "dylint-crates"} <= set(required)
 
 
 def test_attestation_overrides_pr_matrix_and_main_job_name_matches_proof() -> None:

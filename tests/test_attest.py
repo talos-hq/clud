@@ -196,7 +196,8 @@ def test_rust_report_rejects_contradictory_or_partial_commands(
     report[index]["args"] = args
     path = tmp_path / "steps.json"
     path.write_text(json.dumps(report), encoding="utf-8")
-    assert attest.step_report_problem(path, attest.POLICY) is not None
+    with pytest.raises(ValueError, match=r"expected|target arguments"):
+        attest.verified_gates(path, attest.POLICY)
 
 
 def test_rust_report_accepts_batched_targets_with_formatting_last(tmp_path: Path) -> None:
@@ -216,7 +217,7 @@ def test_rust_report_accepts_batched_targets_with_formatting_last(tmp_path: Path
     report.append(report.pop(0))
     path = tmp_path / "steps.json"
     path.write_text(json.dumps(report), encoding="utf-8")
-    assert attest.step_report_problem(path, attest.POLICY) is None
+    assert attest.verified_gates(path, attest.POLICY)
 
 
 @pytest.mark.parametrize(
@@ -269,10 +270,14 @@ def test_rust_requires_a_fresh_complete_report(
             Path(env["SOLDR_LINT_STEP_REPORT_PATH"]).write_text(
                 json.dumps(report), encoding="utf-8"
             )
-        return attest.StepRun(0, REAL_DYLINT)
+        return _porcelain(tmp_path)
 
     monkeypatch.setattr(attest, "_run_step", fake_run)
-    env = {"SOLDR_LINT_STEP_REPORT_PATH": str(inherited), "SOLDR_REMOTE_BUILD": "1"}
+    env = {
+        "SOLDR_LINT_STEP_REPORT_PATH": str(inherited),
+        "SOLDR_REMOTE_BUILD": "1",
+        "SOLDR_CACHE_DIR": str(tmp_path),
+    }
     result = attest.exec_lane("rust", attest.lanes()["rust"][:1], environ=env, libraries=LIBS)
     assert result == (0 if problem == "ok" else 1)
     assert json.loads(inherited.read_text(encoding="utf-8")) == _step_report()
@@ -290,7 +295,11 @@ def test_a_paired_remote_lint_still_checks_dylint_formatting(
                 )
 
         def line_iter(self, timeout: float | None) -> list[str]:
-            return ["Forge CI lint attestation: ok"] if fmt_code is None else REAL_DYLINT
+            return (
+                ["Forge CI lint attestation: ok"]
+                if fmt_code is None
+                else _porcelain(tmp_path).lines
+            )
 
         def wait(self) -> int:
             return 0
@@ -301,6 +310,7 @@ def test_a_paired_remote_lint_still_checks_dylint_formatting(
         ran.append(steps)
         return fmt_code or 0
 
+    monkeypatch.setenv("SOLDR_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(attest, "RunningProcess", Remote)
     monkeypatch.setattr(attest, "exec_lane", finish)
     batch = attest.run_remote_soldr_host_lint(["rust"], tmp_path)
@@ -458,36 +468,89 @@ def test_guard_libraries_are_the_workspace_dylint_libraries() -> None:
     assert attest.dylint_libraries() == LIBS
 
 
-def _emit_report() -> str:
-    return (
-        "import os; from pathlib import Path; "
-        "Path(os.environ['SOLDR_LINT_STEP_REPORT_PATH']).write_text("
-        f"{json.dumps(_step_report())!r}, encoding='utf-8'); "
+def _porcelain(root: Path, problem: str = "") -> attest.StepRun:
+    directory = root / "logs" / "porcelain"
+    directory.mkdir(parents=True, exist_ok=True)
+    started = 0 if problem == "stale" else time.time_ns() // 1_000_000
+    lines = [
+        "# soldr porcelain run log",
+        "# schema_version: 2",
+        "# command: soldr lint",
+        f"# started_at_ms: {started}",
+    ]
+    for i, target in enumerate(SHIPPED_TARGETS):
+        label = "dylint" if i == 0 else f"dylint --target {target}"
+        args = _report_args("dylint", target)
+        if i == 1 and problem == "label":
+            label = "dylint"
+        if i == 1 and problem == "args":
+            args = _report_args("dylint", SHIPPED_TARGETS[0])
+        header = f"# --- step {label}: /bin/soldr cargo {shlex.join(args)} ---"
+        lines.append(header)
+        if i == 1 and problem == "duplicate":
+            lines.append(header)
+        lines.extend(REAL_DYLINT)
+        if i == 1 and problem == "library":
+            del lines[-3]
+        if i == 1 and problem == "check":
+            del lines[-2]
+        if i == 1 and problem == "replay":
+            lines.extend([*HOLLOW_DYLINT, "soldr: dylint skipped: inputs match a passing run"])
+    path = directory / f"{time.time_ns()}-lint.log"
+    destination = root / "outside-lint.log" if problem in ("outside", "symlink") else path
+    destination.write_text("\n".join(lines), encoding="utf-8")
+    if problem == "symlink":
+        path.symlink_to(destination)
+    else:
+        path = destination
+    payload = {"status": "ok", "schema_version": 2, "exit_code": 0, "log_path": str(path)}
+    return attest.StepRun(0, [json.dumps(payload)])
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "library",
+        "check",
+        "duplicate",
+        "args",
+        "label",
+        "outside",
+        "symlink",
+        "stale",
+        "unframed",
+        "replay",
+        "ok",
+    ],
+)
+def test_each_dylint_pass_requires_its_own_evidence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, problem: str
+) -> None:
+    calls: list[str | None] = []
+
+    def run(_step: attest.Step, env: dict[str, str]) -> attest.StepRun:
+        calls.append(env.get("SOLDR_VERDICTS"))
+        Path(env["SOLDR_LINT_STEP_REPORT_PATH"]).write_text(
+            json.dumps(_step_report()), encoding="utf-8"
+        )
+        if problem == "unframed":
+            return attest.StepRun(0, REAL_DYLINT)
+        return _porcelain(tmp_path, "ok" if calls[-1] == "off" else problem)
+
+    monkeypatch.setattr(attest, "_run_step", run)
+    result = attest.exec_lane(
+        "rust",
+        attest.lanes()["rust"][:1],
+        environ={"SOLDR_CACHE_DIR": str(tmp_path)},
+        libraries=LIBS,
     )
+    assert result == (0 if problem in ("replay", "ok") else 1)
+    assert calls == ([None, "off"] if problem == "replay" else [None])
 
 
-def test_a_hollow_dylint_pass_that_exits_zero_fails_its_lane(tmp_path: Path) -> None:
+def test_a_hollow_dylint_pass_that_exits_zero_fails_its_lane() -> None:
     script = "; ".join(f"print({line!r})" for line in HOLLOW_DYLINT)
     step = attest.Step((sys.executable, "-c", script), dylint_guard=True)
-    assert attest.exec_lane("rust", (step,), libraries=LIBS) == 1
-    real = _emit_report() + "; ".join(f"print({line!r})" for line in REAL_DYLINT)
-    step = attest.Step((sys.executable, "-c", real), dylint_guard=True)
-    assert attest.exec_lane("rust", (step,), libraries=LIBS) == 0
-
-
-def test_a_rejected_replay_is_rerun_with_the_ledger_off(tmp_path: Path) -> None:
-    """A poisoned verdict (the hollow porcelain record) must cost a real run,
-    not a failed lane: the rerun sees SOLDR_VERDICTS=off and real output."""
-    replay = [*HOLLOW_DYLINT, "soldr: dylint skipped: inputs match a passing run (verdict k)"]
-    script = (
-        _emit_report() + "import os\n"
-        f"lines = {REAL_DYLINT!r} if os.environ.get('SOLDR_VERDICTS') == 'off' else {replay!r}\n"
-        "print('\\n'.join(lines))\n"
-    )
-    step = attest.Step((sys.executable, "-c", script), dylint_guard=True)
-    assert attest.exec_lane("rust", (step,), libraries=LIBS) == 0
-    hollow = "; ".join(f"print({line!r})" for line in HOLLOW_DYLINT)
-    step = attest.Step((sys.executable, "-c", hollow), dylint_guard=True)
     assert attest.exec_lane("rust", (step,), libraries=LIBS) == 1
 
 

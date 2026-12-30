@@ -184,6 +184,9 @@ jobs:
           if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             git fetch --no-tags --quiet "https://github.com/$GITHUB_REPOSITORY" "$BASE_SHA"
           fi
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            echo "MERGE_PARENTS=$(git show -s --format=%P HEAD)" >> "$GITHUB_ENV"
+          fi
           git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-files.txt"
           echo "CHANGED_FILES=$RUNNER_TEMP/changed-files.txt" >> "$GITHUB_ENV"
           wc -l < "$RUNNER_TEMP/changed-files.txt"
@@ -269,6 +272,9 @@ jobs:
           EVENT_SHA: ${{ github.sha }}
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
           DISPATCH_TIER: full
+          MERGE_REF: ${{ github.ref }}
+          MERGE_BASE: ${{ github.event.merge_group.base_sha }}
+          GH_TOKEN: ${{ github.event_name == 'merge_group' && github.token || '' }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           PROVENANCE_VERIFIED: ${{ env.PROVENANCE_VERIFIED }}
           SKIP_HOSTED_MACOS: ${{ inputs.skip_hosted_macos && 'true' || 'false' }}
@@ -1207,6 +1213,7 @@ jobs:
     if: always()
     env:
       PYTHONDONTWRITEBYTECODE: "1"
+      QUEUE_POLICY: ${{ fromJSON(needs.static.outputs.plan || '{}').run_queue_tests }}
       RUN_PRECHECK: ${{ fromJSON(needs.static.outputs.plan || '{}').run_build_linux_x64 }}
     outputs:
       plan: ${{ steps.verify.outputs.plan }}
@@ -1322,7 +1329,7 @@ jobs:
             /pyproject.toml
           sparse-checkout-cone-mode: false
       - name: Set up uv
-        if: steps.superseded.outputs.superseded != 'true' && env.RUN_PRECHECK == 'true'
+        if: steps.superseded.outputs.superseded != 'true' && env.RUN_PRECHECK == 'true' && env.QUEUE_POLICY != 'true'
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
@@ -1352,7 +1359,7 @@ jobs:
       # Run the full repository scan with builds in the queue. Check results
       # still verifies lint evidence independently for every attested PR.
       - name: Policy precheck (ci-lint)
-        if: steps.superseded.outputs.superseded != 'true' && env.RUN_PRECHECK == 'true'
+        if: steps.superseded.outputs.superseded != 'true' && env.RUN_PRECHECK == 'true' && env.QUEUE_POLICY != 'true'
         env:
           PYTHONPATH: .ci-lint
         run: uv run --no-project --python 3.13 --with pyyaml python -P -m ci_lint precheck --local --repo .

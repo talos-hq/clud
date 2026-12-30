@@ -73,9 +73,13 @@ def verify_queue_proof(
     jobs = paginate_items(f"{path}/jobs?filter=latest", "jobs", fetch)
     if _queue_job_ids(jobs, run_id, live=True) != expected:
         raise ValueError("queue job IDs changed")
-    expected_ids = {entry.job_id for entry in expected}
     for job in jobs:
-        if job.get("id") in expected_ids:
+        # CI OK checks which suites were required by the queue plan. Confirm
+        # every executed job, including each selected native and Linux shard.
+        result = NeedResult(job.get("conclusion"))
+        if result is not NeedResult.SKIPPED:
+            if job.get("run_id") != run_id or result is not NeedResult.SUCCESS:
+                raise ValueError("unsuccessful or mismatched queue job")
             age = now - datetime.fromisoformat(str(job.get("completed_at")))
             if job.get("head_sha") != sha or not timedelta() <= age <= timedelta(hours=12):
                 raise ValueError("expired or mismatched queue job")
