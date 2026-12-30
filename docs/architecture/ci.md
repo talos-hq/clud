@@ -9,10 +9,14 @@ The sole push/PR workflow is `.github/workflows/ci.yml`. A fully verified
 same-repository PR runs only CI mode and CI OK, including when a matrix label
 is present. CI OK independently verifies the proof. A verified queue entry
 runs Linux library tests, isolated Python tests and policy checks in parallel
-on the merge commit. Each result is required. Product binaries, wheel
+on the merge commit. Changes under `dylints/` also require the Dylint crate
+tests in the queue. Each selected result is required. Product binaries, wheel
 packaging and bundle uploads stay out of these paths. On a minimal main push,
 reuse requires successful queue jobs and CI OK on the exact pushed SHA.
-The final gate rechecks each queue job against GitHub.
+For the verified queue path, `ci/queue_proof.py` checks the current GitHub
+run and matches the unique job IDs for `queue-rust`, `queue-python`,
+`queue-policy` and `CI OK`. Each must have passed on the same merge commit
+within 12 hours. The full-build fallback has a separate reuse check.
 
 Without a trusted proof, PRs and queue entries retain hosted lint, builds,
 path-sensitive checks and label selection. The `ci-test` label adds Linux
@@ -302,10 +306,8 @@ with it.
 `local-gate.toml` is retired in favor of standalone `ci-attestations.yml`
 (`forge-ci/ci.yml#613`, `#621`, `#623`). Two lanes, `py-static` and `rust`,
 prove every gate of the one mapped job, `ci.yml:lint`
-([below](#attested-clippy-and-dylint-prooft-dd-225)). When
-`./push` runs with `forge-ci/gh-runner`'s `scripts/remote-gate.py` available, it
-offloads attestation directly to the warm Dell cluster via `--prooft` and
-restores the attested commit with `Ci-Attestation:` trailers.
+([below](#attested-clippy-and-dylint-prooft-dd-225)). Run `./push --prove-only`
+to verify and stamp both lanes without publishing the branch.
 
 **Stock workflows, no local special cases ([zackees/ci.yml ACT-003](https://github.com/zackees/ci.yml/blob/main/docs/policy-general.md)).**
 `.github/` runs under act2 exactly as written. act2 sets
@@ -442,7 +444,7 @@ lane behind it:
 | Lane | Runs | Gates |
 | --- | --- | --- |
 | `py-static` | `ci/lint.py --static-only --attested-rustfmt` (Ruff and shellcheck through `soldr lint`, then pyrighter and the guards) | `python/all/{pyrighter,ruff-check,ruff-format}`, `general/all/{shellcheck,repo-guards}` |
-| `rust` | `soldr lint rust --check --cross-dylint`, then `soldr lint rust --check --host-only --only fmt` in each `dylints/*` crate | `rust/all/lint` |
+| `rust` | `soldr lint rust --check --cross-dylint`, then `soldr lint rust --check --host-only --only fmt` in each `dylints/*` crate | `rust/all/lint` plus Clippy and Dylint for all six target triples |
 
 A Dell gate reads the same policy file, whose lanes run through the `lint`
 script (`bash lint --static-only`, `bash lint --attest-lane rust`): it syncs the
@@ -457,7 +459,8 @@ cached passes (#3482).
 
 `py-static` declares every tracked file as input, because the repo guards scan
 the whole tree. Its pass is therefore reused only on an identical tree. Unit/UI
-tests of the `dylints/*` crates run in the hosted-only `dylint-crates` job when builds run. Each lane that passes adds one
+tests of the `dylints/*` crates run in the hosted-only `dylint-crates` job
+when selected by the planner. Each lane that passes adds one
 `Ci-Attestation:` trailer per gate, bound to the tree and parents. The
 `CI mode` job's "Verify lint attestations" step runs `ci-lint local-gate verify
 --repo . --trust --github-output` against the base's standalone
@@ -466,11 +469,22 @@ merge group) carries a valid `Ci-Attestation:` trailer for every gate mapped to
 `ci.yml:lint`, `skip_lint` is set to `true` and both `lint-pool` and `lint` are skipped; `CI OK`
 independently re-verifies the trailers via `--attested-workflow ci.yml`.
 
-Before offloading, `./push` checks the local proof ledger. A complete hit
-needs only local verification and stamping. For cold lanes it compares the
-last successful client and Forge timings for that combination of lanes over
-24 hours. Forge takes priority without both samples. Use `./push --local`
-for an explicit local run. Timings are advisory and never prove a gate.
+Before offloading, `./push` checks HEAD and the local proof ledger. A
+trailer can skip stamping only on the exact tree and parents. After a
+rebase, run `./push --prove-only` again. A fresh ledger entry for unchanged
+inputs allows a new stamp with the **original pass time**. Changed inputs
+or an expired pass require a new run.
+
+For pending lanes the client compares the median of up to three successful
+wall times per strategy from the last 24 hours. These include time spent
+waiting for a worker or falling back locally. Without comparable samples
+the client prefers an available fleet gate. Use `./push --local` to keep
+execution local. Routing estimates never authorize a skip.
+
+The Rust producer checks a fresh Soldr step report for formatting and all
+twelve target/tool pairs. It also checks Dylint library loading and actual
+execution. A paired worker's success message alone cannot authorize these
+gates. An incomplete paired result falls back to the guarded lane.
 
 Missing or stale proof exits 0 with `skip_lint=false` so CI cleanly runs `lint`
 in full on the Dell self-hosted pool; malformed or tampered trailers fail closed.
@@ -479,15 +493,30 @@ Forks, `[ci-full]`/`[no-attest]` titles and a 1-in-20 audit sample also run
 `Cargo.toml`, `ci.toml`, the lint scripts), unless `[lint] trusted-owners` in
 the base `ci.toml` names its author
 ([DD-255](../DESIGN_DECISIONS.md#dd-255-the-owners-attested-pr-skips-lint-even-when-it-edits-ci)).
-A PR touching `ci-attestations.yml` always runs it. Main, nightly and release
-runs never skip `lint`. The `[GATE-008]` line in the `CI mode` job names the
+A PR touching `ci-attestations.yml` always runs it. Main may reuse verified queue results. Nightly and release
+runs ignore PR proofs. The `[GATE-008]` line in the `CI mode` job names the
 reason whenever an attested head still runs `lint`.
 
-`./push` offloads attestation to the Dell cluster through `remote-gate.py --prooft`
-when available, falling back to `python -m ci.attest` locally. `ci/attest.py`
-records each passing lane into HEAD's `Ci-Attestation:` trailers and shares a local key-indexed ledger so
-unchanged inputs reuse cleanly. Bosn `local-gate.toml` receipts are retired and
-deleted.
+#### Measuring verified CI
+
+Measure PR latency from workflow creation through the completion of
+`CI OK`. For queue latency, capture the merge queue entry's `enqueuedAt`
+while the PR is queued and compare it with the PR's `mergedAt`. Include
+waits and superseded attempts. The queue workflow alone can understate
+this interval. Inspect the jobs and steps with the following commands.
+
+```bash
+gh run view "$RUN_ID" --json createdAt,updatedAt,headSha,jobs
+gh api "repos/talos-hq/clud/actions/jobs/$JOB_ID/logs" --allow-escape-sequences
+```
+
+For a verified PR, check both job logs for setup or indirect build work.
+On main, match the proving run ID and SHA to the successful queue entry.
+For compiler-cache measurements, compare the same toolchain, workspace,
+targets, flags and worker cache domain across runs. Record the final
+zccache session hits, misses and errors. A proof skip or zero lookups
+gives no compiler hit-rate measurement. `FORGE_CACHE_WARM` describes the
+clud slot and cannot establish the contents of the shared compiler cache.
 
 #### Retired local-gate skip: validation evidence (2026-10-03)
 
