@@ -199,6 +199,12 @@ def build_env(target: str, strategy: str) -> EnvDict:
     # Fresh-checkout CI has no prior incremental state to reuse; incremental
     # only costs compile time and target/ size here.
     env.setdefault("CARGO_INCREMENTAL", "0")
+    if target == "x86_64-unknown-linux-gnu":
+        # Keep the binary and wheel builds on the same release profile.
+        # The stripped wheel exceeded the 20 MiB limit at opt-level 3.
+        from src.clud._env import EnvKey
+
+        env.setdefault(EnvKey.CARGO_PROFILE_RELEASE_OPT_LEVEL.value, "s")
     if target.endswith("-apple-darwin"):
         # REL-009: Apple ships a `.dSYM` sidecar. `[profile.release]` says
         # `off` for ELF's sake and a profile key cannot differ per target.

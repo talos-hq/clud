@@ -582,6 +582,16 @@ def test_linux_debuginfo_is_split_from_the_wheel_outside_dist(tmp_path, monkeypa
     assert staged == [tmp_path / "dist-debuginfo" / f"clud-{target}.debug"]
 
 
+def test_linux_x64_release_optimizes_for_wheel_size(monkeypatch) -> None:
+    import ci.env
+
+    monkeypatch.setattr(ci.env, "build_env", lambda: {})
+    key = "CARGO_PROFILE_RELEASE_OPT_LEVEL"
+    assert xbuild.build_env("x86_64-unknown-linux-gnu", "soldr")[key] == "s"
+    assert key not in xbuild.build_env("aarch64-unknown-linux-gnu", "soldr")
+    assert key not in xbuild.build_env("x86_64-unknown-linux-musl", "soldr")
+
+
 def test_apple_release_builds_request_a_dsym(monkeypatch) -> None:
     import ci.env
 
