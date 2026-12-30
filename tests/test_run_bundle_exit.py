@@ -201,7 +201,7 @@ def test_abrupt_pytest_exit_leaves_the_active_test_in_progress_log(
         run_pytest(
             "not integration",
             {"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
-            ["-v", str(victim)],
+            ["-v", f"--confcutdir={tmp_path}", str(victim)],
             suite="unit",
         )
         == 1
@@ -241,7 +241,7 @@ def test_progress_journal_survives_the_repo_conftest_scrub(tmp_path: Path, monke
         run_pytest(
             "not integration",
             {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
-            ["-v", "-p", "tests.conftest", str(victim)],
+            ["-v", "-p", "tests.conftest", f"--confcutdir={tmp_path}", str(victim)],
             suite="unit",
         )
         == 0
@@ -591,6 +591,9 @@ def test_progress_journal_under_xdist_records_once_and_catches_worker_crash(
 
     monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
 
+    # Stop both workers at the synthetic suite. The Windows runner's shared
+    # Temp directory contains unrelated paths that can vanish during collection.
+    args = ["-n", "2", "--dist", "worksteal", "-o", "addopts=", f"--confcutdir={tmp_path}"]
     passing = tmp_path / "test_xdist_pass.py"
     passing.write_text(
         "def test_one():\n    assert True\n\n"
@@ -602,7 +605,7 @@ def test_progress_journal_under_xdist_records_once_and_catches_worker_crash(
         run_pytest(
             "not integration",
             clud_env.snapshot(),
-            ["-n", "2", "--dist", "worksteal", "-o", "addopts=", str(passing)],
+            [*args, str(passing)],
             suite="unit",
         )
         == 0
@@ -630,7 +633,7 @@ def test_progress_journal_under_xdist_records_once_and_catches_worker_crash(
         run_pytest(
             "not integration",
             clud_env.snapshot(),
-            ["-n", "2", "--dist", "worksteal", "-o", "addopts=", str(crashing)],
+            [*args, str(crashing)],
             suite="crash",
         )
         != 0
