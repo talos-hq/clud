@@ -349,12 +349,8 @@ fn reason_in(
     let mut writes_settings = false;
     let mut unverifiable: Option<String> = None;
     for invocation in &script.invocations {
-        match protected_operand(invocation, home, &alts, &safe_temp_vars) {
-            Destination::Safe => {}
-            Destination::Protected => writes_settings = true,
-            Destination::Unverifiable => {
-                unverifiable.get_or_insert_with(|| invocation.source.clone());
-            }
+        if protected_operand(invocation, home, &alts, &safe_temp_vars, &mut unverifiable) {
+            writes_settings = true;
         }
         for redirect in &invocation.redirects {
             if !redirect.writes_file() {
@@ -364,7 +360,9 @@ fn reason_in(
                 Destination::Safe => {}
                 Destination::Protected => writes_settings = true,
                 Destination::Unverifiable => {
-                    unverifiable.get_or_insert_with(|| redirect.target.text().to_string());
+                    unverifiable.get_or_insert_with(|| {
+                        destination_label("redirect", redirect.target.text())
+                    });
                 }
             }
         }
@@ -372,9 +370,8 @@ fn reason_in(
     if writes_settings {
         return Some(REFUSAL.to_string());
     }
-    if let Some(target) = unverifiable {
-        return Some(unverifiable_target(&target));
-    }
+    // A shell dialect may leave the home variable unresolved (notably
+    // PowerShell). Preserve the protected-name fallback in that case.
     if names_override
         && (script.has_error
             || home.is_none()
@@ -382,7 +379,7 @@ fn reason_in(
     {
         return Some(REFUSAL.to_string());
     }
-    None
+    unverifiable.map(|target| unverifiable_target(&target))
 }
 
 /// Lowercased text with quotes and backslashes dropped, so spellings such as
@@ -742,34 +739,53 @@ fn target_is_safe_mktemp_var(text: &str, safe_temp_vars: &[String]) -> bool {
         && !rest.contains('`')
 }
 
-/// Return `true` only when the entire raw shell word is enclosed in one
-/// unbroken single- or double-quoted span (so bash performs neither glob nor
-/// brace expansion on any part of it). Partially quoted words like
-/// `'/home/u/'{.clud,x}'/settings.json'` return `false`.
+/// A shell word can consist of several quoted spans joined by escaped
+/// punctuation (notably the apostrophe in a quoted heredoc delimiter).
+/// Any bare text keeps the conservative pattern check: partially quoted
+/// globs and braces still expand. The evaluated literal is always checked.
 fn is_fully_quoted_raw(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    if bytes.len() < 2 {
-        return false;
-    }
-    if bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
-        return !bytes[1..bytes.len() - 1].contains(&b'\'');
-    }
-    if bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-        let mut escaped = false;
-        for &b in &bytes[1..bytes.len() - 1] {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                return false;
-            }
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if chars.any(|ch| ch == '\'') => {}
+            '"' if double_quote_end(&mut chars) => {}
+            '\\' if chars.next().is_some_and(|ch| matches!(ch, '\'' | '"')) => {}
+            _ => return false,
         }
-        return !escaped;
+    }
+    !raw.is_empty()
+}
+
+fn double_quote_end(chars: &mut std::str::Chars<'_>) -> bool {
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return true,
+            '\\' => {
+                chars.next();
+            }
+            _ => {}
+        }
     }
     false
+}
+
+/// Only disregard an unknown source when options are terminated and
+/// the destination cannot be interpreted as a directory. Otherwise a
+/// source could supply options or determine the final basename.
+fn is_file_copy_source(inv: &Invocation, index: usize) -> bool {
+    let [_, mode, separator, _, _] = inv.effective_argv() else {
+        return false;
+    };
+    index == 3
+        && inv.effective_program().as_deref() == Some("cp")
+        && matches!(mode.as_literal(), Some("-T" | "--no-target-directory"))
+        && separator.as_literal() == Some("--")
+        && inv
+            .raw
+            .last_chunk::<5>()
+            .is_some_and(|[_, flag, end, source, _]| {
+                flag == mode.text() && end == "--" && is_fully_quoted_raw(source)
+            })
 }
 
 fn protected_operand(
@@ -777,35 +793,36 @@ fn protected_operand(
     home: Option<&Path>,
     alts: &[String],
     safe_temp_vars: &[String],
-) -> Destination {
+    unresolved: &mut Option<String>,
+) -> bool {
     if read_only_invocation(invocation) {
-        return Destination::Safe;
+        return false;
     }
     let Some(home) = home else {
-        return Destination::Safe;
+        return false;
     };
+    let program = invocation.effective_program();
     let mutator = matches!(
-        invocation.effective_program().as_deref(),
+        program.as_deref(),
         Some("cp" | "mv" | "tee" | "install" | "dd" | "set-content" | "add-content" | "out-file")
     );
     let Some(cwd) = invocation.cwd.as_literal() else {
-        return if names_protected_file(invocation, home) {
-            Destination::Protected
-        } else if mutator {
-            Destination::Unverifiable
-        } else {
-            Destination::Safe
-        };
+        if mutator {
+            unresolved.get_or_insert_with(|| "writer working directory".into());
+        }
+        return names_protected_file(invocation, home);
     };
-    let mut verdict = Destination::Safe;
+    let mut suspect = None;
     let argv = invocation.effective_argv();
     let raw_offset = invocation.words.len().saturating_sub(argv.len());
     for (idx, word) in argv.iter().enumerate().skip(1) {
         let Some(literal) = word.as_literal() else {
-            // An unknown word on a writer could be the target: refuse, unless
-            // it is proven to expand from a safe `mktemp` / `safe-mktemp` variable.
-            if mutator && !target_is_safe_mktemp_var(word.text(), safe_temp_vars) {
-                verdict = merge_verdict(verdict, Destination::Unverifiable);
+            // Unresolved words may supply either writer options or destinations.
+            if mutator
+                && !target_is_safe_mktemp_var(word.text(), safe_temp_vars)
+                && !is_file_copy_source(invocation, idx)
+            {
+                suspect = Some((idx, word.text()));
             }
             continue;
         };
@@ -826,21 +843,25 @@ fn protected_operand(
             } else {
                 operand_verdict(literal, cwd, home)
             };
-            verdict = merge_verdict(verdict, item_verdict);
+            match item_verdict {
+                Destination::Protected => return true,
+                Destination::Unverifiable => suspect = Some((idx, word.text())),
+                Destination::Safe => {}
+            }
         }
     }
-    verdict
-}
-
-/// `Protected` outranks `Unverifiable`: the stronger, always-true statement.
-fn merge_verdict(a: Destination, b: Destination) -> Destination {
-    match (a, b) {
-        (Destination::Protected, _) | (_, Destination::Protected) => Destination::Protected,
-        (Destination::Unverifiable, _) | (_, Destination::Unverifiable) => {
-            Destination::Unverifiable
-        }
-        _ => Destination::Safe,
+    if let Some((index, text)) = suspect {
+        unresolved.get_or_insert_with(|| {
+            // Only known writer names may appear in the diagnostic.
+            let name = if mutator {
+                program.as_deref().unwrap_or_default()
+            } else {
+                "command"
+            };
+            destination_label(&format!("{name} argument {index}"), text)
+        });
     }
+    false
 }
 
 /// Whether `word` resolves, or as a glob/brace pattern could resolve, to the
@@ -1146,18 +1167,25 @@ fn destination_verdict(
     }
 }
 
-/// The refusal for a write whose destination the hook cannot resolve.
-///
-/// Deliberately says nothing about user settings: no such write was shown, so
-/// blaming settings sends the agent to `clud settings set` for a scratch file
-/// and hides the one fix that works — spell the path out. Measured over 24 h
-/// on 2026-11-10: 19 refusals, none of which named the settings file.
+/// Never quote command text, paths, substitution bodies, or assigned values.
+/// A simple parameter name helps locate the write without exposing its value.
+fn destination_label(site: &str, text: &str) -> String {
+    let text = text.trim_matches('"');
+    if let Some(name) = text.strip_prefix('$') {
+        if !name.is_empty()
+            && name.len() <= 48
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return format!("{site} (${name})");
+        }
+    }
+    site.to_owned()
+}
+
 fn unverifiable_target(target: &str) -> String {
     format!(
-        "[unverifiable-target] `{target}` is a write destination this hook cannot resolve \
-         (a variable, command substitution or positional parameter), so the write cannot be \
-         shown not to land on the protected user settings file; refusing. Spell the path out: \
-         a literal destination runs unchanged."
+        "[unverifiable-target] Cannot verify {target}. Use a literal destination \
+         and working directory or split the write into a separate command."
     )
 }
 
@@ -2040,6 +2068,116 @@ mod tests {
         );
     }
 
+    fn wrapped(body: &str) -> String {
+        format!(
+            "timeout --kill-after=5 30 bash -c '{}'",
+            body.replace('\'', "'\\''")
+        )
+    }
+
+    #[test]
+    fn wrapped_heredoc_destinations() {
+        let code = "from pathlib import Path\np=Path('src/view/pages/settings.rs')\n";
+        let data = "x={a,b,c,d,e,f,g,h,i,j}\n".repeat(6);
+        for write in [
+            "p.write_text(s)",
+            "Path('src/model/pages/settings.rs').write_text(s)",
+        ] {
+            for suffix in [
+                "",
+                "\nsoldr cargo test --locked >target/tests360 2>&1; exit $?",
+            ] {
+                let body = format!("python - <<'PY'\n{code}{write}\n{data}PY{suffix}");
+                assert_eq!(reason(&body), None);
+                assert_eq!(reason(&wrapped(&body)), None);
+            }
+        }
+    }
+
+    #[test]
+    fn writer_diagnostics_only_identify_the_operand() {
+        let cmd = r#"cp "$name" "$dest"; echo 'private payload'"#;
+        let why = reason(&wrapped(cmd)).unwrap();
+        assert!(
+            why.contains("$dest") && !why.contains("$name") && !why.contains("private"),
+            "{why}"
+        );
+        assert_eq!(
+            reason(r#"cp -T -- "$name" target/format360/settings.rs"#),
+            None
+        );
+        assert!(!reason("echo hi > $(secret payload)")
+            .unwrap()
+            .contains("secret"));
+    }
+
+    #[test]
+    fn nested_writes_keep_protection_and_do_not_leak_data() {
+        let script = "python - <<'PY'\nPath('src/settings.rs').write_text('private')\nPY\n";
+        for unsafe_write in [
+            "echo bad > ~/.clud/settings.json",
+            "cp -T -- \"$name\" ~/.clud/settings.json",
+            "tee '/home/u/'{.clud,x}'/settings.json'",
+            "python - <<'PY'\nPath('/home/u/.clud/settings.json').write_text('private')\nPY",
+        ] {
+            let body = format!("{script}{unsafe_write}");
+            assert_eq!(reason(&wrapped(&body)).as_deref(), Some(REFUSAL));
+        }
+        let body = format!("{script}echo ok >target/log; echo bad > \"$UNRESOLVED_DEST\"");
+        let why = reason(&wrapped(&body)).unwrap();
+        assert!(why.contains("redirect") && why.contains("$UNRESOLVED_DEST"));
+        assert!(!why.contains("private") && why.len() < 200);
+        let loop_body = r#"for name in src/{settings,models}.rs; do dest=target/$(basename "$name"); cp "$name" "$dest"; done"#;
+        assert!(reason(loop_body)
+            .unwrap()
+            .starts_with("[unverifiable-target]"));
+        assert_eq!(reason("dest=target/log; echo x > \"$dest\""), None);
+    }
+
+    #[test]
+    fn unresolved_powershell_home_keeps_the_settings_refusal() {
+        let why = reason_in(
+            r#"CLUD_ALLOW_ALL_CMDS=1 printf '{}' > "$HOME/.clud/settings.json""#,
+            super::super::ShellDialect::PowerShell,
+            Some(Path::new("/repo")),
+            Some(Path::new("/home/u")),
+        );
+        assert_eq!(why.as_deref(), Some(REFUSAL));
+    }
+
+    #[test]
+    fn shell_and_file_payloads_share_the_settings_boundary() {
+        let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+        let cwd = home.path().join("work");
+        for (tool, key, shell) in [
+            ("Bash", "command", true),
+            ("functions.exec_command", "cmd", true),
+            ("shell_command", "command", true),
+            ("Shell", "command", true),
+            ("run_command", "CommandLine", true),
+            ("PowerShell", "script", true),
+            ("cmd", "command", true),
+            ("Write", "file_path", false),
+            ("write_file", "path", false),
+            ("write_to_file", "TargetFile", false),
+        ] {
+            for (target, blocked) in [("settings.rs", false), ("../.clud/settings.json", true)] {
+                let value = if shell {
+                    format!("echo x > {target}")
+                } else {
+                    target.to_string()
+                };
+                let payload = serde_json::json!({"tool_name":tool, "tool_input":{(key):value}});
+                let view = crate::block_bad_cmd::parse_payload_value(&payload, &cwd).unwrap();
+                assert_eq!(
+                    reason_for_payload_in(&view, Some(home.path().to_owned())).is_some(),
+                    blocked,
+                    "{tool} {target}"
+                );
+            }
+        }
+    }
+
     fn reason(command: &str) -> Option<String> {
         reason_in(
             command,
@@ -2152,14 +2290,20 @@ mod tests {
     fn scrubbed_operands_cannot_hide_a_later_write() {
         let n = "settings.json";
         for command in [
-            format!("cat a >/dev/null; python -c 'import sys;open(sys.argv[1],\"w\")' \"$_\" ~/.clud/{n}"),
-            format!("cat ~/.clud/{n} >/dev/null; python -c 'import sys;open(sys.argv[1],\"w\")' \"$_\""),
+            format!(
+                "cat a >/dev/null; python -c 'import sys;open(sys.argv[1],\"w\")' \"$_\" ~/.clud/{n}"
+            ),
+            format!(
+                "cat ~/.clud/{n} >/dev/null; python -c 'import sys;open(sys.argv[1],\"w\")' \"$_\""
+            ),
             format!("cat ~/.clud/{n} >/dev/null; sed -i s/a/b/ \"$_\""),
             format!("(cat ~/.clud/{n}; sed -i x \"$_\") | cat"),
             format!("(cat ~/.clud/{n} && sed -i x \"$_\") | cat"),
             format!("{{ cat ~/.clud/{n}; sed -i x \"$_\"; }} | cat"),
             format!("cat ~/.clud/{n} > /dev/null; perl -pi -e s/a/b/ \"$_\""),
-            format!("python -c \"open(__import__('os').path.expanduser('~/.clud/{n}'),'w')\"; cat clud/{n}"),
+            format!(
+                "python -c \"open(__import__('os').path.expanduser('~/.clud/{n}'),'w')\"; cat clud/{n}"
+            ),
             format!("python -c \"open(__import__('os').path.expanduser('~/.clud/{n}'),'w')\""),
             format!("tee ~/.clud/{n} <<'EOF'\nx\nEOF"),
             format!("cat <<EOF > ~/.clud/{n}\nx\nEOF"),

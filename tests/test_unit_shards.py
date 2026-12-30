@@ -545,6 +545,7 @@ def test_shard_plugin_announces_marker_and_filters_under_xdist(
             "worksteal",
             "-o",
             "addopts=",
+            f"--confcutdir={suite_dir}",
             str(suite_dir),
         ],
         suite="unit",
