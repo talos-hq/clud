@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+from ci.check_wheel_size import LINUX_X64_MAX_MB, RELEASE_MAX_MB
 from ci.workflow_plan_dsl import (
     BuildTarget,
     GithubFileEntry,
@@ -172,7 +173,7 @@ def compute_build_target_plan(inp: BuildTargetPlanInput) -> BuildTargetPlan:
 
     wheel_max_mb: int | None = None
     if is_release:
-        wheel_max_mb = 20 if is_linux_x64 else 90
+        wheel_max_mb = LINUX_X64_MAX_MB if is_linux_x64 else RELEASE_MAX_MB
     wheel_max_mb_flag = f"--max-mb {wheel_max_mb}" if wheel_max_mb is not None else ""
 
     if self_hosted:

@@ -70,6 +70,9 @@ def test_a_wheel_over_the_cap_fails_and_names_both_numbers(tmp_path: Path, capsy
     assert "manylinux_2_17_x86_64" in err
     assert "4.0 MB" in err
     assert "3 MB" in err
+    assert "will be rejected at upload" not in err
+    assert "Largest" in err
+    assert "clud/_payload.bin" in err
     assert str(PYPI_FILE_LIMIT_MB) in err
 
 

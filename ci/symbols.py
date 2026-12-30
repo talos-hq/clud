@@ -13,7 +13,7 @@ Two halves, run in different jobs (the same split as `ci/build_ids.py`):
 
 - `split_wheel` / `collect_native` run in the per-triple build job. On ELF the
   `clud` entry of the final wheel is split post-link -- `objcopy
-  --only-keep-debug`, then `strip --strip-debug`, then `objcopy
+  --only-keep-debug`, then `strip --strip-unneeded`, then `objcopy
   --add-gnu-debuglink` -- the carve-out forge-ci/soldr's
   `.github/scripts/stage_release_binaries.py` uses, because a `.dwp` from
   `split-debuginfo = "packed"` duplicates DWARF (soldr#3038). The debug file is
@@ -168,14 +168,44 @@ def split_wheel(wheel: Path, target: str, out_dir: Path, tools: ElfTools | None 
                 debug = split_elf_debug(binary, tools)
                 shutil.copyfile(debug, staged)
             elif tools.strip:
-                _run([tools.strip, "--strip-debug", str(binary)])
+                _run([tools.strip, "--strip-unneeded", str(binary)])
             else:
-                _run([tools.objcopy, "--strip-debug", str(binary)])
+                _run([tools.objcopy, "--strip-unneeded", str(binary)])
             return binary.read_bytes()
 
     rewrite_wheel(wheel, transform)
     print(f"debug info: {staged} ({staged.stat().st_size:,} bytes)", flush=True)
     return staged
+
+
+def strip_macos_wheel(wheel: Path, dsym: Path) -> None:
+    """Drop local symbols after dSYM staging and before signing the final scripts."""
+    from ci.check_dist_symbols import macho_debug_sections
+    from ci.sign_macos_release import is_macho
+    from ci.wheel_rewrite import rewrite_wheel
+
+    dwarf = dsym / "Contents" / "Resources" / "DWARF" / BINARY
+    if not dwarf.is_file() or not dwarf.stat().st_size:
+        raise RuntimeError(f"missing dSYM payload: {dwarf}")
+    names = ["llvm-strip", *(f"llvm-strip-{version}" for version in range(24, 15, -1))]
+    tool = next((path for name in names if (path := shutil.which(name))), None)
+    if not tool:
+        raise RuntimeError("llvm-strip required to remove local Mach-O symbols")
+
+    def transform(info: zipfile.ZipInfo, data: bytes) -> bytes:
+        if ".data/scripts/" not in info.filename or not is_macho(data):
+            return data
+        with tempfile.TemporaryDirectory(prefix="clud-macho-") as tmp:
+            binary = Path(tmp) / "payload"
+            binary.write_bytes(data)
+            _run([tool, "-x", str(binary)])
+            stripped = binary.read_bytes()
+        issues = macho_debug_sections(stripped)
+        if issues:
+            raise RuntimeError(f"{info.filename} retained symbols: {issues}")
+        return stripped
+
+    rewrite_wheel(wheel, transform)
 
 
 def split_binary(binary: Path, target: str, out_dir: Path, tools: ElfTools | None = None) -> Path:
@@ -184,6 +214,8 @@ def split_binary(binary: Path, target: str, out_dir: Path, tools: ElfTools | Non
     Used for static musl release binaries (`ci/xbuild.py::cmd_standalone`) so
     DWARF is preserved as a REL-009 sidecar rather than discarded.
     """
+    from ci.check_dist_symbols import elf_debug_sections
+
     if binary.read_bytes()[:4] != b"\x7fELF":
         raise RuntimeError(f"{binary.name} is not an ELF binary")
     tools = tools or elf_tools(target)
@@ -195,6 +227,8 @@ def split_binary(binary: Path, target: str, out_dir: Path, tools: ElfTools | Non
         debug = split_elf_debug(work, tools)
         _run([tools.objcopy, "--remove-section=.debug_gdb_scripts", str(work)])
         shutil.copyfile(debug, staged)
+        if issues := elf_debug_sections(work.read_bytes()):
+            raise RuntimeError(f"{target} retained symbols: {issues}")
         shutil.copyfile(work, binary)
     print(f"debug info: {staged} ({staged.stat().st_size:,} bytes)", flush=True)
     return staged

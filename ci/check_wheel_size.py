@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import zipfile
 from pathlib import Path
 
 # PyPI refuses any single file larger than this. It is a hard limit on the
@@ -45,6 +46,7 @@ PYPI_FILE_LIMIT_MB = 100
 # A cap set just above today's size would fail on the next dependency bump
 # and get raised without anyone thinking about it.
 RELEASE_MAX_MB = 90
+LINUX_X64_MAX_MB = 20
 
 _MB = 1024 * 1024
 
@@ -71,6 +73,19 @@ def collect_wheels(wheels: list[Path], dist_dir: Path | None) -> list[Path]:
             seen.add(key)
             unique.append(path)
     return unique
+
+
+def report_largest_members(wheel: Path) -> None:
+    """Show which payloads account for the compressed size without extracting them."""
+    try:
+        with zipfile.ZipFile(wheel) as archive:
+            entries = sorted(archive.infolist(), key=lambda entry: -entry.compress_size)
+    except zipfile.BadZipFile:
+        print(f"Invalid wheel archive: {wheel.name}", file=sys.stderr)
+        return
+    print("Largest compressed members (MiB):", file=sys.stderr)
+    for entry in entries[:5]:
+        print(f"  {entry.compress_size / _MB:.2f}  {entry.filename}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -129,16 +144,15 @@ def main(argv: list[str] | None = None) -> int:
     if over:
         print(
             f"\nFAIL: {len(over)} wheel(s) at or above the {args.max_mb:g} MB "
-            f"limit (PyPI refuses anything over {PYPI_FILE_LIMIT_MB} MB):",
+            f"project limit (PyPI default file limit: {PYPI_FILE_LIMIT_MB} MB):",
             file=sys.stderr,
         )
         for path, size in over:
             print(f"  {path.name}: {size:.1f} MB", file=sys.stderr)
+            report_largest_members(path)
         print(
-            "\nA wheel this size will be rejected at upload, and a failed "
-            "upload skips the release job -- so the tag would publish "
-            "nothing and look like it succeeded. That is #1017; fix the "
-            "size rather than raising the limit.",
+            "Release blocked before upload. Check the symbol split and payload size "
+            "with python -m ci.release_payload before tagging another version.",
             file=sys.stderr,
         )
         return 1

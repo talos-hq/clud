@@ -1,7 +1,7 @@
 """Universal wheel and sdist debug-symbol exclusion gate (REL-009, ci.yml#574).
 
 Rejects debug-symbol sidecars (`.dSYM`, `.debug`, `.pdb`, `.dwp`,
-`-symbols.tar.*`, `-symbols.zip`, `.build-id`) and embedded debug sections
+`-symbols.tar.*`, `-symbols.zip`, `.build-id`) and embedded debug sections or static symbols
 (ELF `.debug*`/`.zdebug*`, PE `.debug*`/`.zdebug*`, Mach-O `__DWARF` /
 `__debug_*`) across all wheels (Linux, macOS, Windows), sdists, and loose files
 in a PyPI upload directory.
@@ -44,6 +44,7 @@ _MACHO_32_BE = 0xFEEDFACE
 _MACHO_32_LE = 0xCEFAEDFE
 _FAT_BE = 0xCAFEBABE
 _FAT_LE = 0xBEBAFECA
+_LC_DYSYMTAB = 0x0B
 _LC_SEGMENT = 0x01
 _LC_SEGMENT_64 = 0x19
 
@@ -99,7 +100,7 @@ def _elf_section_table(data: bytes) -> ElfSectionTable:
 
 
 def elf_debug_sections(data: bytes) -> list[str]:
-    """Return `.debug*` / `.zdebug*` section names embedded in an ELF binary."""
+    """Report embedded ELF debug sections and the static symbol table."""
     table = _elf_section_table(data)
     endian = table.endian
     shoff = table.shoff
@@ -124,7 +125,7 @@ def elf_debug_sections(data: bytes) -> list[str]:
             raise ValueError("ELF section header table out of bounds")
         (name_off,) = struct.unpack_from(f"{endian}I", data, hdr)
         name = _cstr(shstrtab, name_off)
-        if name.startswith((".debug", ".zdebug")):
+        if name == ".symtab" or name.startswith((".debug", ".zdebug")):
             found.append(name)
     return found
 
@@ -173,12 +174,16 @@ def _single_macho_debug_sections(data: bytes) -> list[str]:
             break
         if (is_64 and cmd == _LC_SEGMENT_64) or (not is_64 and cmd == _LC_SEGMENT):
             found.extend(_macho_segment_debug(data, cursor, endian, is_64))
+        if cmd == _LC_DYSYMTAB and cmdsize >= 16:
+            (local_count,) = struct.unpack_from(f"{endian}I", data, cursor + 12)
+            if local_count:
+                found.append(f"{local_count} local Mach-O symbols")
         cursor += cmdsize
     return found
 
 
 def macho_debug_sections(data: bytes) -> list[str]:
-    """Return `__DWARF` segment / `__debug_*` section names in a Mach-O or fat binary."""
+    """Report local symbols and debug sections in a Mach-O or fat binary."""
     if len(data) < 8:
         return []
     (magic,) = struct.unpack_from(">I", data, 0)

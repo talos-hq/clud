@@ -13,3 +13,31 @@ description: "How per-target local lint attestations, Linux-once cross builds, P
 - **Pre-push Stop-the-Line (`PIPE-001`):** `./push` runs [`ci/push_pipeline_guard.py`](../../ci/push_pipeline_guard.py) (`CB-1..CB-6`, 5 s timeout, fail-open offline) so feature pushes halt when `main` CI or `Auto Release` is red unless `--pipeline-fix`, `CLUD_ALLOW_RED_MAIN=1`, or a `fix/ci-*` branch is active.
 - **Fleet build cache parity (`RUST-035`, `RUST-041`–`043`, `CACHE-038`):** Root `Cargo.toml` uses the canonical fleet `[profile.dev*]` block, `.cargo/config.toml` sets `rustflags = ["--cfg", "tokio_unstable"]`, `[lib] doctest = false`, and `ci.toml` declares `[publish.release] channels = ["github-release", "pypi"]`.
 - **Relaxed Merge Rules (`DD-256`):** Flake-sweep and CI-unblocker PRs fix the whole failure class in one pass and fast-track on routine CI (`--coderabbit-wait 0`). See [`docs/architecture/ci.md`](../architecture/ci.md).
+
+## Release preflight
+
+The December 2026 releases exposed a gap between testing the source and
+testing the packages we distribute.
+
+- [2.8.90](https://github.com/talos-hq/clud/actions/runs/52828864453/job/163541062172)
+  stopped during Windows ARM collection. Two nested pytest workers walked the
+  shared Temp directory and lost unrelated files. Bounding collection to each
+  fixture fixed it. A parent conftest now detects an escape deterministically.
+- [2.8.91](https://github.com/talos-hq/clud/actions/runs/52846842694/job/163616175141)
+  passed those tests and stopped almost an hour into the run. The Linux x64
+  wheel measured 21.8 MiB against a 20 MiB project cap. The old diagnostic
+  incorrectly predicted PyPI rejection. The main executable already had
+  separate debug information. Optimizing the GNU x64 release for size reduced
+  a local 2.8.92 build to 17.6 MiB without increasing the cap.
+- Checking only the job that failed first left later packaging gates untested.
+  A second blind spot was checking DWARF alone. The macOS ARM wheel still
+  held 209,072 local symbols alongside its separate dSYM.
+
+Before merging the next bump, run the tests in
+[clud-release-preflight](../../crates/clud-bin/assets/skills/clud-release-preflight/SKILL.md)
+and rehearse the real wheel from committed HEAD with
+`.venv/bin/python -m ci.release_payload`. Record the result against the SHA.
+On failure, inspect the largest compressed members and compare the final
+binary with its matching sidecar. Fix the first failure and exercise downstream
+checks locally before spending another release run. Signing, native execution,
+and public installation still need hosted evidence.

@@ -1444,10 +1444,19 @@ what a sidecar must carry. `ci/symbols.py::split_wheel` then rewrites the final
 wheel's `clud`: `objcopy --only-keep-debug` to `clud.debug`, `strip
 --strip-unneeded`, `objcopy --add-gnu-debuglink=clud.debug`. The sidecar
 keeps the static symbol table and the shipped ELF keeps its dynamic symbols.
-Shims use `--strip-debug`. The release checks reject shipped `.debug_*`
+ELF shims also use `--strip-unneeded`. The release checks reject static symbol tables and debug
 sections and enforce a 20 MiB cap on the x86_64 Linux wheel before PyPI upload.
 For that GNU target, `ci.xbuild.build_env` sets the release optimization level
 to `s` for both binary and wheel builds to limit code size.
+
+The Linux x64 rehearsal is `.venv/bin/python -m ci.release_payload`. It uses an
+isolated archive of HEAD and the same size cap as the release plan. See the
+[release retrospective](../knowledge/ci-attestations-and-stop-the-line.md#release-preflight).
+
+After staging the dSYM and before signing, `llvm-strip -x` removes Mach-O
+local symbols from both macOS scripts while retaining external symbols.
+PE files keep CodeView references to their separate PDBs. Embedded COFF
+symbols fail the release gate.
 
 MSVC always writes `clud.pdb`. Apple gets `.dSYM` from
 `CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed` in `ci/xbuild.py::build_env`,

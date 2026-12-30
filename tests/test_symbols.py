@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import tomllib
 
-from ci import build_ids, process, symbols
+from ci import build_ids, process, release_payload, symbols
 from ci.platforms import IS_LINUX
 from ci.symbols import ElfTools
 
@@ -99,6 +99,9 @@ def test_split_wheel_moves_dwarf_into_the_sidecar(tmp_path: Path) -> None:
     assert ".debug_info" in _sections(staged)
     assert ".symtab" in _sections(staged)
     assert build_ids.read_gnu_build_id(staged.read_bytes()) == build_id
+    release_payload.check_split(wheel, staged)
+    with pytest.raises(ValueError, match="matching GNU build IDs"):
+        release_payload.check_split(wheel, source)
 
     with zipfile.ZipFile(wheel) as archive:
         for name in ("clud", "clud-shim"):
@@ -107,8 +110,8 @@ def test_split_wheel_moves_dwarf_into_the_sidecar(tmp_path: Path) -> None:
             sections = _sections(shipped)
             assert ".debug_" not in sections, name
             assert (".gnu_debuglink" in sections) == (name == "clud"), name
+            assert ".symtab" not in sections, name
             if name == "clud":
-                assert ".symtab" not in sections
                 assert ".dynsym" in sections
                 assert build_ids.read_gnu_build_id(shipped.read_bytes()) == build_id
             assert (archive.getinfo(f"clud-1.0.data/scripts/{name}").external_attr >> 16) & 0o111

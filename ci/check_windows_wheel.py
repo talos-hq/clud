@@ -321,7 +321,7 @@ def pe_debug_sections(data: bytes) -> list[str]:
     strings = symbols + symbol_count * 18
     optional_size = struct.unpack_from("<H", data, coff + 16)[0]
     sections = coff + 20 + optional_size
-    found = []
+    found = ["COFF symbol table"] if symbol_count else []
     for index in range(count):
         offset = sections + index * 40
         name = data[offset : offset + 8].rstrip(b"\0")
