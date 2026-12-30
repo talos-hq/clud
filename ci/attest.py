@@ -610,6 +610,15 @@ def _partition_lanes(
     return LaneBatch(results=reused, remaining=todo)
 
 
+def _exact_gates(head: Any, policy: Any) -> set[str]:
+    """Match hosted verification. Repo.verify relaxes tree and parent checks
+    for unchanged input keys. Only the local ledger may authorize restamping.
+    """
+    from prooft.verify import verify
+
+    return set(verify(head, policy).valid)
+
+
 def pending_lanes(root: Path, names: Sequence[str]) -> list[str]:
     """Estimate work before offload. The stamping process always rechecks it."""
     import prooft
@@ -617,11 +626,12 @@ def pending_lanes(root: Path, names: Sequence[str]) -> list[str]:
 
     repo = prooft.open(root)
     policy = repo.policy()
+    head = repo.commit()
     return _partition_lanes(
         names,
         policy,
-        set(repo.verify(policy=policy).valid),
-        repo.keys(policy, repo.commit().sha),
+        _exact_gates(head, policy),
+        repo.keys(policy, head.sha),
         DirLedger(ledger_dir(root)),
         time.time(),
     ).remaining
@@ -657,9 +667,10 @@ def attest(
     if not repo.git.is_clean():
         print("attest: dirty tree: commit first, prooft attests commits", file=sys.stderr)
         return 2
-    before = repo.commit().sha
+    head = repo.commit()
+    before = head.sha
     policy = repo.policy()
-    valid_gates = set(repo.verify(policy=policy).valid)
+    valid_gates = _exact_gates(head, policy)
     keys = repo.keys(policy, before)
     ledger = DirLedger(ledger_dir(root) if ledger_root is None else ledger_root)
     partition = _partition_lanes(names, policy, valid_gates, keys, ledger, time.time())

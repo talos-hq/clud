@@ -257,6 +257,9 @@ def test_missing_installer_prompt_reports_terminal_tail_and_exit_code(
         # Wait for the child's output first (a loaded runner can take seconds to
         # start Python); only then is a short wait for the absent prompt enough.
         process.expect("catalog unavailable: HTTP 503", timeout=60)
+        if exits:
+            # The PTY can deliver the final line before Python finishes shutdown (#3670).
+            assert process.wait(timeout=scaled(10)) == 7, process.output_text
         monkeypatch.setenv("CLUD_TEST_TIMEOUT_SCALE", "1")
         with pytest.raises(AssertionError) as error:
             expect_installer_prompt(process, "Choose a clud release", timeout=0.25)

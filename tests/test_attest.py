@@ -580,6 +580,14 @@ def test_a_rebase_keeps_the_proof_only_while_inputs_match(repo: Path) -> None:
     ).stdout.strip()
     _git(repo, "checkout", "-q", rebased)
     assert str(Repo(repo).verify().state(LINT_GATE)) == "valid"
+    # Hosted verification requires exact parents. A copied trailer alone
+    # cannot authorize a new stamp even if prooft accepts unchanged inputs.
+    assert attest.pending_lanes(repo, ["rust"]) == ["rust"]
+    run = _Counting()
+    assert attest.attest(["rust"], root=repo, run=run) == 0
+    assert run.ran == ["rust"]
+    head = Repo(repo).commit()
+    assert all(a.parents == head.parents for a in Trailers.parse(head.message).attestations)
     (repo / "crates" / "x" / "src").mkdir(parents=True)
     (repo / "crates" / "x" / "src" / "lib.rs").write_text("pub fn h() {}\n", encoding="utf-8")
     _git(repo, "add", "crates")
@@ -633,6 +641,31 @@ def test_a_ledger_hit_skips_the_lane_but_still_stamps_head(repo: Path) -> None:
     assert second.ran == []
     assert _stamps(repo) == {gate: "reused" for gate in RUST_GATES}
     assert str(Repo(repo).verify().state(LINT_GATE)) == "valid"
+
+
+@pytestmark_git
+def test_tree_change_restamps_only_from_a_fresh_ledger(repo: Path) -> None:
+    from prooft.ledger import DirLedger
+    from prooft.verify import verify
+
+    r = Repo(repo)
+    r.lane("rust").run(list(PASS))
+    (repo / "README.md").write_text("docs only\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-q", "--amend", "--no-edit")
+    assert str(r.verify().state(LINT_GATE)) == "valid"
+    assert attest.pending_lanes(repo, ["rust"]) == ["rust"]
+    at = int(time.time()) - 3600
+    DirLedger(attest.ledger_dir(repo)).record(
+        "rust", r.keys(r.policy())["rust"], source="local pass", at=at
+    )
+    assert attest.pending_lanes(repo, ["rust"]) == []
+    run = _Counting()
+    assert attest.attest(["rust"], root=repo, run=run) == 0
+    assert run.ran == []
+    head = r.commit()
+    assert set(verify(head, r.policy()).valid) == set(RUST_GATES)
+    assert all(a.at == at for a in Trailers.parse(head.message).attestations)
 
 
 @pytestmark_git
