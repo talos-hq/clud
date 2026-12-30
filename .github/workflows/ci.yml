@@ -104,12 +104,12 @@ jobs:
       # re-verifies the head against the base policy before accepting a skip.
       skip_lint: ${{ steps.gate.outputs.skip_lint }}
       reuse: ${{ steps.reuse.outputs.reuse }}
-      reuse_evidence: ${{ steps.queue-proof.outputs.evidence_json || steps.reuse.outputs.evidence_json }}
-      would_reuse: ${{ steps.reuse.outputs.would_reuse }}
-      reuse_reason: ${{ steps.reuse.outputs.reason }}
-      reuse_pr: ${{ steps.reuse.outputs.pr }}
-      reuse_run_url: ${{ steps.reuse.outputs.run_url }}
-      reuse_tree: ${{ steps.reuse.outputs.tree }}
+      reuse_evidence: ${{ steps.reuse.outputs.evidence_json || steps.queue-proof.outputs.evidence_json }}
+      would_reuse: ${{ steps.reuse.outputs.would_reuse || steps.queue-proof.outputs.would_reuse }}
+      reuse_reason: ${{ steps.reuse.outputs.reason || steps.queue-proof.outputs.reason }}
+      reuse_pr: ${{ steps.reuse.outputs.pr || steps.queue-proof.outputs.pr }}
+      reuse_run_url: ${{ steps.reuse.outputs.run_url || steps.queue-proof.outputs.run_url }}
+      reuse_tree: ${{ steps.reuse.outputs.tree || steps.queue-proof.outputs.tree }}
     steps:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -197,7 +197,7 @@ jobs:
         if: ${{ fromJSON(steps.preplan.outputs.preplan).need_ci_lint }}
         with:
           repository: forge-ci/ci.yml
-          ref: 80df3bd5d81d5c3ccf9a825f33eeaa7e55e65ba6
+          ref: 362cb6e8e6a3348d26be9939dba2689a7e8cab6a
           path: .ci-lint
           filter: blob:none
           persist-credentials: false
@@ -227,10 +227,8 @@ jobs:
               git fetch --no-tags --quiet origin "refs/pull/${BASH_REMATCH[1]}/head" || true
             fi
           fi
-          # #3633: load_workflows_at(repo, base_sha) needs every base workflow
-          # blob plus a YAML parser (PyYAML or yq); forge-quick ships stdlib
-          # python + uv only, so hydrate missing workflow blobs and run with
-          # --with pyyaml when no YAML parser is preinstalled.
+          # Hydrate immutable base workflows in one fetch. The pinned verifier
+          # includes a fail-closed stdlib parser for images without YAML tools.
           if [ -n "${BASE_SHA:-}" ]; then
             if ! git cat-file -e "$BASE_SHA^{commit}"; then
               git fetch --no-tags --quiet origin "$BASE_SHA" || git fetch --no-tags --quiet "https://github.com/$GITHUB_REPOSITORY" "$BASE_SHA"
@@ -240,13 +238,7 @@ jobs:
               git fetch --no-tags --quiet origin "${missing_blobs[@]}" || git fetch --no-tags --quiet "https://github.com/$GITHUB_REPOSITORY" "${missing_blobs[@]}" || true
             fi
           fi
-          if python -c "import importlib.util, shutil, sys; sys.exit(0 if (importlib.util.find_spec('yaml') or shutil.which('yq')) else 1)"; then
-            PYTHONPATH=.ci-lint python -P -m ci_lint local-gate verify --repo . --trust --github-output
-          elif python -c "import shutil, sys; sys.exit(0 if shutil.which('uv') else 1)"; then
-            PYTHONPATH=.ci-lint uv run --no-project --python "$(command -v python)" --with pyyaml --no-build python -P -m ci_lint local-gate verify --repo . --trust --github-output
-          else
-            PYTHONPATH=.ci-lint python -P -m ci_lint local-gate verify --repo . --trust --github-output
-          fi
+          PYTHONPATH=.ci-lint python -P -m ci_lint local-gate verify --repo . --trust --github-output
       - name: Resolve CI mode and candidate SHA
         id: mode
         env:
@@ -258,11 +250,20 @@ jobs:
           PROVENANCE_VERIFIED: ${{ env.PROVENANCE_VERIFIED }}
           SKIP_HOSTED_MACOS: ${{ inputs.skip_hosted_macos && 'true' || 'false' }}
         run: python -m ci.ci_matrix
+      - name: Check exact queue results on main
+        id: queue-proof
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.candidate_sha
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PYTHONPATH: .ci-lint
+        run: |
+          python -P -m ci_lint reuse-check --workflow ci.yml --mode enforce --queue-evidence --github-output --out queue-proof.json \
+            --max-age-hours 12 --required-job queue-rust --required-job queue-python --required-job queue-policy --required-job 'CI OK'
       - name: Default-branch reuse (enforce)
         id: reuse
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
-          CHECK_REUSE: ${{ fromJSON(steps.preplan.outputs.preplan).check_default_branch_reuse }}
+          CHECK_REUSE: ${{ steps.queue-proof.outputs.reuse != 'true' && fromJSON(steps.preplan.outputs.preplan).check_default_branch_reuse }}
           GITHUB_TOKEN: ${{ github.token }}
           DELL_POOL: ${{ fromJSON(steps.preplan.outputs.preplan).dell_pool }}
         run: |
@@ -286,15 +287,6 @@ jobs:
             )
           fi
           PYTHONPATH=.ci-lint python -m ci_lint reuse-check "${args[@]}"
-      - name: Check exact queue results on main
-        id: queue-proof
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.candidate_sha && steps.reuse.outputs.reuse != 'true'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          PYTHONPATH: .ci-lint
-        run: |
-          python -P -m ci_lint reuse-check --workflow ci.yml --mode enforce --queue-evidence --github-output --out queue-proof.json \
-            --max-age-hours 12 --required-job queue-rust --required-job queue-python --required-job queue-policy --required-job 'CI OK'
       - name: Compute typed CI plan
         id: plan
         env:
@@ -360,7 +352,9 @@ jobs:
           FORGE_JOB_STATUS: ${{ job.status }}
         run: |
           if [ "${FORGE_CACHE_MODE:-}" = node ]; then soldr daemon stop || true; fi
-          uv run --no-project --python 3.13 python -m ci.forge_env release --runner-temp "$RUNNER_TEMP"
+          py=(uv run --no-project --python 3.13 python)
+          if [[ -n "${FORGE_CACHE_PYTHON:-}" ]]; then py=("$FORGE_CACHE_PYTHON"); fi
+          "${py[@]}" -m ci.forge_env release --runner-temp "$RUNNER_TEMP"
 
   queue-python:
     needs: static
@@ -392,7 +386,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: forge-ci/ci.yml
-          ref: 80df3bd5d81d5c3ccf9a825f33eeaa7e55e65ba6
+          ref: 362cb6e8e6a3348d26be9939dba2689a7e8cab6a
           path: .ci-lint
           filter: blob:none
           persist-credentials: false
@@ -426,7 +420,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: forge-ci/ci.yml
-          ref: 80df3bd5d81d5c3ccf9a825f33eeaa7e55e65ba6
+          ref: 362cb6e8e6a3348d26be9939dba2689a7e8cab6a
           path: .ci-lint
           filter: blob:none
           persist-credentials: false
@@ -726,7 +720,7 @@ jobs:
   pre-build-gate:
     name: Gate Build and Dylint lanes
     needs: [static, cache-maint, pool-builds]
-    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_build_linux_x64 }}
+    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_pre_build_gate }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     env:
@@ -1172,6 +1166,7 @@ jobs:
     name: CI OK
     if: always()
     env:
+      PYTHONDONTWRITEBYTECODE: "1"
       RUN_PRECHECK: ${{ fromJSON(needs.static.outputs.plan || '{}').run_build_linux_x64 }}
     outputs:
       plan: ${{ steps.verify.outputs.plan }}
@@ -1258,7 +1253,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: forge-ci/ci.yml
-          ref: 80df3bd5d81d5c3ccf9a825f33eeaa7e55e65ba6
+          ref: 362cb6e8e6a3348d26be9939dba2689a7e8cab6a
           path: .ci-lint
           filter: blob:none
           persist-credentials: false
@@ -1268,7 +1263,7 @@ jobs:
             /pyproject.toml
           sparse-checkout-cone-mode: false
       - name: Set up uv
-        if: steps.superseded.outputs.superseded != 'true'
+        if: steps.superseded.outputs.superseded != 'true' && env.RUN_PRECHECK == 'true'
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false
@@ -1319,12 +1314,12 @@ jobs:
           fi
           printf '%s\n' "$RESULTS" >needs.json
           printf '%s\n' "${REUSE_EVIDENCE:-null}" >reuse-check.json
-          uv run --no-project --python '>=3.11' python -m ci.ci_plan gate-plan \
+          python -m ci.ci_plan gate-plan \
             --needs needs.json --reuse reuse-check.json --out gate-plan.json
-          PYTHONPATH=.ci-lint uv run --no-project --python 3.13 --with pyyaml --no-build python -P -m ci_lint gate \
+          PYTHONPATH=.ci-lint python -P -m ci_lint gate \
             --repo . --plan gate-plan.json --attested-workflow ci.yml --needs needs.json \
             --default-branch-reuse reuse-check.json --event "$GITHUB_EVENT_PATH"
-          uv run --no-project --python '>=3.11' python -m ci.ci_plan ci-ok-plan \
+          python -m ci.ci_plan ci-ok-plan \
             --needs needs.json --verified
 
   auto-tag:
@@ -1443,7 +1438,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: forge-ci/ci.yml
-          ref: 80df3bd5d81d5c3ccf9a825f33eeaa7e55e65ba6
+          ref: 362cb6e8e6a3348d26be9939dba2689a7e8cab6a
           path: .ci-lint
           filter: blob:none
           persist-credentials: false

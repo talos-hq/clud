@@ -32,11 +32,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from running_process import RunningProcess
 
 from ci import process
+from ci.attest_steps import REPORT_ENV, step_report_problem
 from ci.ci_types import EnvDict
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,7 +51,7 @@ DYLINT_TOOLCHAIN = "nightly-2026-11-13"
 # a nested tool sees. SOLDR_PORCELAIN replaces the stdout of the `cargo
 # metadata` cargo-dylint runs through soldr's shim, so Dylint finds "No
 # libraries" and exits 0 without linting anything.
-HOST_ONLY_ENV = ("SOLDR_PORCELAIN",)
+HOST_ONLY_ENV = ("SOLDR_PORCELAIN", REPORT_ENV, "SOLDR_REMOTE_BUILD")
 
 
 # soldr's verdict ledger stays on (DD-228): a replay re-prints the recorded
@@ -277,6 +279,7 @@ class StepRun:
 class GuardedStepRun:
     returncode: int
     problem: str | None
+    replay: bool = False
 
 
 @dataclass(frozen=True)
@@ -312,6 +315,19 @@ def _run_step(step: Step, env: dict[str, str]) -> StepRun:
     return StepRun(returncode=_wait_rc(proc), lines=lines)
 
 
+def _lint_attempt(step: Step, env: dict[str, str], libraries: frozenset[str]) -> GuardedStepRun:
+    # Every run and retry owns a new report. An inherited file cannot attest HEAD.
+    with TemporaryDirectory(prefix="clud-lint-") as scratch:
+        report = Path(scratch).resolve() / "steps.json"
+        result = _run_step(step, {**env, REPORT_ENV: str(report)})
+        if result.returncode:
+            return GuardedStepRun(result.returncode, None)
+        problem = dylint_pass_problem(result.lines, libraries) or step_report_problem(
+            report, POLICY
+        )
+        return GuardedStepRun(0, problem, any(_VERDICT_REPLAY in line for line in result.lines))
+
+
 def _guarded_step(
     name: str, step: Step, env: dict[str, str], libraries: frozenset[str]
 ) -> GuardedStepRun:
@@ -320,15 +336,16 @@ def _guarded_step(
     A replayed verdict that the guard rejects is rerun once with the ledger
     off, so a poisoned record costs a real run instead of a failed lane.
     """
-    run_res = _run_step(step, env)
-    if run_res.returncode != 0 or not step.dylint_guard:
-        return GuardedStepRun(returncode=run_res.returncode, problem=None)
-    problem = dylint_pass_problem(run_res.lines, libraries)
-    if problem and any(_VERDICT_REPLAY in line for line in run_res.lines):
-        print(f"attest: lane {name}: replayed verdict rejected ({problem}); rerunning", flush=True)
-        run_res = _run_step(step, {**env, "SOLDR_VERDICTS": "off"})
-        problem = dylint_pass_problem(run_res.lines, libraries) if run_res.returncode == 0 else None
-    return GuardedStepRun(returncode=run_res.returncode, problem=problem)
+    if not step.dylint_guard:
+        return GuardedStepRun(returncode=_run_step(step, env).returncode, problem=None)
+    attempt = _lint_attempt(step, env, libraries)
+    if attempt.problem and attempt.replay:
+        print(
+            f"attest: lane {name}: replayed verdict rejected ({attempt.problem}); rerunning",
+            flush=True,
+        )
+        return _lint_attempt(step, {**env, "SOLDR_VERDICTS": "off"}, libraries)
+    return attempt
 
 
 def exec_lane(
@@ -371,6 +388,7 @@ class LaneResult:
     secs: int
     reused: bool = False
     outcome_kind: OutcomeKind = OutcomeKind.OK
+    proof_at: int | None = None
 
     def __post_init__(self) -> None:
         if self.code != 0 and self.outcome_kind is OutcomeKind.OK:
@@ -410,7 +428,22 @@ def run_remote_soldr_host_lint(todo: Sequence[str], log_dir: Path = LOG_DIR) -> 
         f"attest: paired soldr remote lint for {', '.join(covered)}: {shlex.join(argv)}",
         flush=True,
     )
-    proc = RunningProcess(argv, cwd=ROOT, env=_remote_soldr_env(os.environ))
+    with TemporaryDirectory(prefix="clud-paired-") as scratch:
+        report = Path(scratch).resolve() / "steps.json"
+        return _run_paired(todo, covered, argv, log, started, report)
+
+
+def _run_paired(
+    todo: Sequence[str],
+    covered: list[str],
+    argv: list[str],
+    log: Path,
+    started: float,
+    report: Path,
+) -> LaneBatch:
+    env = _remote_soldr_env(os.environ)
+    env[REPORT_ENV] = str(report)
+    proc = RunningProcess(argv, cwd=ROOT, env=env)
     lines: list[str] = []
     with log.open("w", encoding="utf-8", errors="replace") as handle:
         for line in proc.line_iter(timeout=None):
@@ -446,10 +479,11 @@ def run_remote_soldr_host_lint(todo: Sequence[str], log_dir: Path = LOG_DIR) -> 
     completed: list[LaneResult] = []
     for name in covered:
         if name == "rust":
-            # Remote Forge CI sessions emit `Forge CI lint attestation:`; local
-            # fallbacks must pass the Dylint library-load guard.
-            remote_attested = any("Forge CI lint attestation:" in line for line in lines)
-            problem = None if remote_attested else dylint_pass_problem(lines, dylint_libraries())
+            # A v1 receipt path says nothing about target coverage. Only the
+            # local fallback emits a complete report from this invocation.
+            problem = step_report_problem(report, POLICY) or dylint_pass_problem(
+                lines, dylint_libraries()
+            )
             if problem:
                 print(
                     f"attest: remote-soldr rust rejected ({problem}); falling back to lane",
@@ -570,7 +604,7 @@ def _partition_lanes(
             print(
                 f"attest: lane {name} skipped: key {key[:12]} passed ({proof.source})", flush=True
             )
-            reused.append(LaneResult(name, 0, 0, reused=True))
+            reused.append(LaneResult(name, 0, 0, reused=True, proof_at=int(proof.at)))
         else:
             todo.append(name)
     return LaneBatch(results=reused, remaining=todo)
@@ -648,16 +682,15 @@ def attest(
         if result.code != 0:
             continue
         via = "reused" if result.reused else "run"
-        repo.lane(result.name, policy=policy).record(secs=result.secs, via=via)
+        repo.lane(result.name, policy=policy).record(secs=result.secs, via=via, at=result.proof_at)
         if not result.reused and keys.get(result.name):
             ledger.record(result.name, keys[result.name], source=f"local run on {before[:12]}")
     failed = [r.name for r in results if r.code != 0]
-    if root == ROOT:
-        _prooft("verify")
+    verification = _prooft("verify") if root == ROOT else 0
     if failed:
         print(f"attest: not attested (CI runs them): {', '.join(failed)}", file=sys.stderr)
         return 1
-    return 0
+    return verification
 
 
 def _print_lanes(table: dict[str, tuple[Step, ...]]) -> int:

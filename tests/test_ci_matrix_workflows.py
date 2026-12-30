@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 from textwrap import dedent
 
@@ -323,6 +324,55 @@ def test_python_sync_finishes_before_starting_the_soldr_cache_daemon() -> None:
         < setup.index("run: bash ci/sync_build_python.sh")
         < setup.index("- name: Setup soldr")
     )
+
+
+@pytest.mark.skipif(not IS_LINUX, reason="Linux queue shell contract")
+@pytest.mark.parametrize("available", [True, False])
+def test_queue_cache_python_avoids_download_when_available(tmp_path: Path, available: bool) -> None:
+    """#3664: only bootstrap uv for queue cache handling on a cold Python host."""
+    setup = CI_YML.parent.parent / "actions" / "setup-build" / "action.yml"
+    steps = yaml.safe_load(setup.read_text(encoding="utf-8"))["runs"]["steps"]
+    uv = next(step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@"))
+    assert uv.get("if") == "steps.cache-python.outputs.found != 'true'"
+    detect = next(step for step in steps if step.get("id") == "cache-python")
+    assert detect["if"] == "inputs.ci-tests == 'true' && inputs.sync-python == 'false'"
+    output = tmp_path / "output"
+    env_file = tmp_path / "env"
+    log = tmp_path / "log"
+    bash = shutil.which("bash")
+    assert bash is not None
+    for name in ("python", "uv"):
+        shim = tmp_path / name
+        shim.write_text(
+            f"#!{bash}\nif [[ $1 == -I ]]; then exit {int(not available)}; fi\n"
+            f'echo "{name} $*" >> "$LOG"\n'
+            'if [[ "$*" == *select-moves-cache ]]; then exit 1; fi\n',
+            encoding="utf-8",
+        )
+        shim.chmod(0o755)
+    env = _env.snapshot() | {
+        "PATH": str(tmp_path),
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_ENV": str(env_file),
+        "SYNC_PYTHON": "false",
+        "LOG": str(log),
+    }
+    process.run([bash, "-ec", detect["run"]], check=True, env=_env.child_env(env))
+    if available:
+        assert output.read_text().strip() == "found=true"
+        assert env_file.read_text().strip() == f"FORGE_CACHE_PYTHON={tmp_path}/python"
+        env["FORGE_CACHE_PYTHON"] = str(tmp_path / "python")
+    else:
+        assert not output.exists()
+    for name in ("Probe Forge node cache", "Select shared Forge node cache domain"):
+        shell = next(step["run"] for step in steps if step.get("name") == name)
+        shell = shell.replace("${{ runner.temp }}", str(tmp_path))
+        process.run([bash, "-ec", shell], check=True, env=_env.child_env(env))
+    prefix = "python" if available else "uv run --no-project --python 3.13 python"
+    calls = log.read_text().splitlines()
+    assert len(calls) == 3
+    for line, operation in zip(calls, ("probe", "select-moves-cache", "select"), strict=True):
+        assert line.startswith(f"{prefix} -m ci.forge_env {operation}")
 
 
 @pytest.mark.skipif(not IS_LINUX, reason="Dell runner shell contract")

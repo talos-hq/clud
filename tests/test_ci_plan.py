@@ -663,7 +663,7 @@ def test_linux_x64_integration_and_harness_route_to_hosted_ubuntu_not_dell_pool(
     assert post_linux.harness_runner == '"ubuntu-24.04"'
 
 
-def test_static_checkout_hydrates_workflows_and_pyyaml_for_gate_010() -> None:
+def test_static_checkout_hydrates_workflows_without_installs_for_gate_010() -> None:
     """#3633: [GATE-010] needs full .github/workflows/ blobs + YAML parser on forge-quick."""
     repo_root = Path(__file__).resolve().parents[1]
     ci_yml = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -679,8 +679,8 @@ def test_static_checkout_hydrates_workflows_and_pyyaml_for_gate_010() -> None:
     )[0]
     assert "BASE_SHA:" in verify_step
     assert ".github/workflows" in verify_step
-    assert "--with pyyaml" in verify_step
-    assert "--with pyyaml --no-build python -P -m ci_lint local-gate" in verify_step
+    assert "uv run" not in verify_step
+    assert "PYTHONPATH=.ci-lint python -P -m ci_lint local-gate" in verify_step
     assert "ci_lint local-gate verify --repo . --trust --github-output" in verify_step
 
 
@@ -701,6 +701,9 @@ def test_ci_ok_uses_shallow_ci_lint_checkout_instead_of_uvx_git_clone() -> None:
     assert "ci_lint precheck --local --repo ." in ci_ok
     assert "python -P -m ci_lint gate" in ci_ok
     assert "--with ./.ci-lint" not in ci_ok
+    setup = ci_ok.split("- name: Set up uv", 1)[1].split("uses:", 1)[0]
+    assert "env.RUN_PRECHECK == 'true'" in setup
+    assert "uv run" not in ci_ok.split("- name: Check results", 1)[1]
 
 
 def test_setup_build_matches_soldr_queue_bootstrap() -> None:
@@ -783,3 +786,29 @@ def test_queue_uses_private_home_and_preserves_shared_toolchains() -> None:
     assert ci_ok.count("uses: actions/checkout@") == 2
     assert ci_ok.index("Checkout verified source") < ci_ok.index("python -m ci.ci_ok_attempt")
     assert workflow.count("!/ci_lint/tests/") == 3
+
+
+def test_changed_dylints_require_queue_ui_tests_without_product_build() -> None:
+    inp = replace(
+        _plan_input(event_name="merge_group", skip_lint=True, dylints_changed=True),
+        repository="org/repo",
+    )
+    plan = compute_ci_plan(inp)
+    assert plan.run_dylint_crates
+    assert not plan.run_build_linux_x64
+    needs = {
+        "static": {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}},
+        "pool-builds": {"result": "skipped"},
+        "cache-maint": {"result": "skipped"},
+    }
+    gate = evaluate_pre_build_gate(needs, forge_pool_labels="")
+    assert gate.allow_dylint_crates
+    assert not gate.allow_build_linux_x64
+    required = compute_ci_ok_gate_plan(needs)["required_jobs"]
+    assert isinstance(required, list)
+    assert "dylint-crates" in required
+    workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    gate_job = workflow.split("\n  pre-build-gate:\n", 1)[1].split("runs-on:", 1)[0]
+    assert plan.run_pre_build_gate
+    assert ".run_pre_build_gate" in gate_job
+    assert not compute_ci_plan(replace(inp, dylints_changed=False)).run_dylint_crates

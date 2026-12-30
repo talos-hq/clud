@@ -1,6 +1,6 @@
 schema = 3
 profile = "rust-pypi-app"
-# Exact ci-lint commit precheck runs (forge-ci/ci.yml@80df3bd5, talos-hq/clud#3640).
+# Exact ci-lint commit precheck runs (forge-ci/ci.yml@362cb6e8, forge-ci/ci.yml#808).
 # Carries:
 #   - GEN-039: a new direct linter call outside `soldr lint` fails (DD-257);
 #     GEN-004 and GATE-020 accept Ruff run by soldr.
@@ -16,7 +16,7 @@ profile = "rust-pypi-app"
 #     harmonization.
 # `pool-select` is pinned separately in the workflows: the Dell runners allowlist
 # that commit.
-linter  = "forge-ci/ci.yml@80df3bd5d81d5c3ccf9a825f33eeaa7e55e65ba6"
+linter  = "forge-ci/ci.yml@362cb6e8e6a3348d26be9939dba2689a7e8cab6a"
 
 [repo]
 visibility = "public"

@@ -24,6 +24,8 @@ from enum import Enum
 from pathlib import Path
 from typing import cast
 
+from ci.ci_ok_attempt import verify_main_reuse
+from ci.ci_types import JsonValue
 from ci.run_tests_plan import TestSuite, compute_timeout_minutes
 from ci.workflow_plan_dsl import (
     GithubFileEntry,
@@ -135,6 +137,7 @@ class CiPlan:
     run_lint_pool: bool
     run_lint: bool
     run_dylint_crates: bool
+    run_pre_build_gate: bool
     run_build_linux_x64: bool
     run_test_linux_x64_integration: bool
     run_test_linux_x64_harness: bool
@@ -377,7 +380,8 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         run_cache_maint=is_main_push and (not is_candidate),
         run_lint_pool=run_lint,
         run_lint=run_lint,
-        run_dylint_crates=run_builds and inp.dylints_changed,
+        run_dylint_crates=(run_builds or queue_tests) and inp.dylints_changed,
+        run_pre_build_gate=run_builds or (queue_tests and inp.dylints_changed),
         run_build_linux_x64=run_builds,
         run_test_linux_x64_integration=run_builds and run_integration,
         run_test_linux_x64_harness=run_builds and run_harness,
@@ -769,14 +773,16 @@ def _cmd_gate(stage_raw: str, out_path: str | None) -> int:
 # stringly: edge
 def _cmd_gate_plan(needs_path: Path, reuse_path: Path | None, out_path: Path) -> int:
     needs = parse_needs_json(needs_path.read_text(encoding="utf-8"))
-    reuse_doc: object = None
+    reuse_doc: JsonValue = None
     if reuse_path is not None and reuse_path.is_file():
         text = reuse_path.read_text(encoding="utf-8").strip()
         if text and text != "null":
             reuse_doc = json.loads(text)
-    gate_plan = compute_ci_ok_gate_plan(
-        needs, reuse_doc=reuse_doc, push_sha=os.environ.get("GITHUB_SHA", "").strip()
-    )
+    env = os.environ
+    sha = env.get("GITHUB_SHA", "").strip()
+    gate_plan = compute_ci_ok_gate_plan(needs, reuse_doc=reuse_doc, push_sha=sha)
+    if need_plan(needs, "static").get("queue_reuse") is True:
+        verify_main_reuse(reuse_doc, sha, env)
     out_path.write_text(json.dumps(gate_plan, separators=(",", ":")) + "\n", encoding="utf-8")
     return 0
 

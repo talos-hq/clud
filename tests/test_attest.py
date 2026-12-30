@@ -21,7 +21,9 @@ import re
 import shlex
 import shutil
 import sys
+import time
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 from prooft import Repo
@@ -127,15 +129,110 @@ def test_rust_lane_formats_the_dylint_crates_the_hosted_job_formats() -> None:
         assert "RUSTUP_TOOLCHAIN" in step.unset
 
 
-@pytest.mark.parametrize("fmt_code", [0, 1])
+class StepRow(TypedDict, total=False):
+    tool: str
+    target: str
+    gate: str
+    args: list[str]
+    status: str
+    exit_code: int
+
+
+def _step_report() -> list[StepRow]:
+    return [
+        {
+            "tool": "fmt",
+            "args": ["fmt", "--all", "--", "--check"],
+            "status": "passed",
+            "exit_code": 0,
+        },
+        *[
+            {
+                "tool": tool,
+                "target": target,
+                "gate": f"rust/{target}/{tool}",
+                "args": [tool, "--workspace", "--all-targets"],
+                "status": "passed",
+                "exit_code": 0,
+            }
+            for target in SHIPPED_TARGETS
+            for tool in ("clippy", "dylint")
+        ],
+    ]
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "missing",
+        "partial",
+        "duplicate",
+        "wrong-target",
+        "narrow",
+        "skipped",
+        "no-fmt",
+        "exit",
+        "ok",
+    ],
+)
+def test_rust_requires_a_fresh_complete_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, problem: str
+) -> None:
+    report = _step_report()
+    report.insert(
+        1,
+        {
+            "tool": "bash",
+            "args": ["lint", "--static-only", "--within-soldr-lint"],
+            "status": "passed",
+            "exit_code": 0,
+        },
+    )
+    inherited = tmp_path / "stale.json"
+    inherited.write_text(json.dumps(_step_report()), encoding="utf-8")
+    if problem == "partial":
+        report.pop()
+    elif problem == "duplicate":
+        report.append(report[-1])
+    elif problem == "wrong-target":
+        report[-1]["target"] = SHIPPED_TARGETS[0]
+    elif problem == "narrow":
+        report[-1]["args"] = ["dylint", "--lib"]
+    elif problem == "skipped":
+        report[-1]["status"] = "skipped"
+    elif problem == "no-fmt":
+        report.pop(0)
+    elif problem == "exit":
+        report[-1]["exit_code"] = 1
+
+    def fake_run(_step: attest.Step, env: dict[str, str]) -> attest.StepRun:
+        assert "SOLDR_REMOTE_BUILD" not in env
+        if problem != "missing":
+            Path(env["SOLDR_LINT_STEP_REPORT_PATH"]).write_text(
+                json.dumps(report), encoding="utf-8"
+            )
+        return attest.StepRun(0, REAL_DYLINT)
+
+    monkeypatch.setattr(attest, "_run_step", fake_run)
+    env = {"SOLDR_LINT_STEP_REPORT_PATH": str(inherited), "SOLDR_REMOTE_BUILD": "1"}
+    result = attest.exec_lane("rust", attest.lanes()["rust"][:1], environ=env, libraries=LIBS)
+    assert result == (0 if problem == "ok" else 1)
+    assert json.loads(inherited.read_text(encoding="utf-8")) == _step_report()
+
+
+@pytest.mark.parametrize("fmt_code", [0, 1, None])
 def test_a_paired_remote_lint_still_checks_dylint_formatting(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fmt_code: int
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fmt_code: int | None
 ) -> None:
     class Remote:
-        def __init__(self, *_args: object, **_kwargs: object) -> None: ...
+        def __init__(self, *_args: object, env: dict[str, str], **_kwargs: object) -> None:
+            if fmt_code is not None and "SOLDR_LINT_STEP_REPORT_PATH" in env:
+                Path(env["SOLDR_LINT_STEP_REPORT_PATH"]).write_text(
+                    json.dumps(_step_report()), encoding="utf-8"
+                )
 
         def line_iter(self, timeout: float | None) -> list[str]:
-            return ["Forge CI lint attestation: ok"]
+            return ["Forge CI lint attestation: ok"] if fmt_code is None else REAL_DYLINT
 
         def wait(self) -> int:
             return 0
@@ -144,11 +241,16 @@ def test_a_paired_remote_lint_still_checks_dylint_formatting(
 
     def finish(_name: str, steps: tuple[attest.Step, ...]) -> int:
         ran.append(steps)
-        return fmt_code
+        return fmt_code or 0
 
     monkeypatch.setattr(attest, "RunningProcess", Remote)
     monkeypatch.setattr(attest, "exec_lane", finish)
     batch = attest.run_remote_soldr_host_lint(["rust"], tmp_path)
+    if fmt_code is None:
+        assert batch.remaining == ["rust"]
+        assert batch.results == []
+        assert not ran
+        return
     assert batch.remaining == []
     assert [result.code for result in batch.results] == [fmt_code]
     assert ran == [attest.lanes()["rust"][1:]]
@@ -298,11 +400,19 @@ def test_guard_libraries_are_the_workspace_dylint_libraries() -> None:
     assert attest.dylint_libraries() == LIBS
 
 
+def _emit_report() -> str:
+    return (
+        "import os; from pathlib import Path; "
+        "Path(os.environ['SOLDR_LINT_STEP_REPORT_PATH']).write_text("
+        f"{json.dumps(_step_report())!r}, encoding='utf-8'); "
+    )
+
+
 def test_a_hollow_dylint_pass_that_exits_zero_fails_its_lane(tmp_path: Path) -> None:
     script = "; ".join(f"print({line!r})" for line in HOLLOW_DYLINT)
     step = attest.Step((sys.executable, "-c", script), dylint_guard=True)
     assert attest.exec_lane("rust", (step,), libraries=LIBS) == 1
-    real = "; ".join(f"print({line!r})" for line in REAL_DYLINT)
+    real = _emit_report() + "; ".join(f"print({line!r})" for line in REAL_DYLINT)
     step = attest.Step((sys.executable, "-c", real), dylint_guard=True)
     assert attest.exec_lane("rust", (step,), libraries=LIBS) == 0
 
@@ -312,7 +422,7 @@ def test_a_rejected_replay_is_rerun_with_the_ledger_off(tmp_path: Path) -> None:
     not a failed lane: the rerun sees SOLDR_VERDICTS=off and real output."""
     replay = [*HOLLOW_DYLINT, "soldr: dylint skipped: inputs match a passing run (verdict k)"]
     script = (
-        "import os\n"
+        _emit_report() + "import os\n"
         f"lines = {REAL_DYLINT!r} if os.environ.get('SOLDR_VERDICTS') == 'off' else {replay!r}\n"
         "print('\\n'.join(lines))\n"
     )
@@ -523,6 +633,35 @@ def test_a_ledger_hit_skips_the_lane_but_still_stamps_head(repo: Path) -> None:
     assert second.ran == []
     assert _stamps(repo) == {gate: "reused" for gate in RUST_GATES}
     assert str(Repo(repo).verify().state(LINT_GATE)) == "valid"
+
+
+@pytestmark_git
+def test_reusing_a_ledger_entry_preserves_its_original_expiry(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from prooft.ledger import DirLedger
+
+    at = int(time.time()) - 23 * 3600
+    ledger = attest.ledger_dir(repo)
+    r = Repo(repo)
+    DirLedger(ledger).record("rust", r.keys(r.policy())["rust"], source="prior pass", at=at)
+    run = _Counting()
+    assert attest.attest(["rust"], root=repo, run=run) == 0
+    assert not run.ran
+    assert str(r.verify(now=at + 25 * 3600).state(LINT_GATE)) == "stale"
+    monkeypatch.setattr(time, "time", lambda: at + 25 * 3600)
+    assert attest.pending_lanes(repo, ["rust"]) == ["rust"]
+    assert attest.attest(["rust"], root=repo, run=run) == 0
+    assert run.ran == ["rust"]
+
+
+@pytestmark_git
+def test_final_verification_failure_fails_the_attestation(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(attest, "ROOT", repo)
+    monkeypatch.setattr(attest, "_prooft", lambda *_: 1)
+    assert attest.attest(["rust"], root=repo, run=_Counting()) != 0
 
 
 @pytestmark_git

@@ -241,3 +241,48 @@ def test_fetch_repo_json_retries_transient_502(monkeypatch: pytest.MonkeyPatch) 
     assert data == {"ok": True}
     assert calls == 2
     assert sleeps == [1.0]
+
+
+def test_queue_proof_binds_live_jobs_to_one_run() -> None:
+    sha = "a" * 40
+    names = ["queue-rust", "queue-python", "queue-policy", "CI OK"]
+    rows = [
+        {"name": name, "job_id": i, "run_id": 99, "conclusion": "success"}
+        for i, name in enumerate(names, 1)
+    ]
+    proof = {"run_id": 99, "jobs": rows}
+    live = [
+        {**row, "id": row["job_id"], "head_sha": sha, "completed_at": "2026-12-30T10:25:00Z"}
+        for row in rows
+    ]
+
+    def fetch(path: str) -> JsonValue:
+        if path == "actions/runs/99":
+            return {
+                "event": "merge_group",
+                "head_sha": sha,
+                "conclusion": "success",
+                "path": ".github/workflows/ci.yml",
+                "head_repository": {"full_name": "org/repo"},
+            }
+        assert path.startswith("actions/runs/99/jobs?filter=latest")
+        return json.loads(json.dumps({"jobs": live}))
+
+    from datetime import datetime
+
+    now = datetime.fromisoformat("2026-12-30T11:00:00Z")
+    attempt.verify_queue_proof(proof, sha, "org/repo", fetch, now)
+    for invalid in (rows[:-1], rows + rows[:1], [{**rows[0], "run_id": 42}, *rows[1:]]):
+        with pytest.raises(ValueError, match="queue"):
+            attempt.verify_queue_proof({**proof, "jobs": invalid}, sha, "org/repo", fetch, now)
+    for change in (
+        {"conclusion": "failure"},
+        {"head_sha": "b" * 40},
+        {"run_id": 42},
+        {"id": 1},
+        {"completed_at": "2026-12-28T11:00:00Z"},
+    ):
+        live[-1] = {**live[-1], **change}
+        with pytest.raises(ValueError, match="queue"):
+            attempt.verify_queue_proof(proof, sha, "org/repo", fetch, now)
+        live[-1] = {**rows[-1], "id": 4, "head_sha": sha, "completed_at": "2026-12-30T10:25:00Z"}

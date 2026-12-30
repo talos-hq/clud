@@ -23,6 +23,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from http.client import HTTPException
 from typing import Protocol, cast
@@ -31,6 +32,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from ci.ci_types import JsonValue
+from ci.workflow_plan_dsl import NeedResult, WorkflowEvent
 
 
 class JobConclusion(Enum):
@@ -286,6 +288,77 @@ def config_from_env(env: Mapping[str, str]) -> AttemptConfig:
         token=token,
         allow_superseded=allow_superseded,
         api_base=api_base,
+    )
+
+
+_QUEUE_JOBS = frozenset({"queue-rust", "queue-python", "queue-policy", "CI OK"})
+
+
+@dataclass(frozen=True)
+class QueueJob:
+    name: str
+    job_id: int
+
+
+def _queue_job_ids(rows: list[ApiObject], run_id: int, *, live: bool) -> frozenset[QueueJob]:
+    ids: dict[str, int] = {}
+    for row in rows:
+        name = row.get("name")
+        if not isinstance(name, str) or name not in _QUEUE_JOBS:
+            if live:
+                continue
+            raise ValueError("unexpected queue job")
+        job_id = row.get("id" if live else "job_id")
+        if (
+            type(job_id) is not int
+            or job_id <= 0
+            or row.get("run_id") != run_id
+            or NeedResult(row.get("conclusion")) is not NeedResult.SUCCESS
+            or name in ids
+            or job_id in ids.values()
+        ):
+            raise ValueError(f"invalid or duplicate queue job {name}")
+        ids[name] = job_id
+    if ids.keys() != _QUEUE_JOBS:
+        raise ValueError("incomplete queue proof")
+    return frozenset(QueueJob(name, job_id) for name, job_id in ids.items())
+
+
+def verify_queue_proof(
+    evidence: object, sha: str, repo: str, fetch: RepoJsonFetcher, now: datetime
+) -> None:
+    """Bind all four queue results to one current, successful merge-group run."""
+    proof = _as_api_object(cast(JsonValue, evidence))
+    run_id = proof.get("run_id")
+    rows = proof.get("jobs")
+    if type(run_id) is not int or run_id <= 0 or not isinstance(rows, list):
+        raise ValueError("missing queue run or jobs")
+    expected = _queue_job_ids([_as_api_object(item) for item in rows], run_id, live=False)
+    path = f"actions/runs/{run_id}"
+    run = _as_api_object(fetch(path))
+    if (
+        WorkflowEvent(run.get("event")) is not WorkflowEvent.MERGE_GROUP
+        or run.get("head_sha") != sha
+        or NeedResult(run.get("conclusion")) is not NeedResult.SUCCESS
+        or run.get("path") != ".github/workflows/ci.yml"
+        or _as_api_object(run.get("head_repository")).get("full_name") != repo
+    ):
+        raise ValueError("queue workflow or merge commit mismatch")
+    jobs = paginate_items(f"{path}/jobs?filter=latest", "jobs", fetch)
+    if _queue_job_ids(jobs, run_id, live=True) != expected:
+        raise ValueError("queue job IDs changed")
+    expected_ids = {entry.job_id for entry in expected}
+    for job in jobs:
+        if job.get("id") in expected_ids:
+            age = now - datetime.fromisoformat(str(job.get("completed_at")))
+            if job.get("head_sha") != sha or not timedelta() <= age <= timedelta(hours=12):
+                raise ValueError("expired or mismatched queue job")
+
+
+def verify_main_reuse(evidence: object, sha: str, env: Mapping[str, str]) -> None:
+    config = config_from_env(env)
+    verify_queue_proof(
+        evidence, sha, config.repo, lambda path: fetch_repo_json(config, path), datetime.now(UTC)
     )
 
 
