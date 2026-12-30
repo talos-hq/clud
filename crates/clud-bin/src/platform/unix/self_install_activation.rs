@@ -574,7 +574,7 @@ fn shell_probe_limit() -> Duration {
     Duration::from_secs(secs)
 }
 
-fn shell_probe_env(plan: &ActivationHost) -> Result<Vec<(String, String)>, String> {
+fn shell_probe_env(plan: &ActivationHost) -> Option<Vec<(String, String)>> {
     use crate::env::{ChildEnv, EnvKey};
 
     let mut child = ChildEnv::inherited();
@@ -585,15 +585,10 @@ fn shell_probe_env(plan: &ActivationHost) -> Result<Vec<(String, String)>, Strin
     // Probe the zsh profiles we just installed. Only use the planned directory,
     // never an ambient startup override from the invoking shell.
     if plan.shell.file_name().is_some_and(|name| name == "zsh") {
-        let directory = plan
-            .edits
-            .first()
-            .and_then(|edit| edit.path.parent())
-            .and_then(Path::to_str)
-            .ok_or("missing or non-UTF-8 zsh profile directory")?;
+        let directory = plan.edits.first()?.path.parent()?.to_str()?;
         child.set(EnvKey::Zdotdir, directory);
     }
-    Ok(child.into_pairs())
+    Some(child.into_pairs())
 }
 
 fn verify_fresh_shells(
@@ -603,7 +598,7 @@ fn verify_fresh_shells(
 ) -> Result<(), String> {
     let expected = format!("clud {version}");
     for mode in ["-lc", "-ic", "-lic"] {
-        let env = shell_probe_env(plan)?;
+        let env = shell_probe_env(plan).ok_or("missing or non-UTF-8 zsh profile directory")?;
         let command = vec![
             plan.shell.to_string_lossy().to_string(),
             mode.into(),
