@@ -721,9 +721,9 @@ def test_verified_queue_needs_both_unit_suites_without_packaging() -> None:
     )
     plan = compute_ci_plan(inp)
     assert not plan.run_build_linux_x64
-    assert (
-        not plan.run_lint_pool and not plan.run_windows_x64 and not plan.run_test_linux_x64_harness
-    )
+    assert not plan.run_lint_pool
+    assert not plan.run_windows_x64
+    assert not plan.run_test_linux_x64_harness
     static = {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}}
     assert compute_ci_ok_gate_plan({"static": static})["required_jobs"] == [
         "static",
@@ -753,7 +753,8 @@ def test_attestation_overrides_pr_matrix_and_main_job_name_matches_proof() -> No
 def test_main_reuses_only_an_exact_verified_queue_run() -> None:
     inp = replace(_plan_input(event_name="push", ref="refs/heads/main"), queue_reuse=True)
     plan = compute_ci_plan(inp)
-    assert not plan.run_build_linux_x64 and not plan.run_lint
+    assert not plan.run_build_linux_x64
+    assert not plan.run_lint
     needs = {"static": {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}}}
     sha = "a" * 40
     doc = {"reuse": True, "event_name": "push", "ref": inp.ref, "sha": sha, "proving_sha": sha}
