@@ -591,6 +591,10 @@ def test_progress_journal_under_xdist_records_once_and_catches_worker_crash(
 
     monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path / "logs")
 
+    # On Windows the fixture can be on a different drive from pytest's root.
+    # Keep both workers from collecting ancestors in the shared temp directory
+    # where unrelated files can disappear between scandir and lstat.
+    worker_args = ["-n", "2", "--dist", "worksteal", "-o", "addopts=", f"--confcutdir={tmp_path}"]
     passing = tmp_path / "test_xdist_pass.py"
     passing.write_text(
         "def test_one():\n    assert True\n\n"
@@ -602,7 +606,7 @@ def test_progress_journal_under_xdist_records_once_and_catches_worker_crash(
         run_pytest(
             "not integration",
             clud_env.snapshot(),
-            ["-n", "2", "--dist", "worksteal", "-o", "addopts=", str(passing)],
+            [*worker_args, str(passing)],
             suite="unit",
         )
         == 0
@@ -630,7 +634,7 @@ def test_progress_journal_under_xdist_records_once_and_catches_worker_crash(
         run_pytest(
             "not integration",
             clud_env.snapshot(),
-            ["-n", "2", "--dist", "worksteal", "-o", "addopts=", str(crashing)],
+            [*worker_args, str(crashing)],
             suite="crash",
         )
         != 0
