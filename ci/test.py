@@ -224,6 +224,11 @@ def run_host_tier(env: dict[str, str], pytest_args: list[str]) -> int:
         return 1
     if _tracked_files_changed(tracked_before, during="the Rust library tests"):
         return 1
+    return run_host_python(env, pytest_args)
+
+
+def run_host_python(env: dict[str, str], pytest_args: list[str]) -> int:
+    """Run Tier 0 Python tests independently of the Rust worker in the queue."""
     tier0_env = host_tier_env(env)
     pytest_cmd = [
         sys.executable,
@@ -248,6 +253,8 @@ def main(argv: list[str] | None = None) -> int:
         env[PYTEST_WORKERS_ENV] = raw_workers
 
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--host-python"]:
+        return run_host_python(env, argv[1:])
     if HOST_TIER_FLAG in argv:
         return run_host_tier(env, [a for a in argv if a != HOST_TIER_FLAG])
     return _run_suites(env, argv)

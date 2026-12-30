@@ -286,3 +286,19 @@ def test_remote_gate_support_is_found_in_whichever_module_holds_the_table(
     assert not push.remote_gate_supports_repo(gate)
     (tmp_path / table).write_text('"clud": {"repo": "talos-hq/clud"}\n', encoding="utf-8")
     assert push.remote_gate_supports_repo(gate)
+
+
+def test_route_timings_only_prefer_a_faster_recent_client(tmp_path, monkeypatch) -> None:
+    samples = push.RouteTimings(tmp_path)
+    assert not samples.prefer_local()
+    monkeypatch.setattr(push.time, "monotonic", lambda: 100.0)
+    samples.record("local", 95)
+    samples.record("forge", 90)
+    assert samples.prefer_local()
+    samples.record("forge", 99)
+    assert not samples.prefer_local()
+    (tmp_path / "forge").write_text("broken")
+    assert not samples.prefer_local()
+    samples.record("forge", 90)
+    monkeypatch.setattr(push.time, "time", lambda: (tmp_path / "local").stat().st_mtime + 90000)
+    assert not samples.prefer_local()

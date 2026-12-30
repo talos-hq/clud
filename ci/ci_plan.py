@@ -84,7 +84,6 @@ class StaticPreplan:
     """Internal Stage-0 step flags inside `ci.yml:static`."""
 
     need_ci_lint: bool
-    requested_coverage: bool
     verify_attestations: bool
     check_default_branch_reuse: bool
     dell_pool: bool
@@ -110,7 +109,6 @@ class CiPlanInput:
     repository: str = ""
     pr_head_repo: str = ""
     pr_number: str = ""
-    requested_coverage: bool = False
     run_windows_x64: bool | None = None
     run_macos_arm_build: bool | None = None
     run_macos_x64: bool | None = None
@@ -130,6 +128,7 @@ class CiPlan:
     skip_lint: bool
     skip_lint_reuse: bool
     skip_unit_reuse: bool
+    run_queue_tests: bool
     run_cache_maint: bool
     run_lint_pool: bool
     run_lint: bool
@@ -294,9 +293,6 @@ def compute_static_preplan(env: Mapping[str, str]) -> StaticPreplan:
     )
     return StaticPreplan(
         need_ci_lint=need_ci_lint,
-        requested_coverage=any(
-            label.startswith("ci-") for label in env.get("PR_LABELS", "").split(",")
-        ),
         verify_attestations=verify_attestations,
         check_default_branch_reuse=check_default_branch_reuse,
         dell_pool=dell_pool,
@@ -350,17 +346,12 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         else inp.mode in (CiMode.FULL, CiMode.MACOS, CiMode.WINDOWS_MACOS)
     )
     is_pr = event is WorkflowEvent.PULL_REQUEST
-    # Lint evidence is verified again by CI OK. It does not prove a build:
-    # the required merge group owns builds and bundle consumers for routine PRs.
-    run_builds = not (
-        is_pr
-        and inp.skip_lint
-        and not is_candidate
-        and not inp.requested_coverage
-        and inp.mode is not CiMode.FULL
-        and bool(inp.repository)
-        and inp.pr_head_repo == inp.repository
-    )
+    # CI OK independently checks the base policy and exact queue tree.
+    # The proof covers cross compilation via Clippy, never test execution.
+    verified = inp.skip_lint and not is_candidate and bool(inp.repository)
+    queue_tests = verified and event is WorkflowEvent.MERGE_GROUP
+    verified_pr = verified and is_pr and inp.pr_head_repo == inp.repository
+    run_builds = not (verified_pr or queue_tests)
     source_repo = (inp.pr_head_repo.strip() if is_pr else "") or inp.repository.strip()
     pr_num = inp.pr_number.strip()
     lint_cache_suffix = f"pr-{pr_num}" if pr_num else ""
@@ -376,6 +367,7 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         skip_lint=inp.skip_lint,
         skip_lint_reuse=skip_lint_reuse,
         skip_unit_reuse=skip_unit_reuse,
+        run_queue_tests=queue_tests,
         run_cache_maint=is_main_push and (not is_candidate),
         run_lint_pool=run_lint,
         run_lint=run_lint,
@@ -583,6 +575,7 @@ class _ConditionalRequiredJobs:
 
 
 _CONDITIONAL_REQUIRED_JOBS: tuple[_ConditionalRequiredJobs, ...] = (
+    _ConditionalRequiredJobs("run_queue_tests", ("queue-rust", "queue-python", "queue-policy")),
     _ConditionalRequiredJobs("run_dylint_crates", ("dylint-crates",)),
     _ConditionalRequiredJobs("run_test_linux_x64_integration", ("test-linux-x64-integration",)),
     _ConditionalRequiredJobs("run_test_linux_x64_harness", ("test-linux-x64-harness",)),
@@ -682,7 +675,6 @@ def _cmd_plan(out_path: str | None) -> int:
         source_ref=os.environ["SOURCE_REF"].strip(),
         repository=os.environ.get("GITHUB_REPOSITORY", "").strip(),
         pr_head_repo=os.environ.get("PR_HEAD_REPO", "").strip(),
-        requested_coverage=preplan.get("requested_coverage") is not False,
         pr_number=os.environ.get("PR_NUMBER", "").strip(),
         pool_eligible=bool(preplan.get("pool_eligible", False)),
         dell_pool=bool(preplan.get("dell_pool", False)),

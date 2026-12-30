@@ -38,6 +38,15 @@ def test_host_flag_dispatches_to_the_host_tier(monkeypatch: pytest.MonkeyPatch) 
     assert seen == [["-k", "tiers"]]
 
 
+def test_queue_python_runs_without_rust(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+    monkeypatch.setattr(ci_test, "run_host_python", lambda env, args: seen.append(args) or 0)
+    monkeypatch.setattr("ci.env.activate", lambda: None)
+    monkeypatch.setattr("ci.env.suite_env", dict)
+    assert ci_test.main(["--host-python", "-q"]) == 0
+    assert seen == [["-q"]]
+
+
 class _Item:
     def __init__(self, path: Path) -> None:
         self.path = path

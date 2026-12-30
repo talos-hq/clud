@@ -241,11 +241,11 @@ jobs:
             fi
           fi
           if python -c "import importlib.util, shutil, sys; sys.exit(0 if (importlib.util.find_spec('yaml') or shutil.which('yq')) else 1)"; then
-            PYTHONPATH=.ci-lint python -m ci_lint local-gate verify --repo . --trust --github-output
+            PYTHONPATH=.ci-lint python -P -m ci_lint local-gate verify --repo . --trust --github-output
           elif python -c "import shutil, sys; sys.exit(0 if shutil.which('uv') else 1)"; then
-            PYTHONPATH=.ci-lint uv run --no-project --python "$(command -v python)" --with pyyaml python -m ci_lint local-gate verify --repo . --trust --github-output
+            PYTHONPATH=.ci-lint uv run --no-project --python "$(command -v python)" --with pyyaml --no-build python -P -m ci_lint local-gate verify --repo . --trust --github-output
           else
-            PYTHONPATH=.ci-lint python -m ci_lint local-gate verify --repo . --trust --github-output
+            PYTHONPATH=.ci-lint python -P -m ci_lint local-gate verify --repo . --trust --github-output
           fi
       - name: Resolve CI mode and candidate SHA
         id: mode
@@ -273,7 +273,7 @@ jobs:
           args=(
             --workflow ci.yml --mode enforce --queue-evidence --github-output --out reuse-check.json
             --max-age-hours 12
-            --required-job 'Lint'
+            --required-job 'lint'
             --required-job 'Build linux-x64 / x86_64-unknown-linux-gnu'
             --required-job 'Test linux-x64 (unit) (py1of3) / x86_64-unknown-linux-gnu unit'
             --required-job 'Test linux-x64 (unit) (py2of3) / x86_64-unknown-linux-gnu unit'
@@ -299,6 +299,88 @@ jobs:
           SKIP_LINT: ${{ steps.gate.outputs.skip_lint }}
           REUSE: ${{ steps.reuse.outputs.reuse }}
         run: python -m ci.ci_plan plan
+
+  queue-rust:
+    needs: static
+    if: ${{ fromJSON(needs.static.outputs.plan).run_queue_tests }}
+    runs-on: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(vars.FORGE_POOL_LABELS) || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUST_TEST_THREADS: "6"
+      SOLDR_GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+        with:
+          target: x86_64-unknown-linux-gnu
+          strategy: native
+          soldr-token: ${{ github.token }}
+          cook: "false"
+          sync-python: "false"
+          cache-key-suffix: build-x86_64-unknown-linux-gnu
+          save-cache: "false"
+          save-cache-remote: "false"
+      - name: Run workspace library tests
+        run: soldr cargo test --locked --workspace --lib -- --skip tier1_
+      - name: Release Forge node cache
+        if: always()
+        env:
+          FORGE_JOB_STATUS: ${{ job.status }}
+        run: |
+          if [ "${FORGE_CACHE_MODE:-}" = node ]; then soldr daemon stop || true; fi
+          uv run --no-project --python 3.13 python -m ci.forge_env release --runner-temp "$RUNNER_TEMP"
+
+  queue-python:
+    needs: static
+    if: ${{ fromJSON(needs.static.outputs.plan).run_queue_tests }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+          save-cache: "false"
+      - name: Run isolated Python unit tests
+        run: bash test --host-python -q
+
+  queue-policy:
+    needs: static
+    if: ${{ fromJSON(needs.static.outputs.plan).run_queue_tests }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Checkout ci-lint
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: forge-ci/ci.yml
+          ref: 80df3bd5d81d5c3ccf9a825f33eeaa7e55e65ba6
+          path: .ci-lint
+          filter: blob:none
+          persist-credentials: false
+          sparse-checkout: |
+            /ci_lint/
+            !/ci_lint/tests/
+            /pyproject.toml
+          sparse-checkout-cone-mode: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+          save-cache: "false"
+      - name: Check queue policy
+        run: PYTHONPATH=.ci-lint uv run --no-project --python 3.13 --with pyyaml python -P -m ci_lint precheck --local --repo .
 
   # ------------------------------------------------------------ cache-maint --
   cache-maint:
@@ -397,7 +479,7 @@ jobs:
           "$py" -m ci.ci_plan gate --stage pre-lint
 
   lint:
-    name: Lint
+    name: lint
     needs: pre-lint-gate
     if: ${{ always() && !cancelled() && needs.pre-lint-gate.result == 'success' && fromJSON(needs.pre-lint-gate.outputs.plan).allow_lint }}
     runs-on: ${{ fromJSON(needs.pre-lint-gate.outputs.runner-labels || '"ubuntu-24.04"') }}
@@ -1069,6 +1151,9 @@ jobs:
       plan: ${{ steps.verify.outputs.plan }}
     needs:
       - static
+      - queue-rust
+      - queue-python
+      - queue-policy
       - pool-builds
       - pre-lint-gate
       - lint
@@ -1216,7 +1301,7 @@ jobs:
           printf '%s\n' "${REUSE_EVIDENCE:-null}" >reuse-check.json
           uv run --no-project --python '>=3.11' python -m ci.ci_plan gate-plan \
             --needs needs.json --reuse reuse-check.json --out gate-plan.json
-          uv run --no-project --python 3.13 --with ./.ci-lint ci-lint gate \
+          PYTHONPATH=.ci-lint uv run --no-project --python 3.13 --with pyyaml --no-build python -P -m ci_lint gate \
             --repo . --plan gate-plan.json --attested-workflow ci.yml --needs needs.json \
             --default-branch-reuse reuse-check.json --event "$GITHUB_EVENT_PATH"
           uv run --no-project --python '>=3.11' python -m ci.ci_plan ci-ok-plan \
@@ -1319,7 +1404,7 @@ jobs:
 
   queue-cache-janitor:
     name: End-of-queue cache janitor
-    needs: [cancel-superseded, static, cache-maint, lint-pool, pre-lint-gate, lint, pool-builds, pre-build-gate, dylint-crates, build-linux-x64, post-linux-build-gate, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, post-macos-arm-gate, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, auto-tag, release-drift-alarm, nightly-report]
+    needs: [cancel-superseded, static, queue-rust, queue-python, queue-policy, cache-maint, lint-pool, pre-lint-gate, lint, pool-builds, pre-build-gate, dylint-crates, build-linux-x64, post-linux-build-gate, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, post-macos-arm-gate, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, auto-tag, release-drift-alarm, nightly-report]
     if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_queue_cache_janitor }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

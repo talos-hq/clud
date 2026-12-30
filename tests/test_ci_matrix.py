@@ -48,7 +48,7 @@ def test_final_gate_uses_shared_source_and_independent_skip_proofs() -> None:
     """#362 / #3548: the adopter declares typed policy; ci-lint owns skip acceptance."""
     text = CI_YML.read_text(encoding="utf-8")
     gate = text.split("\n  ci-ok:\n", 1)[1]
-    assert "ci-lint gate" in gate
+    assert "ci_lint gate" in gate
     assert "python -m ci.ci_plan gate-plan" in gate
     assert "--needs needs.json --reuse reuse-check.json --out gate-plan.json" in gate
     assert "--plan gate-plan.json" in gate
@@ -354,7 +354,7 @@ def test_ci_ok_runs_pinned_ci_lint_precheck_and_ci_toml_is_rust_pypi_app():
     assert "env.RUN_PRECHECK == 'true'" in precheck.split("- name: Policy precheck (ci-lint)", 1)[1]
     assert "RUN_PRECHECK" not in verify
     assert "--attested-workflow ci.yml" in verify
-    assert "--with ./.ci-lint ci-lint gate" in ci_ok
+    assert "python -P -m ci_lint gate" in ci_ok
     assert "ci-lint precheck" not in _job_block(text, "lint")
     janitor = _job_block(text, "queue-cache-janitor")
     assert "auto-tag" in janitor
@@ -971,7 +971,7 @@ def test_hosted_pr_checks_use_client_optional_standalone_attestation() -> None:
     assert "ci.yml:lint:" in attestations
     assert "rust/all/lint" in attestations
     static = text.split("\n  static:\n", 1)[1].split("\n  cache-maint:\n", 1)[0]
-    assert "python -m ci_lint local-gate verify --repo . --trust --github-output" in static
+    assert "python -P -m ci_lint local-gate verify --repo . --trust --github-output" in static
     assert "SKIP_LINT: ${{ steps.gate.outputs.skip_lint }}" in static
     gate = _job_block(text, "ci-ok")
     assert "--plan gate-plan.json --attested-workflow ci.yml --needs needs.json" in gate

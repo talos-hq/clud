@@ -5,18 +5,17 @@ Status: implemented (supersedes the 24 per-platform leaf workflows + `_lint.yml`
 
 ## Current CI selection
 
-The sole push/PR workflow is `.github/workflows/ci.yml`. Ordinary PRs and
-`main` pushes run the one `Lint` job plus the Linux x64 build and unit suite.
-The literal `ci-test` PR label adds Linux x64 integration, the real-harness suite and Windows x64.
-Linux integration stays in `ci-full` and release validation too;
-it was moved out of ordinary runs after the measured minimal lane exceeded
-the 12.5% runner-minute budget.
-Every PR runs Linux Dylint for the custom late lint: a host pass plus
-parallel check-only cross-target passes for `x86_64-pc-windows-msvc` and
-`aarch64-apple-darwin`. Full local `bash lint` runs the host Dylint pass inside
-`soldr lint`, after Clippy. `ci-full` (and
-existing `ci:full` labels) and manual full runs select all
-six build targets. A manual run requires a reachable
+The sole push/PR workflow is `.github/workflows/ci.yml`. A fully verified
+same-repository PR runs only CI mode and CI OK, including when a matrix label
+is present. CI OK independently verifies the proof. A verified queue entry
+runs Linux library tests, isolated Python tests and policy checks in parallel
+on the merge commit. Each result is required. Product binaries, wheel
+packaging and bundle uploads stay out of these paths.
+
+Without a trusted proof, PRs and queue entries retain hosted lint, builds,
+path-sensitive checks and label selection. The `ci-test` label adds Linux
+integration, the real harness and Windows x64. Manual full runs, nightly
+and release validation retain all six build targets. A manual run requires a reachable
 `candidate_sha`; its CI workflow and helper tree must match the selected
 branch's workflow revision, so the same candidate can be retried after
 unrelated `main` changes. Every checkout uses that SHA. The required `CI OK`
@@ -26,7 +25,7 @@ path-sensitive area also runs the `windows` mode; see
 [Automatic Windows lanes](#automatic-windows-lanes-for-path-sensitive-changes-dd-224).
 
 All linting runs in one `lint` job beside the builds, never inside
-`_build-target.yml`. Its static half (basedpyright, repo guards)
+`_build-target.yml`. Its static half (pyrighter, repo guards)
 comes first, before any Rust toolchain is installed. Then one `soldr lint rust
 --check --cross-dylint` runs Ruff and shellcheck, so those fail before any
 compile too, then formatting, parallel cross-target Clippy, and Dylint across
@@ -440,7 +439,7 @@ lane behind it:
 
 | Lane | Runs | Gates |
 | --- | --- | --- |
-| `py-static` | `ci/lint.py --static-only --attested-rustfmt` (Ruff and shellcheck through `soldr lint`, then basedpyright and the guards) | `python/all/{basedpyright,ruff-check,ruff-format}`, `general/all/{shellcheck,repo-guards}` |
+| `py-static` | `ci/lint.py --static-only --attested-rustfmt` (Ruff and shellcheck through `soldr lint`, then pyrighter and the guards) | `python/all/{pyrighter,ruff-check,ruff-format}`, `general/all/{shellcheck,repo-guards}` |
 | `rust` | `soldr lint rust --check --cross-dylint`, then `soldr lint rust --check --host-only --only fmt` in each `dylints/*` crate | `rust/all/lint` |
 
 A Dell gate reads the same policy file, whose lanes run through the `lint`
@@ -465,11 +464,11 @@ merge group) carries a valid `Ci-Attestation:` trailer for every gate mapped to
 `ci.yml:lint`, `skip_lint` is set to `true` and both `lint-pool` and `lint` are skipped; `CI OK`
 independently re-verifies the trailers via `--attested-workflow ci.yml`.
 
-On routine same-repository pull requests, verified lint also defers runner
-selection, the policy precheck, builds, Dylint crate tests and bundle-dependent tests to the required
-merge group (#3631). The proof covers lint alone. The queue builds and tests
-the merged tree even when it reuses lint. Explicit CI coverage labels retain
-the requested PR lanes. Any failure or cancellation remains visible to CI OK.
+Before offloading, `./push` checks the local proof ledger. A complete hit
+needs only local verification and stamping. For cold lanes it compares the
+last successful client and Forge timings for that combination of lanes over
+24 hours. Forge takes priority without both samples. Use `./push --local`
+for an explicit local run. Timings are advisory and never prove a gate.
 
 Missing or stale proof exits 0 with `skip_lint=false` so CI cleanly runs `lint`
 in full on the Dell self-hosted pool; malformed or tampered trailers fail closed.
@@ -1741,7 +1740,7 @@ environment has no deployment-branch policy.
 | Rust doc-tests | 6x | 0x (retired; Clippy + Dylint only) |
 
 `ci/lint.py` has `--static-only`, and the checks inside it are ordered
-cheapest-first (Ruff, shellcheck and formatting through `soldr lint` → basedpyright → repo
+cheapest-first (Ruff, shellcheck and formatting through `soldr lint` → pyrighter → repo
 guards) so the most common failure reds out in seconds. The hosted `lint` job
 runs the last two before it installs a Rust toolchain. `bash lint` with no
 flags runs the whole suite including host Dylint after Clippy.

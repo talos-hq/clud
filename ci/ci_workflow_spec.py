@@ -93,6 +93,10 @@ def build_contract() -> CiWorkflowContract:
         ),
         job_gates=(
             *(
+                JobGateExpectation(job, when_plan(CI_PLAN.field(lambda p: p.run_queue_tests)))
+                for job in ("queue-rust", "queue-python", "queue-policy")
+            ),
+            *(
                 JobGateExpectation(job, when_gated(CI_PLAN.field(lambda p: p.run_build_linux_x64)))
                 for job in (
                     "pre-lint-gate",

@@ -171,10 +171,9 @@ def test_verified_pr_defers_builds_to_queue() -> None:
     assert failed["required_jobs"] == ["static", "lint", "build-linux-x64"]
     for normal in (
         replace(inp, skip_lint=False),
-        replace(inp, event_name="merge_group"),
+        replace(inp, event_name="merge_group", skip_lint=False),
         replace(inp, candidate_sha="a" * 40),
         replace(inp, pr_head_repo="fork/repo"),
-        replace(inp, requested_coverage=True),
     ):
         assert compute_ci_plan(normal).run_build_linux_x64
 
@@ -296,7 +295,6 @@ def test_static_preplan_gates_attestation_and_dylints(tmp_path: Path) -> None:
         }
     )
     assert pre.need_ci_lint is True
-    assert pre.requested_coverage is True
     assert pre.verify_attestations is True
     assert pre.check_default_branch_reuse is False
     assert pre.dylints_changed is True
@@ -682,6 +680,7 @@ def test_static_checkout_hydrates_workflows_and_pyyaml_for_gate_010() -> None:
     assert "BASE_SHA:" in verify_step
     assert ".github/workflows" in verify_step
     assert "--with pyyaml" in verify_step
+    assert "--with pyyaml --no-build python -P -m ci_lint local-gate" in verify_step
     assert "ci_lint local-gate verify --repo . --trust --github-output" in verify_step
 
 
@@ -700,8 +699,8 @@ def test_ci_ok_uses_shallow_ci_lint_checkout_instead_of_uvx_git_clone() -> None:
     assert f"ref: {pin_sha}" in ci_ok
     assert "path: .ci-lint" in ci_ok
     assert "ci_lint precheck --local --repo ." in ci_ok
-    assert "ci-lint gate" in ci_ok
-    assert "--with ./.ci-lint" in ci_ok
+    assert "python -P -m ci_lint gate" in ci_ok
+    assert "--with ./.ci-lint" not in ci_ok
 
 
 def test_setup_build_pins_setup_soldr_v0_9_89() -> None:
@@ -711,3 +710,41 @@ def test_setup_build_pins_setup_soldr_v0_9_89() -> None:
         encoding="utf-8"
     )
     assert "uses: forge-ci/setup-soldr@9fa267bd942a54e44b60fbdf7204fb1fe454da72" in action_yml
+
+
+def test_verified_queue_needs_both_unit_suites_without_packaging() -> None:
+    inp = replace(
+        _plan_input(event_name="merge_group", skip_lint=True),
+        repository="org/repo",
+        run_linux_harness=True,
+        run_windows_x64=True,
+    )
+    plan = compute_ci_plan(inp)
+    assert not plan.run_build_linux_x64
+    assert (
+        not plan.run_lint_pool and not plan.run_windows_x64 and not plan.run_test_linux_x64_harness
+    )
+    static = {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}}
+    assert compute_ci_ok_gate_plan({"static": static})["required_jobs"] == [
+        "static",
+        "lint",
+        "queue-rust",
+        "queue-python",
+        "queue-policy",
+    ]
+    assert compute_ci_plan(replace(inp, skip_lint=False)).run_lint
+    assert compute_ci_plan(replace(inp, candidate_sha="a" * 40)).run_build_linux_x64
+
+
+def test_attestation_overrides_pr_matrix_and_main_job_name_matches_proof() -> None:
+    plan = compute_ci_plan(
+        replace(
+            _plan_input(skip_lint=True, mode=CiMode.FULL),
+            repository="org/repo",
+            pr_head_repo="org/repo",
+        )
+    )
+    assert not any(value for key, value in vars(plan).items() if key.startswith("run_"))
+    workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "  lint:\n    name: lint\n" in workflow
+    assert "--required-job 'lint'" in workflow

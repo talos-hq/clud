@@ -576,6 +576,23 @@ def _partition_lanes(
     return LaneBatch(results=reused, remaining=todo)
 
 
+def pending_lanes(root: Path, names: Sequence[str]) -> list[str]:
+    """Estimate work before offload. The stamping process always rechecks it."""
+    import prooft
+    from prooft.ledger import DirLedger
+
+    repo = prooft.open(root)
+    policy = repo.policy()
+    return _partition_lanes(
+        names,
+        policy,
+        set(repo.verify(policy=policy).valid),
+        repo.keys(policy, repo.commit().sha),
+        DirLedger(ledger_dir(root)),
+        time.time(),
+    ).remaining
+
+
 def attest(
     names: Sequence[str],
     *,
