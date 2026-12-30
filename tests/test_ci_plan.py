@@ -775,9 +775,10 @@ def test_queue_uses_private_home_and_preserves_shared_toolchains() -> None:
     rust = workflow.split("\n  queue-rust:\n", 1)[1].split("\n  queue-python:", 1)[0]
     assert 'ci-tests: "true"' in rust
     private = rust.index('HOME=$(mktemp -d "$RUNNER_TEMP/clud-home.XXXXXX")')
-    for key in ("SOLDR_HOME", "CARGO_HOME", "RUSTUP_HOME"):
-        assert rust.index(f"export {key}=") < private
-    assert private < rust.index("export HOME") < rust.index("soldr cargo test --locked")
+    assert rust.index('cat > "$runner"') < private < rust.index('exec "$@"')
+    assert rust.index("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER") < rust.index(
+        "soldr cargo test --locked"
+    )
     ci_ok = workflow.split("\n  ci-ok:\n", 1)[1].split("\n  auto-tag:", 1)[0]
     assert ci_ok.count("uses: actions/checkout@") == 2
     assert ci_ok.index("Checkout verified source") < ci_ok.index("python -m ci.ci_ok_attempt")

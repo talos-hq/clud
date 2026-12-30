@@ -341,13 +341,18 @@ jobs:
           save-cache-remote: "false"
       - name: Run workspace library tests
         run: |
-          # As in _build-target, installer tests require a private HOME.
-          # Keep Soldr, Cargo and rustup on their configured cache roots.
-          export SOLDR_HOME="${SOLDR_HOME:-$HOME/.soldr}"
-          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          # Isolate only test executables. Changing Soldr's HOME reinstalls
+          # the compiler and broker into the empty directory on every run.
+          runner=$(mktemp "$RUNNER_TEMP/clud-test-runner.XXXXXX")
+          cat > "$runner" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
           HOME=$(mktemp -d "$RUNNER_TEMP/clud-home.XXXXXX")
           export HOME
+          exec "$@"
+          SH
+          chmod 700 "$runner"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner"
           soldr cargo test --locked --workspace --lib -- --skip tier1_
       - name: Release Forge node cache
         if: always()
