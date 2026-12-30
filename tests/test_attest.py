@@ -138,10 +138,20 @@ class StepRow(TypedDict, total=False):
     exit_code: int
 
 
+def _report_args(tool: str, target: str) -> list[str]:
+    scope = ["--workspace", "--all-targets"]
+    if target != SHIPPED_TARGETS[0]:
+        scope.extend(["--target", target])
+    if tool == "clippy":
+        return ["clippy", *scope, "--", "-D", "warnings"]
+    return ["dylint", "--all", "--", *scope]
+
+
 def _step_report() -> list[StepRow]:
     return [
         {
             "tool": "fmt",
+            "target": SHIPPED_TARGETS[0],
             "args": ["fmt", "--all", "--", "--check"],
             "status": "passed",
             "exit_code": 0,
@@ -151,7 +161,7 @@ def _step_report() -> list[StepRow]:
                 "tool": tool,
                 "target": target,
                 "gate": f"rust/{target}/{tool}",
-                "args": [tool, "--workspace", "--all-targets"],
+                "args": _report_args(tool, target),
                 "status": "passed",
                 "exit_code": 0,
             }
@@ -159,6 +169,54 @@ def _step_report() -> list[StepRow]:
             for tool in ("clippy", "dylint")
         ],
     ]
+
+
+@pytest.mark.parametrize(
+    ("index", "args"),
+    [
+        (0, ["fmt", "--all", "--package", "partial", "--", "--check"]),
+        (
+            1,
+            ["clippy", "--workspace", "--all-targets", "--exclude", "clud", "--", "-D", "warnings"],
+        ),
+        (1, ["clippy", "--workspace", "--all-targets", "--", "-A", "warnings"]),
+        (2, ["dylint", "--", "--workspace", "--all-targets"]),
+        (2, ["dylint", "--all", "--", "--workspace", "--all-targets", "-p", "partial"]),
+        (3, _report_args("clippy", SHIPPED_TARGETS[0])),
+        (4, _report_args("dylint", SHIPPED_TARGETS[0])),
+        (3, _report_args("clippy", SHIPPED_TARGETS[2])),
+        (4, _report_args("dylint", SHIPPED_TARGETS[2])),
+        (4, [*_report_args("dylint", SHIPPED_TARGETS[1]), "--target=bogus"]),
+    ],
+)
+def test_rust_report_rejects_contradictory_or_partial_commands(
+    tmp_path: Path, index: int, args: list[str]
+) -> None:
+    report = _step_report()
+    report[index]["args"] = args
+    path = tmp_path / "steps.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    assert attest.step_report_problem(path, attest.POLICY) is not None
+
+
+def test_rust_report_accepts_batched_targets_with_formatting_last(tmp_path: Path) -> None:
+    report = _step_report()
+    for index in (3, 5):
+        report[index]["args"] = [
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--target",
+            SHIPPED_TARGETS[1],
+            f"--target={SHIPPED_TARGETS[2]}",
+            "--",
+            "-D",
+            "warnings",
+        ]
+    report.append(report.pop(0))
+    path = tmp_path / "steps.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    assert attest.step_report_problem(path, attest.POLICY) is None
 
 
 @pytest.mark.parametrize(

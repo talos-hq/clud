@@ -144,8 +144,9 @@ def test_remote_bypass_and_prove_only_plan() -> None:
     assert _argv(steps)[0] == "py -m ci.attest --remote-soldr py-static rust"
 
 
-def test_paired_soldr_enables_remote_attestation_unless_local(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
+@pytest.mark.parametrize("remote", [None, "0", "1"])
+def test_paired_soldr_requires_explicit_opt_in_unless_local(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, remote
 ) -> None:
     answers = {("git", "rev-parse"): "feat/x", ("git", "status"): ""}
     monkeypatch.setattr(
@@ -154,21 +155,22 @@ def test_paired_soldr_enables_remote_attestation_unless_local(
     monkeypatch.setattr(push, "soldr_is_paired", lambda env: True)
     monkeypatch.setattr(push, "find_remote_gate", lambda root, env: None)
 
+    env = {} if remote is None else {"SOLDR_REMOTE_BUILD": remote}
     seen_remote: list[tuple[str, ...]] = []
     rc = push.main(
         ["--prove-only"],
         run=lambda argv: seen_remote.append(tuple(argv)) or 0,
-        env={},
+        env=env,
         repo_root=tmp_path,
     )
     assert rc == 0
-    assert "--remote-soldr" in seen_remote[0]
+    assert ("--remote-soldr" in seen_remote[0]) == (remote == "1")
 
     seen_local: list[tuple[str, ...]] = []
     rc = push.main(
         ["--local", "--prove-only"],
         run=lambda argv: seen_local.append(tuple(argv)) or 0,
-        env={},
+        env=env,
         repo_root=tmp_path,
     )
     assert rc == 0
@@ -307,7 +309,7 @@ def test_route_timings_only_prefer_a_faster_recent_client(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("paired", [False, True])
-def test_automatic_attestation_records_actual_route(tmp_path, monkeypatch, paired) -> None:
+def test_opt_in_attestation_records_actual_route(tmp_path, monkeypatch, paired) -> None:
     monkeypatch.setattr(
         push, "_out", lambda argv: push.CommandOutput(0, "feat/x" if "rev-parse" in argv else "")
     )
@@ -317,7 +319,12 @@ def test_automatic_attestation_records_actual_route(tmp_path, monkeypatch, paire
     monkeypatch.setattr(push, "soldr_is_paired", lambda env: paired)
     monkeypatch.setattr(push, "find_remote_gate", lambda root, env: None)
     assert (
-        push.main(["--prove-only"], run=lambda cmd: 0, env=_env.child_env({}), repo_root=tmp_path)
+        push.main(
+            ["--prove-only"],
+            run=lambda cmd: 0,
+            env=_env.child_env({"SOLDR_REMOTE_BUILD": "1"}),
+            repo_root=tmp_path,
+        )
         == 0
     )
     samples = push.RouteTimings(tmp_path / "timings" / "rust")
@@ -376,7 +383,7 @@ def test_compare_only_available_routes_for_pending_work(tmp_path, monkeypatch, a
     ns = push._parse_args(["--prove-only"])
     assert not push._publish(ns, "feat/x", tmp_path, {}, lambda cmd: seen.append(cmd) or 0)
     assert len(seen) == 1
-    assert ("--remote-soldr" in seen[0]) == available
+    assert "--remote-soldr" not in seen[0]
 
 
 @pytest.mark.parametrize(
