@@ -100,6 +100,9 @@ jobs:
       pull-requests: read
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
+      # ci-lint gate reads this independently of our typed plan and
+      # re-verifies the head against the base policy before accepting a skip.
+      skip_lint: ${{ steps.gate.outputs.skip_lint }}
       reuse: ${{ steps.reuse.outputs.reuse }}
       reuse_evidence: ${{ steps.reuse.outputs.evidence_json }}
       would_reuse: ${{ steps.reuse.outputs.would_reuse }}
