@@ -667,9 +667,10 @@ def test_test_004_docs_and_isolated_unit_edits_stay_minimal(
     assert out["auto_macos"] == "[]"
 
 
-def test_test_004_merge_group_honors_linux_integration_and_harness_without_native_os(
+def test_test_004_merge_group_honors_linux_integration_and_harness_with_native_os(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    monkeypatch.setattr("ci.ci_matrix.queue_labels", lambda _env: "")
     out = _run_matrix_cli(
         tmp_path,
         monkeypatch,
@@ -682,17 +683,17 @@ def test_test_004_merge_group_honors_linux_integration_and_harness_without_nativ
             "crates/clud-bin/src/platform/unix/host.rs",
         ],
     )
-    assert out["tier"] == "minimal"
+    assert out["tier"] == "windows+macos"
     routing = json.loads(out["routing"])
-    assert routing["tier"] == "minimal"
+    assert routing["tier"] == "windows+macos"
     assert routing["run_linux_integration"] is True
     assert routing["run_linux_harness"] is True
-    assert routing["run_windows_x64"] is False
-    assert routing["run_macos_arm_build"] is False
+    assert routing["run_windows_x64"] is True
+    assert routing["run_macos_arm_build"] is True
     assert routing["run_windows_arm"] is False
     assert routing["run_linux_arm"] is False
-    assert "windows" not in out["build"]
-    assert "apple-darwin" not in out["build"]
+    assert "windows" in out["build"]
+    assert "apple-darwin" in out["build"]
 
 
 def test_test_004_pr_touching_windows_and_macos_never_leaks_arm_lanes(

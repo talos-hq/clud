@@ -290,7 +290,10 @@ def with_auto_windows(tier: Mode, event_name: str, reasons: list[str]) -> Mode:
     `reasons` is `ci.windows_sensitive.windows_reasons` for the PR's changed
     files. The queue must run the native lanes deferred by an attested PR.
     """
-    if _parse_ci_event(event_name) is not CiEvent.PULL_REQUEST or not reasons:
+    if (
+        _parse_ci_event(event_name) not in (CiEvent.PULL_REQUEST, CiEvent.MERGE_GROUP)
+        or not reasons
+    ):
         return tier
     if tier is Mode.MINIMAL:
         return Mode.WINDOWS
@@ -340,7 +343,7 @@ def apply_path_routing(
     """
     event = _parse_ci_event(event_name)
     effective = tier
-    if event is CiEvent.PULL_REQUEST:
+    if event in (CiEvent.PULL_REQUEST, CiEvent.MERGE_GROUP):
         if selection.windows:
             effective = with_auto_windows(effective, event_name, list(selection.windows))
         if selection.macos or macos_label:
@@ -646,14 +649,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    # A hosted merge group inherits the PR routing contract. Offline
-    # matrix callers without queue metadata retain their legacy behavior.
-    routing_event = args.event_name
-    if _parse_ci_event(args.event_name) is CiEvent.MERGE_GROUP and (
-        "MERGE_REF" in env or "EVENT_NAME" in env
-    ):
+    if _parse_ci_event(args.event_name) is CiEvent.MERGE_GROUP:
         args.pr_labels = queue_labels(env)
-        routing_event = CiEvent.PULL_REQUEST.value
     tier = resolve_tier(
         args.event_name,
         args.dispatch_tier,
@@ -665,7 +662,7 @@ def main(argv: list[str] | None = None) -> int:
     selection = auto_routing(args.event_name, args.changed_files)
     routed = apply_path_routing(
         tier,
-        routing_event,
+        args.event_name,
         selection,
         macos_label=MACOS_TIER_LABEL in {label.strip() for label in args.pr_labels.split(",")},
     )
