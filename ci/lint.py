@@ -192,7 +192,7 @@ def rust_lint_argv(soldr: str, host_only: bool) -> list[str]:
     code instead of rewriting it.
     """
     argv = [soldr, "lint", "rust", "--check"]
-    return [*argv, "--host-only"] if host_only else argv
+    return [*argv, "--host-only" if host_only else "--cross-dylint"]
 
 
 def _run_repo_guards() -> int:

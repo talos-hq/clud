@@ -81,7 +81,7 @@ def test_standalone_ci_attestations_replaces_retired_local_gate_toml() -> None:
 
 def test_rust_lints_go_through_soldr_lint_for_every_target() -> None:
     argv = ["/bin/soldr", "lint", "rust", "--check"]
-    assert lint.rust_lint_argv("/bin/soldr", host_only=False) == argv
+    assert lint.rust_lint_argv("/bin/soldr", host_only=False) == [*argv, "--cross-dylint"]
     assert lint.rust_lint_argv("/bin/soldr", host_only=True) == [*argv, "--host-only"]
 
 
@@ -96,7 +96,7 @@ TOOLS = [
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
-        ([], [["lint", "rust", "--check"]]),
+        ([], [["lint", "rust", "--check", "--cross-dylint"]]),
         (["--host-only"], [["lint", "rust", "--check", "--host-only"]]),
         (["--static-only"], [[*STATIC, *TOOLS, "--only", "fmt"]]),
         # The `rust` attestation lane covers rustfmt for the `py-static` lane.
@@ -173,14 +173,14 @@ def test_zccache_fp_cache_hit_miss_and_no_cache_bypass(
 
     # `--no-cache` bypasses fp_check even when cache would hit.
     assert lint.main(["--no-cache"]) == 0
-    assert ran == [["lint", "rust", "--check"]]
+    assert ran == [["lint", "rust", "--check", "--cross-dylint"]]
     assert marks == []
 
     # Cache miss (rc == 0) runs lint and records mark-success.
     ran.clear()
     monkeypatch.setattr(lint, "fp_check", lambda *_a, **_kw: 0)
     assert lint.main([]) == 0
-    assert ran == [["lint", "rust", "--check"]]
+    assert ran == [["lint", "rust", "--check", "--cross-dylint"]]
     assert marks == [True]
 
     # Failed run on cache miss records mark-failure.

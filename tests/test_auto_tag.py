@@ -34,7 +34,7 @@ def test_2764_post_merge_ci_hands_off_to_release():
     assert "steps.verify.outputs.plan" in jobs["ci-ok"]["outputs"]["plan"]
     verify = next(s for s in jobs["ci-ok"]["steps"] if s.get("id") == "verify")
     assert "steps.superseded.outputs.superseded != 'true'" in verify["if"]
-    assert verify["run"].index("ci-lint gate") < verify["run"].index("ci-ok-plan")
+    assert verify["run"].index("ci_lint gate") < verify["run"].index("ci-ok-plan")
     steps = tag["steps"]
     assert any("python -m ci.auto_tag" in s.get("run", "") for s in steps)
 

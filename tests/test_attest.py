@@ -509,13 +509,15 @@ def test_ledger_is_shared_through_the_git_common_dir(repo: Path, tmp_path: Path)
 
 @pytestmark_git
 def test_a_ledger_hit_skips_the_lane_but_still_stamps_head(repo: Path) -> None:
-    ledger = repo / "ledger"
+    ledger = attest.ledger_dir(repo)
+    assert attest.pending_lanes(repo, ["rust"]) == ["rust"]
     first = _Counting()
     assert attest.attest(["rust"], root=repo, run=first, ledger_root=ledger) == 0
     assert first.ran == ["rust"]
     assert _stamps(repo) == {gate: "run" for gate in RUST_GATES}
     _commit(repo, "README.md", "not a lane input\n", "docs only")
     assert not _stamps(repo)
+    assert attest.pending_lanes(repo, ["rust"]) == []
     second = _Counting()
     assert attest.attest(["rust"], root=repo, run=second, ledger_root=ledger) == 0
     assert second.ran == []

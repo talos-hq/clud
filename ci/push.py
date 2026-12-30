@@ -1,7 +1,7 @@
 """`./push`: attest a committed branch, push it, and open its PR.
 
     ./push                  attest Clippy, Dylint and rustfmt, push, open or reuse the PR
-    ./push --cross          also attest the cross Dylint lanes (Windows, macOS)
+    ./push --cross          compatibility flag (all six targets are always covered)
     ./push --test           also run `bash test --host` (Tier 0 tests), after the lint lanes pass
     ./push --local          skip remote offload / paired Forge CI delegation and run locally
     ./push --prove-only     attest without pushing or opening a PR
@@ -41,12 +41,13 @@ import os
 import re
 import shlex
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from ci import process
-from ci.attest import OutcomeKind, classify_outcome
+from ci.attest import OutcomeKind, classify_outcome, ledger_dir, pending_lanes
 from ci.ci_types import EnvDict
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -232,6 +233,36 @@ def _step(
     ).returncode
 
 
+@dataclass(frozen=True)
+class RouteTimings:
+    """Recent successful cold-lane wall times, scoped to this clone."""
+
+    directory: Path
+
+    def seconds(self, route: str) -> float | None:
+        path = self.directory / route
+        try:
+            if not 0 <= time.time() - path.stat().st_mtime < 86400:
+                return None
+            value = float(path.read_text(encoding="utf-8"))
+            return value if 0 < value < 86400 else None
+        except (OSError, ValueError):
+            return None
+
+    def record(self, route: str, started: float) -> None:
+        from ci.forge_env import _write_text_atomic
+
+        try:
+            _write_text_atomic(self.directory / route, str(time.monotonic() - started))
+        except OSError as exc:
+            print(f"push: cannot save timing: {exc}", file=sys.stderr)
+
+    def prefer_local(self) -> bool:
+        local = self.seconds("local")
+        forge = self.seconds("forge")
+        return local is not None and forge is not None and local <= forge
+
+
 def _offload_remote_gate(
     root: Path,
     environ: Mapping[str, str],
@@ -254,7 +285,9 @@ def _offload_remote_gate(
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="./push", description=(__doc__ or "").split("\n\n", 1)[0])
-    ap.add_argument("--cross", action="store_true", help="also attest the cross Dylint lanes")
+    ap.add_argument(
+        "--cross", action="store_true", help="compatibility flag (cross lint is always on)"
+    )
     ap.add_argument("--test", action="store_true", help="also run `bash test --host` after lint")
     ap.add_argument("--local", action="store_true", help="skip remote offload and run locally")
     ap.add_argument("--prove-only", action="store_true", help="attest without pushing")
@@ -310,14 +343,64 @@ def main(
         )
         if guard_rc != 0:
             return guard_rc
+    return _publish(ns, branch, root, environ, run)
+
+
+@dataclass(frozen=True)
+class AttestationRoute:
+    bypass: bool
+    timings: RouteTimings | None
+
+
+def _select_route(
+    ns: argparse.Namespace, root: Path, environ: Mapping[str, str]
+) -> AttestationRoute:
     bypass = should_bypass_remote(local=ns.local, dry_run=ns.dry_run, env=environ)
+    timings = None
+    if not ns.dry_run and (root / "ci-attestations.yml").is_file():
+        pending = pending_lanes(root, HOST_LANES)
+        if not pending:
+            bypass = True
+        else:
+            timings = RouteTimings(ledger_dir(root) / "timings" / "-".join(pending))
+            if not environ.get("SOLDR_REMOTE_GATE_HOST") and timings.prefer_local():
+                bypass = True
+                print("push: recent local attestation was faster than Forge")
+    return AttestationRoute(bypass, timings)
+
+
+def _publish(
+    ns: argparse.Namespace,
+    branch: str,
+    root: Path,
+    environ: Mapping[str, str],
+    run: Callable[[Sequence[str]], int] | None,
+) -> int:
+    route = _select_route(ns, root, environ)
+    bypass = route.bypass
+    timings = route.timings
     use_remote_soldr = (not bypass) and soldr_is_paired(environ)
     child_env = attest_environment(environ, use_remote_soldr=use_remote_soldr)
     runner: Callable[[Sequence[str]], int] = (
         (lambda cmd: _step(cmd, env=child_env)) if run is None else run
     )
+
+    offloaded = False
+
+    def timed(cmd: Sequence[str]) -> int:
+        nonlocal offloaded
+        start = time.monotonic()
+        code = runner(cmd)
+        if code == 0 and timings:
+            if "--prooft" in cmd:
+                offloaded = True
+                timings.record("forge", start)
+            elif "ci.attest" in cmd and not offloaded:
+                timings.record("forge" if use_remote_soldr else "local", start)
+        return code
+
     if not bypass:
-        abort = _offload_remote_gate(root, environ, runner)
+        abort = _offload_remote_gate(root, environ, timed)
         if abort is not None:
             return abort
     if use_remote_soldr:
@@ -336,7 +419,7 @@ def main(
             replace_remote_head=ns.replace_remote_head,
         ),
     )
-    return _execute_steps(steps, branch=branch, dry_run=ns.dry_run, run=runner)
+    return _execute_steps(steps, branch=branch, dry_run=ns.dry_run, run=timed)
 
 
 def _execute_steps(

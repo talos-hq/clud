@@ -84,7 +84,6 @@ class StaticPreplan:
     """Internal Stage-0 step flags inside `ci.yml:static`."""
 
     need_ci_lint: bool
-    requested_coverage: bool
     verify_attestations: bool
     check_default_branch_reuse: bool
     dell_pool: bool
@@ -110,7 +109,7 @@ class CiPlanInput:
     repository: str = ""
     pr_head_repo: str = ""
     pr_number: str = ""
-    requested_coverage: bool = False
+    queue_reuse: bool = False
     run_windows_x64: bool | None = None
     run_macos_arm_build: bool | None = None
     run_macos_x64: bool | None = None
@@ -130,6 +129,8 @@ class CiPlan:
     skip_lint: bool
     skip_lint_reuse: bool
     skip_unit_reuse: bool
+    queue_reuse: bool
+    run_queue_tests: bool
     run_cache_maint: bool
     run_lint_pool: bool
     run_lint: bool
@@ -294,9 +295,6 @@ def compute_static_preplan(env: Mapping[str, str]) -> StaticPreplan:
     )
     return StaticPreplan(
         need_ci_lint=need_ci_lint,
-        requested_coverage=any(
-            label.startswith("ci-") for label in env.get("PR_LABELS", "").split(",")
-        ),
         verify_attestations=verify_attestations,
         check_default_branch_reuse=check_default_branch_reuse,
         dell_pool=dell_pool,
@@ -327,7 +325,10 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         is_main_push and (not is_candidate) and inp.reuse and inp.mode is not CiMode.FULL
     )
 
-    run_lint = (not inp.skip_lint) and (not skip_lint_reuse)
+    queue_reuse = (
+        is_main_push and not is_candidate and inp.queue_reuse and inp.mode is CiMode.MINIMAL
+    )
+    run_lint = not (inp.skip_lint or skip_lint_reuse or queue_reuse)
     run_integration = inp.mode in (CiMode.EXTENDED, CiMode.FULL) or inp.run_linux_integration
     run_harness = inp.mode in (CiMode.EXTENDED, CiMode.FULL) or inp.run_linux_harness
     run_windows_x64 = (
@@ -350,17 +351,12 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         else inp.mode in (CiMode.FULL, CiMode.MACOS, CiMode.WINDOWS_MACOS)
     )
     is_pr = event is WorkflowEvent.PULL_REQUEST
-    # Lint evidence is verified again by CI OK. It does not prove a build:
-    # the required merge group owns builds and bundle consumers for routine PRs.
-    run_builds = not (
-        is_pr
-        and inp.skip_lint
-        and not is_candidate
-        and not inp.requested_coverage
-        and inp.mode is not CiMode.FULL
-        and bool(inp.repository)
-        and inp.pr_head_repo == inp.repository
-    )
+    # CI OK independently checks the base policy and exact queue tree.
+    # The proof covers cross compilation via Clippy, never test execution.
+    verified = inp.skip_lint and not is_candidate and bool(inp.repository)
+    queue_tests = verified and event is WorkflowEvent.MERGE_GROUP
+    verified_pr = verified and is_pr and inp.pr_head_repo == inp.repository
+    run_builds = not (verified_pr or queue_tests or queue_reuse)
     source_repo = (inp.pr_head_repo.strip() if is_pr else "") or inp.repository.strip()
     pr_num = inp.pr_number.strip()
     lint_cache_suffix = f"pr-{pr_num}" if pr_num else ""
@@ -376,6 +372,8 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         skip_lint=inp.skip_lint,
         skip_lint_reuse=skip_lint_reuse,
         skip_unit_reuse=skip_unit_reuse,
+        queue_reuse=queue_reuse,
+        run_queue_tests=queue_tests,
         run_cache_maint=is_main_push and (not is_candidate),
         run_lint_pool=run_lint,
         run_lint=run_lint,
@@ -583,6 +581,7 @@ class _ConditionalRequiredJobs:
 
 
 _CONDITIONAL_REQUIRED_JOBS: tuple[_ConditionalRequiredJobs, ...] = (
+    _ConditionalRequiredJobs("run_queue_tests", ("queue-rust", "queue-python", "queue-policy")),
     _ConditionalRequiredJobs("run_dylint_crates", ("dylint-crates",)),
     _ConditionalRequiredJobs("run_test_linux_x64_integration", ("test-linux-x64-integration",)),
     _ConditionalRequiredJobs("run_test_linux_x64_harness", ("test-linux-x64-harness",)),
@@ -592,6 +591,20 @@ _CONDITIONAL_REQUIRED_JOBS: tuple[_ConditionalRequiredJobs, ...] = (
     _ConditionalRequiredJobs("run_windows_arm", ("build-windows-arm", "test-windows-arm")),
     _ConditionalRequiredJobs("run_macos_x64", ("build-macos-x64", "test-macos-x64")),
 )
+
+
+# stringly: edge
+def _exact_main_proof(reuse_doc: object, push_sha: str) -> bool:
+    if not push_sha or not isinstance(reuse_doc, Mapping):
+        return False
+    evidence = cast(Mapping[str, object], reuse_doc)
+    return (
+        evidence.get("proving_sha") == push_sha
+        and evidence.get("sha") == push_sha
+        and evidence.get("ref") == "refs/heads/main"
+        and evidence.get("event_name") == "push"
+        and evidence.get("reuse") is True
+    )
 
 
 def compute_ci_ok_gate_plan(
@@ -605,7 +618,12 @@ def compute_ci_ok_gate_plan(
     pre_plan = need_plan(needs, "pre-build-gate")
 
     required = ["static", "lint"]
-    if plan.get("run_build_linux_x64") is not False or plan.get("skip_lint") is not True:
+    # ci-lint gate rechecks each skipped queue job against GitHub by ID and SHA.
+    if plan.get("queue_reuse") is True:
+        if not _exact_main_proof(reuse_doc, push_sha):
+            raise ValueError("queue reuse requires proof for the exact main commit")
+        required = ["static", "queue-rust", "queue-python", "queue-policy"]
+    elif plan.get("run_build_linux_x64") is not False or plan.get("skip_lint") is not True:
         required.extend(
             [
                 "pool-builds",
@@ -666,8 +684,9 @@ def _parse_routing_bool(routing: PlanObject, key: str) -> bool | None:
 
 
 def _cmd_plan(out_path: str | None) -> int:
-    preplan = parse_needs_json(os.environ.get("PREPLAN_JSON", "{}"))
-    routing_raw = os.environ.get("ROUTING_JSON", "").strip()
+    env = os.environ.copy()
+    preplan = parse_needs_json(env.get("PREPLAN_JSON", "{}"))
+    routing_raw = env.get("ROUTING_JSON", "").strip()
     if not routing_raw:
         raise ValueError("ROUTING_JSON is required (structured JSON output from ci.ci_matrix)")
     routing = PlanObject(parse_needs_json(routing_raw))
@@ -676,19 +695,19 @@ def _cmd_plan(out_path: str | None) -> int:
         raise ValueError(f"ROUTING_JSON missing string 'tier': {routing_raw!r}")
     inp = CiPlanInput(
         mode=parse_ci_mode(raw_tier),
-        event_name=os.environ.get("GITHUB_EVENT_NAME", "").strip(),
-        ref=os.environ.get("GITHUB_REF", "").strip(),
-        candidate_sha=os.environ.get("CANDIDATE_SHA", "").strip(),
-        source_ref=os.environ["SOURCE_REF"].strip(),
-        repository=os.environ.get("GITHUB_REPOSITORY", "").strip(),
-        pr_head_repo=os.environ.get("PR_HEAD_REPO", "").strip(),
-        requested_coverage=preplan.get("requested_coverage") is not False,
-        pr_number=os.environ.get("PR_NUMBER", "").strip(),
+        event_name=env.get("GITHUB_EVENT_NAME", "").strip(),
+        ref=env.get("GITHUB_REF", "").strip(),
+        candidate_sha=env.get("CANDIDATE_SHA", "").strip(),
+        source_ref=env["SOURCE_REF"].strip(),
+        repository=env.get("GITHUB_REPOSITORY", "").strip(),
+        pr_head_repo=env.get("PR_HEAD_REPO", "").strip(),
+        pr_number=env.get("PR_NUMBER", "").strip(),
         pool_eligible=bool(preplan.get("pool_eligible", False)),
         dell_pool=bool(preplan.get("dell_pool", False)),
         dylints_changed=bool(preplan.get("dylints_changed", False)),
-        skip_lint=_parse_bool(os.environ.get("SKIP_LINT", "false")),
-        reuse=_parse_bool(os.environ.get("REUSE", "false")),
+        skip_lint=_parse_bool(env.get("SKIP_LINT", "false")),
+        reuse=_parse_bool(env.get("REUSE", "false")),
+        queue_reuse=_parse_bool(env.get("QUEUE_REUSE", "false")),
         run_linux_integration=bool(_parse_routing_bool(routing, "run_linux_integration") or False),
         run_linux_harness=bool(_parse_routing_bool(routing, "run_linux_harness") or False),
         run_hosted_macos_arm=bool(_parse_routing_bool(routing, "run_hosted_macos_arm") or False),

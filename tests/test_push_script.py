@@ -15,6 +15,7 @@ from collections.abc import Sequence
 import pytest
 
 from ci import push
+from src.clud import _env
 
 
 def _argv(steps: list[push.Step]) -> list[str]:
@@ -286,3 +287,37 @@ def test_remote_gate_support_is_found_in_whichever_module_holds_the_table(
     assert not push.remote_gate_supports_repo(gate)
     (tmp_path / table).write_text('"clud": {"repo": "talos-hq/clud"}\n', encoding="utf-8")
     assert push.remote_gate_supports_repo(gate)
+
+
+def test_route_timings_only_prefer_a_faster_recent_client(tmp_path, monkeypatch) -> None:
+    samples = push.RouteTimings(tmp_path)
+    assert not samples.prefer_local()
+    monkeypatch.setattr(push.time, "monotonic", lambda: 100.0)
+    samples.record("local", 95)
+    samples.record("forge", 90)
+    assert samples.prefer_local()
+    samples.record("forge", 99)
+    assert not samples.prefer_local()
+    (tmp_path / "forge").write_text("broken")
+    assert not samples.prefer_local()
+    samples.record("forge", 90)
+    monkeypatch.setattr(push.time, "time", lambda: (tmp_path / "local").stat().st_mtime + 90000)
+    assert not samples.prefer_local()
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_automatic_attestation_records_actual_route(tmp_path, monkeypatch, paired) -> None:
+    monkeypatch.setattr(
+        push, "_out", lambda argv: push.CommandOutput(0, "feat/x" if "rev-parse" in argv else "")
+    )
+    (tmp_path / "ci-attestations.yml").touch()
+    monkeypatch.setattr(push, "ledger_dir", lambda root: tmp_path)
+    monkeypatch.setattr(push, "pending_lanes", lambda root, names: ["rust"])
+    monkeypatch.setattr(push, "soldr_is_paired", lambda env: paired)
+    monkeypatch.setattr(push, "find_remote_gate", lambda root, env: None)
+    assert (
+        push.main(["--prove-only"], run=lambda cmd: 0, env=_env.child_env({}), repo_root=tmp_path)
+        == 0
+    )
+    samples = push.RouteTimings(tmp_path / "timings" / "rust")
+    assert samples.seconds("forge" if paired else "local") is not None
