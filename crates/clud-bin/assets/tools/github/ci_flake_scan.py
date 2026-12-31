@@ -31,11 +31,9 @@ import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TypeAlias
+from typing import TypeAlias, TypedDict
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
-
-JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 GH_TIMEOUT = 30.0
 DEFAULT_LIMIT = 15
@@ -76,6 +74,9 @@ NON_GREEN_CONCLUSIONS = frozenset(
     }
 )
 
+# GitHub's own text, compared through `parse_conclusion` and printed back unchanged.
+WireSpelling: TypeAlias = str
+
 RUN_LIST_FIELDS = (
     "databaseId,workflowName,displayTitle,status,conclusion,createdAt,headBranch,event"
 )
@@ -98,6 +99,83 @@ class RunStatus(Enum):
             return cls(value.lower())
         except ValueError:
             return cls.UNKNOWN
+
+
+class ConclusionKind(Enum):
+    STARTUP_FAILURE = "startup_failure"
+    OTHER = "other"
+
+
+class Backend(Enum):
+    GHD = "ghd"
+    GH = "gh"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+def parse_conclusion(raw: WireSpelling) -> ConclusionKind:
+    if raw == "startup_failure":
+        return ConclusionKind.STARTUP_FAILURE
+    return ConclusionKind.OTHER
+
+
+# `gh run --json` output, unvalidated: a field may be missing or mistyped.
+class RunWire(TypedDict, total=False):
+    databaseId: int | str
+    workflowName: str
+    status: WireSpelling
+    conclusion: WireSpelling
+    createdAt: str
+    headBranch: str
+    event: str
+
+
+class StepWire(TypedDict, total=False):
+    name: str
+
+
+class JobWire(TypedDict, total=False):
+    databaseId: int | str
+    name: str
+    conclusion: WireSpelling
+    steps: list[StepWire] | None
+
+
+class RunViewWire(TypedDict, total=False):
+    conclusion: WireSpelling
+    total_count: int
+    jobs: list[JobWire] | None
+
+
+class ClusterWire(TypedDict):
+    job: str
+    conclusion: WireSpelling
+    runs: int
+    hits: int
+    max_shards_in_run: int
+    zero_step_count: int
+    flagged: bool
+    flags: list[str]
+    latest_run_id: int
+    latest_job_id: int | None
+    latest_job_name: str
+    latest_created_at: str
+    run_ids: list[int]
+    follow_up: str
+
+
+class ReportWire(TypedDict):
+    repo: str
+    workflow: str | None
+    branch: str | None
+    backend: str
+    runs_scanned: int
+    non_green_runs: int
+    total_clusters: int
+    flagged_clusters: int
+    truncated: bool
+    clusters: list[ClusterWire]
 
 
 @dataclass(frozen=True)
@@ -147,7 +225,7 @@ class ScanReport:
     repo: str
     workflow: str | None
     branch: str | None
-    backend: str
+    backend: Backend
     runs_scanned: int
     non_green_runs: int
     flagged_clusters: int
@@ -165,7 +243,7 @@ def clip(text: str, limit: int) -> str:
 
 @dataclass(frozen=True)
 class BackendSpec:
-    name: str
+    backend: Backend
     prefix: tuple[str, ...]
 
 
@@ -184,8 +262,8 @@ class ClusterKey:
 def resolve_backend() -> BackendSpec:
     """Prefer ``ghd gh`` when ``ghd`` is on PATH, falling back to ``gh``."""
     if shutil.which("ghd"):
-        return BackendSpec(name="ghd", prefix=("ghd", "gh"))
-    return BackendSpec(name="gh", prefix=("gh",))
+        return BackendSpec(backend=Backend.GHD, prefix=("ghd", "gh"))
+    return BackendSpec(backend=Backend.GH, prefix=("gh",))
 
 
 def resolve_repo(explicit: str | None) -> str:
@@ -215,8 +293,8 @@ def resolve_repo(explicit: str | None) -> str:
     return match.group(1)
 
 
-def run_gh_json(prefix: tuple[str, ...] | list[str], args: list[str]) -> JsonValue:
-    """Execute a ``ghd gh`` or ``gh`` read command and parse its JSON stdout."""
+def run_gh(prefix: tuple[str, ...] | list[str], args: list[str]) -> str:
+    """Execute a ``ghd gh`` or ``gh`` read command and return its JSON stdout."""
     cmd = [*prefix, *args]
     try:
         res = RunningProcess.run(
@@ -230,7 +308,7 @@ def run_gh_json(prefix: tuple[str, ...] | list[str], args: list[str]) -> JsonVal
         )
     except (OSError, TimeoutError, TimeoutExpired) as exc:
         raise RuntimeError(f"GitHub query failed: {exc}") from exc
-    stderr = res.stderr or ""
+    stderr: str = res.stderr or ""
     if "clud: gh read broker: rate-limit reserve" in stderr:
         raise RuntimeError("GitHub broker returned stale data; retry later")
     if res.returncode != 0:
@@ -239,6 +317,17 @@ def run_gh_json(prefix: tuple[str, ...] | list[str], args: list[str]) -> JsonVal
     raw = (res.stdout or "").strip()
     if not raw:
         raise RuntimeError("GitHub query returned empty output")
+    return raw
+
+
+def parse_run_list(raw: str) -> list[RunWire]:
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"GitHub query returned invalid JSON: {exc}") from exc
+
+
+def parse_run_view(raw: str) -> RunViewWire:
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -258,7 +347,7 @@ def normalize_job_name(name: str) -> NormalizedJob:
     return NormalizedJob(base=trimmed or "<unnamed job>", shard=None)
 
 
-def _as_int(value: JsonValue) -> int | None:
+def _as_int(value: int | str | None) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -268,11 +357,12 @@ def _as_int(value: JsonValue) -> int | None:
     return None
 
 
-def _as_str(value: JsonValue, default: str = "") -> str:
+def _as_str(value: str | None, default: str = "") -> str:
     return value if isinstance(value, str) else default
 
 
-def parse_runs(payload: JsonValue) -> list[RunSummary]:
+def parse_runs(raw: str) -> list[RunSummary]:
+    payload = parse_run_list(raw)
     if not isinstance(payload, list):
         raise RuntimeError("expected JSON list from run list")
     runs: list[RunSummary] = []
@@ -299,7 +389,7 @@ def parse_runs(payload: JsonValue) -> list[RunSummary]:
 def _run_level_anomaly(run: RunSummary, conclusion: str) -> JobFailure:
     label = (
         f"{run.workflow_name} (startup_failure)"
-        if conclusion == "startup_failure"
+        if parse_conclusion(conclusion) is ConclusionKind.STARTUP_FAILURE
         else f"{run.workflow_name} (0 jobs)"
     )
     return JobFailure(
@@ -315,16 +405,14 @@ def _run_level_anomaly(run: RunSummary, conclusion: str) -> JobFailure:
     )
 
 
-def _job_has_zero_steps(job: JsonValue, conclusion: str) -> bool:
-    if conclusion == "startup_failure":
+def _job_has_zero_steps(job: JobWire, conclusion: str) -> bool:
+    if parse_conclusion(conclusion) is ConclusionKind.STARTUP_FAILURE:
         return True
-    if not isinstance(job, dict):
-        return False
     steps = job.get("steps")
     return isinstance(steps, list) and len(steps) == 0
 
 
-def extract_failures(run: RunSummary, view_payload: JsonValue) -> list[JobFailure]:
+def extract_failures(run: RunSummary, view_payload: RunViewWire) -> list[JobFailure]:
     """Extract non-green job failures and zero-step/startup_failure anomalies."""
     if not isinstance(view_payload, dict):
         return [_run_level_anomaly(run, run.conclusion)]
@@ -334,7 +422,7 @@ def extract_failures(run: RunSummary, view_payload: JsonValue) -> list[JobFailur
         _as_str(view_payload.get("conclusion"), run.conclusion).lower() or run.conclusion
     )
     if (
-        run_conclusion == "startup_failure"
+        parse_conclusion(run_conclusion) is ConclusionKind.STARTUP_FAILURE
         or total_count == 0
         or not isinstance(jobs, list)
         or len(jobs) == 0
@@ -368,7 +456,7 @@ def extract_failures(run: RunSummary, view_payload: JsonValue) -> list[JobFailur
     return failures
 
 
-def follow_up_command(repo: str, backend: str, run_id: int, job_id: int | None) -> str:
+def follow_up_command(repo: str, backend: Backend, run_id: int, job_id: int | None) -> str:
     """Build the exact follow-up diagnostic command for a cluster's latest hit."""
     if job_id is not None:
         exe = '"$CLUD_EXE"' if os.environ.get("CLUD_EXE") else "clud"
@@ -376,13 +464,13 @@ def follow_up_command(repo: str, backend: str, run_id: int, job_id: int | None) 
             f"{exe} tool run github/ci_failure_report.py -- "
             f"--repo {repo} --run {run_id} --job {job_id}"
         )
-    prefix = "ghd gh" if backend == "ghd" else "gh"
+    prefix = "ghd gh" if backend is Backend.GHD else "gh"
     return f"{prefix} run view {run_id} --repo {repo}"
 
 
 def _build_cluster(
     repo: str,
-    backend: str,
+    backend: Backend,
     normalized_name: str,
     conclusion: str,
     items: list[JobFailure],
@@ -410,7 +498,7 @@ def _build_cluster(
         flags.append("recurring")
     if max_shards >= min_count:
         flags.append("parallel-shards")
-    if conclusion == "startup_failure":
+    if parse_conclusion(conclusion) is ConclusionKind.STARTUP_FAILURE:
         flags.append("startup-failure")
     elif zero_step_count > 0:
         flags.append("zero-step")
@@ -435,7 +523,7 @@ def _build_cluster(
 
 def cluster_failures(
     repo: str,
-    backend: str,
+    backend: Backend,
     failures: list[JobFailure],
     *,
     min_count: int = DEFAULT_MIN_COUNT,
@@ -468,19 +556,19 @@ def scan_runs(
     min_count: int = DEFAULT_MIN_COUNT,
 ) -> ScanReport:
     resolved = resolve_backend()
-    backend, prefix = resolved.name, resolved.prefix
+    backend, prefix = resolved.backend, resolved.prefix
     list_args = ["run", "list", "--repo", repo, "--limit", str(limit), "--json", RUN_LIST_FIELDS]
     if workflow:
         list_args.extend(["--workflow", workflow])
     if branch:
         list_args.extend(["--branch", branch])
-    runs = parse_runs(run_gh_json(prefix, list_args))
+    runs = parse_runs(run_gh(prefix, list_args))
     non_green = [run for run in runs if run.conclusion in NON_GREEN_CONCLUSIONS]
 
     failures: list[JobFailure] = []
     for run in non_green:
         view_args = ["run", "view", str(run.database_id), "--repo", repo, "--json", RUN_VIEW_FIELDS]
-        payload = run_gh_json(prefix, view_args)
+        payload = parse_run_view(run_gh(prefix, view_args))
         failures.extend(extract_failures(run, payload))
 
     clusters = cluster_failures(repo, backend, failures, min_count=min_count)
@@ -497,7 +585,7 @@ def scan_runs(
     )
 
 
-def _cluster_to_json_record(cluster: FailureCluster) -> JsonValue:
+def _cluster_to_wire(cluster: FailureCluster) -> ClusterWire:
     return {
         "job": cluster.job,
         "conclusion": cluster.conclusion,
@@ -520,17 +608,17 @@ def render_json(report: ScanReport, max_clusters: int) -> str:
     shown = report.clusters[:max_clusters]
     truncated = len(report.clusters) > len(shown)
     while True:
-        payload: JsonValue = {
+        payload: ReportWire = {
             "repo": report.repo,
             "workflow": report.workflow,
             "branch": report.branch,
-            "backend": report.backend,
+            "backend": report.backend.to_wire(),
             "runs_scanned": report.runs_scanned,
             "non_green_runs": report.non_green_runs,
             "total_clusters": len(report.clusters),
             "flagged_clusters": report.flagged_clusters,
             "truncated": truncated,
-            "clusters": [_cluster_to_json_record(cluster) for cluster in shown],
+            "clusters": [_cluster_to_wire(cluster) for cluster in shown],
         }
         encoded = json.dumps(payload, indent=2)
         if len(encoded.encode("utf-8")) <= MAX_JSON_BYTES or len(shown) <= 1:
@@ -568,7 +656,7 @@ def render_table(report: ScanReport, max_clusters: int) -> str:
         f"CI Flake Scan: {report.repo}{filter_text} "
         f"(runs={report.runs_scanned}, non_green={report.non_green_runs}, "
         f"clusters={len(report.clusters)}, flagged={report.flagged_clusters}, "
-        f"backend={report.backend})"
+        f"backend={report.backend.to_wire()})"
     )
     if not report.clusters:
         return f"{header}\nNo failing, cancelled, or timed-out runs found."

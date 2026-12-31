@@ -220,42 +220,24 @@ class HookEntry:
     command: str
 
 
-@dataclass(frozen=True)
-class HookConfig:
-    path: Path
-    harness: str
-
-
-def _iter_hooks_from_claude(config_path: Path) -> list[HookEntry]:
-    """Extract hook entries from a Claude settings.json."""
+def _read_hook_entries(config_path: Path) -> list[HookEntry]:
+    """Hook entries of a Claude settings.json or a Codex hooks.json."""
     try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
+        return parse_hook_config(config_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
-    hooks = data.get("hooks") if isinstance(data, dict) else None
-    if not isinstance(hooks, dict):
-        return []
-    return _iter_hooks_from_hooks_obj(hooks)
 
 
-def _iter_hooks_from_codex(config_path: Path) -> list[HookEntry]:
-    """Extract hook entries from a Codex hooks.json."""
-    try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    hooks = data.get("hooks") if isinstance(data, dict) else None
-    if not isinstance(hooks, dict):
-        return []
-    return _iter_hooks_from_hooks_obj(hooks)
-
-
-def _iter_hooks_from_hooks_obj(hooks: dict) -> list[HookEntry]:
+def parse_hook_config(text: str) -> list[HookEntry]:
     """Common hook extractor for both config shapes.
 
     The two CLIs share the same schema:
         {"hooks": {"<event>": [{"matcher": "<m>", "hooks": [{"command": "<c>"}]}]}}
     """
+    data = json.loads(text)
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return []
     out: list[HookEntry] = []
     for event in SCANNED_EVENTS:
         for matcher_block in hooks.get(event) or []:
@@ -347,22 +329,17 @@ def scan(repo_root: Path) -> list[Offender]:  # noqa: C901
     if not (rust_root or externs):
         return []
 
-    configs: list[HookConfig] = [
-        HookConfig(repo_root / ".claude" / "settings.json", "claude"),
-        HookConfig(repo_root / ".claude" / "settings.local.json", "claude"),
-        HookConfig(repo_root / ".codex" / "hooks.json", "codex"),
-    ]
+    configs = (
+        repo_root / ".claude" / "settings.json",
+        repo_root / ".claude" / "settings.local.json",
+        repo_root / ".codex" / "hooks.json",
+    )
 
     offenders: list[Offender] = []
-    for config in configs:
-        config_path = config.path
+    for config_path in configs:
         if not config_path.is_file():
             continue
-        if config.harness == "claude":
-            entries = _iter_hooks_from_claude(config_path)
-        else:
-            entries = _iter_hooks_from_codex(config_path)
-        for entry in entries:
+        for entry in _read_hook_entries(config_path):
             event, matcher, command = entry.event, entry.matcher, entry.command
             if _has_bare_uv_run(command):
                 roots = _risk_roots(command, repo_root, rust_root, externs)

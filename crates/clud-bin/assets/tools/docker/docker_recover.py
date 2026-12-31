@@ -130,7 +130,6 @@ else:
 
 
 _age_hours = _m._age_hours
-_clean_str = _m._clean_str
 _consider = _m._consider
 _human_bytes = _m._human_bytes
 _parse_docker_size = _m._parse_docker_size
@@ -179,7 +178,7 @@ def elevated_restart_command(pid: int, *, running_process: str | None = None) ->
 
 
 def resolve_windows_docker_disks(  # noqa: C901
-    settings: dict | None,
+    settings: DockerSettings | None,
     probe: SystemDiskProbe,
     *,
     localappdata: str | None = None,
@@ -197,8 +196,8 @@ def resolve_windows_docker_disks(  # noqa: C901
     candidates: list[DiskCandidate] = []
     notes: list[str] = []
     settings_present = settings is not None
-    custom_wsl = _clean_str(settings.get("CustomWslDistroDir")) if settings else None
-    data_folder = _clean_str(settings.get("DataFolder")) if settings else None
+    custom_wsl = settings.custom_wsl_distro_dir if settings else None
+    data_folder = settings.data_folder if settings else None
 
     # 1. CustomWslDistroDir — the authoritative live WSL engine disk.
     if custom_wsl:
@@ -213,7 +212,7 @@ def resolve_windows_docker_disks(  # noqa: C901
                 probe,
                 ntpath.join(root, rel),
                 kind=KIND_WSL,
-                source="CustomWslDistroDir",
+                source=DiskSource.CUSTOM_WSL_DIR,
                 configured_parent=root,
             )
         for extra in probe.glob_vhdx(root):
@@ -222,7 +221,7 @@ def resolve_windows_docker_disks(  # noqa: C901
                 probe,
                 extra,
                 kind=KIND_WSL,
-                source="CustomWslDistroDir(scan)",
+                source=DiskSource.CUSTOM_WSL_DIR_SCAN,
                 configured_parent=root,
             )
 
@@ -239,7 +238,7 @@ def resolve_windows_docker_disks(  # noqa: C901
                 probe,
                 ntpath.join(root, rel),
                 kind=KIND_HYPERV_LEGACY,
-                source="DataFolder",
+                source=DiskSource.DATA_FOLDER,
                 configured_parent=root,
             )
 
@@ -272,7 +271,7 @@ def resolve_windows_docker_disks(  # noqa: C901
                     probe,
                     ntpath.join(rroot, rel),
                     kind=kind,
-                    source="fallback",
+                    source=DiskSource.FALLBACK,
                     configured_parent=None,
                 )
             for extra in probe.glob_vhdx(rroot):
@@ -281,7 +280,7 @@ def resolve_windows_docker_disks(  # noqa: C901
                     probe,
                     extra,
                     kind=kind,
-                    source="fallback(scan)",
+                    source=DiskSource.FALLBACK_SCAN,
                     configured_parent=None,
                 )
 
@@ -548,8 +547,7 @@ def list_docker_processes() -> list[str]:
         "com.docker.docker",
     )
     found: list[str] = []
-    system = platform.system()
-    if system == "Windows":
+    if host_os() is HostOs.WINDOWS:
         r = _run(["tasklist"])
     else:
         r = _run(["ps", "-A", "-o", "comm"])
@@ -585,7 +583,7 @@ def gather_snapshot() -> HealthSnapshot:
     client = docker_cli_present()
     server = docker_server_version() if client else None
     processes = list_docker_processes()
-    listing = wsl_list_verbose() if platform.system() == "Windows" else None
+    listing = wsl_list_verbose() if host_os() is HostOs.WINDOWS else None
     # Issue #891: probe once and keep the *state*, not just the message, so
     # `classify_failure` can tell "server answered 5xx" from "server absent".
     if server is not None:
@@ -660,7 +658,7 @@ def verify_recovery(out=None) -> RecoveryCheckResult:
 
 
 def _data_disk_on_system_volume() -> bool:
-    if platform.system() == "Windows":
+    if host_os() is HostOs.WINDOWS:
         resolution = _windows_resolution()
         path = resolution.chosen.path if resolution.chosen else None
         return is_system_volume(path, system_drive=os.environ.get("SystemDrive", "C:"))
@@ -692,10 +690,11 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     out = sys.stdout
     snap = gather_snapshot()
     report = assess_health(snap)
-    system = platform.system()
+    system_name = platform.system()
+    system = parse_host_os(system_name)
 
     _print_report_header(out, "docker doctor (read-only)")
-    out.write(f"platform: {system}\n")
+    out.write(f"platform: {system_name}\n")
     out.write(f"docker CLI present: {snap.client_present}\n")
     out.write(f"docker server reachable: {snap.server_ok}\n")
     if snap.engine_error:
@@ -705,7 +704,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     out.write(f"docker runtime processes: {', '.join(snap.runtime_processes) or 'none detected'}\n")
     out.write(f"classification: {report.category}\n")
 
-    if system == "Windows":
+    if system is HostOs.WINDOWS:
         status = wsl_status()
         out.write(f"wsl --status: {'ok' if status else 'unavailable'}\n")
         distro_state_label = (
@@ -715,7 +714,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         )
         out.write(f"docker-desktop distro state: {distro_state_label}\n")
         _print_resolution(out, _windows_resolution())
-    elif system == "Darwin":
+    elif system is HostOs.MACOS:
         out.write(
             "macOS storage: Docker.raw default at "
             "~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw "
@@ -766,7 +765,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
 
 def _run_recovery(args: argparse.Namespace, *, label: str) -> int:
     out = sys.stdout
-    system = platform.system()
+    system = host_os()
     snap = gather_snapshot()
     report = assess_health(snap)
     diagnosis = f"category={report.category}; " + (
@@ -953,10 +952,17 @@ def _run_windows_desktop_cli(
     return CompletedProcess(command, returncode, stdout="", stderr="")
 
 
-def _acquire_windows_guard_mutex() -> int | object | None:
+@dataclass(frozen=True)
+class GuardMutex:
+    """The held singleton mutex; `handle` is None off Windows, where nothing is locked."""
+
+    handle: int | None
+
+
+def _acquire_windows_guard_mutex() -> GuardMutex | None:
     """Acquire the per-session singleton mutex held for the guard's lifetime."""
-    if platform.system() != "Windows":
-        return object()
+    if host_os() is not HostOs.WINDOWS:
+        return GuardMutex(None)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
     kernel32.CreateMutexW.restype = ctypes.c_void_p
@@ -968,16 +974,16 @@ def _acquire_windows_guard_mutex() -> int | object | None:
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
         kernel32.CloseHandle(handle)
         return None
-    return int(handle)
+    return GuardMutex(int(handle))
 
 
-def _release_windows_guard_mutex(handle: int | object) -> None:
-    if platform.system() != "Windows" or not isinstance(handle, int):
+def _release_windows_guard_mutex(mutex: GuardMutex) -> None:
+    if host_os() is not HostOs.WINDOWS or mutex.handle is None:
         return
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_bool
-    kernel32.CloseHandle(handle)
+    kernel32.CloseHandle(mutex.handle)
 
 
 def _windows_server_ready(*, timeout: float = 1.0) -> bool:
@@ -1188,9 +1194,9 @@ def _wait_for_wsl_service_running(
     return False
 
 
-def _execute_restart(system: str, *, hard: bool) -> list[str]:  # noqa: C901
+def _execute_restart(system: HostOs, *, hard: bool) -> list[str]:  # noqa: C901
     details: list[str] = []
-    if system == "Windows":
+    if system is HostOs.WINDOWS:
         if hard:
             wsl = _run(["wsl", "--shutdown"], timeout=60.0)
             details.append(_command_result_detail("wsl --shutdown", wsl))
@@ -1263,7 +1269,7 @@ def _execute_restart(system: str, *, hard: bool) -> list[str]:  # noqa: C901
             details.append(
                 "CLI reported success but no Docker server API or runtime process was observed"
             )
-    elif system == "Darwin":
+    elif system is HostOs.MACOS:
         result = _run(["open", "-a", "Docker"], timeout=30.0)
         details.append(_command_result_detail("open -a Docker", result))
     else:
@@ -1288,7 +1294,7 @@ def cmd_disk(args: argparse.Namespace) -> int:
     system = platform.system()
     _print_report_header(out, "docker storage")
 
-    if system != "Windows":
+    if parse_host_os(system) is not HostOs.WINDOWS:
         out.write(
             f"storage resolution for {system} is report-only in v0. "
             "macOS: Docker.raw; Linux: data-root (normally /var/lib/docker). "
@@ -1319,7 +1325,7 @@ def cmd_disk(args: argparse.Namespace) -> int:
     assert chosen is not None  # guaranteed by the gate
     out.write(f"\ngates passed for `{args.action}` on {chosen.path}. v0 will NOT run it.\n")
     out.write("Vetted manual plan:\n")
-    for index, step in enumerate(windows_disk_plan(args.action, chosen.path), start=1):
+    for index, step in enumerate(windows_disk_plan(parse_disk_action(args.action), chosen.path), start=1):
         out.write(f"  {index}. {step}\n")
     return EXIT_NOT_AUTO_EXECUTED
 

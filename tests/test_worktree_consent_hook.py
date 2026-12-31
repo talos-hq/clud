@@ -21,9 +21,9 @@ from typing import TypedDict
 
 import pytest
 
-from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
+from tests.json_types import JsonValue
 
 SESSION = "sess-1984"
 DENIED = "Git worktrees are off for this session"

@@ -25,6 +25,8 @@ from pathlib import Path
 
 import tomllib
 
+from ci.ci_types import JsonObject, parse_object
+
 ROOT = Path(__file__).resolve().parents[1]
 
 #: `#[test]`, `#[tokio::test]`, `#[tokio::test(flavor = "...")]`; never `#[cfg(test)]`.
@@ -139,8 +141,52 @@ def _auto_bins(pkg_dir: Path, package: str) -> list[AutoTarget]:
     return found
 
 
+@dataclass(frozen=True)
+class DeclaredTarget:
+    """One `[lib]`, `[[bin]]` or `[[test]]` table; None where Cargo has a default."""
+
+    name: str | None
+    path: str | None
+    test_enabled: bool
+
+
+@dataclass(frozen=True)
+class CargoPackage:
+    """The parts of a package manifest that decide its harnesses."""
+
+    name: str
+    lib: DeclaredTarget
+    bins: tuple[DeclaredTarget, ...]
+    tests: tuple[DeclaredTarget, ...]
+    autobins: bool
+    autotests: bool
+
+
+def parse_declared_target(raw: JsonObject) -> DeclaredTarget:
+    return DeclaredTarget(
+        raw.text("name"), raw.text("path"), raw.members.get("test", True) is not False
+    )
+
+
+def parse_package(text: str) -> CargoPackage:
+    data = parse_object(tomllib.loads(text))
+    package = data.child("package")
+    return CargoPackage(
+        name=str(package.members["name"]),
+        lib=parse_declared_target(data.child("lib")),
+        bins=tuple(parse_declared_target(row) for row in data.rows("bin") or ()),
+        tests=tuple(parse_declared_target(row) for row in data.rows("test") or ()),
+        autobins=package.members.get("autobins", True) is not False,
+        autotests=package.members.get("autotests", True) is not False,
+    )
+
+
+def parse_workspace_members(text: str) -> list[str]:
+    return [str(member) for member in tomllib.loads(text)["workspace"]["members"]]
+
+
 def _merge(
-    explicit: list[dict], auto: list[AutoTarget], enabled: bool, pkg_dir: Path
+    explicit: tuple[DeclaredTarget, ...], auto: list[AutoTarget], enabled: bool, pkg_dir: Path
 ) -> list[MergedTarget]:
     """Explicit entries override auto-discovered ones of the same name or path."""
     out: dict[str, MergedTarget] = {}
@@ -149,35 +195,32 @@ def _merge(
             out[item.name] = MergedTarget(item.name, item.path, True)
     discovered = {item.name: item.path for item in auto}
     for entry in explicit:
-        if "path" in entry:
-            path = pkg_dir / entry["path"]
-        elif entry["name"] in discovered:
-            path = discovered[entry["name"]]
+        if entry.name is None:
+            raise ValueError(f"{pkg_dir / 'Cargo.toml'}: explicit target without a name")
+        if entry.path is not None:
+            path = pkg_dir / entry.path
+        elif entry.name in discovered:
+            path = discovered[entry.name]
         else:
             continue
         for key, merged in list(out.items()):
             if merged.path == path:
                 del out[key]
-        out[entry["name"]] = MergedTarget(entry["name"], path, entry.get("test", True))
+        out[entry.name] = MergedTarget(entry.name, path, entry.test_enabled)
     return list(out.values())
 
 
 def package_targets(manifest: Path) -> list[Target]:
     """The test-enabled lib, bin and integration-test targets of one package."""
-    data = tomllib.loads(manifest.read_text(encoding="utf-8"))
-    pkg = data["package"]
+    package = parse_package(manifest.read_text(encoding="utf-8"))
     pkg_dir = manifest.parent
     targets: list[Target] = []
-    lib = data.get("lib", {})
-    lib_root = pkg_dir / lib.get("path", "src/lib.rs")
-    if lib_root.is_file() and lib.get("test", True):
-        targets.append(
-            Target(manifest, CargoTargetKind.LIB, lib.get("name", pkg["name"]), lib_root)
-        )
-    bins = _merge(
-        data.get("bin", []), _auto_bins(pkg_dir, pkg["name"]), pkg.get("autobins", True), pkg_dir
-    )
-    tests = _merge(data.get("test", []), _auto_tests(pkg_dir), pkg.get("autotests", True), pkg_dir)
+    lib = package.lib
+    lib_root = pkg_dir / (lib.path or "src/lib.rs")
+    if lib_root.is_file() and lib.test_enabled:
+        targets.append(Target(manifest, CargoTargetKind.LIB, lib.name or package.name, lib_root))
+    bins = _merge(package.bins, _auto_bins(pkg_dir, package.name), package.autobins, pkg_dir)
+    tests = _merge(package.tests, _auto_tests(pkg_dir), package.autotests, pkg_dir)
     for kind, entries in ((CargoTargetKind.BIN, bins), (CargoTargetKind.TEST, tests)):
         for entry in entries:
             if entry.test_enabled and entry.path.is_file():
@@ -186,8 +229,8 @@ def package_targets(manifest: Path) -> list[Target]:
 
 
 def workspace_manifests(root: Path = ROOT) -> list[Path]:
-    data = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
-    return [root / member / "Cargo.toml" for member in data["workspace"]["members"]]
+    members = parse_workspace_members((root / "Cargo.toml").read_text(encoding="utf-8"))
+    return [root / member / "Cargo.toml" for member in members]
 
 
 def empty_harnesses(root: Path = ROOT) -> list[Target]:

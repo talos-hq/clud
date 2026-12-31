@@ -13,6 +13,7 @@ import tomllib
 from ci import platforms as host_platform
 from ci import process
 from ci.ci_types import EnvDict
+from ci.platforms import OsFamily
 from src.clud import _env as clud_env
 from src.clud._env import EnvKey
 
@@ -43,10 +44,8 @@ def toolchain_file() -> Path:
     return repo_root() / "rust-toolchain.toml"
 
 
-def load_toolchain_channel() -> str:
-    with toolchain_file().open("rb") as handle:
-        data = tomllib.load(handle)
-    toolchain = data.get("toolchain")
+def parse_toolchain_channel(text: str) -> str:
+    toolchain = tomllib.loads(text).get("toolchain")
     if not isinstance(toolchain, dict):
         raise RuntimeError(f"missing [toolchain] in {toolchain_file()}")
     channel = toolchain.get("channel")
@@ -55,8 +54,12 @@ def load_toolchain_channel() -> str:
     return channel
 
 
+def load_toolchain_channel() -> str:
+    return parse_toolchain_channel(toolchain_file().read_text(encoding="utf-8"))
+
+
 def host_target_triple() -> str:
-    system = host_platform.host_system()
+    host = host_platform.host_os()
     machine = host_platform.host_machine().lower()
     arch = {
         "amd64": "x86_64",
@@ -66,7 +69,7 @@ def host_target_triple() -> str:
     }.get(machine)
     if arch is None:
         raise RuntimeError(f"unsupported architecture: {machine}")
-    if system == "Windows":
+    if host is OsFamily.WINDOWS:
         # This repo builds Windows artifacts with the rust-toolchain override,
         # which points at MSVC. `cargo -Vv` can still report the ambient GNU
         # rustup proxy host, and using that value here causes wheel builds to
@@ -75,11 +78,11 @@ def host_target_triple() -> str:
     detected = _cargo_host_triple()
     if detected:
         return detected
-    if system == "Linux":
+    if host is OsFamily.LINUX:
         return f"{arch}-unknown-linux-gnu"
-    if system == "Darwin":
+    if host is OsFamily.MACOS:
         return f"{arch}-apple-darwin"
-    raise RuntimeError(f"unsupported platform: {system}")
+    raise RuntimeError(f"unsupported platform: {host_platform.host_system()}")
 
 
 def _cargo_host_triple() -> str | None:
@@ -124,6 +127,9 @@ def _path_is_within(path: str | Path, directory: str | Path) -> bool:
         return False
 
 
+_SHIMS_DIR_NAME = "shims"
+
+
 def _soldr_shims_requested(env: dict[str, str] | None = None) -> bool:
     source = clud_env.snapshot() if env is None else env
     if clud_env.flag(EnvKey.CLUD_USE_SOLDR_SHIMS, source):
@@ -138,7 +144,7 @@ def _soldr_shims_requested(env: dict[str, str] | None = None) -> bool:
         return True
 
     soldr = shutil.which("soldr", path=path)
-    return bool(cargo and soldr and Path(cargo).parent.name.lower() == "shims")
+    return bool(cargo and soldr and Path(cargo).parent.name.lower() == _SHIMS_DIR_NAME)
 
 
 def _find_vswhere() -> Path | None:
@@ -316,6 +322,7 @@ def scrub_clud_session_env(env: dict[str, str] | os._Environ[str]) -> list[str]:
 # The directories a clud session prepends to PATH: its `rm` shim, which routes
 # deletions to the trash, and its `python`/tool shims (#1817).
 _CLUD_SESSION_PATH_DIRS = ((".clud", "state", "rm-shim"), (".clud", "state", "shims"))
+_CLUD_SESSION_SHIM_DIRS = frozenset({"rm-shim", _SHIMS_DIR_NAME})
 
 
 def is_clud_session_path_dir(entry: str) -> bool:
@@ -324,7 +331,7 @@ def is_clud_session_path_dir(entry: str) -> bool:
     if any(parts[-len(tail) :] == tail for tail in _CLUD_SESSION_PATH_DIRS):
         return True
     # A build's own directories, `.clud/state/versions/<build>/<leaf>` (DD-203).
-    return parts[-5:-2] == (".clud", "state", "versions") and parts[-1] in {"rm-shim", "shims"}
+    return parts[-5:-2] == (".clud", "state", "versions") and parts[-1] in _CLUD_SESSION_SHIM_DIRS
 
 
 def scrub_clud_session_path(env: dict[str, str] | os._Environ[str]) -> list[str]:
@@ -358,7 +365,7 @@ def _has_git_ancestor(path: Path) -> bool:
 
 def _default_temp_candidates() -> tuple[Path, ...]:
     candidates: list[Path] = []
-    if host_platform.host_system() != "Windows":
+    if host_platform.host_os() is not OsFamily.WINDOWS:
         candidates.extend([Path("/var/tmp"), Path("/dev/shm")])
     candidates.append(Path(tempfile.gettempdir()))
     return tuple(candidates)
@@ -405,7 +412,7 @@ def _tmpdir_is_polluted(env: Mapping[str, str]) -> bool:
     configured = [Path(env[key]) for key in _TEMP_ENV_KEYS if env.get(key)]
     if not configured:
         return _has_git_ancestor(Path(tempfile.gettempdir()))
-    if host_platform.host_system() != "Windows" and not env.get("TMPDIR"):
+    if host_platform.host_os() is not OsFamily.WINDOWS and not env.get("TMPDIR"):
         configured.append(Path("/tmp"))
     return any(_has_git_ancestor(path) for path in configured)
 
@@ -448,7 +455,7 @@ def clean_env() -> EnvDict:
     env = EnvDict(clud_env.snapshot())
     env.pop("VIRTUAL_ENV", None)
     env.setdefault("PYTHONUTF8", "1")
-    if host_platform.host_system() == "Windows":
+    if host_platform.host_os() is OsFamily.WINDOWS:
         env = EnvDict(env | _windows_build_env())
         env.pop("VIRTUAL_ENV", None)
         env.setdefault("PYTHONUTF8", "1")

@@ -21,9 +21,10 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from ci.ci_types import EnvDict, JsonValue, StrMap
+from ci.ci_types import EnvDict, StrMap
 from ci.platforms import IS_WINDOWS
 from tests import process
+from tests.json_types import JsonValue
 
 
 def _binary_name(name: str) -> str:

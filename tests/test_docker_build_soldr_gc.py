@@ -36,13 +36,13 @@ def mod():
         sys.modules.pop(name, None)
 
 
-def _group(key, *, age_hours=1.0, root_exists=True, is_selected=False):
-    return {
-        "project_key": key,
-        "age_hours": age_hours,
-        "root_exists": root_exists,
-        "is_selected": is_selected,
-    }
+def _group(mod, key, *, age_hours=1.0, root_exists=True, is_selected=False):
+    return mod.ManagedGroup(
+        project_key=key,
+        age_hours=age_hours,
+        root_exists=root_exists,
+        is_selected=is_selected,
+    )
 
 
 def _keys(pairs):
@@ -50,31 +50,31 @@ def _keys(pairs):
 
 
 def test_stale_group_past_threshold_is_removed(mod):
-    remove, keep = mod.gc_plan([_group("old", age_hours=49)])
+    remove, keep = mod.gc_plan([_group(mod, "old", age_hours=49)])
     assert _keys(remove) == {"old"}
     assert keep == []
 
 
 def test_group_within_grace_is_kept(mod):
-    remove, keep = mod.gc_plan([_group("fresh", age_hours=1)])
+    remove, keep = mod.gc_plan([_group(mod, "fresh", age_hours=1)])
     assert remove == []
     assert _keys(keep) == {"fresh"}
 
 
 def test_threshold_is_inclusive(mod):
-    remove, _ = mod.gc_plan([_group("edge", age_hours=48.0)])
+    remove, _ = mod.gc_plan([_group(mod, "edge", age_hours=48.0)])
     assert _keys(remove) == {"edge"}
 
 
 def test_missing_worktree_is_removed_regardless_of_age(mod):
-    remove, keep = mod.gc_plan([_group("gone", age_hours=0.1, root_exists=False)])
+    remove, keep = mod.gc_plan([_group(mod, "gone", age_hours=0.1, root_exists=False)])
     assert _keys(remove) == {"gone"}
     assert keep == []
 
 
 def test_selected_group_is_never_removed_even_when_stale(mod):
     # The currently-selected/reused group must survive even past the threshold.
-    remove, keep = mod.gc_plan([_group("active", age_hours=1000, is_selected=True)])
+    remove, keep = mod.gc_plan([_group(mod, "active", age_hours=1000, is_selected=True)])
     assert remove == []
     assert _keys(keep) == {"active"}
 
@@ -82,16 +82,18 @@ def test_selected_group_is_never_removed_even_when_stale(mod):
 def test_selected_group_survives_even_with_missing_root_guard_order(mod):
     # is_selected wins over every other rule (protects an active checkout whose
     # resolve() momentarily differs, etc.).
-    remove, _ = mod.gc_plan([_group("active", age_hours=1000, root_exists=False, is_selected=True)])
+    remove, _ = mod.gc_plan(
+        [_group(mod, "active", age_hours=1000, root_exists=False, is_selected=True)]
+    )
     assert remove == []
 
 
 def test_mixed_set_partitions_correctly(mod):
     groups = [
-        _group("selected", age_hours=1000, is_selected=True),
-        _group("stale", age_hours=72),
-        _group("gone", age_hours=2, root_exists=False),
-        _group("fresh", age_hours=3),
+        _group(mod, "selected", age_hours=1000, is_selected=True),
+        _group(mod, "stale", age_hours=72),
+        _group(mod, "gone", age_hours=2, root_exists=False),
+        _group(mod, "fresh", age_hours=3),
     ]
     remove, keep = mod.gc_plan(groups)
     assert _keys(remove) == {"stale", "gone"}
@@ -99,7 +101,7 @@ def test_mixed_set_partitions_correctly(mod):
 
 
 def test_custom_threshold_is_honored(mod):
-    groups = [_group("g", age_hours=10)]
+    groups = [_group(mod, "g", age_hours=10)]
     assert mod.gc_plan(groups, threshold_hours=48)[0] == []
     assert _keys(mod.gc_plan(groups, threshold_hours=6)[0]) == {"g"}
 
@@ -112,7 +114,7 @@ def test_created_at_parse_and_label_line(mod):
     assert mod._parse_docker_created_at("garbage") is None
 
     key, root, created = mod._parse_managed_line(
-        "container",
+        mod.ResourceRole.CONTAINER,
         "com.clud.docker-build.project-key=abc123,"
         "com.clud.docker-build.project-root=/repo\t2026-07-28 11:04:46 -0700 PDT",
     )
@@ -121,14 +123,14 @@ def test_created_at_parse_and_label_line(mod):
     assert created is not None
 
     vkey, vroot, vcreated = mod._parse_managed_line(
-        "volume", "clud-docker-build-soldr-abc123-target"
+        mod.ResourceRole.VOLUME, "clud-docker-build-soldr-abc123-target"
     )
     assert vkey == "abc123"
     assert (vroot, vcreated) == (None, None)
 
 
 def test_label_args_identify_managed_resource(mod, tmp_path):
-    args = mod._label_args(tmp_path, "container")
+    args = mod._label_args(tmp_path, mod.ResourceRole.CONTAINER)
     joined = shlex.join(args)
     assert "com.clud.docker-build.managed=true" in joined
     assert "com.clud.docker-build.role=container" in joined
@@ -141,7 +143,7 @@ def test_legacy_unlabelled_volume_names_still_resolve_to_a_group(mod):
     name, or the abandoned cache sets that motivated the issue stay invisible
     to gc forever."""
     key, root, created = mod._parse_managed_line(
-        "volume", "clud-docker-build-soldr-0c1f4b2c0e0a-target"
+        mod.ResourceRole.VOLUME, "clud-docker-build-soldr-0c1f4b2c0e0a-target"
     )
     assert key == "0c1f4b2c0e0a"
     assert (root, created) == (None, None)
@@ -157,7 +159,7 @@ def test_unrelated_volumes_are_never_matched(mod):
         "some-other-vol",
         "clud-docker-build-python-abc123-target",  # different stack
     ):
-        assert mod._parse_managed_line("volume", name)[0] is None, name
+        assert mod._parse_managed_line(mod.ResourceRole.VOLUME, name)[0] is None, name
 
 
 def test_rfc3339_volume_timestamps_parse(mod):

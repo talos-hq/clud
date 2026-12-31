@@ -42,7 +42,7 @@ _ELF_MAGIC = b"\x7fELF"
 _SHT_GNU_VERNEED = 0x6FFFFFFE
 _GLIBC_RE = re.compile(r"^GLIBC_(\d+)\.(\d+)(?:\.(\d+))?$")
 _MANYLINUX_RE = re.compile(r"^manylinux_(\d+)_(\d+)_")
-_LEGACY_MANYLINUX = {
+_LEGACY_MANYLINUX: dict[str, GlibcVersion] = {
     "manylinux1": GlibcVersion(2, 5, 0),
     "manylinux2010": GlibcVersion(2, 12, 0),
     "manylinux2014": GlibcVersion(2, 17, 0),

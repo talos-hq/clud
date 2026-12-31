@@ -43,12 +43,30 @@ import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
-from ci.ci_types import JsonValue, StrMap
+from ci.ci_types import JsonObject, StrMap, parse_object
+
+
+@dataclass(frozen=True)
+class ShimLine:
+    """One recorded git/gh call whose parent process was bash."""
+
+    ts_ms: int
+    session_id: str | None
+    tool: str
+    argv: list[str]
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    tool_use_id: str
+    at_ms: int
 
 
 @dataclass(frozen=True)
 class BashToolUse:
+    tool_use_id: str
     start_ms: int
     command: str
     cwd: str
@@ -62,6 +80,17 @@ class TranscriptCall:
     command: str
     cwd: str
     session: str
+
+
+class OracleCall(TypedDict):
+    tool: str
+    argv: list[str]
+
+
+class OracleRecord(TypedDict):
+    command: str
+    cwd: str
+    calls: list[OracleCall]
 
 
 FIXTURE = (
@@ -94,49 +123,77 @@ def timestamp_ms(iso: str) -> int:
     return int(datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() * 1000)
 
 
-def read_jsonl(path: Path) -> Iterator[dict[str, JsonValue]]:
+def parse_shim_line(raw: str) -> ShimLine | None:
+    """A bash-launched shim record, or None for any other line."""
+    try:
+        record = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if record.get("parent") != "bash":
+        return None
+    argv = record.get("argv")
+    session_id = record.get("session_id")
+    return ShimLine(
+        ts_ms=int(record["ts_ms"]),
+        session_id=None if session_id is None else str(session_id),
+        tool=str(record.get("tool")),
+        argv=[str(word) for word in argv] if isinstance(argv, list) else [],
+    )
+
+
+def read_lines(path: Path) -> Iterator[str]:
     with path.open(encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        yield from handle
 
 
-def shim_lines(log_dir: Path) -> list[dict[str, JsonValue]]:
-    lines = []
+def shim_lines(log_dir: Path) -> list[ShimLine]:
+    lines: list[ShimLine] = []
     for name in ("git-gh.jsonl.1", "git-gh.jsonl"):
         path = log_dir / name
         if path.exists():
-            lines.extend(r for r in read_jsonl(path) if r.get("parent") == "bash")
-    return sorted(lines, key=lambda r: int(r["ts_ms"]))  # type: ignore[arg-type]
+            lines.extend(line for raw in read_lines(path) if (line := parse_shim_line(raw)))
+    return sorted(lines, key=lambda line: line.ts_ms)
 
 
-def tool_events(entry: dict[str, JsonValue]) -> Iterator[dict[str, JsonValue]]:
-    msg = entry.get("message")
-    content = msg.get("content") if isinstance(msg, dict) else None
-    if isinstance(content, list) and "timestamp" in entry:
-        yield from (c for c in content if isinstance(c, dict))
+def parse_tool_event(event: JsonObject, entry: JsonObject) -> BashToolUse | ToolResult | None:
+    if event.text("type") == "tool_use" and event.text("name") == "Bash":
+        return BashToolUse(
+            tool_use_id=str(event.members["id"]),
+            start_ms=timestamp_ms(str(entry.members["timestamp"])),
+            command=str(event.child("input").members.get("command", "")),
+            cwd=str(entry.members.get("cwd", "")),
+            session=str(entry.members.get("sessionId", "")),
+        )
+    if event.text("type") == "tool_result":
+        return ToolResult(
+            tool_use_id=str(event.members.get("tool_use_id", "")),
+            at_ms=timestamp_ms(str(entry.members["timestamp"])),
+        )
+    return None
+
+
+def parse_transcript_line(raw: str) -> list[BashToolUse | ToolResult]:
+    try:
+        entry = parse_object(json.loads(raw))
+    except json.JSONDecodeError:
+        return []
+    content = entry.child("message").rows("content")
+    if content is None or "timestamp" not in entry.members:
+        return []
+    events = (parse_tool_event(item, entry) for item in content)
+    return [event for event in events if event is not None]
 
 
 def transcript_calls(path: Path) -> list[TranscriptCall]:
     """Each Bash call paired with its start/end timestamps."""
     uses: dict[str, BashToolUse] = {}
     ends: dict[str, int] = {}
-    for entry in read_jsonl(path):
-        for event in tool_events(entry):
-            at = timestamp_ms(str(entry["timestamp"]))
-            if event.get("type") == "tool_use" and event.get("name") == "Bash":
-                inp = event.get("input")
-                command = str(inp.get("command", "")) if isinstance(inp, dict) else ""
-                uses[str(event["id"])] = BashToolUse(
-                    start_ms=at,
-                    command=command,
-                    cwd=str(entry.get("cwd", "")),
-                    session=str(entry.get("sessionId", "")),
-                )
-            elif event.get("type") == "tool_result":
-                ends[str(event.get("tool_use_id", ""))] = at
+    for raw in read_lines(path):
+        for event in parse_transcript_line(raw):
+            if isinstance(event, BashToolUse):
+                uses[event.tool_use_id] = event
+            else:
+                ends[event.tool_use_id] = event.at_ms
     return [
         TranscriptCall(
             start_ms=use.start_ms,
@@ -153,11 +210,11 @@ def transcript_calls(path: Path) -> list[TranscriptCall]:
 class Shim:
     """The shim lines, indexed by time."""
 
-    def __init__(self, lines: list[dict[str, JsonValue]]) -> None:
+    def __init__(self, lines: list[ShimLine]) -> None:
         self.lines = lines
-        self.keys = [int(line["ts_ms"]) for line in lines]  # type: ignore[arg-type]
+        self.keys = [line.ts_ms for line in lines]
 
-    def window(self, start: int, end: int) -> list[dict[str, JsonValue]]:
+    def window(self, start: int, end: int) -> list[ShimLine]:
         first = bisect.bisect_left(self.keys, start)
         last = bisect.bisect_right(self.keys, end)
         return self.lines[first:last]
@@ -167,7 +224,7 @@ def session_owners(calls: list[TranscriptCall], shim: Shim) -> StrMap:
     votes: dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
     for call in calls:
         for line in shim.window(call.start_ms, call.end_ms):
-            votes[call.session][str(line.get("session_id") or "")] += 1
+            votes[call.session][line.session_id or ""] += 1
     return StrMap(
         {session: count.most_common(1)[0][0] for session, count in votes.items() if count}
     )
@@ -177,23 +234,19 @@ def subcommand(argv: list[str]) -> str | None:
     return next((word for word in argv if not word.startswith("-")), None)
 
 
-def recorded_calls(
-    command: str, lines: list[dict[str, JsonValue]], owner: str
-) -> list[dict[str, JsonValue]]:
-    calls: list[dict[str, JsonValue]] = []
+def recorded_calls(command: str, lines: list[ShimLine], owner: str) -> list[OracleCall]:
+    calls: list[OracleCall] = []
     for line in lines:
-        raw_argv = line["argv"]
-        argv = [str(w) for w in raw_argv] if isinstance(raw_argv, list) else []
-        sub = subcommand(argv)
-        if line.get("session_id") != owner or sub is None or sub not in command:
+        sub = subcommand(line.argv)
+        if line.session_id != owner or sub is None or sub not in command:
             continue
-        if SECRET.search(shlex.join(argv)):
+        if SECRET.search(shlex.join(line.argv)):
             continue
-        calls.append({"tool": line["tool"], "argv": list(argv)})
+        calls.append({"tool": line.tool, "argv": list(line.argv)})
     return calls
 
 
-def pair(projects: Path, shim: Shim) -> list[dict[str, JsonValue]]:
+def pair(projects: Path, shim: Shim) -> list[OracleRecord]:
     if not shim.lines:
         return []
     start, end = shim.keys[0], shim.keys[-1]
@@ -202,7 +255,7 @@ def pair(projects: Path, shim: Shim) -> list[dict[str, JsonValue]]:
         if path.stat().st_mtime * 1000 >= start:
             calls.extend(c for c in transcript_calls(path) if start <= c.start_ms <= end)
     owners = session_owners(calls, shim)
-    records: list[dict[str, JsonValue]] = []
+    records: list[OracleRecord] = []
     for call in calls:
         if not re.search(r"\b(git|gh)\b", call.command) or SECRET.search(call.command):
             continue
@@ -213,32 +266,24 @@ def pair(projects: Path, shim: Shim) -> list[dict[str, JsonValue]]:
             shim.window(call.start_ms, call.end_ms),
             owners.get(call.session, ""),
         )
-        if found and not any(
-            "@" in " ".join(str(w) for w in c["argv"])  # type: ignore[union-attr]
-            for c in found
-        ):
-            records.append({"command": call.command, "cwd": call.cwd, "calls": list(found)})
+        if found and not any("@" in " ".join(call["argv"]) for call in found):
+            records.append({"command": call.command, "cwd": call.cwd, "calls": found})
     return records
 
 
 class Pseudonyms:
     """Replace every non-vocabulary identifier with a stable ``tN`` token."""
 
-    def __init__(self, records: list[dict[str, JsonValue]]) -> None:
+    def __init__(self, records: list[OracleRecord]) -> None:
         self.vocabulary: set[str] = set(VOCABULARY)
         self.names: dict[str, str] = {}
         for record in records:
-            for stage in re.split(r"[;&|()`\n]|\$\(", str(record["command"])):
+            for stage in re.split(r"[;&|()`\n]|\$\(", record["command"]):
                 match = STAGE_HEAD.match(stage)
                 if match:
                     self.vocabulary.add(match.group(1))
-            raw_calls = record["calls"]
-            if isinstance(raw_calls, list):
-                for call in raw_calls:
-                    if isinstance(call, dict) and isinstance(call["argv"], list):
-                        self.vocabulary.update(
-                            [str(w) for w in call["argv"] if not str(w).startswith("-")][:2]
-                        )
+            for call in record["calls"]:
+                self.vocabulary.update([w for w in call["argv"] if not w.startswith("-")][:2])
 
     def _rename(self, match: re.Match[str]) -> str:
         word = match.group(0)
@@ -257,32 +302,26 @@ class Pseudonyms:
         return "".join(out)
 
 
-def scrub(records: list[dict[str, JsonValue]]) -> list[dict[str, JsonValue]]:
+def scrub(records: list[OracleRecord]) -> list[OracleRecord]:
     names = Pseudonyms(records)
-    out: list[dict[str, JsonValue]] = []
+    out: list[OracleRecord] = []
     for record in records:
-        raw_calls = record["calls"]
-        scrubbed_calls: list[JsonValue] = []
-        if isinstance(raw_calls, list):
-            for call in raw_calls:
-                if isinstance(call, dict) and isinstance(call["argv"], list):
-                    scrubbed_calls.append(
-                        {
-                            "tool": call["tool"],
-                            "argv": [names.text(str(word)) for word in call["argv"]],
-                        }
-                    )
+        # Calls first: the pseudonym counter numbers names in first-seen order.
+        calls: list[OracleCall] = [
+            {"tool": call["tool"], "argv": [names.text(word) for word in call["argv"]]}
+            for call in record["calls"]
+        ]
         out.append(
             {
-                "command": names.text(str(record["command"])),
-                "cwd": names.text(str(record["cwd"])),
-                "calls": scrubbed_calls,
+                "command": names.text(record["command"]),
+                "cwd": names.text(record["cwd"]),
+                "calls": calls,
             }
         )
     return out
 
 
-def write_fixture(records: list[dict[str, JsonValue]], floor: float, path: Path) -> None:
+def write_fixture(records: list[OracleRecord], floor: float, path: Path) -> None:
     body = ",\n".join(json.dumps(record, ensure_ascii=False) for record in records)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f'{{"floor": {floor}, "records": [\n{body}\n]}}\n', encoding="utf-8")
@@ -300,9 +339,7 @@ def main(argv: list[str] | None = None) -> int:
         print("no paired Bash calls found; is the shim log populated?", file=sys.stderr)
         return 1
     random.seed(SEED)
-    sample = sorted(
-        random.sample(records, min(RECORDS, len(records))), key=lambda r: str(r["command"])
-    )
+    sample = sorted(random.sample(records, min(RECORDS, len(records))), key=lambda r: r["command"])
     write_fixture(scrub(sample), args.floor, args.out)
     print(f"wrote {len(sample)} records to {args.out}")
     return 0

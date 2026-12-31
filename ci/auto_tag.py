@@ -146,8 +146,6 @@ class PushEvent:
 
 
 def parse_push_event(raw: object) -> PushEvent:
-    if isinstance(raw, PushEvent):
-        return raw
     if not isinstance(raw, dict):
         raise ValueError("push event payload must be a mapping")
     return PushEvent(
@@ -217,7 +215,9 @@ def document(path: str, sha: str) -> CargoDocDict:
     return parse_toml_doc(base64.b64decode(content).decode())
 
 
-def changed_version(before: object, after: object, project: object) -> str | None:
+def changed_version(
+    before: CargoDocDict, after: CargoDocDict, project: PyprojectDocDict
+) -> str | None:
     previous = parse_workspace_version(before)
     version = parse_workspace_version(after)
     if previous == version:
@@ -332,7 +332,7 @@ def handoff(version: str, sha: str) -> WorkflowRunDict | None:
     return run
 
 
-def reconcile(event: object, sha: str) -> WorkflowRunDict | None:
+def reconcile(event: PushEvent, sha: str) -> WorkflowRunDict | None:
     if (
         _parse_workflow_trigger(clud_env.get(EnvKey.GITHUB_EVENT_NAME)) is not WorkflowTrigger.PUSH
         or clud_env.get(EnvKey.GITHUB_REF, "") != "refs/heads/main"
@@ -340,19 +340,18 @@ def reconcile(event: object, sha: str) -> WorkflowRunDict | None:
         or clud_env.get(EnvKey.CANDIDATE_SHA)
     ):
         raise ValueError("Auto-tag requires executed, successful post-merge main CI")
-    parsed = parse_push_event(event)
     if (
         not SHA.fullmatch(sha)
-        or parsed.after != sha
-        or parsed.ref != "refs/heads/main"
-        or not SHA.fullmatch(parsed.before)
-        or parsed.before == "0" * 40
-        or parsed.forced
-        or parsed.deleted
+        or event.after != sha
+        or event.ref != "refs/heads/main"
+        or not SHA.fullmatch(event.before)
+        or event.before == "0" * 40
+        or event.forced
+        or event.deleted
     ):
         raise ValueError("Auto-tag requires an existing, non-forced main push range")
     version = changed_version(
-        document("Cargo.toml", parsed.before),
+        document("Cargo.toml", event.before),
         document("Cargo.toml", sha),
         cast(PyprojectDocDict, document("pyproject.toml", sha)),
     )

@@ -12,7 +12,14 @@ from urllib.parse import urlsplit
 
 import anyio
 
-from clud.backend_protocol import Backend, WirePayload
+from clud._mcp_wire import (
+    ErrorWire,
+    GatewayConnectionWire,
+    GatewayFailureWire,
+    GatewayIdleWire,
+    GatewayWire,
+)
+from clud.backend_protocol import Backend
 
 _STARTUP_TIMEOUT = 30
 _STOP_TIMEOUT = 10
@@ -32,21 +39,19 @@ class GatewayConnection:
     base_url: str
     token: str = field(repr=False)
 
-    def to_wire(self) -> WirePayload:
-        return WirePayload(
-            {
-                "running": True,
-                "base_url": self.base_url,
-                "protocol": "anthropic_messages",
-                "models_url": f"{self.base_url}/v1/models",
-                "messages_url": f"{self.base_url}/v1/messages",
-                "auth_header": "x-api-key",
-                "client_token": self.token,
-                "backend": self.selection.backend.to_wire(),
-                "openrouter": self.selection.openrouter,
-                "lifetime": "MCP server connection; stopped on disconnect",
-            }
-        )
+    def to_wire(self) -> GatewayConnectionWire:
+        return {
+            "running": True,
+            "base_url": self.base_url,
+            "protocol": "anthropic_messages",
+            "models_url": f"{self.base_url}/v1/models",
+            "messages_url": f"{self.base_url}/v1/messages",
+            "auth_header": "x-api-key",
+            "client_token": self.token,
+            "backend": self.selection.backend.to_wire(),
+            "openrouter": self.selection.openrouter,
+            "lifetime": "MCP server connection; stopped on disconnect",
+        }
 
 
 # stringly: edge
@@ -83,28 +88,28 @@ class GatewayManager:
     def _running(self) -> bool:
         return self._process is not None and self._process.returncode is None
 
-    def status(self) -> WirePayload:
+    def status(self) -> GatewayIdleWire | GatewayConnectionWire:
         if not self._running():
-            return WirePayload({"running": False})
+            return {"running": False}
         if self._connection is None:
-            return WirePayload({"running": False, "starting": True})
+            return {"running": False, "starting": True}
         return self._connection.to_wire()
 
-    async def start(self, binary: str, backend: str, openrouter: bool, port: int) -> WirePayload:
+    async def start(self, binary: str, backend: str, openrouter: bool, port: int) -> GatewayWire:
         try:
             parsed_backend = Backend.from_wire(backend)
         except ValueError:
             parsed_backend = None
         if parsed_backend not in (Backend.CLAUDE, Backend.CODEX):
-            return WirePayload({"error": "backend must be claude or codex"})
+            return ErrorWire(error="backend must be claude or codex")
         if not 0 <= port <= 65535:
-            return WirePayload({"error": "port must be between 0 and 65535"})
+            return ErrorWire(error="port must be between 0 and 65535")
         async with self._lock:
             selection = GatewaySelection(parsed_backend, openrouter, port)
             if self._running() and self._connection is not None:
                 if selection != self._connection.selection:
-                    return WirePayload(
-                        {"error": "stop the existing gateway before changing its configuration"}
+                    return ErrorWire(
+                        error="stop the existing gateway before changing its configuration"
                     )
                 return self.status()
             await self._stop()
@@ -142,19 +147,17 @@ class GatewayManager:
                 await self._stop()
                 return self._startup_failure_payload(token)
 
-    def _startup_failure_payload(self, token: str) -> WirePayload:
+    def _startup_failure_payload(self, token: str) -> GatewayFailureWire:
         stderr_excerpt = self._format_stderr_tail(token)
-        payload = WirePayload(
-            {
-                "error": "gateway startup failed or timed out",
-                "remedy": (
-                    "Check the port and upstream credentials: clud auth login codex "
-                    "--acknowledge-experimental or OPENAI_API_KEY for Codex; "
-                    "ANTHROPIC_API_KEY for Claude; "
-                    "clud auth login openrouter for OpenRouter"
-                ),
-            }
-        )
+        payload: GatewayFailureWire = {
+            "error": "gateway startup failed or timed out",
+            "remedy": (
+                "Check the port and upstream credentials: clud auth login codex "
+                "--acknowledge-experimental or OPENAI_API_KEY for Codex; "
+                "ANTHROPIC_API_KEY for Claude; "
+                "clud auth login openrouter for OpenRouter"
+            ),
+        }
         if stderr_excerpt:
             payload["stderr_tail"] = stderr_excerpt
         return payload
@@ -182,11 +185,11 @@ class GatewayManager:
         while await stream.read(8192):
             pass
 
-    async def stop(self) -> WirePayload:
+    async def stop(self) -> GatewayIdleWire:
         async with self._lock:
             with anyio.CancelScope(shield=True):
                 await self._stop()
-            return WirePayload({"running": False})
+            return {"running": False}
 
     async def _stop(self) -> None:
         process = self._process

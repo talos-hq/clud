@@ -14,7 +14,8 @@ from pathlib import Path
 import pytest
 from running_process import PIPE, RunningProcess
 
-from ci.ci_types import EnvDict, JsonValue
+from ci.ci_types import EnvDict
+from tests.json_types import JsonValue
 
 REPO = Path(__file__).resolve().parents[1]
 

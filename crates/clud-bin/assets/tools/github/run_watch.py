@@ -50,7 +50,7 @@ import sys
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import NamedTuple, TypeAlias
+from typing import NamedTuple, TypeAlias, TypedDict
 from urllib.parse import urlparse
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
@@ -84,9 +84,13 @@ class EvalState(Enum):
     PENDING = "pending"
     SUCCESS = "success"
 
-    # stringly: edge
-    def to_wire(self) -> str:
-        return self.value
+
+class StepEvidence(Enum):
+    """What a job record says about whether any of its steps ran."""
+
+    NONE_RAN = "none_ran"
+    RAN = "ran"
+    UNKNOWN = "unknown"
 
 
 _VALID_RUN_STATUSES = frozenset(
@@ -115,6 +119,78 @@ _GREEN_CONCLUSIONS = frozenset(
 _KNOWN_CONCLUSIONS = _FAILED_CONCLUSIONS | _GREEN_CONCLUSIONS
 
 
+# GitHub's own text: read through `parse_*`, printed back unchanged.
+WireSpelling: TypeAlias = str
+
+
+# GitHub documents are unvalidated: `validate_page` and `fetch` check the fields
+# a verdict depends on, and every other reader tolerates a missing one.
+class StepWire(TypedDict, total=False):
+    name: str
+    status: WireSpelling | None
+    conclusion: WireSpelling | None
+    started_at: str | None
+    startedAt: str | None
+
+
+class JobWire(TypedDict, total=False):
+    """A job from the REST page (snake_case) or `gh run view` (camelCase)."""
+
+    id: int
+    databaseId: int
+    name: str | None
+    status: WireSpelling | None
+    conclusion: WireSpelling | None
+    steps: list[StepWire] | None
+    started_at: str | None
+    startedAt: str | None
+    completed_at: str | None
+    completedAt: str | None
+
+
+class RunReplyWire(TypedDict, total=False):
+    status: WireSpelling | None
+    conclusion: WireSpelling | None
+    run_attempt: int
+    attempt: int
+    html_url: str | None
+    url: str | None
+    event: str | None
+
+
+class JobPageWire(TypedDict, total=False):
+    total_count: int
+    jobs: list[JobWire]
+
+
+class ApiReplyWire(RunReplyWire, JobPageWire):
+    """One REST document: a workflow run or a page of its jobs."""
+
+
+class RunWire(TypedDict, total=False):
+    """The normalized run snapshot every verdict is computed from."""
+
+    status: WireSpelling | None
+    conclusion: WireSpelling
+    attempt: int | None
+    url: str
+    event: str
+    jobs: list[JobWire]
+
+
+class RepoViewWire(TypedDict):
+    nameWithOwner: str
+    url: str
+
+
+def parse_api_reply(body: str) -> ApiReplyWire:
+    return json.loads(body)
+
+
+def parse_repo_view(text: str) -> RepoViewWire:
+    return json.loads(text)
+
+
 # pyrighter: edge
 def parse_run_status(item: object) -> RunStatus:
     raw = item.get("status") if isinstance(item, dict) else item
@@ -138,32 +214,19 @@ def parse_conclusion_kind(item: object) -> ConclusionKind:
     return ConclusionKind.OTHER
 
 
-# pyrighter: edge  # stringly: edge
-def _parse_run_attempt(data: object) -> int | None:
-    if not isinstance(data, dict):
-        return None
+def parse_run_attempt(data: RunReplyWire) -> int | None:
     val = data.get("run_attempt") if "run_attempt" in data else data.get("attempt")
     return val if isinstance(val, int) and not isinstance(val, bool) else None
-
-
-def parse_eval_state(raw: str) -> EvalState:
-    if raw == "failed":
-        return EvalState.FAILED
-    if raw == "success":
-        return EvalState.SUCCESS
-    return EvalState.PENDING
 
 
 def parse_is_github_com(hostname: str) -> bool:
     return hostname == "github.com"
 
-JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
-
 
 @dataclass(frozen=True)
 class EtagEntry:
     etag: str
-    data: object
+    data: ApiReplyWire
 
 
 class GhOutput(NamedTuple):
@@ -173,19 +236,19 @@ class GhOutput(NamedTuple):
 
 
 class RunEvaluation(NamedTuple):
-    label: str
-    failed: list[dict]
+    state: EvalState
+    failed: list[JobWire]
 
 
 @dataclass(frozen=True)
 class ValidatedPage:
     total_count: int
-    jobs: list[dict[str, JsonValue]]
+    jobs: list[JobWire]
 
 
 @dataclass(frozen=True)
 class JobPagesResult:
-    jobs: list[dict[str, JsonValue]] | None
+    jobs: list[JobWire] | None
     detail: str
 
 
@@ -197,7 +260,7 @@ class _RepoTarget(NamedTuple):
 class _ParsedHttp(NamedTuple):
     body: str | None
     etag: str | None
-    replay: object | None
+    replay: ApiReplyWire | None
     failed: bool
 
 
@@ -205,7 +268,7 @@ class _HeaderMap(dict[str, str]):
     """HTTP response header mapping."""
 
 
-class _TerminalRunMap(dict[str, dict[str, object]]):
+class _TerminalRunMap(dict[str, RunWire]):
     """Cache of completed workflow run metadata keyed by `repo:run_id`."""
 
 
@@ -256,7 +319,7 @@ def gh(*args: str) -> GhOutput:
     return GhOutput(res.returncode, res.stdout or "", res.stderr or "")
 
 
-def _step_ran(step: object) -> bool:
+def _step_ran(step: StepWire) -> bool:
     if not isinstance(step, dict):
         return False
     status = str(step.get("status") or "").lower()
@@ -267,27 +330,34 @@ def _step_ran(step: object) -> bool:
     )
 
 
-# stringly: edge
-def is_zero_step_cancelled(job: dict) -> bool:
-    """True when GitHub cancelled a job before any step ran (#3008)."""
-    if (
-        parse_run_status(job.get("status")) is not RunStatus.COMPLETED
-        or parse_conclusion_kind(job.get("conclusion") or "") is not ConclusionKind.CANCELLED
-    ):
-        return False
+def parse_step_evidence(job: JobWire) -> StepEvidence:
+    """Read the step list or, when the record has none, the job's start and end times."""
     if "steps" in job:
         steps = job.get("steps")
-        return steps is None or (isinstance(steps, list) and not any(_step_ran(s) for s in steps))
+        none_ran = steps is None or (
+            isinstance(steps, list) and not any(_step_ran(s) for s in steps)
+        )
+        return StepEvidence.NONE_RAN if none_ran else StepEvidence.RAN
     if "started_at" in job or "startedAt" in job:
         started = job.get("started_at") if "started_at" in job else job.get("startedAt")
         completed = job.get("completed_at") if "completed_at" in job else job.get("completedAt")
-        return started is None or (
+        none_ran = started is None or (
             isinstance(started, str) and bool(started) and started == completed
         )
-    return False
+        return StepEvidence.NONE_RAN if none_ran else StepEvidence.RAN
+    return StepEvidence.UNKNOWN
 
 
-def is_failed_job(job: dict) -> bool:
+def is_zero_step_cancelled(job: JobWire) -> bool:
+    """True when GitHub cancelled a job before any step ran (#3008)."""
+    return (
+        parse_run_status(job.get("status")) is RunStatus.COMPLETED
+        and parse_conclusion_kind(job.get("conclusion") or "") is ConclusionKind.CANCELLED
+        and parse_step_evidence(job) is StepEvidence.NONE_RAN
+    )
+
+
+def is_failed_job(job: JobWire) -> bool:
     return (
         parse_run_status(job) is RunStatus.COMPLETED
         and parse_conclusion_kind(job) in _FAILED_CONCLUSIONS
@@ -295,36 +365,36 @@ def is_failed_job(job: dict) -> bool:
     )
 
 
-def evaluate(run: dict, *, wait_complete: bool = False) -> RunEvaluation:
+def evaluate(run: RunWire, *, wait_complete: bool = False) -> RunEvaluation:
     """Pure: classify one `gh run view --json status,conclusion,jobs` sample.
 
-    Returns `("failed", failed_jobs)` as soon as any real job failed (ignoring
+    Returns `(FAILED, failed_jobs)` as soon as any real job failed (ignoring
     0-step GitHub concurrency-group cancellations), even while others still
-    run — unless `wait_complete=True`, which keeps returning `("pending", [])`
-    until `run["status"] == "completed"`; `("success", [])` when the run
-    completed cleanly; `("failed", [])` when the run itself concluded badly
-    with no failed job to name; otherwise `("pending", [])`.
+    run — unless `wait_complete=True`, which keeps returning `(PENDING, [])`
+    until `run["status"] == "completed"`; `(SUCCESS, [])` when the run
+    completed cleanly; `(FAILED, [])` when the run itself concluded badly
+    with no failed job to name; otherwise `(PENDING, [])`.
     """
     jobs = run.get("jobs") or []
     failed = [job for job in jobs if is_failed_job(job)]
     if not wait_complete and failed:
-        return RunEvaluation(EvalState.FAILED.to_wire(), failed)
+        return RunEvaluation(EvalState.FAILED, failed)
     if parse_run_status(run) is not RunStatus.COMPLETED:
-        return RunEvaluation(EvalState.PENDING.to_wire(), [])
+        return RunEvaluation(EvalState.PENDING, [])
     if failed:
-        return RunEvaluation(EvalState.FAILED.to_wire(), failed)
+        return RunEvaluation(EvalState.FAILED, failed)
     conclusion = run.get("conclusion")
     if not isinstance(conclusion, str):
-        return RunEvaluation(EvalState.PENDING.to_wire(), [])
+        return RunEvaluation(EvalState.PENDING, [])
     kind = parse_conclusion_kind(conclusion)
     if kind in _FAILED_CONCLUSIONS:
-        return RunEvaluation(EvalState.FAILED.to_wire(), [])
+        return RunEvaluation(EvalState.FAILED, [])
     if kind in _GREEN_CONCLUSIONS:
-        return RunEvaluation(EvalState.SUCCESS.to_wire(), [])
-    return RunEvaluation(EvalState.PENDING.to_wire(), [])
+        return RunEvaluation(EvalState.SUCCESS, [])
+    return RunEvaluation(EvalState.PENDING, [])
 
 
-def render_jobs(jobs: list[dict]) -> str:
+def render_jobs(jobs: list[JobWire]) -> str:
     failed = [job for job in jobs if is_failed_job(job)]
     lines = [f"  {len(jobs)} jobs observed; {len(failed)} failed"]
     for job in failed[:8]:
@@ -336,7 +406,7 @@ def render_jobs(jobs: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def failed_steps(job: dict) -> list[str]:
+def failed_steps(job: JobWire) -> list[str]:
     """Pure: names of the steps in `job` that concluded badly."""
     return [
         step.get("name", "?")
@@ -356,7 +426,7 @@ def log_tail(log: str, lines: int = LOG_TAIL_LINES) -> str:
     return "\n".join(_printable(line, LOG_LINE_CHARS) for line in kept[-lines:])
 
 
-def report_failed_job(job: dict, repo: str | None) -> None:
+def report_failed_job(job: JobWire, repo: str | None) -> None:
     """Print a failed job's failed steps and the tail of its failed-step log."""
     steps = [_printable(str(step), 160) for step in failed_steps(job)]
     print(f"FAILED job: {_printable(str(job.get('name') or '?'), 160)}")
@@ -410,20 +480,23 @@ def _parse_repo_target(repo: str) -> _RepoTarget:
     return _RepoTarget(None, repo)
 
 
-# stringly: edge
-def _record_rate_limit_backoff(status: int, headers: _HeaderMap, err: str, body: str = "") -> bool:
-    """Detect HTTP 403/429 rate-limit signals and advance bounded backoff."""
-    global _RATE_LIMIT_UNTIL, _RATE_LIMIT_STREAK
-    lower_headers = {k.lower(): v.strip() for k, v in headers.items()}
+def parse_rate_limited(code: int, lower_headers: _HeaderMap, text: str) -> bool:
+    """Whether a response's HTTP code, headers or text say it was rate limited."""
     remaining = lower_headers.get("x-ratelimit-remaining", "")
-    low_text = f"{err}\n{body}".lower()
-    rate_limited = (
-        status == 429
-        or (status == 403 and (remaining == "0" or "rate limit" in low_text))
+    low_text = text.lower()
+    return (
+        code == 429
+        or (code == 403 and (remaining == "0" or "rate limit" in low_text))
         or "rate limit exceeded" in low_text
         or "secondary rate limit" in low_text
     )
-    if not rate_limited:
+
+
+def _record_rate_limit_backoff(status: int, headers: _HeaderMap, err: str, body: str = "") -> bool:
+    """Detect HTTP 403/429 rate-limit signals and advance bounded backoff."""
+    global _RATE_LIMIT_UNTIL, _RATE_LIMIT_STREAK
+    lower_headers = _HeaderMap((k.lower(), v.strip()) for k, v in headers.items())
+    if not parse_rate_limited(status, lower_headers, f"{err}\n{body}"):
         return False
     _RATE_LIMIT_STREAK += 1
     retry_after = lower_headers.get("retry-after", "")
@@ -442,19 +515,15 @@ def _clear_rate_limit_backoff() -> None:
     _RATE_LIMIT_UNTIL = 0.0
 
 
-# stringly: edge
-def _cache_terminal_run(cache_key: str, normalized: dict) -> None:
-    if normalized.get("status") != "completed":
+def _cache_terminal_run(cache_key: str, normalized: RunWire) -> None:
+    if parse_run_status(normalized) is not RunStatus.COMPLETED:
         return
-    conclusion = normalized.get("conclusion")
-    if not isinstance(conclusion, str) or conclusion not in (
-        FAILED | {"success", "neutral", "skipped"}
-    ):
+    if parse_conclusion_kind(normalized) not in _KNOWN_CONCLUSIONS:
         return
     if len(_TERMINAL_RUNS) >= MAX_TERMINAL_CACHE and cache_key not in _TERMINAL_RUNS:
         oldest = next(iter(_TERMINAL_RUNS))
         _TERMINAL_RUNS.pop(oldest, None)
-    _TERMINAL_RUNS[cache_key] = dict(normalized)
+    _TERMINAL_RUNS[cache_key] = normalized.copy()
 
 
 # stringly: edge
@@ -482,7 +551,7 @@ def _decode_api_response(
     broker: bool,
     cached: EtagEntry | None,
     result: GhOutput,
-) -> object | None:
+) -> ApiReplyWire | None:
     code, out, err = result
     if "clud: gh read broker: rate-limit reserve" in err:
         return None
@@ -500,7 +569,7 @@ def _decode_api_response(
         sys.stderr.write(f"run_watch: REST page unavailable: {err.strip()[:300]}\n")
         return None
     try:
-        data = json.loads(body)
+        data = parse_api_reply(body)
     except json.JSONDecodeError:
         return None
     _clear_rate_limit_backoff()
@@ -509,8 +578,7 @@ def _decode_api_response(
     return data
 
 
-# stringly: edge
-def _env_flag(value: str | None) -> bool:
+def parse_env_flag(value: str | None) -> bool:
     if value is None:
         return False
     try:
@@ -520,9 +588,9 @@ def _env_flag(value: str | None) -> bool:
     return flag_value(value)
 
 
-def api_get(path: str, hostname: str | None = None) -> object | None:
+def api_get(path: str, hostname: str | None = None) -> ApiReplyWire | None:
     """Fetch one conditional REST page, using the session broker when present."""
-    broker = _env_flag(os.environ.get("CLUD_GH_READ_BROKER")) and bool(
+    broker = parse_env_flag(os.environ.get("CLUD_GH_READ_BROKER")) and bool(
         os.environ.get("CLUD_GH_SHIM_TARGET")
     )
     cache_key = f"{hostname or 'github.com'}:{path}"
@@ -535,7 +603,7 @@ def api_get(path: str, hostname: str | None = None) -> object | None:
     return _decode_api_response(cache_key, broker, cached, gh("api", *api_args))
 
 
-def run_metadata(run_id: int, repo: str | None) -> dict | None:
+def run_metadata(run_id: int, repo: str | None) -> RunWire | None:
     """Read workflow run metadata via conditional brokered REST GET (`GHAPI-001`)."""
     resolved_repo = repo or resolve_repo()
     if not resolved_repo:
@@ -543,15 +611,15 @@ def run_metadata(run_id: int, repo: str | None) -> dict | None:
     cache_key = f"{resolved_repo}:{run_id}"
     cached_terminal = _TERMINAL_RUNS.get(cache_key)
     if cached_terminal is not None:
-        return dict(cached_terminal)
+        return cached_terminal.copy()
     hostname, owner_repo = _parse_repo_target(resolved_repo)
     path = f"repos/{owner_repo}/actions/runs/{run_id}"
     data = api_get(path, hostname) if hostname else api_get(path)
     if not isinstance(data, dict):
         return None
     conclusion = data.get("conclusion")
-    attempt = _parse_run_attempt(data)
-    normalized = {
+    attempt = parse_run_attempt(data)
+    normalized: RunWire = {
         "status": data.get("status"),
         "conclusion": "" if conclusion is None else conclusion,
         "attempt": attempt,
@@ -562,7 +630,7 @@ def run_metadata(run_id: int, repo: str | None) -> dict | None:
     return normalized
 
 
-def valid_job(job: object, seen: set[int]) -> bool:
+def valid_job(job: JobWire, seen: set[int]) -> bool:
     """Validate each job before accepting a page into the snapshot."""
     if not isinstance(job, dict):
         return False
@@ -580,11 +648,15 @@ def valid_job(job: object, seen: set[int]) -> bool:
     return True
 
 
-def validate_page(data: object, expected: int | None, seen: set[int]) -> ValidatedPage | None:
+def validate_page(
+    data: JobPageWire | None, expected: int | None, seen: set[int]
+) -> ValidatedPage | None:
     """Reject malformed, oversized, duplicate, or changing job pages."""
-    if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
+    if not isinstance(data, dict):
         return None
-    count, batch = data.get("total_count"), data["jobs"]
+    count, batch = data.get("total_count"), data.get("jobs")
+    if not isinstance(batch, list):
+        return None
     if (
         not isinstance(count, int)
         or isinstance(count, bool)
@@ -606,7 +678,7 @@ def job_pages(
     hostname = parts[0] if len(parts) == 3 else None
     if hostname:
         repo = "/".join(parts[1:])
-    jobs: list[dict[str, JsonValue]] = []
+    jobs: list[JobWire] = []
     seen: set[int] = set()
     expected: int | None = None
     for page in range(1, MAX_PAGES + 1):
@@ -638,7 +710,7 @@ def resolve_repo() -> str | None:
     if code != 0:
         return None
     try:
-        data = json.loads(out)
+        data = parse_repo_view(out)
         owner_repo = data["nameWithOwner"]
         parsed_url = urlparse(data["url"])
         hostname = parsed_url.hostname
@@ -651,13 +723,14 @@ def resolve_repo() -> str | None:
     return owner_repo if parse_is_github_com(hostname) else f"{hostname}/{owner_repo}"
 
 
-def fetch(run_id: int, repo: str | None, *, wait_complete: bool = False) -> dict | None:
+def fetch(run_id: int, repo: str | None, *, wait_complete: bool = False) -> RunWire | None:
     """Read a complete, internally consistent snapshot of the current attempt."""
     repo = repo or resolve_repo()
     if not repo:
         return None
     run = run_metadata(run_id, repo)
-    if not run or not isinstance(run.get("attempt"), int) or run["attempt"] < 1:
+    attempt = run.get("attempt") if run else None
+    if not run or not isinstance(attempt, int) or attempt < 1:
         return None
     run_status = parse_run_status(run)
     if run_status not in _VALID_RUN_STATUSES:
@@ -665,19 +738,19 @@ def fetch(run_id: int, repo: str | None, *, wait_complete: bool = False) -> dict
     if wait_complete and run_status is not RunStatus.COMPLETED:
         run["jobs"] = []
         return run
-    pages = job_pages(repo, run_id, run["attempt"], wait_complete=wait_complete)
+    pages = job_pages(repo, run_id, attempt, wait_complete=wait_complete)
     jobs, reason = pages.jobs, pages.detail
     if jobs is None:
         sys.stderr.write(
-            f"run_watch: run {run_id} attempt {run['attempt']} "
-            f"status={run['status']}: {reason}; retrying\n"
+            f"run_watch: run {run_id} attempt {attempt} "
+            f"status={run.get('status')}: {reason}; retrying\n"
         )
         return None
     after = run_metadata(run_id, repo)
     after_status = parse_run_status(after) if after else RunStatus.OTHER
     if (
         not after
-        or after.get("attempt") != run["attempt"]
+        or after.get("attempt") != attempt
         or after_status not in _VALID_RUN_STATUSES
     ):
         return None
@@ -697,13 +770,12 @@ def report_terminal(
     run_id: int,
     repo: str | None,
     cancel_requested: bool,
-    run: dict,
+    run: RunWire,
     *,
     wait_complete: bool = False,
 ) -> int | None:
     """Report a conclusive snapshot, optionally cancelling a failed active run."""
-    state_wire, failed = evaluate(run, wait_complete=wait_complete)
-    state = parse_eval_state(state_wire)
+    state, failed = evaluate(run, wait_complete=wait_complete)
     if state is EvalState.PENDING:
         return None
     print(f"run {run_id} ({run.get('event', '?')}) {run.get('url', '')}")

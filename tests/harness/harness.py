@@ -46,11 +46,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias, cast
 
-from ci.ci_types import EnvDict, JsonValue
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled
 from tests.harness.worlds import GhState
+from tests.json_types import JsonValue
 from tests.metered_consent import consent_for
 from tests.shim_env import session_env
 

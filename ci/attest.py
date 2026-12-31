@@ -43,6 +43,9 @@ from ci.ci_types import EnvDict
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = ROOT / "ci-attestations.yml"
+# Lane names, as `ci-attestations.yml` spells them.
+PY_STATIC_LANE = "py-static"
+RUST_LANE = "rust"
 # Each lane's full output; target/ is ignored, so writing here keeps the tree clean.
 LOG_DIR = ROOT / "target" / "attest"
 # Must equal `dylint-toolchain` in .github/workflows/ci.yml.
@@ -292,8 +295,8 @@ def lanes(python: str = sys.executable) -> LaneMap:
     """Every lane in ci-attestations.yml, by name, ordered cheapest-first (GEN-036)."""
     return LaneMap(
         {
-            "py-static": _py_static_lane(python),
-            "rust": _rust_lane(),
+            PY_STATIC_LANE: _py_static_lane(python),
+            RUST_LANE: _rust_lane(),
         }
     )
 
@@ -414,7 +417,7 @@ class LaneResult:
 
 
 LEDGER_DIR = "prooft-ledger"
-REMOTE_SOLDR_LANES = frozenset({"rust"})
+REMOTE_SOLDR_LANES = frozenset({RUST_LANE})
 _REMOTE_SOLDR_ENV = (
     ("SOLDR_REMOTE_BUILD", "1"),
     ("SOLDR_FORCE_MANAGED_CARGO_SUBCOMMANDS", "1"),
@@ -498,7 +501,7 @@ def _run_paired(
     remaining = [name for name in todo if name not in REMOTE_SOLDR_LANES]
     completed: list[LaneResult] = []
     for name in covered:
-        if name == "rust":
+        if name == RUST_LANE:
             # A v1 receipt path says nothing about target coverage. Only the
             # local fallback emits a complete report from this invocation.
             problem = _lint_evidence(report, lint_log, lines, dylint_libraries()).problem
@@ -567,8 +570,8 @@ def _run_todo_lanes(
 ) -> list[LaneResult]:
     """Run fast static lanes before heavy Rust lanes; stop early on fail-fast (GEN-036)."""
     results: list[LaneResult] = []
-    fast_lanes = [name for name in todo if name == "py-static"]
-    heavy_lanes = [name for name in todo if name != "py-static"]
+    fast_lanes = [name for name in todo if name == PY_STATIC_LANE]
+    heavy_lanes = [name for name in todo if name != PY_STATIC_LANE]
     if fast_lanes:
         fast_results = run_lanes(fast_lanes, parallel=False, run=run)
         results.extend(fast_results)

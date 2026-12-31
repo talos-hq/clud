@@ -58,8 +58,11 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
+from typing import Protocol, TypeAlias
 
 from ci import process
 from ci.ci_types import IntBytesMap, StrBytesMap, StrMap
@@ -78,6 +81,41 @@ class QuietOutput:
     returncode: int
     stdout: str
     stderr: str
+
+
+class RunOutput(Protocol):
+    """Captured result of an injected notarization command runner."""
+
+    @property
+    def returncode(self) -> int: ...
+    @property
+    def stdout(self) -> str: ...
+    @property
+    def stderr(self) -> str: ...
+
+
+NotaryRunner: TypeAlias = Callable[[list[str]], RunOutput]
+
+
+class MacArch(Enum):
+    ARM64 = "arm64"
+    X86_64 = "x86_64"
+    OTHER = "other"
+
+
+class NotaryStatus(Enum):
+    ACCEPTED = "Accepted"
+    OTHER = "other"
+
+
+@dataclass(frozen=True)
+class NotaryRecord:
+    """notarytool's submission record; ``status_text`` is Apple's wording."""
+
+    submission_id: str
+    status: NotaryStatus
+    status_text: str
+    message: str
 
 
 RCODESIGN_VERSION = "0.29.0"
@@ -286,7 +324,7 @@ def ditto_command(source_dir: Path, upload: Path) -> list[str]:
     return ["ditto", "-c", "-k", "--keepParent", str(source_dir), str(upload)]
 
 
-def notary_result(stdout: str) -> StrMap:
+def parse_notary_result(stdout: str) -> NotaryRecord:
     """The final submission record notarytool prints with ``--output-format json``."""
     for line in reversed([stdout, *stdout.splitlines()]):
         text = line.strip()
@@ -297,7 +335,14 @@ def notary_result(stdout: str) -> StrMap:
         except ValueError:
             continue
         if isinstance(record, dict) and "status" in record:
-            return StrMap({key: str(value) for key, value in record.items()})
+            status = str(record["status"])
+            accepted = status == NOTARY_ACCEPTED
+            return NotaryRecord(
+                submission_id=str(record.get("id", "")),
+                status=NotaryStatus.ACCEPTED if accepted else NotaryStatus.OTHER,
+                status_text=status,
+                message=str(record.get("message", "")),
+            )
     raise SigningError("notarytool printed no JSON submission status")
 
 
@@ -458,15 +503,6 @@ def _quiet(command: list[str], *, timeout: int | float = 1800) -> QuietOutput:
     return QuietOutput(completed.returncode, completed.stdout or "", completed.stderr or "")
 
 
-def _unpack_run_result(raw: object) -> QuietOutput:
-    if isinstance(raw, QuietOutput):
-        return raw
-    if hasattr(raw, "returncode") and hasattr(raw, "stdout") and hasattr(raw, "stderr"):
-        return QuietOutput(raw.returncode, raw.stdout, raw.stderr)  # type: ignore[attr-defined]
-    code, out, err = raw  # type: ignore[misc]
-    return QuietOutput(code, out, err)
-
-
 def stage_machos(wheel: Path, dest: Path) -> list[str]:
     """Write ``wheel``'s Mach-O files, executable, under ``dest``; return their names."""
     names = sorted(wheel_machos(wheel))
@@ -481,13 +517,13 @@ def stage_machos(wheel: Path, dest: Path) -> list[str]:
     return names
 
 
-def notarize_wheel(wheel: Path, config: NotaryConfig, run=_quiet) -> str:
+def notarize_wheel(wheel: Path, config: NotaryConfig, run: NotaryRunner = _quiet) -> str:
     """Submit ``wheel``'s signed Mach-O files to Apple; return the Accepted submission ID."""
     with tempfile.TemporaryDirectory(prefix="clud-notary-") as scratch:
         staged = Path(scratch) / wheel.stem
         names = stage_machos(wheel, staged)
         upload = Path(scratch) / f"{wheel.stem}-notary.zip"
-        res = _unpack_run_result(run(ditto_command(staged, upload)))
+        res = run(ditto_command(staged, upload))
         if res.returncode != 0:
             raise SigningError(
                 f"ditto failed for {wheel.name}: {(res.stdout + res.stderr).strip()}"
@@ -496,32 +532,34 @@ def notarize_wheel(wheel: Path, config: NotaryConfig, run=_quiet) -> str:
         return submit_for_notarization(upload, config, wheel.name, run)
 
 
-def submit_for_notarization(upload: Path, config: NotaryConfig, label: str, run=_quiet) -> str:
+def submit_for_notarization(
+    upload: Path, config: NotaryConfig, label: str, run: NotaryRunner = _quiet
+) -> str:
     """``notarytool submit --wait`` ``upload`` (a zip, .dmg or .pkg); return the
     Accepted submission ID, or print ``notarytool log`` and raise."""
-    res = _unpack_run_result(run(notary_submit_command(config, upload)))
+    res = run(notary_submit_command(config, upload))
     code, out, err = res.returncode, res.stdout, res.stderr
     print(err.strip())
     try:
-        record = notary_result(out)
+        record = parse_notary_result(out)
     except SigningError as exc:
         raise SigningError(f"{exc} for {label} (exit {code}): {out.strip()}") from exc
-    submission = record.get("id", "")
-    status = record.get("status", "")
+    submission = record.submission_id
+    status = record.status_text
     print(f"notarytool: {label}: submission {submission} status {status}")
-    if code != 0 or status != NOTARY_ACCEPTED:
+    if code != 0 or record.status is not NotaryStatus.ACCEPTED:
         if submission:
-            log_res = _unpack_run_result(run(notary_log_command(config, submission)))
+            log_res = run(notary_log_command(config, submission))
             print(log_res.stdout.strip() or log_res.stderr.strip())
         raise SigningError(
             f"notarization of {label} was not accepted: submission "
             f"{submission or '<none>'} status {status or '<none>'} "
-            f"({record.get('message', '')}) exit {code}"
+            f"({record.message}) exit {code}"
         )
     return submission
 
 
-def notarize_dist(dist_dir: Path, config: NotaryConfig, run=_quiet) -> StrMap:
+def notarize_dist(dist_dir: Path, config: NotaryConfig, run: NotaryRunner = _quiet) -> StrMap:
     verify_dist(dist_dir, config.identity)
     accepted = StrMap(
         {wheel.name: notarize_wheel(wheel, config, run) for wheel in macos_wheels(dist_dir)}
@@ -564,18 +602,31 @@ def native_problems(path: Path, identity: str) -> list[str]:
     return problems
 
 
+def parse_wheel_arch(wheel_name: str) -> MacArch:
+    """The architecture in a macOS wheel's platform tag."""
+    if "arm64" in wheel_name:
+        return MacArch.ARM64
+    return MacArch.X86_64 if "x86_64" in wheel_name else MacArch.OTHER
+
+
+def parse_machine(raw: str) -> MacArch:
+    """The host architecture ``platform.machine()`` reports."""
+    machine = raw.lower()
+    if machine in ("arm64", "aarch64"):
+        return MacArch.ARM64
+    return MacArch.X86_64 if machine in ("x86_64", "amd64") else MacArch.OTHER
+
+
 def _can_execute_wheel(wheel_name: str) -> bool:
     """Whether this macOS host can execute Mach-O binaries from ``wheel_name``."""
     import platform
 
-    machine = platform.machine().lower()
-    if "arm64" in wheel_name:
-        return machine in ("arm64", "aarch64")
-    if "x86_64" in wheel_name:
-        if machine in ("x86_64", "amd64"):
-            return True
-        if machine in ("arm64", "aarch64"):
-            return _output(["arch", "-x86_64", "/usr/bin/true"]).returncode == 0
+    machine = parse_machine(platform.machine())
+    wheel_arch = parse_wheel_arch(wheel_name)
+    if wheel_arch is MacArch.ARM64:
+        return machine is MacArch.ARM64
+    if wheel_arch is MacArch.X86_64 and machine is MacArch.ARM64:
+        return _output(["arch", "-x86_64", "/usr/bin/true"]).returncode == 0
     return True
 
 

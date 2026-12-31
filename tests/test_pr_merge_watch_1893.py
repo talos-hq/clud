@@ -91,6 +91,8 @@ def test_the_watcher_reports_no_trigger_for_base_immediately(watcher, monkeypatc
     monkeypatch.setattr(watcher, "fetch_workflow_texts", lambda *a: {"pr.yaml": MASTER_ONLY})
     monkeypatch.setattr(watcher, "fetch_head_commit_message", lambda *a: "feat: x")
     snapshot = watcher.PRSnapshot(10, watcher.PRState.OPEN, "MERGEABLE", "abc", FEATURE, "grind/5")
-    assert watcher.immediate_no_checks_reason("o/r", snapshot) == "no_trigger_for_base"
+    reason = watcher.immediate_no_checks_reason("o/r", snapshot)
+    assert reason is watcher.NoChecksReason.NO_TRIGGER_FOR_BASE
+    assert reason.to_wire() == "no_trigger_for_base"
     snapshot.base_ref = "master"
     assert watcher.immediate_no_checks_reason("o/r", snapshot) is None

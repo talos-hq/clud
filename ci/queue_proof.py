@@ -3,19 +3,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from typing import cast
 
 from ci.ci_ok_attempt import (
-    ApiObject,
+    JobConclusion,
+    RepoFetcher,
     RepoJsonFetcher,
-    as_api_object,
+    WorkflowJob,
     config_from_env,
-    fetch_repo_json,
     paginate_items,
+    parse_job,
+    parse_jobs_page,
 )
-from ci.workflow_plan_dsl import NeedResult, WorkflowEvent
+from ci.ci_types import JsonObject, parse_object
+from ci.workflow_plan_dsl import WorkflowEvent
 
 _QUEUE_JOBS = frozenset({"queue-rust", "queue-python", "queue-policy", "CI OK"})
 
@@ -26,67 +31,132 @@ class QueueJob:
     job_id: int
 
 
-def _queue_job_ids(rows: list[ApiObject], run_id: int, *, live: bool) -> frozenset[QueueJob]:
+@dataclass(frozen=True)
+class ReuseProof:
+    """The reuse evidence `ci-lint` records for a push to main.
+
+    `jobs` is None when the document carries no job list.
+    """
+
+    reuse: bool = False
+    event_name: WorkflowEvent | None = None
+    event: WorkflowEvent | None = None
+    ref: str | None = None
+    sha: str | None = None
+    proving_sha: str | None = None
+    run_id: int | None = None
+    jobs: tuple[WorkflowJob, ...] | None = None
+
+
+@dataclass(frozen=True)
+class QueueRun:
+    event: WorkflowEvent
+    conclusion: JobConclusion
+    head_sha: str | None
+    path: str | None
+    head_repository: str | None
+
+
+def parse_proof_job(raw: object) -> WorkflowJob:
+    row = parse_object(raw)
+    return replace(parse_job(row), job_id=row.integer("job_id"))
+
+
+def parse_reuse_proof(raw: object) -> ReuseProof:
+    """Decode reuse evidence; a payload of another shape proves nothing."""
+    doc = parse_object(raw)
+    fields = doc.members
+    jobs = fields.get("jobs")
+    return ReuseProof(
+        reuse=fields.get("reuse") is True,
+        event_name=WorkflowEvent.from_wire(fields["event_name"])
+        if "event_name" in fields
+        else None,
+        event=WorkflowEvent.from_wire(fields["event"]) if "event" in fields else None,
+        ref=doc.text("ref"),
+        sha=doc.text("sha"),
+        proving_sha=doc.text("proving_sha"),
+        run_id=doc.integer("run_id"),
+        jobs=tuple(parse_proof_job(row) for row in cast(list[object], jobs))
+        if isinstance(jobs, list)
+        else None,
+    )
+
+
+def parse_reuse_document(text: str) -> ReuseProof:
+    return parse_reuse_proof(json.loads(text))
+
+
+def parse_queue_run(raw: JsonObject) -> QueueRun:
+    return QueueRun(
+        event=WorkflowEvent.from_wire(raw.members.get("event")),
+        conclusion=JobConclusion.from_wire(raw.members.get("conclusion")),
+        head_sha=raw.text("head_sha"),
+        path=raw.text("path"),
+        head_repository=raw.child("head_repository").text("full_name"),
+    )
+
+
+def _queue_job_ids(rows: Sequence[WorkflowJob], run_id: int, *, live: bool) -> frozenset[QueueJob]:
     ids: dict[str, int] = {}
     for row in rows:
-        name = row.get("name")
-        if not isinstance(name, str) or name not in _QUEUE_JOBS:
+        if row.name not in _QUEUE_JOBS:
             if live:
                 continue
             raise ValueError("unexpected queue job")
-        job_id = row.get("id" if live else "job_id")
         if (
-            type(job_id) is not int
-            or job_id <= 0
-            or row.get("run_id") != run_id
-            or NeedResult(row.get("conclusion")) is not NeedResult.SUCCESS
-            or name in ids
-            or job_id in ids.values()
+            row.job_id is None
+            or row.job_id <= 0
+            or row.run_id != run_id
+            or row.conclusion is not JobConclusion.SUCCESS
+            or row.name in ids
+            or row.job_id in ids.values()
         ):
-            raise ValueError(f"invalid or duplicate queue job {name}")
-        ids[name] = job_id
+            raise ValueError(f"invalid or duplicate queue job {row.name}")
+        ids[row.name] = row.job_id
     if ids.keys() != _QUEUE_JOBS:
         raise ValueError("incomplete queue proof")
     return frozenset(QueueJob(name, job_id) for name, job_id in ids.items())
 
 
 def verify_queue_proof(
-    evidence: object, sha: str, repo: str, fetch: RepoJsonFetcher, now: datetime
+    proof: ReuseProof, sha: str, repo: str, fetch: RepoJsonFetcher, now: datetime
 ) -> None:
     """Bind all four queue results to one current, successful merge-group run."""
-    proof = as_api_object(evidence)
-    run_id = proof.get("run_id")
-    rows = proof.get("jobs")
-    if type(run_id) is not int or run_id <= 0 or not isinstance(rows, list):
+    run_id = proof.run_id
+    if run_id is None or run_id <= 0 or proof.jobs is None:
         raise ValueError("missing queue run or jobs")
-    expected = _queue_job_ids([as_api_object(item) for item in rows], run_id, live=False)
+    expected = _queue_job_ids(proof.jobs, run_id, live=False)
     path = f"actions/runs/{run_id}"
-    run = as_api_object(fetch(path))
+    run = fetch(path, parse_queue_run)
     if (
-        WorkflowEvent(run.get("event")) is not WorkflowEvent.MERGE_GROUP
-        or run.get("head_sha") != sha
-        or NeedResult(run.get("conclusion")) is not NeedResult.SUCCESS
-        or run.get("path") != ".github/workflows/ci.yml"
-        or as_api_object(run.get("head_repository")).get("full_name") != repo
+        run.event is not WorkflowEvent.MERGE_GROUP
+        or run.head_sha != sha
+        or run.conclusion is not JobConclusion.SUCCESS
+        or run.path != ".github/workflows/ci.yml"
+        or run.head_repository != repo
     ):
         raise ValueError("queue workflow or merge commit mismatch")
-    jobs = paginate_items(f"{path}/jobs?filter=latest", "jobs", fetch)
+    jobs = paginate_items(f"{path}/jobs?filter=latest", parse_jobs_page, fetch)
     if _queue_job_ids(jobs, run_id, live=True) != expected:
         raise ValueError("queue job IDs changed")
     for job in jobs:
         # CI OK checks which suites were required by the queue plan. Confirm
         # every executed job, including each selected native and Linux shard.
-        result = NeedResult(job.get("conclusion"))
-        if result is not NeedResult.SKIPPED:
-            if job.get("run_id") != run_id or result is not NeedResult.SUCCESS:
+        if job.conclusion is not JobConclusion.SKIPPED:
+            if job.run_id != run_id or job.conclusion is not JobConclusion.SUCCESS:
                 raise ValueError("unsuccessful or mismatched queue job")
-            age = now - datetime.fromisoformat(str(job.get("completed_at")))
-            if job.get("head_sha") != sha or not timedelta() <= age <= timedelta(hours=12):
+            age = now - datetime.fromisoformat(str(job.completed_at))
+            if job.head_sha != sha or not timedelta() <= age <= timedelta(hours=12):
                 raise ValueError("expired or mismatched queue job")
 
 
-def verify_main_reuse(evidence: object, sha: str, env: Mapping[str, str]) -> None:
+def verify_main_reuse(proof: ReuseProof, sha: str, env: Mapping[str, str]) -> None:
     config = config_from_env(env)
     verify_queue_proof(
-        evidence, sha, config.repo, lambda path: fetch_repo_json(config, path), datetime.now(UTC)
+        proof,
+        sha,
+        config.repo,
+        RepoFetcher(config),
+        datetime.now(UTC),
     )

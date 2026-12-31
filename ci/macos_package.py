@@ -51,14 +51,18 @@ import socket
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 from ci import process
 from ci.ci_types import EnvDict, StrBytesMap
 from ci.public_release import public_bytes
+from ci.release_wire import parse_str
 from ci.sign_macos_release import (
     NOTARIZED_SOURCE,
+    MacArch,
     NotaryConfig,
     SigningConfig,
     SigningError,
@@ -67,6 +71,7 @@ from ci.sign_macos_release import (
     ditto_command,
     macos_wheels,
     notary_config_from_env,
+    parse_wheel_arch,
     submit_for_notarization,
     wheel_machos,
 )
@@ -177,7 +182,7 @@ def thin_executables(dist_dir: Path) -> StrBytesMap:
         ]
         if len(clud) != 1:
             raise SigningError(f"{wheel.name} must hold exactly one clud executable")
-        arch = "arm64" if "arm64" in wheel.name else "x86_64"
+        arch = "arm64" if parse_wheel_arch(wheel.name) is MacArch.ARM64 else "x86_64"
         if arch in found:
             raise SigningError(f"two macOS wheels for {arch}")
         found[arch] = clud[0]
@@ -433,7 +438,22 @@ def installer_env(home: Path) -> EnvDict:
 RESULT_SCHEMA = "clud-installer-result/v1"
 
 
-def installer_result(output: str, schema: str = RESULT_SCHEMA) -> dict:
+class InstallStatus(Enum):
+    COMPLETE = "complete"
+    OTHER = "other"
+
+
+@dataclass(frozen=True)
+class InstallerResult:
+    """An installer plan or result; ``shown`` repeats the whole object in errors."""
+
+    status: InstallStatus
+    version: str | None
+    destination: str | None
+    shown: str
+
+
+def parse_installer_result(output: str, schema: str = RESULT_SCHEMA) -> InstallerResult:
     """The ``--installer-json`` (or plan) object with ``schema``. The captured
     output interleaves stderr with stdout, and the JSON has no trailing
     newline, so decode at each ``{`` rather than per line."""
@@ -444,8 +464,14 @@ def installer_result(output: str, schema: str = RESULT_SCHEMA) -> dict:
             value, _ = decoder.raw_decode(output, start)
         except json.JSONDecodeError:
             value = None
-        if isinstance(value, dict) and value.get("schema") == schema:
-            return value
+        if isinstance(value, Mapping) and value.get("schema") == schema:
+            complete = value.get("status") == InstallStatus.COMPLETE.value
+            return InstallerResult(
+                status=InstallStatus.COMPLETE if complete else InstallStatus.OTHER,
+                version=parse_str(value.get("version")),
+                destination=parse_str(value.get("destination")),
+                shown=str(value),
+            )
         start = output.rfind("{", 0, start)
     raise SigningError(f"no {schema} line in the installer output:\n{output}")
 
@@ -454,17 +480,17 @@ def install_from_app(clud: Path, version: str, home: Path) -> None:
     """The app's clud plans read-only, installs, and resolves by name."""
     env = installer_env(home)
     base = [str(clud), "--installer", "--install-current"]
-    plan = installer_result(
+    plan = parse_installer_result(
         _require([*base, "--installer-plan-json"], "plan", env=env, timeout=120), PLAN_SCHEMA
     )
-    if plan.get("version") != version:
-        raise SigningError(f"unexpected installer plan: {plan}")
-    if Path(plan["destination"]).exists():
+    if plan.version != version or plan.destination is None:
+        raise SigningError(f"unexpected installer plan: {plan.shown}")
+    if Path(plan.destination).exists():
         raise SigningError("--installer-plan-json wrote the destination")
     output = _require([*base, "--yes", "--installer-json"], "install", env=env, timeout=300)
-    result = installer_result(output)
-    if result.get("status") != "complete" or result.get("version") != version:
-        raise SigningError(f"app install was not complete: {result}")
+    result = parse_installer_result(output)
+    if result.status is not InstallStatus.COMPLETE or result.version != version:
+        raise SigningError(f"app install was not complete: {result.shown}")
     lookup = _require(
         ["/bin/zsh", "-l", "-c", "command -v clud && clud --version"],
         "fresh login shell lookup",

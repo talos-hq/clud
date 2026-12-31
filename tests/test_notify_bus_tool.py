@@ -62,7 +62,7 @@ def _sub(name, results):
 
 
 def _event(seq, kind="session-sealed"):
-    return {"seq": seq, "kind": kind, "subject": "s", "detail": "d", "ok": True}
+    return bus.parse_event({"seq": seq, "kind": kind, "subject": "s", "detail": "d", "ok": True})
 
 
 def test_no_broker_exits_3(tmp_path, monkeypatch, capsys):
@@ -103,18 +103,34 @@ def test_refuses_missing_or_wrong_token(broker, capsys):
     if not IS_WINDOWS:
         assert bus.addr_path().stat().st_mode & 0o077 == 0
     info = bus._read_addr()
-    assert info["host"] == "127.0.0.1"
-    assert len(info["token"]) == 64
+    assert info.host == "127.0.0.1"
+    assert len(info.token) == 64
     for extra, why in (({}, "missing token"), ({"token": "nope"}, "wrong token")):
-        with socket.create_connection((info["host"], info["port"]), timeout=scaled(2)) as sock:
-            bus._send(sock, {"op": "sub", "after": 0, **extra})
+        with socket.create_connection((info.host, info.port), timeout=scaled(2)) as sock:
+            sock.sendall((json.dumps({"op": "sub", "after": 0, **extra}) + "\n").encode())
             reply = sock.makefile("rb").readline()
         assert why in reply.decode()
-    bus.addr_path().write_text(json.dumps({**info, "token": "bad"}))
+    bus.addr_path().write_text(json.dumps({**info.to_wire(), "token": "bad"}))
     assert bus.subscribe("t") == 3
     assert "refused: wrong token" in capsys.readouterr().err
     assert bus.publish_event(_event(1)) is False  # refusal surfaced, not swallowed
     assert "refused: wrong token" in capsys.readouterr().err
+
+
+def test_relayed_event_keeps_unknown_fields_and_canonical_bytes():
+    raw = {"seq": 4, "kind": "x", "subject": "s\u00e9", "detail": "d", "later_field": [1, None]}
+    event = bus.parse_event(raw)
+    line = bus.publish_line(event, "tok")
+    assert (
+        line
+        == (json.dumps({"op": "pub", "event": raw, "token": "tok"}, sort_keys=True) + "\n").encode()
+    )
+    assert bus.parse_request(line) == bus.PublishRequest(event)
+    assert (
+        bus.events_line([event, event])
+        == (json.dumps({"events": [raw, raw]}, sort_keys=True) + "\n").encode()
+    )
+    assert bus.format_event(event) == "#4 x s\u00e9: d"
 
 
 @dataclass(frozen=True)

@@ -47,6 +47,7 @@ _FAT_LE = 0xBEBAFECA
 _LC_DYSYMTAB = 0x0B
 _LC_SEGMENT = 0x01
 _LC_SEGMENT_64 = 0x19
+_DWARF_SEGMENT = "__DWARF"
 
 
 def is_forbidden_symbol_member(member: str) -> bool:
@@ -133,8 +134,8 @@ def elf_debug_sections(data: bytes) -> list[str]:
 def _macho_segment_debug(data: bytes, offset: int, endian: str, is_64: bool) -> list[str]:
     segname = data[offset + 8 : offset + 24].split(b"\x00", 1)[0].decode("ascii", errors="replace")
     found: list[str] = []
-    if segname == "__DWARF":
-        found.append("__DWARF")
+    if segname == _DWARF_SEGMENT:
+        found.append(_DWARF_SEGMENT)
     nsects_off = offset + (64 if is_64 else 48)
     sect_start = offset + (72 if is_64 else 56)
     sect_size = 80 if is_64 else 68

@@ -1,4 +1,4 @@
-"""Unit tests for `.github/scripts/lint_stringly.py` (`STR001`-`STR005`, #3550)."""
+"""Unit tests for `.github/scripts/lint_stringly.py` (STR, DICT and EDGE rules, #3550)."""
 
 from __future__ import annotations
 
@@ -30,10 +30,10 @@ def lint_stringly() -> ModuleType:
 
 def test_str001_detects_tag_comparisons_and_ignores_non_tags(lint_stringly: ModuleType) -> None:
     src = """
-def check_mode(mode: str, flag: str) -> bool:
-    if mode == "fast":
+def check_mode(raw: str, flag: str) -> bool:
+    if raw == "fast":
         return True
-    if mode in ("slow", "medium"):
+    if raw in ("slow", "medium"):
         return True
     if flag == "--verbose":
         return False
@@ -119,8 +119,8 @@ def parse_input(raw: str) -> bool:
     return raw == "fast"
 
 # stringly: edge
-def decode(raw: str) -> bool:
-    return raw == "slow"
+def decode(raw: str) -> Mode:
+    return Mode.SLOW if raw == "slow" else Mode.FAST
 
 def normal(raw: str) -> bool:
     return raw == "fast"  # stringly-ok: external wire token
@@ -129,108 +129,112 @@ def normal(raw: str) -> bool:
     assert [(h.line, h.rule) for h in hits] == [(10, "OK")]
 
 
-def test_shrink_only_ratchet_and_zero_tolerance_rejection(lint_stringly: ModuleType) -> None:
-    RuleCounts = lint_stringly.RuleCounts
-    FileCounts = lint_stringly.FileCounts
-    CountsTable = lint_stringly.CountsTable
-
-    baseline = CountsTable(files=FileCounts({"ci/sample.py": RuleCounts({"STR001": 2})}))
-    grown = CountsTable(files=FileCounts({"ci/sample.py": RuleCounts({"STR001": 3})}))
-    res_grown = lint_stringly.check(grown, baseline)
-    assert len(res_grown.violations) == 1
-    assert "baseline 2" in res_grown.violations[0]
-
-    shrunk = CountsTable(files=FileCounts({"ci/sample.py": RuleCounts({"STR001": 1})}))
-    res_shrunk = lint_stringly.check(shrunk, baseline)
-    assert not res_shrunk.violations
-    assert len(res_shrunk.stale) == 1
-
-    # Zero-tolerance rule (STR002) and prefix (src/clud/) cannot be baselined.
-    zt_current = CountsTable(
-        files=FileCounts(
-            {
-                "ci/sample.py": RuleCounts({"STR002": 1}),
-                "src/clud/mod.py": RuleCounts({"STR001": 1}),
-            }
-        )
-    )
-    zt_baseline = CountsTable(
-        files=FileCounts(
-            {
-                "ci/sample.py": RuleCounts({"STR002": 1}),
-                "src/clud/mod.py": RuleCounts({"STR001": 1}),
-            }
-        )
-    )
-    res_zt = lint_stringly.check(zt_current, zt_baseline)
-    assert len(res_zt.violations) == 4
-    assert all("zero-tolerance" in v for v in res_zt.violations)
-
-    # Ratchet against base rejects new or raised baseline entries.
-    base = CountsTable(files=FileCounts({"ci/sample.py": RuleCounts({"STR001": 2})}))
-    raised = CountsTable(
-        files=FileCounts(
-            {
-                "ci/sample.py": RuleCounts({"STR001": 3}),
-                "ci/new.py": RuleCounts({"STR001": 1}),
-            }
-        )
-    )
-    ratchet_bad = lint_stringly.ratchet_against_base(raised, base)
-    assert len(ratchet_bad) == 2
+def test_str001_detects_uppercase_tags_and_case_patterns(lint_stringly: ModuleType) -> None:
+    src = """
+def check(raw: str) -> bool:
+    if raw != "VALID":
+        return False
+    match raw:
+        case "Linux":
+            return True
+    return False
+"""
+    assert [(h.line, h.rule) for h in lint_stringly.scan_text(src)] == [
+        (3, "STR001"),
+        (6, "STR001"),
+    ]
 
 
-def test_shallow_clone_without_merge_base_enforces_baseline_even_in_ci(
+def test_str002_detects_closed_set_parameters_outside_edges(lint_stringly: ModuleType) -> None:
+    src = """
+def run(name: str, mode: str, *, last_status: str | None = None) -> None: ...
+
+def parse_mode(mode: str) -> int: ...
+"""
+    assert [(h.line, h.rule) for h in lint_stringly.scan_text(src)] == [
+        (2, "STR002"),
+        (2, "STR002"),
+    ]
+
+
+def test_dict001_detects_named_untyped_bags(lint_stringly: ModuleType) -> None:
+    src = """
+class Bare(dict): ...
+class Obj(dict[str, object]): ...
+class Wire(dict[str, Any]): ...
+class Mixed(dict[str, int | str]): ...
+class Nested(dict[str, list[dict[str, int]]]): ...
+class Index(dict[str, int]): ...
+class Records(dict[str, tuple[Step, ...]]): ...
+"""
+    hits = lint_stringly.scan_text(src)
+    assert [(h.line, h.rule) for h in hits] == [(n, "DICT001") for n in range(2, 7)]
+
+
+def test_edge001_rejects_marked_predicates(lint_stringly: ModuleType) -> None:
+    src = """
+# stringly: edge
+def is_fast(raw: str) -> bool:
+    return raw == "fast"
+
+# stringly: edge
+def unannotated(raw: str): ...
+
+def parse_flag(raw: str) -> bool:
+    return raw == "1"
+"""
+    hits = lint_stringly.scan_text(src)
+    assert [(h.line, h.rule) for h in hits] == [(3, "EDGE001"), (7, "EDGE001")]
+
+
+def test_edge002_rejects_keyed_reader_calls_outside_edges(lint_stringly: ModuleType) -> None:
+    src = """
+def describe(doc: JsonObject) -> str:
+    return doc.text("title") or widget.text("a label")
+
+def parse_issue(doc: JsonObject) -> Issue:
+    return Issue(doc.text("title"))
+"""
+    assert [(h.line, h.rule) for h in lint_stringly.scan_text(src)] == [(3, "EDGE002")]
+
+
+def test_scope_covers_every_production_tree(lint_stringly: ModuleType) -> None:
+    for path in (
+        "bench/idle_cpu/harness.py",
+        ".codex/hooks/check-soldr.py",
+        "crates/clud-bin/assets/scripts/extract_zip.py",
+        "crates/clud-bin/assets/tools/diagnostics/test_report.py",
+    ):
+        assert lint_stringly.is_in_scope(path), path
+    for path in ("tests/test_lint.py", "bench/codex_context_3361/test_study.py"):
+        assert not lint_stringly.is_in_scope(path), path
+
+
+def test_base001_rejects_baselined_policy_findings(lint_stringly: ModuleType) -> None:
+    text = """
+"code": "reportDictRecord",
+"code": "reportArgparseNamespace",
+"code": "reportStringlyTypedField",
+"""
+    hits = lint_stringly.baselined_policy_findings(text)
+    assert [(h.line, h.rule) for h in hits] == [(2, "BASE001"), (4, "BASE001")]
+
+
+def test_any_finding_fails_and_ok_lines_pass(
     lint_stringly: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    RuleCounts = lint_stringly.RuleCounts
-    FileCounts = lint_stringly.FileCounts
-    CountsTable = lint_stringly.CountsTable
-    Allowlist = lint_stringly.Allowlist
-    AllowlistMap = lint_stringly.AllowlistMap
-    BaseBaselineResult = lint_stringly.BaseBaselineResult
-
-    monkeypatch.setenv("CI", "true")
-    monkeypatch.setattr(
-        lint_stringly,
-        "base_baseline",
-        lambda _root, _ref: BaseBaselineResult(resolved=False, baseline=None),
-    )
-
-    baseline = CountsTable(files=FileCounts({"ci/sample.py": RuleCounts({"STR001": 2})}))
-    allowlist = Allowlist(entries=AllowlistMap())
-
-    # Shallow CI checkout (no origin/main): passes when current matches baseline.
-    rc = lint_stringly._evaluate_cli(
-        baseline, baseline, allowlist, base_ref="origin/main", require_base=False
-    )
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "warning: no merge base with origin/main" in out
-    assert "lint-stringly: ok" in out
-
-    # Still rejects over-baseline and zero-tolerance violations in shallow checkout.
-    grown = CountsTable(
-        files=FileCounts(
-            {
-                "ci/sample.py": RuleCounts({"STR001": 3}),
-                "src/clud/mod.py": RuleCounts({"STR001": 1}),
-            }
+    def found(rule: str) -> object:
+        finding = lint_stringly.Finding(3, rule)
+        return lint_stringly.ScanFindings(
+            by_file=lint_stringly.FindingsByFile({"ci/sample.py": (finding,)})
         )
-    )
-    assert (
-        lint_stringly._evaluate_cli(
-            grown, baseline, allowlist, base_ref="origin/main", require_base=False
-        )
-        == 1
-    )
 
-    # Explicit --require-base still fails when the merge base is unavailable.
-    assert (
-        lint_stringly._evaluate_cli(
-            baseline, baseline, allowlist, base_ref="origin/main", require_base=True
-        )
-        == 1
-    )
+    monkeypatch.setattr(lint_stringly, "PYRIGHTER_BASELINE", Path("missing-baseline.json"))
+    monkeypatch.setattr(lint_stringly, "scan", lambda _root: found("OK"))
+    assert lint_stringly.main([]) == 0
+    monkeypatch.setattr(lint_stringly, "scan", lambda _root: found("STR001"))
+    assert lint_stringly.main([]) == 1
+    assert "ci/sample.py:3 STR001" in capsys.readouterr().out
+    assert lint_stringly.main(["--report"]) == 0

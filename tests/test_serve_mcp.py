@@ -14,7 +14,7 @@ pytest.importorskip("mcp")
 pytest.importorskip("anyio")
 
 from clud import mcp_server
-from clud.backend_protocol import WirePayload
+from clud._mcp_wire import GatewayWire
 from clud.serve_mcp import _STDERR_TAIL_LIMIT, GatewayManager
 
 
@@ -34,7 +34,7 @@ def test_gateway_startup_failure_surfaces_bounded_redacted_stderr(tmp_path: Path
         encoding="utf-8",
     )
 
-    async def _run() -> WirePayload:
+    async def _run() -> GatewayWire:
         mgr = GatewayManager()
         # Invoke sys.executable directly with a tiny fake wrapper script via monkeypatch.
         real_exec = asyncio.create_subprocess_exec

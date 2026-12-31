@@ -25,6 +25,9 @@ class TestSuite(Enum):
     DARLING_UNIT = "darling-unit"
     KVM_KERNEL = "kvm-kernel"
 
+    def to_wire(self) -> str:
+        return self.value
+
 
 class TestShard(Enum):
     ALL = "all"
@@ -34,6 +37,9 @@ class TestShard(Enum):
     PY1OF3 = "py1of3"
     PY2OF3 = "py2of3"
     PY3OF3 = "py3of3"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 def parse_test_suite(raw: str) -> TestSuite:
@@ -136,8 +142,8 @@ def compute_run_tests_plan(inp: RunTestsPlanInput) -> RunTestsPlan:
     )
     use_private_home = self_hosted_linux and inp.shard in (TestShard.RUST, TestShard.ALL)
     bundle_name = "" if is_wheel_smoke else f"bundle-{inp.target}"
-    shard_suffix = "" if inp.shard is TestShard.ALL else f"-{inp.shard.value}"
-    failure_log_name = f"failure-logs-{inp.suite.value}-{inp.target}{shard_suffix}"
+    shard_suffix = "" if inp.shard is TestShard.ALL else f"-{inp.shard.to_wire()}"
+    failure_log_name = f"failure-logs-{inp.suite.to_wire()}-{inp.target}{shard_suffix}"
 
     return RunTestsPlan(
         suite=inp.suite,

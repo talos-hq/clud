@@ -147,19 +147,34 @@ def facts_file() -> Path | None:
     return Path(out) if res.returncode == 0 and out else None
 
 
-def task_files(facts: dict, root: Path) -> set[Path] | None:
-    """Every file a recorded task in `root` owns, or None when no task is recorded there."""
+@dataclass(frozen=True)
+class TaskFacts:
+    worktree: str
+    files: tuple[str, ...]
+
+
+def parse_facts(text: str) -> list[TaskFacts] | None:
+    """Every task the planner recorded, across repos; None when the file is not an object."""
+    facts = json.loads(text)
+    if not isinstance(facts, dict):
+        return None
     repos = facts.get("repos")
     entries = repos if isinstance(repos, list) else [facts]
+    return [
+        TaskFacts(str(task.get("worktree", "")), tuple(task.get("files") or []))
+        for entry in entries
+        for task in (entry.get("tasks") if isinstance(entry, dict) else None) or []
+    ]
+
+
+def task_files(tasks: list[TaskFacts], root: Path) -> set[Path] | None:
+    """Every file a recorded task in `root` owns, or None when no task is recorded there."""
     owned: set[Path] | None = None
-    for entry in entries:
-        tasks = entry.get("tasks") if isinstance(entry, dict) else None
-        for task in tasks or []:
-            worktree = Path(str(task.get("worktree", ""))).resolve()
-            if worktree != root:
-                continue
-            owned = owned or set()
-            owned.update((root / f).resolve() for f in task.get("files") or [])
+    for task in tasks:
+        if Path(task.worktree).resolve() != root:
+            continue
+        owned = owned or set()
+        owned.update((root / f).resolve() for f in task.files)
     return owned
 
 
@@ -169,10 +184,10 @@ def allowed_files(cwd: Path) -> set[Path] | None:
     if path is None or root is None or not path.is_file():
         return None
     try:
-        facts = json.loads(path.read_text(encoding="utf-8"))
+        tasks = parse_facts(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return task_files(facts, root) if isinstance(facts, dict) else None
+    return None if tasks is None else task_files(tasks, root)
 
 
 def read(path: Path) -> str:

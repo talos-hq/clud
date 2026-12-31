@@ -36,9 +36,10 @@ from typing import ClassVar
 
 import pytest
 
-from ci.ci_types import EnvDict, JsonValue
+from ci.ci_types import EnvDict
 from ci.platforms import IS_WINDOWS
 from tests import process
+from tests.json_types import JsonValue
 
 WIRE_MODEL = "xiaomi/mimo-v2.6-flash"
 """The issue's live row: OpenRouter does not tag it `reasoning_effort`, so the

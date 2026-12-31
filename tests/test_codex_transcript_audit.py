@@ -23,6 +23,10 @@ def audit():
     return module
 
 
+def _analyze(audit, rows, *, salt):
+    return audit.analyze([audit.parse_row(row) for row in rows], salt=salt)
+
+
 def codex(kind, **values):
     return {"type": "response_item", "payload": {"type": kind, **values}}
 
@@ -60,7 +64,7 @@ def test_codex_deduplicates_results_and_distinguishes_waits(audit):
             output=[{"type": "input_text", "text": "exit_code: 0"}],
         ),
     ]
-    result = audit.analyze(rows, salt=b"x" * 32)
+    result = _analyze(audit, rows, salt=b"x" * 32)
     assert result["tool_calls"] == 2
     assert result["tool_results"] == 2
     assert result["duplicate_results"] == 1
@@ -103,7 +107,7 @@ def test_claude_calls_and_results_are_counted_without_output_content(audit):
             },
         },
     ]
-    result = audit.analyze(rows, salt=b"x" * 32)
+    result = _analyze(audit, rows, salt=b"x" * 32)
     assert result["tool_calls"] == 1
     assert result["tool_results"] == 1
     assert result["output_classes"]["failure"] == 1
@@ -127,7 +131,7 @@ def test_changed_read_outputs_are_distinguished_without_claiming_waste(audit):
                 codex("function_call_output", call_id=f"c{i}", id=f"output-{i}", output=value),
             ]
         )
-    result = audit.analyze(rows, salt=b"x" * 32)
+    result = _analyze(audit, rows, salt=b"x" * 32)
     assert result["repeated_calls"] == 2
     assert result["repeated_by_category"]["read"] == 2
     assert result["repeated_simple_command_shapes"] == 2
@@ -148,7 +152,7 @@ def test_wait_markers_are_observations_not_waste_verdicts(audit):
                 codex("function_call_output", call_id=f"wait-{i}", output=output),
             ]
         )
-    result = audit.analyze(rows, salt=b"s" * 32)
+    result = _analyze(audit, rows, salt=b"s" * 32)
     assert result["wait_observations"] == {"live": 1, "terminal": 1, "missing": 1, "unknown": 1}
     assert "unverified" in result["wait_interpretation"]
 
@@ -168,7 +172,7 @@ def test_binary_and_malformed_content_are_not_counted_as_tokens(audit, tmp_path)
         ),
         None,
     ]
-    report = audit.analyze(rows, salt=b"x" * 32)
+    report = _analyze(audit, rows, salt=b"x" * 32)
     assert report["output_bytes"] == len("useful")
     assert report["incomplete_results"] == 1
     assert report["malformed_rows"] == 1
@@ -179,15 +183,13 @@ def test_binary_and_malformed_content_are_not_counted_as_tokens(audit, tmp_path)
 
 
 def test_reader_reports_truncated_and_invalid_rows(audit, monkeypatch, tmp_path):
-    from collections import Counter
-
     monkeypatch.setattr(audit, "MAX_ROW_BYTES", 32)
     file = tmp_path / "sample.jsonl"
     file.write_bytes(b"{bad json}\n" + b"x" * 100 + b"\n" + b'{"type":"turn_context"}\n')
-    stats = Counter(oversized_rows=0, malformed_json_rows=0)
+    stats = audit.ReadStats()
     report = audit.analyze(audit.read_rows(file, stats), salt=b"x" * 32)
-    assert stats["oversized_rows"] == 1
-    assert stats["malformed_json_rows"] == 1
+    assert stats.oversized_rows == 1
+    assert stats.malformed_json_rows == 1
     assert report["turns"] == 1
 
 
@@ -201,7 +203,7 @@ def test_conflicting_duplicate_records_are_explicit(audit):
         codex("function_call_output", call_id="same", id="output-same", output="changed"),
         codex("function_call_output", call_id="orphan", output="orphan-result"),
     ]
-    result = audit.analyze(rows, salt=b"a" * 32)
+    result = _analyze(audit, rows, salt=b"a" * 32)
     assert result["tool_calls"] == 1
     assert result["tool_results"] == 2
     assert result["duplicate_calls"] == 1
@@ -219,7 +221,7 @@ def test_nested_batched_literal_commands_are_counted_without_targets(audit):
         'await tools.exec_command({cmd:"cat /private/A"});'
     )
     rows = [codex("custom_tool_call", call_id="batched", name="exec", input=source)]
-    result = audit.analyze(rows, salt=b"y" * 32)
+    result = _analyze(audit, rows, salt=b"y" * 32)
     assert result["nested_tool_mentions"]["exec_command"] == 3
     assert result["repeated_simple_command_shapes"] == 2
     assert result["repeated_simple_read_targets"] == 1
@@ -234,7 +236,7 @@ def test_distinct_output_chunks_of_one_call_are_all_counted(audit):
         codex("custom_tool_call_output", call_id="call", id="chunk-2", output="two"),
         codex("custom_tool_call_output", call_id="call", output="three"),
     ]
-    result = audit.analyze(rows, salt=b"s" * 32)
+    result = _analyze(audit, rows, salt=b"s" * 32)
     assert result["tool_results"] == 3
     assert result["output_bytes"] == len("onetwothree")
     assert result["duplicate_results"] == 0
@@ -245,8 +247,10 @@ def test_nested_tracking_is_bounded(audit, monkeypatch):
     monkeypatch.setattr(audit, "MAX_TRACKED", 2)
     monkeypatch.setattr(audit, "MAX_NESTED_MENTIONS", 2)
     source = "".join(f'tools.exec_command({{cmd:"cat file-{i}"}});' for i in range(10))
-    result = audit.analyze(
-        [codex("custom_tool_call", call_id="batch", name="exec", input=source)], salt=b"s" * 32
+    result = _analyze(
+        audit,
+        [codex("custom_tool_call", call_id="batch", name="exec", input=source)],
+        salt=b"s" * 32,
     )
     assert result["nested_tool_mentions"]["exec_command"] == 2
     assert result["nested_mentions_truncated"] is True
@@ -276,7 +280,7 @@ def test_repeated_reads_compare_all_chunks_as_one_observation(audit):
                 ),
             ]
         )
-    report = audit.analyze(rows, salt=b"x" * 32)
+    report = _analyze(audit, rows, salt=b"x" * 32)
     assert report["tool_results"] == 4
     assert report["repeated_read_observations"] == {
         "same_observed_text": 1,
@@ -304,7 +308,7 @@ def test_interrupted_reads_only_claim_observed_prefix_equality(audit):
                 ),
             ]
         )
-    report = audit.analyze(rows, salt=b"x" * 32)
+    report = _analyze(audit, rows, salt=b"x" * 32)
     assert report["repeated_read_observations"]["same_observed_text"] == 1
     assert "unknown" in report["read_completeness"]
     assert "does not establish unchanged input" in report["read_completeness"]
@@ -317,17 +321,15 @@ def test_relative_target_without_known_cwd_is_not_claimed_identical(audit):
         )
         for i in range(2)
     ]
-    report = audit.analyze(rows, salt=b"x" * 32)
+    report = _analyze(audit, rows, salt=b"x" * 32)
     assert report["repeated_simple_read_targets"] == 0
     assert "identity unverified" in report["target_interpretation"]
 
 
 def test_deeply_nested_row_is_malformed_not_a_traceback(audit, tmp_path, monkeypatch):
-    from collections import Counter
-
     path = tmp_path / "deep.jsonl"
     path.write_text("[" * 2000 + "]" * 2000 + "\n" + '{"type":"turn_context"}\n')
-    stats = Counter(oversized_rows=0, malformed_json_rows=0)
+    stats = audit.ReadStats()
     original_loads = audit.json.loads
 
     def bounded_decoder(data, *args, **kwargs):
@@ -337,7 +339,7 @@ def test_deeply_nested_row_is_malformed_not_a_traceback(audit, tmp_path, monkeyp
 
     monkeypatch.setattr(audit.json, "loads", bounded_decoder)
     report = audit.analyze(audit.read_rows(path, stats), salt=b"x" * 32)
-    assert stats["malformed_json_rows"] == 1
+    assert stats.malformed_json_rows == 1
     assert report["turns"] == 1
 
 
@@ -347,7 +349,7 @@ def test_timestamped_compiler_failure_and_pass_chatter_are_classified(audit):
         codex("function_call", call_id="call", name="exec_command", arguments="{}"),
         codex("function_call_output", call_id="call", id="output", output=output),
     ]
-    report = audit.analyze(rows, salt=b"x" * 32)
+    report = _analyze(audit, rows, salt=b"x" * 32)
     assert report["output_classes"]["failure"] == 1
     assert report["output_classes"]["progress"] == 1
     assert "mismatch" not in json.dumps(report)
@@ -362,7 +364,7 @@ def test_timeout_and_cancellation_markers_are_preserved(audit):
                 codex("function_call_output", call_id=f"c{i}", id=f"out-{i}", output=output),
             ]
         )
-    report = audit.analyze(rows, salt=b"x" * 32)
+    report = _analyze(audit, rows, salt=b"x" * 32)
     assert report["output_classes"]["timeout"] == 1
     assert report["output_classes"]["cancellation"] == 1
 
@@ -377,7 +379,7 @@ def test_github_command_markers_are_classified(audit):
             output="job step ##[error]Process failed\n##[warning]notice",
         ),
     ]
-    report = audit.analyze(rows, salt=b"x" * 32)
+    report = _analyze(audit, rows, salt=b"x" * 32)
     assert report["output_classes"]["failure"] == 1
     assert report["output_classes"]["warning"] == 1
 
@@ -390,7 +392,7 @@ def test_repeated_call_pairs_cross_turns_without_disclosing_arguments(audit):
         codex("custom_tool_call", call_id="a2", name="Bash", input="cat /private/a"),
         codex("custom_tool_call", call_id="b2", name="Bash", input="git status"),
     ]
-    result = audit.analyze(rows, salt=b"x" * 32)
+    result = _analyze(audit, rows, salt=b"x" * 32)
     assert result["repeated_call_pairs"] == 1
     assert result["repeated_pairs_by_category"]["state_probe"] == 1
     assert "/private/a" not in json.dumps(result)
@@ -403,31 +405,20 @@ def test_result_id_reused_for_different_calls_is_uncertain(audit):
         codex("custom_tool_call", call_id="b", name="Bash", input="cat /private/a"),
         codex("custom_tool_call_output", call_id="b", id="same", output="same text"),
     ]
-    result = audit.analyze(rows, salt=b"x" * 32)
+    result = _analyze(audit, rows, salt=b"x" * 32)
     assert result["conflicting_or_unknown_duplicate_results"] == 1
     assert result["repeated_read_observations"]["unknown"] == 1
     assert "/private/a" not in json.dumps(result)
 
 
 def test_conflicting_unknown_call_ids_do_not_expand_uncertainty_tracking(audit):
-    result = {
-        "duplicate_results": 0,
-        "conflicting_or_unknown_duplicate_results": 0,
-        "tracking_truncated": False,
-        "result_identity_unknown": 0,
-    }
-    seen = {}
-    uncertain = set()
-    salt = b"x" * 32
-    known = {b"known": (b"shape", "read")}
-    audit.is_replayed_result(
-        "event", b"known", b"text", False, salt, result, seen, uncertain, known
-    )
+    state = audit.AuditState(b"x" * 32)
+    state.calls[b"known"] = audit.CallRecord(b"shape", audit.CallCategory.READ)
+    audit.is_replayed_result(state, "event", audit.ResultRecord(b"known", b"text", False))
     for index in range(100):
-        audit.is_replayed_result(
-            "event", str(index).encode(), b"text", False, salt, result, seen, uncertain, known
-        )
-    assert uncertain == {b"known"}
+        record = audit.ResultRecord(str(index).encode(), b"text", False)
+        audit.is_replayed_result(state, "event", record)
+    assert state.uncertain_calls == {b"known"}
 
 
 def test_cohort_preserves_file_identity_and_counts_friction(audit, tmp_path, capsys):

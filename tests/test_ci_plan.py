@@ -24,8 +24,9 @@ from ci.ci_plan import (
     evaluate_pre_lint_gate,
     with_selected_runners,
 )
+from ci.queue_proof import parse_reuse_proof
 from ci.run_tests_plan import compute_run_tests_plan, compute_timeout_minutes
-from ci.workflow_plan_dsl import PlanObject, serialize_typed_plan
+from ci.workflow_plan_dsl import PlanObject, PoolMode, serialize_typed_plan
 
 
 def _plan_input(
@@ -258,7 +259,7 @@ def test_ci_plan_nightly_refuses_non_full_or_skips() -> None:
 def test_pool_eligible_guards_forks_and_hosted_mode() -> None:
     assert compute_pool_eligible(
         forge_pool_labels='["self-hosted","forge-pool"]',
-        pool_mode="",
+        pool_mode=PoolMode.AUTO,
         is_fork=False,
         event_name="pull_request",
         pr_head_repo="talos-hq/clud",
@@ -266,7 +267,7 @@ def test_pool_eligible_guards_forks_and_hosted_mode() -> None:
     )
     assert not compute_pool_eligible(
         forge_pool_labels='["self-hosted","forge-pool"]',
-        pool_mode="hosted",
+        pool_mode=PoolMode.HOSTED,
         is_fork=False,
         event_name="push",
         pr_head_repo="",
@@ -274,7 +275,7 @@ def test_pool_eligible_guards_forks_and_hosted_mode() -> None:
     )
     assert not compute_pool_eligible(
         forge_pool_labels='["self-hosted","forge-pool"]',
-        pool_mode="",
+        pool_mode=PoolMode.AUTO,
         is_fork=False,
         event_name="pull_request",
         pr_head_repo="fork/clud",
@@ -417,7 +418,7 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
             },
         }
     )
-    req = set(gate_plan["required_jobs"])  # type: ignore[arg-type]
+    req = set(gate_plan["required_jobs"])
     assert "test-linux-x64-unit" in req
     assert {"lint", "dylint-crates", "build-linux-x64", "test-macos-arm", "test-macos-x64"} <= req
 
@@ -474,11 +475,10 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
                 "outputs": {"plan": serialize_typed_plan(pre_build_dell_reused)},
             },
         },
-        reuse_doc=reuse_doc,
+        reuse_proof=parse_reuse_proof(reuse_doc),
         push_sha="a" * 40,
     )
     reused_required = reused_gate_plan["required_jobs"]
-    assert isinstance(reused_required, list)
     assert "test-linux-x64-unit" not in set(reused_required)
 
     ci_ok = compute_ci_ok_plan(
@@ -812,14 +812,16 @@ def test_main_reuses_only_an_exact_verified_queue_run() -> None:
     needs = {"static": {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}}}
     sha = "a" * 40
     doc = {"reuse": True, "event_name": "push", "ref": inp.ref, "sha": sha, "proving_sha": sha}
-    assert compute_ci_ok_gate_plan(needs, reuse_doc=doc, push_sha=sha)["required_jobs"] == [
+    assert compute_ci_ok_gate_plan(needs, reuse_proof=parse_reuse_proof(doc), push_sha=sha)[
+        "required_jobs"
+    ] == [
         "static",
         "queue-rust",
         "queue-python",
         "queue-policy",
     ]
     with pytest.raises(ValueError, match="exact main commit"):
-        compute_ci_ok_gate_plan(needs, reuse_doc=doc, push_sha="b" * 40)
+        compute_ci_ok_gate_plan(needs, reuse_proof=parse_reuse_proof(doc), push_sha="b" * 40)
     for candidate in (replace(inp, candidate_sha=sha), replace(inp, mode=CiMode.FULL)):
         assert compute_ci_plan(candidate).run_build_linux_x64
 

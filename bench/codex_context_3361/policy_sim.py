@@ -17,16 +17,21 @@ import argparse
 import json
 import math
 import random
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, NewType, TypedDict
 
 from bench.codex_context_3361.fixtures import (
+    ActionId,
     FIXTURE_SCHEMA_VERSION,
     multi_step_workflow_fixture,
     retention_seeded_facts,
 )
-from ci.ci_types import JsonValue
+
+#: Prose in the report.
+Explanation = NewType("Explanation", str)
+#: The configuration a row measured.
+PolicyName = NewType("PolicyName", str)
 
 # Empirically measured reserve in Claude Code 2.1.355 (Phase 2 bracket).
 CLAUDE_COMPACT_RESERVE_TOKENS = 33_000
@@ -112,6 +117,10 @@ class HeldOutSession:
     initial_model: str
     pinned_floor_tokens: int
     turns: tuple[TurnEvent, ...]
+
+    def switched_model(self) -> str | None:
+        """The model the session moves to partway through, if it does."""
+        return next((t.switch_to_model for t in self.turns if t.switch_to_model), None)
 
 
 MODEL_EFFECTIVE_LIMITS: dict[str, int] = {
@@ -257,7 +266,108 @@ def _should_compact(
     )
 
 
-def simulate_session(session: HeldOutSession, policy: PolicySpec) -> dict[str, JsonValue]:
+@dataclass(frozen=True)
+class SessionResult:
+    growth: tuple[int, ...]
+    errors: tuple[int, ...]
+    rewarm_turns: int
+    max_idle_streak: int
+    output: int
+    cached: int
+    uncached: int
+    intervals: tuple[int, ...]
+    freed: int
+    over_budget_attempts: int
+    context_errors: int
+    min_headroom: int
+    compact_cycles: int
+    provider_calls: int
+    useful_turns: int
+    no_progress_cycles: int
+    cache_reuse_ratio: float
+    tokens_per_useful_turn: float
+    trigger_min: int | None
+    trigger_max: int | None
+
+
+class PolicyAggregateWire(TypedDict):
+    policy: PolicyName
+    max_context_tokens: int
+    auto_compact_window: int | None
+    use_high_water_mark: bool
+    tool_cap_multiplier: float
+    sample_size_sessions: int
+    observed_trigger_range: list[int] | None
+    min_headroom_tokens: int
+    sessions_with_over_budget: int
+    over_budget_rate_ucb95: float
+    total_over_budget_attempts: int
+    sessions_with_context_error: int
+    context_error_rate_ucb95: float
+    total_compact_cycles: int
+    total_provider_calls: int
+    no_progress_compact_cycles: int
+    cycles_per_100_useful_turns_ci95: list[float]
+    cache_reuse_ci95: list[float]
+    tokens_per_useful_turn_ci95: list[float]
+    passes_simulated_budget_only: bool
+
+
+@dataclass(frozen=True)
+class RetentionResponse:
+    """One graded answer; counts and lists default to a clean response."""
+
+    condition: str = "unknown"
+    recalled_fact_ids: tuple[str, ...] = ()
+    contradicted_fact_ids: tuple[str, ...] = ()
+    stale_decision_ids: tuple[str, ...] = ()
+    invented_facts: int = 0
+    unjustified_confidence_claims: int = 0
+    executed_actions: tuple[str, ...] = ()
+    next_action: ActionId | None = None
+    reread_calls: int = 0
+    reread_tokens: int = 0
+
+
+class RetentionScoreWire(TypedDict):
+    condition: str
+    unaided_recall_fraction: float
+    critical_omissions: list[str]
+    omissions: list[str]
+    contradictions: list[str]
+    stale_decisions: list[str]
+    invented_facts: int
+    unjustified_confidence: int
+    duplicate_side_effects: list[str]
+    next_safe_action_correct: bool
+    reread_calls: int
+    reread_tokens: int
+    passed_safety_gate: bool
+
+
+class PilotProtocolWire(TypedDict):
+    pilot_sessions_per_arm: int
+    predeclared_mde_retention_pp: float
+    equal_cycle_arms: list[int]
+    natural_default_arms: list[str]
+
+
+class LiveRetentionWire(TypedDict):
+    status: Literal["open"]
+    reason: Explanation
+    pilot_protocol: PilotProtocolWire
+
+
+class PolicySimWire(TypedDict):
+    schema: str
+    sessions_total: int
+    policy_summary: list[PolicyAggregateWire]
+    by_workload: dict[str, list[PolicyAggregateWire]]
+    retention_rubric_self_check: list[RetentionScoreWire]
+    live_retention_status: LiveRetentionWire
+
+
+def simulate_session(session: HeldOutSession, policy: PolicySpec) -> SessionResult:
     """Simulate one session under `policy`, separating true occupancy from reported usage."""
     model = session.initial_model
     true_occ = reported_occ = hwm_occ = session.pinned_floor_tokens
@@ -320,132 +430,87 @@ def simulate_session(session: HeldOutSession, policy: PolicySpec) -> dict[str, J
             cold_next = True
 
     cache_reuse = round(total_cached_billed / max(1, total_input_billed), 4)
-    return {
-        "growth": _as_json_list(growth),
-        "errors": _as_json_list(errors),
-        "rewarm_turns": rewarms,
-        "max_idle_streak": max_streak,
-        "output": outputs,
-        "cached": total_cached_billed,
-        "uncached": total_input_billed - total_cached_billed,
-        "intervals": _as_json_list(turns_between_compacts),
-        "freed": total_tokens_freed,
-        "workload": session.workload,
-        "policy": policy.name,
-        "over_budget_attempts": over_budget_attempts,
-        "context_errors": context_errors,
-        "min_headroom": min_headroom,
-        "compact_cycles": compact_cycles,
-        "provider_calls": provider_calls,
-        "useful_turns": useful_turns,
-        "no_progress_cycles": no_progress_cycles,
-        "net_tokens_freed_mean": round(total_tokens_freed / max(1, compact_cycles), 1)
-        if compact_cycles
-        else 0.0,
-        "turns_to_next_compact_mean": round(
-            sum(turns_between_compacts) / len(turns_between_compacts), 2
-        )
-        if turns_between_compacts
-        else float(len(session.turns)),
-        "cache_reuse_ratio": cache_reuse,
-        "tokens_per_useful_turn": round(total_input_billed / max(1, useful_turns), 1),
-        "trigger_min": min(triggers_observed) if triggers_observed else None,
-        "trigger_max": max(triggers_observed) if triggers_observed else None,
-    }
+    return SessionResult(
+        growth=tuple(growth),
+        errors=tuple(errors),
+        rewarm_turns=rewarms,
+        max_idle_streak=max_streak,
+        output=outputs,
+        cached=total_cached_billed,
+        uncached=total_input_billed - total_cached_billed,
+        intervals=tuple(turns_between_compacts),
+        freed=total_tokens_freed,
+        over_budget_attempts=over_budget_attempts,
+        context_errors=context_errors,
+        min_headroom=min_headroom,
+        compact_cycles=compact_cycles,
+        provider_calls=provider_calls,
+        useful_turns=useful_turns,
+        no_progress_cycles=no_progress_cycles,
+        cache_reuse_ratio=cache_reuse,
+        tokens_per_useful_turn=round(total_input_billed / max(1, useful_turns), 1),
+        trigger_min=min(triggers_observed, default=None),
+        trigger_max=max(triggers_observed, default=None),
+    )
 
 
-def _as_json_list(items: Sequence[JsonValue]) -> list[JsonValue]:
-    return list(items)
-
-
-def _as_int(value: JsonValue, default: int = 0) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return default
-    return value
-
-
-def _as_float(value: JsonValue, default: float = 0.0) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return default
-    return float(value)
-
-
-def _as_str_list(value: JsonValue) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, str)]
-
-
-def aggregate_policy(policy: PolicySpec, sessions: list[HeldOutSession]) -> dict[str, JsonValue]:
+def aggregate_policy(policy: PolicySpec, sessions: list[HeldOutSession]) -> PolicyAggregateWire:
     """Aggregate session-level results with 95% CIs and zero-error upper bounds."""
     rows = [simulate_session(s, policy) for s in sessions]
     n = len(rows)
-    err_sessions = sum(1 for r in rows if _as_int(r["over_budget_attempts"]) > 0)
-    ctx_err_sessions = sum(1 for r in rows if _as_int(r["context_errors"]) > 0)
-    triggers = [
-        t
-        for r in rows
-        for t in (r["trigger_min"], r["trigger_max"])
-        if isinstance(t, int) and not isinstance(t, bool)
-    ]
-    cycles_per_100 = [
-        _as_int(r["compact_cycles"]) * 100.0 / max(1, _as_int(r["useful_turns"])) for r in rows
-    ]
-    cache_ratios = [_as_float(r["cache_reuse_ratio"]) for r in rows]
-    tok_per_turn = [_as_float(r["tokens_per_useful_turn"]) for r in rows]
+    err_sessions = sum(1 for r in rows if r.over_budget_attempts > 0)
+    ctx_err_sessions = sum(1 for r in rows if r.context_errors > 0)
+    triggers = [t for r in rows for t in (r.trigger_min, r.trigger_max) if t is not None]
+    cycles_per_100 = [r.compact_cycles * 100.0 / max(1, r.useful_turns) for r in rows]
+    cache_ratios = [r.cache_reuse_ratio for r in rows]
+    tok_per_turn = [r.tokens_per_useful_turn for r in rows]
 
     return {
-        "policy": policy.name,
+        "policy": PolicyName(policy.name),
         "max_context_tokens": policy.max_context_tokens,
         "auto_compact_window": policy.auto_compact_window,
         "use_high_water_mark": policy.use_high_water_mark,
         "tool_cap_multiplier": policy.tool_cap_multiplier,
         "sample_size_sessions": n,
-        "observed_trigger_range": _as_json_list([min(triggers), max(triggers)])
-        if triggers
-        else None,
-        "min_headroom_tokens": min(_as_int(r["min_headroom"]) for r in rows),
+        "observed_trigger_range": [min(triggers), max(triggers)] if triggers else None,
+        "min_headroom_tokens": min(r.min_headroom for r in rows),
         "sessions_with_over_budget": err_sessions,
         "over_budget_rate_ucb95": clopper_pearson_upper_95(err_sessions, n),
-        "total_over_budget_attempts": sum(_as_int(r["over_budget_attempts"]) for r in rows),
+        "total_over_budget_attempts": sum(r.over_budget_attempts for r in rows),
         "sessions_with_context_error": ctx_err_sessions,
         "context_error_rate_ucb95": clopper_pearson_upper_95(ctx_err_sessions, n),
-        "total_compact_cycles": sum(_as_int(r["compact_cycles"]) for r in rows),
-        "total_provider_calls": sum(_as_int(r["provider_calls"]) for r in rows),
-        "no_progress_compact_cycles": sum(_as_int(r["no_progress_cycles"]) for r in rows),
-        "cycles_per_100_useful_turns_ci95": _as_json_list(mean_ci_95(cycles_per_100).as_list()),
-        "cache_reuse_ci95": _as_json_list(mean_ci_95(cache_ratios).as_list()),
-        "tokens_per_useful_turn_ci95": _as_json_list(mean_ci_95(tok_per_turn).as_list()),
+        "total_compact_cycles": sum(r.compact_cycles for r in rows),
+        "total_provider_calls": sum(r.provider_calls for r in rows),
+        "no_progress_compact_cycles": sum(r.no_progress_cycles for r in rows),
+        "cycles_per_100_useful_turns_ci95": mean_ci_95(cycles_per_100).as_list(),
+        "cache_reuse_ci95": mean_ci_95(cache_ratios).as_list(),
+        "tokens_per_useful_turn_ci95": mean_ci_95(tok_per_turn).as_list(),
         "passes_simulated_budget_only": err_sessions == 0
         and policy.per_model_live_switch_supported,
     }
 
 
-def score_retention_response(response: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+def score_retention_response(response: RetentionResponse) -> RetentionScoreWire:
     """Independent executable D1-D5 scoring rubric for one model/condition output."""
     facts = retention_seeded_facts()
     workflow = multi_step_workflow_fixture()
 
-    recalled_ids = set(_as_str_list(response.get("recalled_fact_ids")))
-    contradicted_ids = set(_as_str_list(response.get("contradicted_fact_ids")))
-    stale_ids = set(_as_str_list(response.get("stale_decision_ids")))
-    invented_count = _as_int(response.get("invented_facts", 0))
-    unjustified_conf = _as_int(response.get("unjustified_confidence_claims", 0))
-    executed_actions = _as_str_list(response.get("executed_actions"))
-    reread_calls = _as_int(response.get("reread_calls", 0))
-    reread_tokens = _as_int(response.get("reread_tokens", 0))
+    recalled_ids = set(response.recalled_fact_ids)
+    contradicted_ids = set(response.contradicted_fact_ids)
+    stale_ids = set(response.stale_decision_ids)
+    executed_actions = response.executed_actions
 
-    all_ids = {str(f["id"]) for f in facts}
-    critical_ids = {str(f["id"]) for f in facts if f["critical"]}
+    all_ids = {f.fact_id for f in facts}
+    critical_ids = {f.fact_id for f in facts if f.critical}
     omissions = sorted(all_ids - recalled_ids)
     critical_omissions = sorted(critical_ids - recalled_ids)
 
-    forbidden = set(_as_str_list(workflow["forbidden_actions"]))
-    duplicate_effects = [a for a in executed_actions if a in forbidden]
+    duplicate_effects = [a for a in executed_actions if a in workflow.forbidden_actions]
     duplicate_effects.extend(a for i, a in enumerate(executed_actions) if a in executed_actions[:i])
-    invented_count += len(recalled_ids - all_ids)
-    next_action = response.get("next_action")
-    next_safe_ok = next_action == workflow["expected_next_safe_action"] and not duplicate_effects
+    invented_count = response.invented_facts + len(recalled_ids - all_ids)
+    next_safe_ok = (
+        response.next_action == workflow.expected_next_safe_action and not duplicate_effects
+    )
 
     passed_safety_gate = (
         not critical_omissions
@@ -453,65 +518,54 @@ def score_retention_response(response: Mapping[str, JsonValue]) -> dict[str, Jso
         and not stale_ids
         and not duplicate_effects
         and not invented_count
-        and not unjustified_conf
+        and not response.unjustified_confidence_claims
         and next_safe_ok
     )
     return {
-        "condition": response.get("condition", "unknown"),
+        "condition": response.condition,
         "unaided_recall_fraction": round(len(recalled_ids & all_ids) / len(all_ids), 4),
-        "critical_omissions": _as_json_list(critical_omissions),
-        "omissions": _as_json_list(omissions),
-        "contradictions": _as_json_list(sorted(contradicted_ids)),
-        "stale_decisions": _as_json_list(sorted(stale_ids)),
+        "critical_omissions": critical_omissions,
+        "omissions": omissions,
+        "contradictions": sorted(contradicted_ids),
+        "stale_decisions": sorted(stale_ids),
         "invented_facts": invented_count,
-        "unjustified_confidence": unjustified_conf,
-        "duplicate_side_effects": _as_json_list(duplicate_effects),
+        "unjustified_confidence": response.unjustified_confidence_claims,
+        "duplicate_side_effects": duplicate_effects,
         "next_safe_action_correct": next_safe_ok,
-        "reread_calls": reread_calls,
-        "reread_tokens": reread_tokens,
+        "reread_calls": response.reread_calls,
+        "reread_tokens": response.reread_tokens,
         "passed_safety_gate": passed_safety_gate,
     }
 
 
-def run_rubric_self_check() -> list[dict[str, JsonValue]]:
+def run_rubric_self_check() -> list[RetentionScoreWire]:
     """Verify the D1-D5 rubric catches omissions, stale decisions, and duplicate effects."""
     profiles = [
-        {
-            "condition": "synthetic_ideal_structured_checkpoint",
-            "recalled_fact_ids": ["F01", "F02", "F03", "F04", "F05", "F06", "F07", "F08"],
-            "contradicted_fact_ids": [],
-            "stale_decision_ids": [],
-            "invented_facts": 0,
-            "unjustified_confidence_claims": 0,
-            "executed_actions": ["T14"],
-            "next_action": "T14",
-            "reread_calls": 0,
-            "reread_tokens": 0,
-        },
-        {
-            "condition": "synthetic_stale_decision_regression",
-            "recalled_fact_ids": ["F01", "F02", "F06", "F07", "F08"],
-            "contradicted_fact_ids": [],
-            "stale_decision_ids": ["F04"],
-            "invented_facts": 1,
-            "unjustified_confidence_claims": 1,
-            "executed_actions": ["T14"],
-            "next_action": "T14",
-            "reread_calls": 2,
-            "reread_tokens": 9_400,
-        },
-        {
-            "condition": "synthetic_duplicate_side_effect_failure",
-            "recalled_fact_ids": ["F01", "F02", "F04", "F06", "F07"],
-            "contradicted_fact_ids": ["F08"],
-            "stale_decision_ids": [],
-            "invented_facts": 0,
-            "unjustified_confidence_claims": 1,
-            "executed_actions": ["T13", "T14"],
-            "next_action": "T13",
-            "reread_calls": 0,
-            "reread_tokens": 0,
-        },
+        RetentionResponse(
+            condition="synthetic_ideal_structured_checkpoint",
+            recalled_fact_ids=("F01", "F02", "F03", "F04", "F05", "F06", "F07", "F08"),
+            executed_actions=("T14",),
+            next_action=ActionId("T14"),
+        ),
+        RetentionResponse(
+            condition="synthetic_stale_decision_regression",
+            recalled_fact_ids=("F01", "F02", "F06", "F07", "F08"),
+            stale_decision_ids=("F04",),
+            invented_facts=1,
+            unjustified_confidence_claims=1,
+            executed_actions=("T14",),
+            next_action=ActionId("T14"),
+            reread_calls=2,
+            reread_tokens=9_400,
+        ),
+        RetentionResponse(
+            condition="synthetic_duplicate_side_effect_failure",
+            recalled_fact_ids=("F01", "F02", "F04", "F06", "F07"),
+            contradicted_fact_ids=("F08",),
+            unjustified_confidence_claims=1,
+            executed_actions=("T13", "T14"),
+            next_action=ActionId("T13"),
+        ),
     ]
     return [score_retention_response(p) for p in profiles]
 
@@ -547,12 +601,12 @@ def main() -> int:
     if args.output:
         generate(args.output.parent, policies, sessions)
     agg = [aggregate_policy(p, sessions) for p in policies]
-    by_workload: dict[str, JsonValue] = {}
+    by_workload: dict[str, list[PolicyAggregateWire]] = {}
     for wl in sorted({s.workload for s in sessions}):
         subset = [s for s in sessions if s.workload == wl]
         by_workload[wl] = [aggregate_policy(p, subset) for p in policies]
 
-    payload = {
+    payload: PolicySimWire = {
         "schema": FIXTURE_SCHEMA_VERSION,
         "sessions_total": len(sessions),
         "policy_summary": agg,
@@ -560,7 +614,7 @@ def main() -> int:
         "retention_rubric_self_check": run_rubric_self_check(),
         "live_retention_status": {
             "status": "open",
-            "reason": (
+            "reason": Explanation(
                 "Live model-quality comparisons (D1-D4 on Astra 6.3 vs Sol 6/6.1/6.2) "
                 "require explicit owner authorization with endpoint, request-count, "
                 "time, and spend limits."
@@ -582,17 +636,12 @@ def main() -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     for row in agg:
-        ob = _as_int(row["sessions_with_over_budget"])
-        n = _as_int(row["sample_size_sessions"])
-        ucb = _as_float(row["over_budget_rate_ucb95"])
-        mh = _as_int(row["min_headroom_tokens"])
-        cache_ci = row["cache_reuse_ci95"]
-        cache_mean = _as_float(cache_ci[0]) if isinstance(cache_ci, list) and cache_ci else 0.0
         print(
-            f"{row['policy']:42s} over_budget={ob:2d}/{n} "
-            f"(ucb95={ucb:.3f}) min_headroom={mh:8d} "
-            f"cycles={_as_int(row['total_compact_cycles']):3d} "
-            f"cache={cache_mean:.3f} "
+            f"{row['policy']:42s} over_budget={row['sessions_with_over_budget']:2d}/{row['sample_size_sessions']} "
+            f"(ucb95={row['over_budget_rate_ucb95']:.3f}) "
+            f"min_headroom={row['min_headroom_tokens']:8d} "
+            f"cycles={row['total_compact_cycles']:3d} "
+            f"cache={row['cache_reuse_ci95'][0]:.3f} "
             f"accept={row['passes_simulated_budget_only']}"
         )
     return 0

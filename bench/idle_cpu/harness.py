@@ -19,9 +19,11 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypeVar
 
 import psutil
 from running_process import (
@@ -31,16 +33,34 @@ from running_process import (
     terminate_process_tree,
 )
 
-from ci.ci_types import EnvDict, JsonValue
+from ci.ci_types import EnvDict
+from ci.platforms import EXE_SUFFIX, IS_WINDOWS
 
-from .report import ProcessSample, assemble_report, budget_violations
+from .report import (
+    BenchMode,
+    IdleReportWire,
+    ProcessRole,
+    ProcessSample,
+    assemble_report,
+    budget_violations,
+    parse_baseline_totals,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BASELINE_DIR = ROOT / "bench" / "idle_cpu"
-MODES = ("daemon", "pty")
+MODES = tuple(mode.to_wire() for mode in BenchMode)
 # Startup work (skill sync, hook install, first paint) must finish before the
 # window opens, or the PTY sample measures launch cost instead of idle cost.
 PTY_SETTLE_SECS = 5.0
+
+T = TypeVar("T")
+
+
+def parse_bench_mode(text: str) -> BenchMode:
+    try:
+        return BenchMode(text)
+    except ValueError:
+        raise ValueError(f"--mode must be one of {', '.join(MODES)}") from None
 
 
 @dataclass(frozen=True)
@@ -52,14 +72,14 @@ class ProcessIdentity:
 
 
 def _binary_name(name: str) -> str:
-    return f"{name}.exe" if sys.platform == "win32" else name
+    return f"{name}{EXE_SUFFIX}"
 
 
 def _target_dirs() -> list[Path]:
     dirs: list[Path] = []
     if target := os.environ.get("CARGO_BUILD_TARGET"):
         dirs.append(ROOT / "target" / target / "debug")
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         dirs.extend(
             [
                 ROOT / "target" / "x86_64-pc-windows-msvc" / "debug",
@@ -101,7 +121,7 @@ class LaunchedSession:
     session_id: str
 
 
-class PidRoleMap(dict[int, str]):
+class PidRoleMap(dict[int, ProcessRole]):
     """Mapping from PID to benchmark process role."""
 
 
@@ -109,12 +129,33 @@ class SampleMap(dict[int, ProcessSample]):
     """Mapping from PID to its `ProcessSample`."""
 
 
-def _read_json(path: Path, timeout: float = 10.0) -> dict[str, JsonValue]:
+def parse_daemon_pid(raw: str) -> int:
+    pid = json.loads(raw)["pid"]
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        raise RuntimeError(f"daemon.json missing integer pid: {pid!r}")
+    return pid
+
+
+def parse_session_pids(raw: str) -> PidRoleMap:
+    """Roles of the client processes a daemon session record names."""
+    metadata = json.loads(raw)
+    roles = PidRoleMap()
+    for key, role in (
+        ("root_pid", ProcessRole.CLIENT_ROOT),
+        ("worker_pid", ProcessRole.CLIENT_WORKER),
+    ):
+        pid = metadata.get(key)
+        if isinstance(pid, int):
+            roles.setdefault(pid, role)
+    return roles
+
+
+def _read_json(path: Path, parse: Callable[[str], T], timeout: float = 10.0) -> T:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if path.is_file():
             try:
-                return json.loads(path.read_text(encoding="utf-8"))
+                return parse(path.read_text(encoding="utf-8"))
             except (FileNotFoundError, json.JSONDecodeError, PermissionError):
                 pass
         time.sleep(0.05)
@@ -151,10 +192,7 @@ def _start_daemon(clud_binary: Path, env: dict[str, str], state_dir: Path, workd
     )
     if result.returncode != 0:
         raise RuntimeError(f"daemon restart failed: {result.stderr.strip()}")
-    pid = _read_json(state_dir / "daemon.json")["pid"]
-    if isinstance(pid, bool) or not isinstance(pid, int):
-        raise RuntimeError(f"daemon.json missing integer pid: {pid!r}")
-    return pid
+    return _read_json(state_dir / "daemon.json", parse_daemon_pid)
 
 
 def _launch_session(
@@ -216,7 +254,11 @@ def _is_backend(process: psutil.Process) -> bool:
     return name.startswith("claude") or name.startswith("mock-agent")
 
 
-def _pty_child_role(process: psutil.Process) -> str:
+def parse_helper_role(cmdline: list[str]) -> ProcessRole:
+    return ProcessRole.DAEMON if "__daemon" in cmdline else ProcessRole.PTY_HELPER
+
+
+def _pty_child_role(process: psutil.Process) -> ProcessRole:
     """Role for a process below the foreground clud.
 
     The foreground session starts the daemon (`clud __daemon`) as its own
@@ -224,13 +266,11 @@ def _pty_child_role(process: psutil.Process) -> str:
     rather than inflating the pump's `client_cpu_seconds`.
     """
     if _is_backend(process):
-        return "pty-backend"
+        return ProcessRole.PTY_BACKEND
     try:
-        if "__daemon" in process.cmdline():
-            return "daemon"
+        return parse_helper_role(process.cmdline())
     except (psutil.AccessDenied, psutil.NoSuchProcess):
-        pass
-    return "pty-helper"
+        return ProcessRole.PTY_HELPER
 
 
 def _pty_roles(pid: int, timeout: float = 20.0) -> PidRoleMap:
@@ -246,7 +286,7 @@ def _pty_roles(pid: int, timeout: float = 20.0) -> PidRoleMap:
         except psutil.NoSuchProcess as error:
             raise RuntimeError(f"clud PID {pid} exited before its backend started") from error
         if any(_is_backend(child) for child in children):
-            roles = PidRoleMap({pid: "pty-client"})
+            roles = PidRoleMap({pid: ProcessRole.PTY_CLIENT})
             for child in children:
                 roles[child.pid] = _pty_child_role(child)
             return roles
@@ -274,11 +314,9 @@ def _sample(pids: list[int]) -> SampleMap:
             except (psutil.AccessDenied, AttributeError):
                 context_switches = None
             sample[pid] = ProcessSample(
-                {
-                    "cpu_seconds": cpu.user + cpu.system,
-                    "ctx_switches": context_switches,
-                    "create_time": proc.create_time(),
-                }
+                cpu_seconds=cpu.user + cpu.system,
+                ctx_switches=context_switches,
+                create_time=proc.create_time(),
             )
         except (psutil.AccessDenied, psutil.NoSuchProcess):
             continue
@@ -300,7 +338,7 @@ def _identity_matches(identity: ProcessIdentity) -> bool:
 def _kill_tree(identity: ProcessIdentity) -> None:
     if not _identity_matches(identity):
         return
-    if sys.platform == "win32":
+    if IS_WINDOWS:
         terminate_process_tree(identity.pid)
         return
     try:
@@ -352,7 +390,7 @@ def _discard_reused_pids(before: SampleMap, after: SampleMap) -> SampleMap:
         {
             pid: sample
             for pid, sample in after.items()
-            if pid not in before or sample["create_time"] == before[pid]["create_time"]
+            if pid not in before or sample.create_time == before[pid].create_time
         }
     )
 
@@ -386,10 +424,10 @@ def _isolated_env(temp_dir: Path, mock_dir: Path, state_dir: Path) -> EnvDict:
     return env
 
 
-def run_harness(sessions: int, window_secs: float, mode: str = "daemon") -> dict[str, JsonValue]:  # noqa: C901
+def run_harness(  # noqa: C901
+    sessions: int, window_secs: float, mode: BenchMode = BenchMode.DAEMON
+) -> IdleReportWire:
     """Perform one fully cleaned-up benchmark sample and return its report."""
-    if mode not in MODES:
-        raise ValueError(f"--mode must be one of {', '.join(MODES)}")
     if sessions < 1:
         raise ValueError("--sessions must be at least 1")
     if window_secs <= 0:
@@ -409,7 +447,7 @@ def run_harness(sessions: int, window_secs: float, mode: str = "daemon") -> dict
         for backend in ("claude", "codex"):
             target = mock_dir / _binary_name(backend)
             shutil.copy2(mock_agent, target)
-            if sys.platform != "win32":
+            if not IS_WINDOWS:
                 target.chmod(0o755)
         env = _isolated_env(temp_dir, mock_dir, state_dir)
         # clud installs per-repo hook config into its launch directory; a
@@ -419,9 +457,9 @@ def run_harness(sessions: int, window_secs: float, mode: str = "daemon") -> dict
         workdir.mkdir()
 
         try:
-            roles: dict[int, str] = {}
+            roles = PidRoleMap()
             sleep_ms = int((window_secs + 30) * 1000)
-            if mode == "pty":
+            if mode is BenchMode.PTY:
                 for index in range(sessions):
                     terminal = _launch_pty_session(clud_binary, env, index + 1, sleep_ms, workdir)
                     terminals.append(terminal)
@@ -439,17 +477,13 @@ def run_harness(sessions: int, window_secs: float, mode: str = "daemon") -> dict
                 if daemon_identity is None:
                     raise RuntimeError(f"daemon PID {daemon_pid} exited before sampling began")
                 tracked_processes.append(daemon_identity)
-                roles[daemon_pid] = "daemon"
+                roles[daemon_pid] = ProcessRole.DAEMON
                 for index in range(sessions):
                     launched = _launch_session(clud_binary, env, index + 1, sleep_ms, workdir)
                     launchers.append(launched.process)
-                    metadata = _read_json(state_dir / "sessions" / f"{launched.session_id}.json")
-                    for key, role in (
-                        ("root_pid", "client-root"),
-                        ("worker_pid", "client-worker"),
-                    ):
-                        pid = metadata.get(key)
-                        if isinstance(pid, int) and pid not in roles:
+                    session_file = state_dir / "sessions" / f"{launched.session_id}.json"
+                    for pid, role in _read_json(session_file, parse_session_pids).items():
+                        if pid not in roles:
                             roles[pid] = role
                             identity = _process_identity(pid)
                             if identity is not None:
@@ -485,8 +519,8 @@ def run_harness(sessions: int, window_secs: float, mode: str = "daemon") -> dict
                 raise RuntimeError(f"benchmark leaked processes: {survivors}")
 
 
-def _baseline_name(mode: str, sessions: int) -> str:
-    prefix = "baseline_pty" if mode == "pty" else "baseline"
+def _baseline_name(mode: BenchMode, sessions: int) -> str:
+    prefix = "baseline_pty" if mode is BenchMode.PTY else "baseline"
     return f"{prefix}_n{sessions}.json"
 
 
@@ -505,7 +539,8 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = _parse_args()
-    report = run_harness(args.sessions, args.window_secs, args.mode)
+    mode = parse_bench_mode(args.mode)
+    report = run_harness(args.sessions, args.window_secs, mode)
     payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
@@ -517,9 +552,9 @@ def main() -> int:
     budget_enabled = args.budget or os.environ.get("CLUD_BENCH_BUDGET") == "1"
     if not budget_enabled:
         return 0
-    baseline_path = args.baseline or DEFAULT_BASELINE_DIR / _baseline_name(args.mode, args.sessions)
-    baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
-    if violations := budget_violations(report, baseline):
+    baseline_path = args.baseline or DEFAULT_BASELINE_DIR / _baseline_name(mode, args.sessions)
+    baseline = parse_baseline_totals(baseline_path.read_text(encoding="utf-8"))
+    if violations := budget_violations(report["totals"], baseline):
         print("idle CPU budget failed:", *violations, sep="\n  ", file=sys.stderr)
         return 1
     print(f"idle CPU budget passed against {baseline_path}")

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from ci import auto_release_workflow_spec
@@ -26,7 +28,7 @@ from ci.release_plan import (
     evaluate_pre_sign_gate,
     evaluate_pre_smoke_gate,
 )
-from ci.workflow_plan_dsl import PlanObject, PoolMode, serialize_typed_plan
+from ci.workflow_plan_dsl import PlanObject, PoolMode, parse_plan_object, serialize_typed_plan
 
 
 def _plan_json(*, notarize_only: bool = False, resume_run_id: str = "", pool: bool = True) -> str:
@@ -48,13 +50,15 @@ def _plan_json(*, notarize_only: bool = False, resume_run_id: str = "", pool: bo
 
 
 def _preflight_need(*, notarize_only: bool = False, resume_run_id: str = "") -> PlanObject:
-    return PlanObject(
-        {
-            "result": "success",
-            "outputs": {
-                "plan": _plan_json(notarize_only=notarize_only, resume_run_id=resume_run_id),
-            },
-        }
+    return parse_plan_object(
+        json.dumps(
+            {
+                "result": "success",
+                "outputs": {
+                    "plan": _plan_json(notarize_only=notarize_only, resume_run_id=resume_run_id),
+                },
+            }
+        )
     )
 
 

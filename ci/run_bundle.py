@@ -27,7 +27,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import io
-import json
 import math
 import os
 import re
@@ -50,6 +49,7 @@ from running_process.pty import KEYBOARD_INTERRUPT_EXIT_CODES
 from ci import harness_plan, process
 from ci import platforms as host_platform
 from ci.aliases import materialize as materialize_aliases
+from ci.bundle import BundleManifest, parse_manifest
 from ci.ci_types import EnvDict
 from ci.pytest_shard import SHARD_OPTION, applied_marker
 from src.clud import _env as clud_env
@@ -57,6 +57,9 @@ from src.clud import _env as clud_env
 ROOT = Path(__file__).resolve().parent.parent
 
 _PYTEST_NO_TESTS_COLLECTED = 5
+
+# The value `ci/` and CI jobs give `PYTEST_DISABLE_PLUGIN_AUTOLOAD`.
+_AUTOLOAD_DISABLED = "1"
 
 # pytest's documented exit codes. Anything outside this set did not come from
 # pytest deciding something -- it came from the process dying.
@@ -147,21 +150,21 @@ def _pytest_ok(returncode: int) -> bool:
     return returncode in (0, _PYTEST_NO_TESTS_COLLECTED)
 
 
-def _bin_dir(bundle: Path, manifest: dict) -> Path:
+def _bin_dir(bundle: Path, manifest: BundleManifest) -> Path:
     return bundle / "target" / manifest["profile_dir"]
 
 
-def _exe(name: str, manifest: dict) -> str:
-    return f"{name}.exe" if "windows" in manifest["target"] else name
+def _exe(name: str, manifest: BundleManifest) -> str:
+    return f"{name}.exe" if host_platform.is_windows_target(manifest["target"]) else name
 
 
-def bundle_env(bundle: Path, manifest: dict) -> EnvDict:
+def bundle_env(bundle: Path, manifest: BundleManifest) -> EnvDict:
     bin_dir = _bin_dir(bundle, manifest)
     env = EnvDict(os.environ)
     env.pop("VIRTUAL_ENV", None)
     env.setdefault("PYTHONUTF8", "1")
     env["RUST_BACKTRACE"] = "1"
-    if "windows" in manifest["target"]:
+    if host_platform.is_windows_target(manifest["target"]):
         # Args tests call Clap directly, bypassing main.rs::parse_args and
         # its 4 MiB Windows parser thread. Give libtest the same stack budget.
         env.setdefault("RUST_MIN_STACK", str(4 * 1024 * 1024))
@@ -255,7 +258,7 @@ def pytest_timeout_args(env: Mapping[str, str]) -> list[str]:
     is disabled because `pytest-timeout` is not loaded in that mode.
     """
     factor = timeout_scale(env)
-    if factor <= 1.0 or env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == "1":
+    if factor <= 1.0 or env.get("PYTEST_DISABLE_PLUGIN_AUTOLOAD") == _AUTOLOAD_DISABLED:
         return []
     timeout_secs = min(
         round(BASE_PYTEST_TIMEOUT_SECS * factor),
@@ -762,7 +765,7 @@ def run_split_harness(argv: list[str], env: dict[str, str]) -> int:
     return 0
 
 
-def run_harnesses(bundle: Path, manifest: dict, env: dict[str, str]) -> int:
+def run_harnesses(bundle: Path, manifest: BundleManifest, env: dict[str, str]) -> int:
     """Run every `cargo test --no-run` harness binary shipped in the bundle."""
     tests_dir = bundle / "tests"
     harnesses = sorted(tests_dir.glob("*"))
@@ -956,7 +959,11 @@ def parse_shard(name: str) -> Shard:
 
 
 def run_unit_suite(
-    bundle: Path, manifest: dict, env: dict[str, str], shard: Shard, pytest_args: list[str]
+    bundle: Path,
+    manifest: BundleManifest,
+    env: dict[str, str],
+    shard: Shard,
+    pytest_args: list[str],
 ) -> int:
     """Run the parts of the unit suite `shard` selects; 0 on success."""
     if shard.rust and run_harnesses(bundle, manifest, env) != 0:
@@ -1015,7 +1022,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--shard rust applies to the unit suite only")
 
     bundle = args.bundle.resolve()
-    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    manifest = parse_manifest((bundle / "manifest.json").read_text(encoding="utf-8"))
     env = bundle_env(bundle, manifest)
     stage_wheel(bundle)
 

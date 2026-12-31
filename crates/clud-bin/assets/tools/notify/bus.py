@@ -55,17 +55,152 @@ import argparse
 import asyncio
 import contextlib
 import ctypes
+import enum
 import json
 import os
 import secrets
 import socket
 import sys
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, NewType, TypedDict
 
 DEFAULT_BUFFER = 256
 CONNECT_TIMEOUT_S = 2.0
+
+# An event kind as recorded. Not a closed set: `watch.py emit` and
+# `bus.py publish` accept any kind by hand.
+KindTag = NewType("KindTag", str)
+
+
+class OsFamily(enum.Enum):
+    WINDOWS = "nt"
+    POSIX = "posix"
+
+
+@dataclass(frozen=True)
+class Event:
+    """One event. `json_text` is the whole record, unknown fields included,
+    so storing or relaying an event never loses anything."""
+
+    seq: int
+    ts: str
+    kind: KindTag
+    subject: str
+    detail: str
+    ok: bool | None
+    json_text: str
+
+
+def parse_event(raw: object) -> Event:
+    if not isinstance(raw, dict):
+        raise ValueError("event is not an object")
+    ok = raw.get("ok")
+    return Event(
+        seq=int(raw.get("seq", 0)),
+        ts=str(raw.get("ts")),
+        kind=KindTag(str(raw.get("kind"))),
+        subject=str(raw.get("subject")),
+        detail=str(raw.get("detail")),
+        ok=None if ok is None else bool(ok),
+        json_text=json.dumps(raw, sort_keys=True),
+    )
+
+
+class ManualEventWire(TypedDict):
+    seq: int
+    kind: KindTag
+    subject: str
+    detail: str
+
+
+class AddrWire(TypedDict):
+    host: str
+    port: int
+    token: str
+
+
+class ErrorWire(TypedDict):
+    error: str
+
+
+class SubscribeWire(TypedDict):
+    op: str
+    after: int
+    token: str
+
+
+@dataclass(frozen=True)
+class BrokerAddr:
+    host: str
+    port: int
+    token: str
+
+    def to_wire(self) -> AddrWire:
+        return {"host": self.host, "port": self.port, "token": self.token}
+
+
+def parse_addr(text: str) -> BrokerAddr:
+    info = json.loads(text)
+    return BrokerAddr(host=str(info["host"]), port=int(info["port"]), token=str(info["token"]))
+
+
+@dataclass(frozen=True)
+class PublishRequest:
+    event: Event
+
+
+@dataclass(frozen=True)
+class SubscribeRequest:
+    after: int
+
+
+def parse_request_token(line: bytes) -> str | None:
+    """The handshake token, or None when the request carries none."""
+    request = json.loads(line or b"{}")
+    if not isinstance(request, dict):
+        raise ValueError("request is not an object")
+    return str(request["token"]) if "token" in request else None
+
+
+def parse_request(line: bytes) -> PublishRequest | SubscribeRequest | None:
+    """The body of an authenticated request; None for an unknown op."""
+    request = json.loads(line)
+    if request.get("op") == "pub":
+        return PublishRequest(parse_event(request["event"]))
+    if request.get("op") == "sub":
+        return SubscribeRequest(int(request.get("after", 0)))
+    return None
+
+
+@dataclass(frozen=True)
+class BrokerReply:
+    error: str | None
+    events: tuple[Event, ...]
+
+
+def parse_reply(line: bytes) -> BrokerReply:
+    reply = json.loads(line)
+    return BrokerReply(
+        error=str(reply["error"]) if "error" in reply else None,
+        events=tuple(parse_event(e) for e in reply.get("events") or []),
+    )
+
+
+def publish_line(event: Event, token: str) -> bytes:
+    text = f'{{"event": {event.json_text}, "op": "pub", "token": {json.dumps(token)}}}\n'
+    return text.encode()
+
+
+def subscribe_line(after: int, token: str) -> bytes:
+    request: SubscribeWire = {"op": "sub", "after": after, "token": token}
+    return (json.dumps(request, sort_keys=True) + "\n").encode()
+
+
+def events_line(events: list[Event]) -> bytes:
+    joined = ", ".join(event.json_text for event in events)
+    return f'{{"events": [{joined}]}}\n'.encode()
 
 
 def state_dir() -> Path:
@@ -198,20 +333,20 @@ def _open_private_windows(path: Path) -> int:
 def _write_private(path: Path, text: str) -> None:
     """Atomic replacement with owner-only access before any content is written."""
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    if os.name == "nt":
+    family = OsFamily(os.name)
+    if family is OsFamily.WINDOWS:
         fd = _open_private_windows(tmp)
     else:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
         fh.write(text)
-    if os.name != "nt":
+    if family is not OsFamily.WINDOWS:
         os.chmod(tmp, 0o600)
     os.replace(tmp, path)
 
 
-def _read_addr() -> dict:
-    info = json.loads(addr_path().read_text())
-    return {"host": str(info["host"]), "port": int(info["port"]), "token": str(info["token"])}
+def _read_addr() -> BrokerAddr:
+    return parse_addr(addr_path().read_text())
 
 
 class BrokerConnection(NamedTuple):
@@ -225,12 +360,8 @@ def connect(timeout: float | None) -> BrokerConnection:
         info = _read_addr()
     except (OSError, ValueError, KeyError) as exc:
         raise ConnectionRefusedError(f"no broker address at {addr_path()}: {exc}") from exc
-    sock = socket.create_connection((info["host"], info["port"]), timeout=timeout)
-    return BrokerConnection(sock, info["token"])
-
-
-def _send(sock: socket.socket, message: dict) -> None:
-    sock.sendall((json.dumps(message, sort_keys=True) + "\n").encode())
+    sock = socket.create_connection((info.host, info.port), timeout=timeout)
+    return BrokerConnection(sock, info.token)
 
 
 # ------------------------------------------------------------------ broker
@@ -239,32 +370,34 @@ def _send(sock: socket.socket, message: dict) -> None:
 class Broker:
     def __init__(self, buffer: int, token: str) -> None:
         self.token = token
-        self.recent: deque[dict] = deque(maxlen=buffer)
+        self.recent: deque[Event] = deque(maxlen=buffer)
         self.subscribers: set[asyncio.StreamWriter] = set()
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             line = await reader.readline()
-            request = json.loads(line or b"{}")
-            if not secrets.compare_digest(str(request.get("token", "")), self.token):
-                why = "missing token" if "token" not in request else "wrong token"
+            token = parse_request_token(line)
+            if not secrets.compare_digest(token or "", self.token):
+                why = "missing token" if token is None else "wrong token"
                 print(f"bus: refused connection: {why}", file=sys.stderr)
-                writer.write((json.dumps({"error": f"refused: {why}"}) + "\n").encode())
+                refusal: ErrorWire = {"error": f"refused: {why}"}
+                writer.write((json.dumps(refusal) + "\n").encode())
                 await writer.drain()
                 writer.close()
                 return
-            if request.get("op") == "pub":
-                await self.publish(request["event"])
-            elif request.get("op") == "sub":
-                await self.subscribe(int(request.get("after", 0)), reader, writer)
+            request = parse_request(line)
+            if isinstance(request, PublishRequest):
+                await self.publish(request.event)
+            elif isinstance(request, SubscribeRequest):
+                await self.subscribe(request.after, reader, writer)
                 return
         except (ValueError, KeyError, ConnectionError) as exc:
             print(f"bus: bad request: {exc}", file=sys.stderr)
         writer.close()
 
-    async def publish(self, event: dict) -> None:
+    async def publish(self, event: Event) -> None:
         self.recent.append(event)
-        payload = (json.dumps({"events": [event]}, sort_keys=True) + "\n").encode()
+        payload = events_line([event])
         for sub in list(self.subscribers):
             try:
                 sub.write(payload)
@@ -275,9 +408,9 @@ class Broker:
     async def subscribe(
         self, after: int, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        backlog = [e for e in self.recent if int(e.get("seq", 0)) > after]
+        backlog = [e for e in self.recent if e.seq > after]
         if backlog:
-            writer.write((json.dumps({"events": backlog}, sort_keys=True) + "\n").encode())
+            writer.write(events_line(backlog))
             await writer.drain()
         self.subscribers.add(writer)
         try:
@@ -291,41 +424,37 @@ async def serve(buffer: int) -> None:
     path = addr_path()
     with contextlib.suppress(OSError, ValueError, KeyError):
         info = _read_addr()
-        with socket.create_connection((info["host"], info["port"]), timeout=1):
+        with socket.create_connection((info.host, info.port), timeout=1):
             raise SystemExit(f"bus: broker already running at {path}")
     token = secrets.token_hex(32)
     broker = Broker(buffer, token)
     server = await asyncio.start_server(broker.handle, host="127.0.0.1", port=0)
     port = server.sockets[0].getsockname()[1]
-    _write_private(path, json.dumps({"host": "127.0.0.1", "port": port, "token": token}))
+    _write_private(path, json.dumps(BrokerAddr("127.0.0.1", port, token).to_wire()))
     print(f"bus: listening on 127.0.0.1:{port} (address in {path})", flush=True)
     try:
         async with server:
             await server.serve_forever()
     finally:
         with contextlib.suppress(OSError):
-            if _read_addr()["port"] == port:
+            if _read_addr().port == port:
                 path.unlink()
 
 
 # --------------------------------------------------------------- publisher
 
 
-def _request(op: dict, timeout: float | None) -> socket.socket:
-    conn = connect(timeout)
-    _send(conn.sock, {**op, "token": conn.token})
-    return conn.sock
-
-
-def publish_event(event: dict) -> bool:
+def publish_event(event: Event) -> bool:
     """Deliver one event. False (no raise) if no broker runs or it refused us."""
     try:
-        with _request({"op": "pub", "event": event}, CONNECT_TIMEOUT_S) as sock:
+        conn = connect(CONNECT_TIMEOUT_S)
+        with conn.sock as sock:
+            sock.sendall(publish_line(event, conn.token))
             reply = sock.makefile("rb").readline()  # broker closes on accept
     except OSError:
         return False
     if reply:
-        print(f"bus: broker {json.loads(reply).get('error', 'bad reply')}", file=sys.stderr)
+        print(f"bus: broker {parse_reply(reply).error or 'bad reply'}", file=sys.stderr)
         return False
     return True
 
@@ -333,11 +462,9 @@ def publish_event(event: dict) -> bool:
 # -------------------------------------------------------------- subscriber
 
 
-def format_event(event: dict) -> str:
-    ok = "" if "ok" not in event else f" ok={str(event['ok']).lower()}"
-    return (
-        f"#{event.get('seq')} {event.get('kind')} {event.get('subject')}{ok}: {event.get('detail')}"
-    )
+def format_event(event: Event) -> str:
+    ok = "" if event.ok is None else f" ok={str(event.ok).lower()}"
+    return f"#{event.seq} {event.kind} {event.subject}{ok}: {event.detail}"
 
 
 def _cursor_file(name: str) -> Path:
@@ -353,29 +480,30 @@ def _read_cursor(name: str) -> int:
 def subscribe(name: str) -> int:
     cursor = _read_cursor(name)
     try:
-        sock = _request({"op": "sub", "after": cursor}, CONNECT_TIMEOUT_S)
+        conn = connect(CONNECT_TIMEOUT_S)
+        conn.sock.sendall(subscribe_line(cursor, conn.token))
     except OSError as exc:
         print(f"bus: cannot connect to broker at {addr_path()}: {exc}", file=sys.stderr)
         print("bus: start it with: bus.py broker", file=sys.stderr)
         return 3
-    with sock:
+    with conn.sock as sock:
         sock.settimeout(None)
         line = sock.makefile("rb").readline()  # blocks; no timeout, no polling
     if not line:
         print("bus: broker closed the connection before any event", file=sys.stderr)
         return 4
-    reply = json.loads(line)
-    if "error" in reply:
-        print(f"bus: broker {reply['error']}", file=sys.stderr)
+    reply = parse_reply(line)
+    if reply.error is not None:
+        print(f"bus: broker {reply.error}", file=sys.stderr)
         return 3
-    events = reply["events"]
-    first = int(events[0].get("seq", 0))
+    events = reply.events
+    first = events[0].seq
     if cursor and first > cursor + 1:
         print(f"gap: missed seq {cursor + 1}..{first - 1}; recover with: watch.py since {cursor}")
     for event in events:
         print(format_event(event))
     cursor_path = _cursor_file(name)
-    _write_text_atomic(cursor_path, str(max(int(e.get("seq", 0)) for e in events)))
+    _write_text_atomic(cursor_path, str(max(e.seq for e in events)))
     return 0
 
 
@@ -415,8 +543,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "subscribe":
         return subscribe(args.name)
-    event = {"seq": args.seq, "kind": args.kind, "subject": args.subject, "detail": args.detail}
-    if not publish_event(event):
+    event: ManualEventWire = {
+        "seq": args.seq,
+        "kind": KindTag(args.kind),
+        "subject": args.subject,
+        "detail": args.detail,
+    }
+    if not publish_event(parse_event(event)):
         print(f"bus: event not delivered (broker at {addr_path()})", file=sys.stderr)
         return 3
     return 0

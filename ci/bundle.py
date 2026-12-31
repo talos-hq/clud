@@ -37,9 +37,11 @@ import tarfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TypedDict
 
 from ci import platforms as host_platform
 from ci import process
+from ci.platforms import OsFamily, is_windows_target, parse_target_os
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
@@ -81,6 +83,27 @@ WINDOWS_ONLY = ("ctrlc_windows_events", "utf8_codepage", "shift_enter_dual_reade
 UNIX_ONLY = ("ctrlc_signal_kinds",)
 
 
+class BundleManifest(TypedDict):
+    """`manifest.json`: what the exec runner finds in the unpacked bundle."""
+
+    target: str
+    profile: str
+    profile_dir: str
+    sha: str
+    binaries: list[str]
+    harnesses: list[str]
+    wheels: list[str]
+
+
+def parse_manifest(text: str) -> BundleManifest:
+    return json.loads(text)
+
+
+def parse_harness_list(text: str) -> list[Path]:
+    """Parse the `HARNESS_MANIFEST` cargo output list."""
+    return [Path(raw) for raw in json.loads(text)]
+
+
 def _harness_runs_on(stem: str, target: str) -> bool:
     """Whether a harness can contain runnable tests for `target`.
 
@@ -88,14 +111,18 @@ def _harness_runs_on(stem: str, target: str) -> bool:
     the leading stem rather than the whole name.
     """
     name = stem.rsplit("-", 1)[0]
-    if "windows" in target:
+    if is_windows_target(target):
         return name not in UNIX_ONLY
     return name not in WINDOWS_ONLY
 
 
+#: Cargo profiles whose output directory is not named after the profile.
+_PROFILE_DIRS = {"dev": "debug"}
+
+
 def profile_dir(profile: str) -> str:
     """Cargo writes the `dev` profile into `target/<triple>/debug`."""
-    return "debug" if profile == "dev" else profile
+    return _PROFILE_DIRS.get(profile, profile)
 
 
 def target_dir(target: str, profile: str) -> Path:
@@ -103,7 +130,7 @@ def target_dir(target: str, profile: str) -> Path:
 
 
 def _exe(name: str, target: str) -> str:
-    return f"{name}.exe" if "windows" in target else name
+    return f"{name}.exe" if is_windows_target(target) else name
 
 
 # Linux ioctl number: _IOW(0x94, 9, int) == 0x40049409 (CoW extent clone on btrfs/xfs).
@@ -177,7 +204,7 @@ def _strip_debug(staging: Path, target: str) -> None:
     staging does: host GNU strip cannot read ARM binaries and leaves them
     above the installer's bounded executable size. Failed stripping is fatal.
     """
-    if "linux" not in target:
+    if parse_target_os(target) is not OsFamily.LINUX:
         return
     binaries = _staged_binaries(staging)
     if binaries:
@@ -214,8 +241,7 @@ def stage(target: str, profile: str, dest: Path) -> int:  # noqa: C901
     harnesses: list[str] = []
     skipped: list[str] = []
     if harness_list.is_file():
-        for raw in json.loads(harness_list.read_text(encoding="utf-8")):
-            src = Path(raw)
+        for src in parse_harness_list(harness_list.read_text(encoding="utf-8")):
             if not src.is_file():
                 continue
             if not _harness_runs_on(src.stem, target):
@@ -232,7 +258,7 @@ def stage(target: str, profile: str, dest: Path) -> int:  # noqa: C901
     for wheel in wheels:
         _copy(wheel, dest / "dist" / wheel.name)
 
-    manifest = {
+    manifest: BundleManifest = {
         "target": target,
         "profile": profile,
         "profile_dir": profile_dir(profile),
@@ -256,7 +282,7 @@ def pack(target: str, profile: str, dest: Path, *, prefer_zstd: bool = True) -> 
     dest.mkdir(parents=True, exist_ok=True)
     archive = _write_archive(staging, dest, prefer_zstd=prefer_zstd)
 
-    manifest = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
+    manifest = parse_manifest((staging / "manifest.json").read_text(encoding="utf-8"))
     size_mb = archive.stat().st_size / (1024 * 1024)
     print(f"packed {archive} ({size_mb:.1f} MiB, {len(manifest['harnesses'])} harnesses)")
     return 0
@@ -376,7 +402,7 @@ def unpack(archive_dir: Path, dest: Path) -> int:
             _extract_archive(raw, dest)
     else:
         _extract_archive(archive, dest)
-    manifest = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
+    manifest = parse_manifest((dest / "manifest.json").read_text(encoding="utf-8"))
     print(f"unpacked bundle for {manifest['target']} ({len(manifest['harnesses'])} harnesses)")
     return 0
 

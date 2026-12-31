@@ -9,8 +9,8 @@ import pytest
 import yaml
 
 from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan, evaluate_pre_lint_gate
-from ci.ci_types import JsonValue
 from ci.workflow_plan_dsl import serialize_typed_plan
+from tests.json_types import JsonValue
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"

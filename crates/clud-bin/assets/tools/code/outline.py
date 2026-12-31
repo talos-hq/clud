@@ -51,10 +51,13 @@ import sys
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import NewType, TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     from tree_sitter import Language, Node
+
+
+KindTag = NewType("KindTag", str)
 
 
 class OutlineKind(Enum):
@@ -84,8 +87,8 @@ class OutlineKind(Enum):
     H6 = "h6"
 
     # stringly: edge
-    def to_wire(self) -> str:
-        return self.value
+    def to_wire(self) -> KindTag:
+        return KindTag(self.value)
 
     # stringly: edge
     @classmethod
@@ -93,8 +96,21 @@ class OutlineKind(Enum):
         return cls(value)
 
 
-class ItemWire(dict[str, object]):
-    """JSON wire dictionary for ``outline --json`` output."""
+class ItemWire(TypedDict):
+    """One item of the ``outline --json`` output."""
+
+    kind: KindTag
+    name: str
+    start: int
+    end: int
+    children: list[ItemWire]
+
+
+class FileWire(TypedDict):
+    """The object ``outline --json`` prints per file."""
+
+    path: str
+    items: list[ItemWire]
 
 
 @dataclass
@@ -105,17 +121,14 @@ class Item:
     end: int
     children: list[Item] = field(default_factory=list)
 
-    # stringly: edge
     def to_dict(self) -> ItemWire:
-        return ItemWire(
-            {
-                "kind": self.kind.to_wire(),
-                "name": self.name,
-                "start": self.start,
-                "end": self.end,
-                "children": [child.to_dict() for child in self.children],
-            }
-        )
+        return {
+            "kind": self.kind.to_wire(),
+            "name": self.name,
+            "start": self.start,
+            "end": self.end,
+            "children": [child.to_dict() for child in self.children],
+        }
 
 
 @dataclass(frozen=True)
@@ -459,7 +472,8 @@ def main(argv: list[str]) -> int:
             status = 2
             continue
         if args.json:
-            print(json.dumps({"path": str(path), "items": [i.to_dict() for i in items]}))
+            wire: FileWire = {"path": str(path), "items": [i.to_dict() for i in items]}
+            print(json.dumps(wire))
         else:
             print(path)
             print("\n".join(render(items)))

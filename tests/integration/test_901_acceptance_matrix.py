@@ -28,8 +28,9 @@ from pathlib import Path
 
 import pytest
 
-from ci.ci_types import EnvDict, JsonValue, StrMap
+from ci.ci_types import EnvDict, StrMap
 from tests import process
+from tests.json_types import JsonValue
 from tests.metered_consent import consent_unified
 
 from .test_mock_agents import _FakeAnthropicServer, _FakeResponsesServer, _run

@@ -402,6 +402,7 @@ RUST_CHAR_LITERAL = re.compile(r"'(?:\\.|[^'\\\n])'")
 #: the rest of the file as string. Five such literals live in this repo
 #: (`r"\\?\"`, `r"\\?\UNC\"` under `hook_health/`), and they left a desynced
 #: region in which a banned tool would have gone unreported.
+RUST_IDENT_CHAR = re.compile(r"\w")
 RUST_RAW_STRING = re.compile(r'b?r(#*)"')
 
 
@@ -488,7 +489,7 @@ def _scan_rust(text: str) -> RustScanResult:  # noqa: C901
             index += 1
         elif (
             char in "rb"
-            and (index == 0 or not (text[index - 1].isalnum() or text[index - 1] == "_"))
+            and (index == 0 or not RUST_IDENT_CHAR.match(text, index - 1))
             and (raw := RUST_RAW_STRING.match(text, index))
         ):
             # A raw string: no escapes inside, so it ends at the first `"`

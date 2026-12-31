@@ -14,6 +14,8 @@ _LIBGCC_CANDIDATES = (
     "libgcc_s_sjlj-1.dll",
 )
 _LIBWINPTHREAD = "libwinpthread-1.dll"
+_SCRIPTS_DIR = "scripts"
+_RECORD_NAME = "RECORD"
 
 
 def repair_windows_gnu_wheel(wheel: Path) -> bool:
@@ -84,7 +86,7 @@ def _find_windows_gnu_runtime_dir() -> Path | None:
 def _find_scripts_dir(members: list[str]) -> PurePosixPath | None:
     for member in members:
         path = PurePosixPath(member)
-        if path.name == "clud.exe" and len(path.parts) >= 3 and path.parts[-2] == "scripts":
+        if path.name == "clud.exe" and len(path.parts) >= 3 and path.parts[-2] == _SCRIPTS_DIR:
             return path.parent
     return None
 
@@ -92,6 +94,10 @@ def _find_scripts_dir(members: list[str]) -> PurePosixPath | None:
 def _find_record_path(members: list[str]) -> PurePosixPath | None:
     for member in members:
         path = PurePosixPath(member)
-        if path.name == "RECORD" and len(path.parts) >= 2 and path.parts[-2].endswith(".dist-info"):
+        if (
+            path.name == _RECORD_NAME
+            and len(path.parts) >= 2
+            and path.parts[-2].endswith(".dist-info")
+        ):
             return path
     return None

@@ -11,7 +11,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from ci.ci_types import JsonValue
+from tests.json_types import JsonValue
 
 TOOL = Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/tools/github/ci_flake_scan.py"
 

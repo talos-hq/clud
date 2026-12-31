@@ -1,37 +1,49 @@
 #!/usr/bin/env python
 """Lint: ban stringly-typed closed sets; enums internally, strings at edges (#3550).
 
-Ported from forge-ci/soldr (soldr#5131, soldr#5419, soldr#5551) with a
-shrink-only baseline (`ci/python-stringly-baseline.json`).
+Ported from forge-ci/soldr (soldr#5131, soldr#5419, soldr#5551). There is no
+baseline: every finding fails.
 
-    python .github/scripts/lint_stringly.py                   # check; exit 1 on violations
-    python .github/scripts/lint_stringly.py --update-baseline # lower/drop baseline entries
-    python .github/scripts/lint_stringly.py --require-base    # fail when no merge base resolves
-    python .github/scripts/lint_stringly.py --report          # print every finding, exit 0
+    python .github/scripts/lint_stringly.py          # check; exit 1 on violations
+    python .github/scripts/lint_stringly.py --report # also list OK lines, exit 0
 
 Scope: tracked production ``*.py`` under ``src/clud/``, ``ci/``,
-``crates/clud-bin/assets/tools/``, ``installer/``, ``models/``, and
-``.github/scripts/`` (tests are out).
+``crates/clud-bin/assets/``, ``installer/``, ``models/``, ``bench/``,
+``.codex/hooks/`` and ``.github/scripts/`` (tests are out).
 
 Rules (AST-only):
   STR001  ``==`` / ``!=`` / ``in`` / ``not in`` between a tag-like string literal
-          (``^[a-z0-9_:-]+$``, not empty, not ``__main__``, not a ``-flag``) and
-          a non-literal. Compare against an enum member instead.
+          (``^[A-Za-z0-9_:-]+$``, not empty, not ``__main__``, not a ``-flag``) and
+          a non-literal, or a ``case "tag":`` pattern. Compare against an enum
+          member instead.
   STR002  a ``str``-annotated field in a dataclass / NamedTuple / TypedDict whose
           name looks like a closed set (mode, kind, state, status, phase, tier,
           policy, reason, outcome, ...), or whose trailing comment lists two or
-          more quoted alternatives.
+          more quoted alternatives. The same names on ``str`` function
+          parameters count too.
   STR003  ``Enum.MEMBER.value`` / ``.name`` read on an enum class defined in the
           repo. Read ``.value`` only inside edge functions.
   STR004  ``Literal["a", "b", ...]`` with two or more string members.
   STR005  ``class X(StrEnum)`` (or ``(str, Enum)``), and a StrEnum member
           compared with a string literal.
+  DICT001 ``class X(dict[str, object])`` (or ``Any`` / ``JsonValue`` / a union /
+          a nested dict value): a named subclass of an untyped bag is still an
+          untyped bag. Use a frozen dataclass or a concrete ``TypedDict``.
+  EDGE001 ``# stringly: edge`` on a function that returns ``bool``, ``int``,
+          ``None`` or nothing declared. An edge turns text into a type (or a type
+          into text); a predicate over strings is core logic.
+
+  EDGE002 a keyed read (``.text("k")``, ``.integer("k")``, ``.child("k")``,
+          ``.rows("k")``) on a JSON reader outside an edge. The readers narrow a
+          document while parsing it; core code takes the parsed record.
+  BASE001 a dict/string policy finding recorded in ``.pyrighter/baseline.json``.
+          pyrighter enforces the type-aware half of this policy; its baseline may
+          hold other rules' debt but never these.
 
 Edges are exempt:
-  * files listed in ``ci/python-stringly-allowlist.txt`` (``path  # reason``);
-  * functions named ``main`` or ``parse_*``, or carrying ``# stringly: edge`` on
+  * functions named ``main``, ``parse_*`` or ``_parse_*``, or carrying ``# stringly: edge`` on
     their ``def`` line or the line above;
-  * lines carrying ``# stringly-ok: <reason>`` (counted as ``OK`` in the baseline).
+  * lines carrying ``# stringly-ok: <reason>``.
 """
 
 # pyright: strict, reportMissingTypeStubs=none
@@ -40,61 +52,57 @@ from __future__ import annotations
 
 import argparse
 import ast
-import json
 import re
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 
 from running_process import PIPE, RunningProcess
 
 ROOT = Path(__file__).resolve().parents[2]
-BASELINE_REL = "ci/python-stringly-baseline.json"
-ALLOWLIST_REL = "ci/python-stringly-allowlist.txt"
-BASELINE = ROOT / BASELINE_REL
-ALLOWLIST = ROOT / ALLOWLIST_REL
-DEFAULT_BASE_REF = "origin/main"
+PYRIGHTER_BASELINE = ROOT / ".pyrighter" / "baseline.json"
+PYRIGHTER_POLICY_RULES = (
+    "reportDataclassErasure",
+    "reportDictRecord",
+    "reportEdgeBagReturn",
+    "reportEnumValueLeakage",
+    "reportStrEnum",
+    "reportStringLiteralUnion",
+    "reportStringlyTyped",
+    "reportStringlyTypedField",
+    "reportTupleRecord",
+    "reportUntypedDeserializer",
+    "reportUntypedDictAccess",
+    "reportUntypedObjectSignature",
+)
 SCOPE = (
     "src/clud/",
     "ci/",
-    "crates/clud-bin/assets/tools/",
+    "crates/clud-bin/assets/",
     "installer/",
     "models/",
+    "bench/",
+    ".codex/hooks/",
     ".github/scripts/",
 )
 SKIP_PREFIXES = ("tests/",)
-RULES = ("STR001", "STR002", "STR003", "STR004", "STR005", "OK")
-# #3550: rules and shipped src/clud/ tree burned down to 0 and locked
-# unconditionally against reintroduction (findings and baseline entries alike).
-ZERO_TOLERANCE_RULES = frozenset({"STR002", "STR003", "STR004", "STR005"})
-ZERO_TOLERANCE_PREFIXES = ("src/clud/",)
-
+# Shipped tools whose names only look like test modules.
+TEST_NAMED_PRODUCTION = frozenset(
+    {"crates/clud-bin/assets/tools/diagnostics/test_report.py"}
+)
 ENUM_VALUE_EXEMPT: frozenset[str] = frozenset()
 
-TAG_RE = re.compile(r"^[a-z0-9_:-]+$")
+TAG_RE = re.compile(r"^[A-Za-z0-9_:-]+$")
 TAG_EXCLUDED = frozenset({"__main__"})
 FIELD_RE = re.compile(
     r"(^|_)(mode|kind|state|status|phase|tier|policy|reason|outcome|result"
     r"|verdict|trust|severity|class_name|runtime|action|role)$"
 )
 QUOTED_ALTERNATIVES_RE = re.compile(r"#.*?([\"'][^\"']+[\"'].*?){2,}")
+_OK = "OK"
 EDGE_MARKER = "# stringly: edge"
 OK_MARKER_RE = re.compile(r"#\s*stringly-ok:\s*(\S.*)$")
 STRUCT_BASES = frozenset({"NamedTuple", "TypedDict"})
-EDGE_FUNC_RE = re.compile(r"^(main|parse_.*)$")
-
-
-class RuleCounts(dict[str, int]):
-    """Rule -> hit count map for one file (PY-002)."""
-
-
-class FileCounts(dict[str, RuleCounts]):
-    """Relative file path -> rule counts map (PY-002)."""
-
-
-class AllowlistMap(dict[str, str]):
-    """Relative file path -> allowlist reason map (PY-002)."""
+EDGE_FUNC_RE = re.compile(r"^(main|_?parse_.*)$")  # pyrighter's edge pattern
 
 
 class FindingsByFile(dict[str, tuple["Finding", ...]]):
@@ -108,27 +116,6 @@ class EnumNames:
 
 
 @dataclass(frozen=True)
-class CountsTable:
-    files: FileCounts
-
-    def get_count(self, path: str, rule: str) -> int:
-        return self.files.get(path, RuleCounts()).get(rule, 0)
-
-    def to_json_files(self) -> FileCounts:
-        return FileCounts(
-            {
-                path: RuleCounts(sorted(rules.items()))
-                for path, rules in sorted(self.files.items())
-            }
-        )
-
-
-@dataclass(frozen=True)
-class Allowlist:
-    entries: AllowlistMap
-
-
-@dataclass(frozen=True)
 class ScanFindings:
     by_file: FindingsByFile
 
@@ -137,18 +124,6 @@ class ScanFindings:
 class Finding:
     line: int
     rule: str
-
-
-@dataclass(frozen=True)
-class CheckResult:
-    violations: tuple[str, ...]
-    stale: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class BaseBaselineResult:
-    resolved: bool
-    baseline: CountsTable | None
 
 
 @dataclass(frozen=True)
@@ -202,6 +177,15 @@ def _name(node: ast.expr) -> str | None:
     return None
 
 
+# Python identifiers this lint looks for in the syntax tree (an open vocabulary).
+_DATACLASS = "dataclass"
+_LITERAL = "Literal"
+_OPTIONAL = "Optional"
+_STR = "str"
+_UNION = "Union"
+_ENUM_ATTRS = frozenset({"value", "name"})
+
+
 # stringly: edge
 def enum_classes(tree: ast.AST) -> EnumNames:
     """Return all Enum-derived class names and StrEnum-like subset in one module."""
@@ -219,11 +203,10 @@ def enum_classes(tree: ast.AST) -> EnumNames:
     return EnumNames(all_enums=frozenset(enums), str_enums=frozenset(strenums))
 
 
-# stringly: edge
 def _is_struct(node: ast.ClassDef) -> bool:
     for dec in node.decorator_list:
         target = dec.func if isinstance(dec, ast.Call) else dec
-        if _name(target) == "dataclass":
+        if _name(target) == _DATACLASS:
             return True
     return any(_name(base) in STRUCT_BASES for base in node.bases)
 
@@ -231,7 +214,6 @@ def _is_struct(node: ast.ClassDef) -> bool:
 _STR_ANNOTATIONS = frozenset({"str", "str|None", "None|str"})
 
 
-# stringly: edge
 def _is_str_annotation(ann: ast.expr) -> bool:
     if isinstance(ann, ast.Name):
         return ann.id in _STR_ANNOTATIONS
@@ -242,10 +224,48 @@ def _is_str_annotation(ann: ast.expr) -> bool:
         )
     if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
         names = {_name(ann.left), _name(ann.right)}
-        return names <= {"str", None} and "str" in names
-    if isinstance(ann, ast.Subscript) and _name(ann.value) == "Optional":
+        return _STR in names and names <= {_STR, None}
+    if isinstance(ann, ast.Subscript) and _name(ann.value) == _OPTIONAL:
         return _is_str_annotation(ann.slice)
     return False
+
+
+_DICT_BASES = frozenset(
+    {"dict", "Dict", "UserDict", "OrderedDict", "defaultdict", "Mapping"}
+    | {"MutableMapping"}
+)
+_READER_METHODS = frozenset({"text", "integer", "child", "rows"})
+_PREDICATE_RETURNS = frozenset({"bool", "int"})
+_UNTYPED_VALUES = frozenset({"object", "Any", "JsonValue", "YamlValue", "TomlValue"})
+
+
+def _is_bag_base(base: ast.expr) -> bool:
+    """True for a dict base class whose values carry no single concrete type."""
+    if not isinstance(base, ast.Subscript):
+        return _name(base) in _DICT_BASES
+    if _name(base.value) not in _DICT_BASES:
+        return False
+    if not (isinstance(base.slice, ast.Tuple) and len(base.slice.elts) == 2):
+        return True
+    value = base.slice.elts[1]
+    return (
+        isinstance(value, ast.BinOp)
+        or _name(value) == _UNION
+        or any(
+            isinstance(node, (ast.Name, ast.Attribute))
+            and _name(node) in _UNTYPED_VALUES | _DICT_BASES
+            for node in ast.walk(value)
+        )
+    )
+
+
+def _returns_no_type(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    returns = node.returns
+    if returns is None or (
+        isinstance(returns, ast.Constant) and returns.value is None
+    ):
+        return True
+    return isinstance(returns, ast.Name) and returns.id in _PREDICATE_RETURNS
 
 
 class _Scanner(ast.NodeVisitor):
@@ -266,7 +286,7 @@ class _Scanner(ast.NodeVisitor):
         line = int(getattr(node, "lineno", 0))
         text = self.lines[line - 1] if 0 < line <= len(self.lines) else ""
         if OK_MARKER_RE.search(text):
-            self.found.append(Finding(line, "OK"))
+            self.found.append(Finding(line, _OK))
         else:
             self.found.append(Finding(line, rule))
 
@@ -279,6 +299,10 @@ class _Scanner(ast.NodeVisitor):
 
     def _function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         edge = self._def_is_edge(node)
+        if edge and not EDGE_FUNC_RE.match(node.name) and _returns_no_type(node):
+            self._add(node, "EDGE001")
+        if not edge and self._edge_depth == 0:
+            self._parameters(node.args)
         self._edge_depth += int(edge)
         self.generic_visit(node)
         self._edge_depth -= int(edge)
@@ -286,10 +310,26 @@ class _Scanner(ast.NodeVisitor):
     visit_FunctionDef = _function
     visit_AsyncFunctionDef = _function
 
+    def _parameters(self, args: ast.arguments) -> None:
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+            if (
+                arg.annotation is not None
+                and FIELD_RE.search(arg.arg)
+                and _is_str_annotation(arg.annotation)
+            ):
+                self._add(arg, "STR002")
+
+    def visit_MatchValue(self, node: ast.MatchValue) -> None:
+        if self._edge_depth == 0 and is_tag(node.value):
+            self._add(node, "STR001")
+        self.generic_visit(node)
+
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         bases = {_name(base) for base in node.bases}
         if bases & {"StrEnum"} or bases >= {"str", "Enum"}:
             self._add(node, "STR005")
+        if any(_is_bag_base(base) for base in node.bases):
+            self._add(node, "DICT001")
         if _is_struct(node):
             for stmt in node.body:
                 self._struct_field(stmt)
@@ -337,10 +377,21 @@ class _Scanner(ast.NodeVisitor):
             and node.value.id in self.strenums
         )
 
+    def visit_Call(self, node: ast.Call) -> None:
+        if (
+            self._edge_depth == 0
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _READER_METHODS
+            and len(node.args) == 1
+            and is_tag(node.args[0])
+        ):
+            self._add(node, "EDGE002")
+        self.generic_visit(node)
+
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if (
             self._edge_depth == 0
-            and node.attr in ("value", "name")  # stringly-ok: enum attr name
+            and node.attr in _ENUM_ATTRS
             and isinstance(node.value, ast.Attribute)
             and isinstance(node.value.value, ast.Name)
             and node.value.value.id in self.known_enums
@@ -350,7 +401,7 @@ class _Scanner(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
-        if _name(node.value) == "Literal":
+        if _name(node.value) == _LITERAL:
             elts = (
                 list(node.slice.elts)
                 if isinstance(node.slice, ast.Tuple)
@@ -391,6 +442,8 @@ def is_in_scope(rel_path: str) -> bool:
         or not rel_path.startswith(SCOPE)
     ):
         return False
+    if rel_path in TEST_NAMED_PRODUCTION:
+        return True
     name = Path(rel_path).name
     return not (name.startswith("test_") or name.endswith("_test.py"))
 
@@ -413,19 +466,7 @@ def tracked_python(root: Path = ROOT) -> list[str]:
     return files
 
 
-def load_allowlist(text: str | None) -> Allowlist:
-    allowed = AllowlistMap()
-    for raw in (text or "").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        path, _, reason = line.partition("#")
-        allowed[path.strip()] = reason.strip()
-    return Allowlist(entries=allowed)
-
-
-def scan(root: Path = ROOT, allowlist: Allowlist | None = None) -> ScanFindings:
-    allowed = allowlist.entries if allowlist is not None else AllowlistMap()
+def scan(root: Path = ROOT) -> ScanFindings:
     sources: dict[str, str] = {}
     for path in tracked_python(root):
         try:
@@ -440,238 +481,54 @@ def scan(root: Path = ROOT, allowlist: Allowlist | None = None) -> ScanFindings:
             continue
     result = FindingsByFile()
     for path, text in sources.items():
-        if path in allowed:
-            continue
         hits = scan_text(text, known)
         if hits:
             result[path] = tuple(hits)
     return ScanFindings(by_file=result)
 
 
-def to_counts(found: ScanFindings) -> CountsTable:
-    counts = FileCounts()
-    for path, hits in sorted(found.by_file.items()):
-        per_rule = Counter(item.rule for item in hits)
-        counts[path] = RuleCounts(
-            {rule: per_rule[rule] for rule in RULES if per_rule[rule]}
-        )
-    return CountsTable(files=counts)
-
-
-def load_baseline(text: str | None) -> CountsTable:
-    if not text:
-        return CountsTable(files=FileCounts())
-    raw: object = json.loads(text)
-    if not isinstance(raw, dict):
-        return CountsTable(files=FileCounts())
-    raw_map = cast(dict[object, object], raw)
-    files_obj = raw_map.get("files")
-    if not isinstance(files_obj, dict):
-        return CountsTable(files=FileCounts())
-    files_map = cast(dict[object, object], files_obj)
-    counts = FileCounts()
-    for path, rules_obj in files_map.items():
-        if isinstance(path, str) and isinstance(rules_obj, dict):
-            rules_map = cast(dict[object, object], rules_obj)
-            counts[path] = RuleCounts(
-                {
-                    rule: num
-                    for rule, num in rules_map.items()
-                    if isinstance(rule, str) and isinstance(num, int)
-                }
-            )
-    return CountsTable(files=counts)
-
-
-def is_zero_tolerance(path: str, rule: str) -> bool:
-    """True when ``(path, rule)`` may never be baselined or tolerated."""
-    return rule in ZERO_TOLERANCE_RULES or path.startswith(ZERO_TOLERANCE_PREFIXES)
-
-
-def check(current: CountsTable, baseline: CountsTable) -> CheckResult:
-    bad: list[str] = []
-    stale: list[str] = []
-    for path, rules in sorted(current.files.items()):
-        for rule, n in sorted(rules.items()):
-            if is_zero_tolerance(path, rule):
-                bad.append(
-                    f"{path}: {rule} has {n} hit(s) (zero-tolerance; cannot be baselined)"
-                )
-                continue
-            allowed = baseline.get_count(path, rule)
-            if n > allowed:
-                bad.append(f"{path}: {rule} has {n} hit(s) (baseline {allowed})")
-    for path, rules in sorted(baseline.files.items()):
-        for rule, allowed in sorted(rules.items()):
-            if is_zero_tolerance(path, rule):
-                bad.append(
-                    f"{path}: forbidden baseline entry {rule} ({allowed}) "
-                    "(zero-tolerance rule/prefix)"
-                )
-                continue
-            n = current.get_count(path, rule)
-            if n < allowed:
-                stale.append(f"{path}: {rule} {allowed} -> {n}")
-    return CheckResult(violations=tuple(bad), stale=tuple(stale))
-
-
-def ratchet_against_base(current: CountsTable, base: CountsTable) -> list[str]:
-    bad: list[str] = []
-    for path, rules in sorted(current.files.items()):
-        for rule, n in sorted(rules.items()):
-            old = base.files.get(path, RuleCounts()).get(rule)
-            if old is None:
-                bad.append(f"{path}: new baseline entry {rule} ({n})")
-            elif n > old:
-                bad.append(f"{path}: baseline raised {rule} {old} -> {n}")
-    return bad
-
-
-def stale_allowlist(allowlist: Allowlist, root: Path = ROOT) -> list[str]:
+def baselined_policy_findings(text: str) -> list[Finding]:
+    """Return policy findings hidden in the text of a pyrighter baseline."""
+    pattern = re.compile(rf'"code": *"(?:{"|".join(PYRIGHTER_POLICY_RULES)})"')
     return [
-        f"{path}: allowlisted path no longer exists"
-        for path in sorted(allowlist.entries)
-        if not (root / path).is_file()
+        Finding(number, "BASE001")
+        for number, line in enumerate(text.splitlines(), 1)
+        if pattern.search(line)
     ]
 
 
-def updated_baseline(current: CountsTable, old: CountsTable | None) -> CountsTable:
-    """Lower or drop existing entries; seed from current tree when none exists."""
-    if old is None:
-        return CountsTable(
-            files=FileCounts(
-                {
-                    path: RuleCounts(
-                        {
-                            rule: num
-                            for rule, num in sorted(rules.items())
-                            if not is_zero_tolerance(path, rule)
-                        }
-                    )
-                    for path, rules in sorted(current.files.items())
-                    if any(not is_zero_tolerance(path, rule) for rule in rules)
-                }
-            )
-        )
-    new = FileCounts()
-    for path, rules in sorted(old.files.items()):
-        kept = RuleCounts(
-            {
-                rule: min(allowed, current.get_count(path, rule))
-                for rule, allowed in sorted(rules.items())
-                if not is_zero_tolerance(path, rule)
-            }
-        )
-        kept = RuleCounts({rule: num for rule, num in kept.items() if num})
-        if kept:
-            new[path] = kept
-    return CountsTable(files=new)
-
-
-def base_baseline(
-    root: Path = ROOT, base_ref: str = DEFAULT_BASE_REF
-) -> BaseBaselineResult:
-    merge_out = _run_git(["merge-base", "HEAD", base_ref], root)
-    base_sha = merge_out.stdout.strip()
-    if merge_out.returncode != 0 or not base_sha:
-        return BaseBaselineResult(resolved=False, baseline=None)
-    show_out = _run_git(["show", f"{base_sha}:{BASELINE_REL}"], root)
-    return BaseBaselineResult(
-        resolved=True,
-        baseline=load_baseline(show_out.stdout) if show_out.returncode == 0 else None,
-    )
-
-
-def _write_baseline(counts: CountsTable) -> None:
-    payload = {
-        "_comment": (
-            "Python stringly-typed closed-set ratchet (#3550, ported from "
-            "forge-ci/soldr#5131). Counts may only go down; new files start at 0. "
-            "Regenerate with `python .github/scripts/lint_stringly.py --update-baseline`."
-        ),
-        "files": counts.to_json_files(),
-    }
-    BASELINE.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-
-
-def _evaluate_cli(
-    current: CountsTable,
-    baseline: CountsTable,
-    allowlist: Allowlist,
-    *,
-    base_ref: str,
-    require_base: bool,
-) -> int:
-    result = check(current, baseline)
-    bad = list(result.violations) + stale_allowlist(allowlist)
-    base_res = base_baseline(ROOT, base_ref)
-    if base_res.resolved and base_res.baseline is not None:
-        bad += ratchet_against_base(baseline, base_res.baseline)
-    elif not base_res.resolved:
-        msg = (
-            f"no merge base with {base_ref}; cannot check that the baseline "
-            "did not grow"
-        )
-        if require_base:
-            bad.append(msg)
-        else:
-            print(f"lint-stringly: warning: {msg}")
-    for line in bad:
-        print(f"  {line}")
-    for line in result.stale:
-        print(f"  stale baseline: {line}")
-    if result.stale:
-        print(
-            "lint-stringly: baseline can drop "
-            "(run python .github/scripts/lint_stringly.py --update-baseline)"
-        )
-    if bad or result.stale:
-        print(
-            "lint-stringly: a stringly-typed hit grew or is new; use an enum parsed "
-            "at the edge (#3550; python .github/scripts/lint_stringly.py --report lists lines)"
-        )
-        return 1
-    print(
-        f"lint-stringly: ok ({sum(sum(r.values()) for r in current.files.values())} baselined)"
-    )
-    return 0
+def parse_report_flag(argv: list[str] | None) -> bool:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("--report", action="store_true")
+    return bool(parser.parse_args(argv).report)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--report", action="store_true")
-    parser.add_argument("--update-baseline", action="store_true")
-    parser.add_argument("--require-base", action="store_true")
-    parser.add_argument("--base-ref", default=DEFAULT_BASE_REF)
-    args = parser.parse_args(argv)
-
-    allowlist = load_allowlist(
-        ALLOWLIST.read_text(encoding="utf-8") if ALLOWLIST.exists() else None
-    )
-    found = scan(ROOT, allowlist)
-    if args.report:
-        for path, hits in found.by_file.items():
-            for hit in hits:
+    report = parse_report_flag(argv)
+    by_file = scan(ROOT).by_file
+    if hidden := baselined_policy_findings(
+        PYRIGHTER_BASELINE.read_text(encoding="utf-8")
+        if PYRIGHTER_BASELINE.exists()
+        else ""
+    ):
+        by_file[PYRIGHTER_BASELINE.relative_to(ROOT).as_posix()] = tuple(hidden)
+    failures = 0
+    for path, hits in by_file.items():
+        for hit in hits:
+            allowed = hit.rule == _OK
+            failures += not allowed
+            if report or not allowed:
                 print(f"{path}:{hit.line} {hit.rule}")
+    if report:
         return 0
-    current = to_counts(found)
-    existing = BASELINE.read_text(encoding="utf-8") if BASELINE.exists() else None
-    old = load_baseline(existing) if existing is not None else None
-    if args.update_baseline:
-        new = updated_baseline(current, old)
-        _write_baseline(new)
-        total = sum(sum(rules.values()) for rules in new.files.values())
-        print(f"lint-stringly: baseline {len(new.files)} file(s), {total} hit(s)")
-        return 0
-    return _evaluate_cli(
-        current,
-        old or CountsTable(files=FileCounts()),
-        allowlist,
-        base_ref=args.base_ref,
-        require_base=args.require_base,
-    )
+    if failures:
+        print(
+            f"lint-stringly: {failures} violation(s); parse strings and dicts into enums "
+            "and dataclasses at the edge (rules: .github/scripts/lint_stringly.py)"
+        )
+        return 1
+    print("lint-stringly: ok")
+    return 0
 
 
 if __name__ == "__main__":

@@ -75,42 +75,50 @@ def _write(tmp_path: Path, name: str, body: str) -> Path:
 
 def test_toml_set_selector_preserves_comments(tmp_path: Path) -> None:
     out = edit.toml_edit(
-        FLEET, "set", "host[name=dell-jw22zc3].lane[name=obs-rust].dispatch.max", "8", False
+        FLEET, edit.Verb.SET, "host[name=dell-jw22zc3].lane[name=obs-rust].dispatch.max", "8", False
     )
     assert "  dispatch.max = 8   # keep low\n" in out
     assert out.replace("dispatch.max = 8   # keep low", "dispatch.max = 4   # keep low") == FLEET
 
 
 def test_toml_subtable_header_and_index_selector() -> None:
-    out = edit.toml_edit(FLEET, "set", "host[0].lane[name=obs-rust].limits.cpu", "16", False)
+    out = edit.toml_edit(
+        FLEET, edit.Verb.SET, "host[0].lane[name=obs-rust].limits.cpu", "16", False
+    )
     assert "  cpu = 16\n" in out
-    got = edit.toml_edit(FLEET, "get", "host[name=e640].lane[0].dispatch.max", None, False)
+    got = edit.toml_edit(FLEET, edit.Verb.GET, "host[name=e640].lane[0].dispatch.max", None, False)
     assert got == "1"
 
 
 def test_toml_root_table_and_get() -> None:
-    assert edit.toml_edit(FLEET, "get", "defaults.max", None, False) == "1"
+    assert edit.toml_edit(FLEET, edit.Verb.GET, "defaults.max", None, False) == "1"
 
 
 def test_toml_missing_path_fails(tmp_path: Path) -> None:
     with pytest.raises(edit.EditError, match="not found"):
-        edit.toml_edit(FLEET, "set", "host[name=e640].lane[name=obs-rust].dispatch.min", "3", False)
+        edit.toml_edit(
+            FLEET, edit.Verb.SET, "host[name=e640].lane[name=obs-rust].dispatch.min", "3", False
+        )
     with pytest.raises(edit.EditError, match="matches nothing"):
-        edit.toml_edit(FLEET, "get", "host[name=nope].lane[0].dispatch.max", None, False)
+        edit.toml_edit(FLEET, edit.Verb.GET, "host[name=nope].lane[0].dispatch.max", None, False)
 
 
 def test_toml_ambiguous_selector_fails() -> None:
     doubled = FLEET.replace('name = "e640"', 'name = "dell-jw22zc3"')
     with pytest.raises(edit.EditError, match="ambiguous"):
-        edit.toml_edit(doubled, "set", "host[name=dell-jw22zc3].lane[0].dispatch.max", "8", False)
+        edit.toml_edit(
+            doubled, edit.Verb.SET, "host[name=dell-jw22zc3].lane[0].dispatch.max", "8", False
+        )
 
 
 def test_toml_create_and_delete() -> None:
     out = edit.toml_edit(
-        FLEET, "set", "host[name=e640].lane[name=obs-rust].dispatch.min", "0", True
+        FLEET, edit.Verb.SET, "host[name=e640].lane[name=obs-rust].dispatch.min", "0", True
     )
     assert "dispatch.min = 0\n" in out
-    out = edit.toml_edit(FLEET, "delete", "host[name=e640].lane[0].dispatch.max", None, False)
+    out = edit.toml_edit(
+        FLEET, edit.Verb.DELETE, "host[name=e640].lane[0].dispatch.max", None, False
+    )
     assert out.count("dispatch.max") == FLEET.count("dispatch.max") - 1
     assert "dispatch.max = 2" in out
 
@@ -155,28 +163,35 @@ in
 
 
 def test_nix_set_inline_set() -> None:
-    out = edit.nix_edit(NIX, "set", "services.gh-runner-host.lanes.obs-rust.dispatch.max", "8")
+    out = edit.nix_edit(
+        NIX, edit.Verb.SET, "services.gh-runner-host.lanes.obs-rust.dispatch.max", "8"
+    )
     assert "dispatch = { max = 8; min = 1; };" in out
     assert out.replace("max = 8; min", "max = 4; min") == NIX
 
 
 def test_nix_set_nested_block_and_quoted() -> None:
-    out = edit.nix_edit(NIX, "set", "services.gh-runner-host.lanes.fastled.dispatch.max", "6")
+    out = edit.nix_edit(
+        NIX, edit.Verb.SET, "services.gh-runner-host.lanes.fastled.dispatch.max", "6"
+    )
     assert "dispatch.max = 6; # trailing" in out
     path = 'services.gh-runner-host.lanes."fastled".dispatch.max'
-    assert edit.nix_edit(NIX, "get", path, None) == "2"
+    assert edit.nix_edit(NIX, edit.Verb.GET, path, None) == "2"
 
 
 def test_nix_ignores_let_bindings_and_handles_with() -> None:
     with pytest.raises(edit.EditError, match="not found"):
-        edit.nix_edit(NIX, "get", "cfg.max", None)
-    assert edit.nix_edit(NIX, "get", "environment.systemPackages", None) == "with pkgs; [ git ]"
-    assert edit.nix_edit(NIX, "get", "networking.hostName", None) == '"x"'
+        edit.nix_edit(NIX, edit.Verb.GET, "cfg.max", None)
+    assert (
+        edit.nix_edit(NIX, edit.Verb.GET, "environment.systemPackages", None)
+        == "with pkgs; [ git ]"
+    )
+    assert edit.nix_edit(NIX, edit.Verb.GET, "networking.hostName", None) == '"x"'
 
 
 def test_nix_missing_reports_prefix() -> None:
     with pytest.raises(edit.EditError, match=r"deepest existing prefix: services\.gh-runner-host"):
-        edit.nix_edit(NIX, "set", "services.gh-runner-host.lanes.nope.max", "1")
+        edit.nix_edit(NIX, edit.Verb.SET, "services.gh-runner-host.lanes.nope.max", "1")
 
 
 def test_nix_ambiguous_fails() -> None:
@@ -185,12 +200,12 @@ def test_nix_ambiguous_fails() -> None:
         'networking.hostName = "x";\n  networking = { hostName = "y"; };',
     )
     with pytest.raises(edit.EditError, match="ambiguous, bound 2 times"):
-        edit.nix_edit(dup, "set", "networking.hostName", '"z"')
+        edit.nix_edit(dup, edit.Verb.SET, "networking.hostName", '"z"')
 
 
 def test_nix_rejects_structure_breaking_expr() -> None:
     with pytest.raises(edit.EditError, match="structure"):
-        edit.nix_edit(NIX, "set", "networking.hostName", '"a"; foo = 1')
+        edit.nix_edit(NIX, edit.Verb.SET, "networking.hostName", '"a"; foo = 1')
 
 
 # --------------------------------------------------------------- markdown

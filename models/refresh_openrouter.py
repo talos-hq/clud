@@ -7,8 +7,8 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from models.manifest import FamilyMap, ModelCandidate
-from models.publish import OPENROUTER_MODELS, _model_ids, fetch_json
+from models.manifest import CodexSnapshotWire, FamilyMap, ModelCandidate
+from models.publish import OPENROUTER_MODELS, fetch, parse_openrouter_ids
 
 MODEL_ID = re.compile(r"^gpt-([1-9][0-9]*)(?:\.([0-9]+))?-(astra|sol|luna|terra)$")
 DESTINATION = Path(__file__).resolve().parent.parent / "crates/clud-bin/assets/codex-models.json"
@@ -38,13 +38,13 @@ def latest_models(ids: set[str]) -> FamilyMap:
 
 
 def main() -> None:
-    ids = _model_ids(fetch_json(OPENROUTER_MODELS), openrouter=True)
+    ids = parse_openrouter_ids(fetch(OPENROUTER_MODELS))
     checked_at = (
         datetime.now(timezone.utc)
         .isoformat(timespec="seconds")
         .replace("+00:00", "Z")
     )
-    document = {
+    document: CodexSnapshotWire = {
         "source": OPENROUTER_MODELS,
         "checked_at": checked_at,
         "families": latest_models(ids),

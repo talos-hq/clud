@@ -22,10 +22,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import cast
+from typing import TypedDict, cast
 
-from ci.ci_types import JsonValue
-from ci.queue_proof import verify_main_reuse
+from ci.ci_ok_attempt import JobConclusion
+from ci.queue_proof import ReuseProof, parse_reuse_document, verify_main_reuse
 from ci.run_tests_plan import TestSuite, compute_timeout_minutes
 from ci.workflow_plan_dsl import (
     GithubFileEntry,
@@ -52,6 +52,9 @@ class CiMode(Enum):
     WINDOWS = "windows"
     MACOS = "macos"
     WINDOWS_MACOS = "windows+macos"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class CiGateStage(Enum):
@@ -228,7 +231,7 @@ class CiOkPlan:
 def compute_pool_eligible(
     *,
     forge_pool_labels: str,
-    pool_mode: str,
+    pool_mode: PoolMode,
     is_fork: bool,
     event_name: str,
     pr_head_repo: str,
@@ -237,7 +240,7 @@ def compute_pool_eligible(
     """RUN-007 / #3006: trusted non-fork refs route onto the Forge-CI Dell pool."""
     if not forge_pool_labels.strip():
         return False
-    if PoolMode.from_wire(pool_mode) is PoolMode.HOSTED:
+    if pool_mode is PoolMode.HOSTED:
         return False
     event = WorkflowEvent.from_wire(event_name)
     if is_fork or event is WorkflowEvent.PULL_REQUEST_TARGET:
@@ -274,7 +277,7 @@ def compute_static_preplan(env: Mapping[str, str]) -> StaticPreplan:
     pr_head_repo = env.get("PR_HEAD_REPO", "").strip()
     is_fork = _parse_bool(env.get("IS_FORK", "false"))
     forge_pool_labels = env.get("FORGE_POOL_LABELS", "").strip()
-    pool_mode = env.get("CLUD_LINUX_X64_POOL_MODE", "").strip()
+    pool_mode = PoolMode.from_wire(env.get("CLUD_LINUX_X64_POOL_MODE", "").strip())
 
     is_main_push = event is WorkflowEvent.PUSH and ref == "refs/heads/main"
     is_same_repo_pr = event is WorkflowEvent.PULL_REQUEST and pr_head_repo == repo
@@ -283,7 +286,7 @@ def compute_static_preplan(env: Mapping[str, str]) -> StaticPreplan:
     )
     check_default_branch_reuse = is_main_push and (not candidate_sha)
     need_ci_lint = verify_attestations or check_default_branch_reuse
-    dell_pool = bool(forge_pool_labels) and PoolMode.from_wire(pool_mode) is not PoolMode.HOSTED
+    dell_pool = bool(forge_pool_labels) and pool_mode is not PoolMode.HOSTED
     pool_eligible = compute_pool_eligible(
         forge_pool_labels=forge_pool_labels,
         pool_mode=pool_mode,
@@ -311,7 +314,7 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
     event = WorkflowEvent.from_wire(inp.event_name)
     if event is WorkflowEvent.SCHEDULE:
         if inp.mode is not CiMode.FULL:
-            raise ValueError(f"nightly run resolved mode {inp.mode.value!r}, not 'full'")
+            raise ValueError(f"nightly run resolved mode {inp.mode.to_wire()!r}, not 'full'")
         if inp.skip_lint or inp.reuse:
             raise ValueError("nightly run must not skip or reuse any job")
 
@@ -577,29 +580,15 @@ _HOSTED_UNIT_SHARD_NAMES: frozenset[str] = _PY_UNIT_SHARD_NAMES | {
 }
 
 
-# stringly: edge
 def _hosted_unit_reuse_verified(
-    reuse_doc: object, push_sha: str, *, linux_x64_pool: bool = False
+    proof: ReuseProof, push_sha: str, *, linux_x64_pool: bool = False
 ) -> bool:
-    if not isinstance(reuse_doc, Mapping):
+    event = proof.event if proof.event_name is None else proof.event_name
+    if not proof.reuse or event is not WorkflowEvent.PUSH:
         return False
-    doc = cast(Mapping[str, object], reuse_doc)
-    event_val = doc.get("event_name") if "event_name" in doc else doc.get("event")
-    if doc.get("reuse") is not True or event_val != "push":
+    if push_sha and proof.sha != push_sha:
         return False
-    if push_sha and doc.get("sha") != push_sha:
-        return False
-    raw_jobs = doc.get("jobs")
-    if not isinstance(raw_jobs, list):
-        return False
-    proved: set[str] = set()
-    for item in cast(list[object], raw_jobs):
-        if not isinstance(item, Mapping):
-            continue
-        row = cast(Mapping[str, object], item)
-        name = row.get("name")
-        if isinstance(name, str) and row.get("conclusion") == "success":
-            proved.add(name)
+    proved = {job.name for job in proof.jobs or () if job.conclusion is JobConclusion.SUCCESS}
     required_names = _DELL_UNIT_REUSE_JOB_NAMES if linux_x64_pool else _HOSTED_UNIT_SHARD_NAMES
     return required_names <= proved
 
@@ -623,34 +612,39 @@ _CONDITIONAL_REQUIRED_JOBS: tuple[_ConditionalRequiredJobs, ...] = (
 )
 
 
-# stringly: edge
-def _exact_main_proof(reuse_doc: object, push_sha: str) -> bool:
-    if not push_sha or not isinstance(reuse_doc, Mapping):
-        return False
-    evidence = cast(Mapping[str, object], reuse_doc)
+def _exact_main_proof(proof: ReuseProof, push_sha: str) -> bool:
     return (
-        evidence.get("proving_sha") == push_sha
-        and evidence.get("sha") == push_sha
-        and evidence.get("ref") == "refs/heads/main"
-        and evidence.get("event_name") == "push"
-        and evidence.get("reuse") is True
+        bool(push_sha)
+        and proof.proving_sha == push_sha
+        and proof.sha == push_sha
+        and proof.ref == "refs/heads/main"
+        and proof.event_name is WorkflowEvent.PUSH
+        and proof.reuse
     )
+
+
+class GatePlan(TypedDict):
+    """The `ci-lint gate --plan` document."""
+
+    required_jobs: list[str]
+    mergeable: bool
 
 
 def compute_ci_ok_gate_plan(
     needs: NeedsMap,
     *,
-    reuse_doc: object = None,
+    reuse_proof: ReuseProof | None = None,
     push_sha: str = "",
-) -> PlanObject:
+) -> GatePlan:
     """Compute the exact `required_jobs` list for `ci-lint gate --plan`."""
     plan = need_plan(needs, "static")
     pre_plan = need_plan(needs, "pre-build-gate")
+    proof = reuse_proof or ReuseProof()
 
     required = ["static", "lint"]
     # ci-lint gate rechecks each skipped queue job against GitHub by ID and SHA.
     if plan.get("queue_reuse") is True:
-        if not _exact_main_proof(reuse_doc, push_sha):
+        if not _exact_main_proof(proof, push_sha):
             raise ValueError("queue reuse requires proof for the exact main commit")
         required = ["static", "queue-rust", "queue-python", "queue-policy"]
     elif plan.get("run_build_linux_x64") is not False or plan.get("skip_lint") is not True:
@@ -664,7 +658,7 @@ def compute_ci_ok_gate_plan(
         )
         linux_x64_pool = bool(pre_plan.get("linux_x64_pool", False))
         skip_unit = bool(plan.get("skip_unit_reuse", False)) and _hosted_unit_reuse_verified(
-            reuse_doc, push_sha, linux_x64_pool=linux_x64_pool
+            proof, push_sha, linux_x64_pool=linux_x64_pool
         )
         if not skip_unit and plan.get("run_queue_tests") is not True:
             required.append("test-linux-x64-unit")
@@ -684,7 +678,7 @@ def compute_ci_ok_gate_plan(
             required.append(job_id)
             seen.add(job_id)
 
-    return PlanObject({"required_jobs": required, "mergeable": True})
+    return {"required_jobs": required, "mergeable": True}
 
 
 def compute_ci_ok_plan(needs: NeedsMap, *, verified: bool) -> CiOkPlan:
@@ -718,7 +712,7 @@ def _cmd_plan(out_path: str | None) -> int:
     routing_raw = env.get("ROUTING_JSON", "").strip()
     if not routing_raw:
         raise ValueError("ROUTING_JSON is required (structured JSON output from ci.ci_matrix)")
-    routing = PlanObject(parse_needs_json(routing_raw))
+    routing = parse_needs_json(routing_raw)
     raw_tier = routing.get("tier")
     if not isinstance(raw_tier, str) or not raw_tier.strip():
         raise ValueError(f"ROUTING_JSON missing string 'tier': {routing_raw!r}")
@@ -815,19 +809,18 @@ def _cmd_gate(stage_raw: str, out_path: str | None, selected: str) -> int:
     return 0
 
 
-# stringly: edge
 def _cmd_gate_plan(needs_path: Path, reuse_path: Path | None, out_path: Path) -> int:
     needs = parse_needs_json(needs_path.read_text(encoding="utf-8"))
-    reuse_doc: JsonValue = None
+    proof = ReuseProof()
     if reuse_path is not None and reuse_path.is_file():
         text = reuse_path.read_text(encoding="utf-8").strip()
-        if text and text != "null":
-            reuse_doc = json.loads(text)
+        if text:
+            proof = parse_reuse_document(text)
     env = os.environ
     sha = env.get("GITHUB_SHA", "").strip()
-    gate_plan = compute_ci_ok_gate_plan(needs, reuse_doc=reuse_doc, push_sha=sha)
+    gate_plan = compute_ci_ok_gate_plan(needs, reuse_proof=proof, push_sha=sha)
     if need_plan(needs, "static").get("queue_reuse") is True:
-        verify_main_reuse(reuse_doc, sha, env)
+        verify_main_reuse(proof, sha, env)
     out_path.write_text(json.dumps(gate_plan, separators=(",", ":")) + "\n", encoding="utf-8")
     return 0
 

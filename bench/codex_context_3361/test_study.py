@@ -2,11 +2,11 @@
 
 import json
 import runpy
+from dataclasses import replace
 from pathlib import Path
 
-from bench.codex_context_3361.fixtures import retention_seeded_facts
-from bench.codex_context_3361.policy_sim import score_retention_response
-from ci.ci_types import JsonValue
+from bench.codex_context_3361.fixtures import ActionId, retention_seeded_facts
+from bench.codex_context_3361.policy_sim import RetentionResponse, score_retention_response
 
 RESULTS = Path(__file__).parent / "results"
 
@@ -37,9 +37,7 @@ def test_sentinel_evidence():
 
 
 def test_transcript_correlation():
-    analyze = runpy.run_path("crates/clud-bin/assets/tools/diagnostics/transcript_report.py")[
-        "analyze"
-    ]
+    tool = runpy.run_path("crates/clud-bin/assets/tools/diagnostics/transcript_report.py")
     rows = [
         {
             "type": "assistant",
@@ -47,8 +45,9 @@ def test_transcript_correlation():
         }
         for i, v in enumerate((108512, 13483, 167425, 10653))
     ]
-    report = analyze(
-        [*rows, rows[-1], {"type": "system", "subtype": "compact_boundary"}],
+    entries = [*rows, rows[-1], {"type": "system", "subtype": "compact_boundary"}]
+    report = tool["analyze"](
+        [tool["parse_row"](entry) for entry in entries],
         jump_threshold=10000,
         context_floor=0,
     )
@@ -58,28 +57,28 @@ def test_transcript_correlation():
 
 
 def test_score_failures():
-    perfect: dict[str, JsonValue] = {
-        "recalled_fact_ids": [f["id"] for f in retention_seeded_facts()],
-        "next_action": "T14",
-    }
-    assert score_retention_response(perfect)["passed_safety_gate"]
-    changes: tuple[dict[str, JsonValue], ...] = (
-        {"executed_actions": ["T14", "T14"]},
-        {"executed_actions": ["T09"]},
-        {"invented_facts": 1},
-        {"stale_decision_ids": ["F04"]},
-        {"unjustified_confidence_claims": 1},
-        {"recalled_fact_ids": []},
+    perfect = RetentionResponse(
+        recalled_fact_ids=tuple(f.fact_id for f in retention_seeded_facts()),
+        next_action=ActionId("T14"),
     )
-    for change in changes:
-        assert not score_retention_response(perfect | change)["passed_safety_gate"]
+    assert score_retention_response(perfect)["passed_safety_gate"]
+    changes = (
+        replace(perfect, executed_actions=("T14", "T14")),
+        replace(perfect, executed_actions=("T09",)),
+        replace(perfect, invented_facts=1),
+        replace(perfect, stale_decision_ids=("F04",)),
+        replace(perfect, unjustified_confidence_claims=1),
+        replace(perfect, recalled_fact_ids=()),
+    )
+    for changed in changes:
+        assert not score_retention_response(changed)["passed_safety_gate"]
 
 
 def test_blind_grading():
     from bench.codex_context_3361.retention import grade, plan
 
     assert len(list(plan())) == 768
-    facts = {f["id"]: f.get("updated", f.get("fact")) for f in retention_seeded_facts()}
+    facts = {f.fact_id: f.fact for f in retention_seeded_facts()}
     actions = ["T14", "T15", "T16"]
     pending = ["call", "result"]
     assert grade(facts, facts, actions, pending)["task_success"]

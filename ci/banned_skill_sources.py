@@ -109,12 +109,15 @@ def scan_skill_includes(text: str) -> list[SkillSourceHit]:
     return violations
 
 
+_SKILLS_DIR = "skills"
+
+
 def scan_skill_writers(path: Path, text: str) -> list[SkillSourceHit]:
     """Backend skills-dir paths built outside the allowlisted modules."""
     if path.name in SKILL_WRITER_ALLOWLIST:
         return []
     violations: list[SkillSourceHit] = []
-    if "skills" not in text:
+    if _SKILLS_DIR not in text:
         return violations
     stripped = _strip_rust_comments(text)
     for number, (raw, line) in enumerate(

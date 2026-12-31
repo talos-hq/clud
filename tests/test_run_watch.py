@@ -42,13 +42,13 @@ def test_a_failed_job_fails_fast_while_others_still_run() -> None:
         "jobs": [_job("build", "completed", "failure"), _job("test", "in_progress")],
     }
     state, failed = run_watch.evaluate(run)
-    assert state == "failed"
+    assert state is run_watch.EvalState.FAILED
     assert [job["name"] for job in failed] == ["build"]
 
 
 def test_an_in_progress_run_without_failures_is_pending() -> None:
     run = {"status": "in_progress", "jobs": [_job("build", "completed", "success")]}
-    assert run_watch.evaluate(run) == ("pending", [])
+    assert run_watch.evaluate(run) == (run_watch.EvalState.PENDING, [])
 
 
 def test_a_clean_completed_run_is_success_and_skipped_jobs_do_not_fail_it() -> None:
@@ -57,12 +57,12 @@ def test_a_clean_completed_run_is_success_and_skipped_jobs_do_not_fail_it() -> N
         "conclusion": "success",
         "jobs": [_job("build", "completed", "success"), _job("mac", "completed", "skipped")],
     }
-    assert run_watch.evaluate(run) == ("success", [])
+    assert run_watch.evaluate(run) == (run_watch.EvalState.SUCCESS, [])
 
 
 def test_a_run_that_concluded_badly_with_no_failed_job_still_fails() -> None:
     run = {"status": "completed", "conclusion": "cancelled", "jobs": []}
-    assert run_watch.evaluate(run) == ("failed", [])
+    assert run_watch.evaluate(run) == (run_watch.EvalState.FAILED, [])
 
 
 def test_fetch_paginates_current_attempt_and_finds_failure_on_later_page(monkeypatch) -> None:
@@ -137,13 +137,13 @@ def test_fetch_rejects_duplicate_job_ids(monkeypatch) -> None:
 
 def test_unknown_run_conclusion_is_not_success() -> None:
     run = {"status": "completed", "conclusion": "", "jobs": []}
-    assert run_watch.evaluate(run) == ("pending", [])
+    assert run_watch.evaluate(run) == (run_watch.EvalState.PENDING, [])
 
 
 def test_malformed_conclusions_do_not_crash_or_claim_success(monkeypatch) -> None:
     for conclusion in ([], {"invalid": True}):
         run = {"status": "completed", "conclusion": conclusion, "jobs": []}
-        assert run_watch.evaluate(run) == ("pending", [])
+        assert run_watch.evaluate(run) == (run_watch.EvalState.PENDING, [])
         metadata = {"status": "completed", "conclusion": "success", "attempt": 2}
         monkeypatch.setattr(
             run_watch, "run_metadata", lambda *_, metadata=metadata: metadata.copy()
@@ -276,7 +276,7 @@ def test_complete_snapshot_can_report_success(monkeypatch) -> None:
     monkeypatch.setattr(run_watch, "api_get", lambda *_: {"total_count": 1, "jobs": jobs})
     result = run_watch.fetch(123, "owner/repo")
     assert result is not None
-    assert run_watch.evaluate(result) == ("success", [])
+    assert run_watch.evaluate(result) == (run_watch.EvalState.SUCCESS, [])
 
 
 def test_missing_gh_returns_resumable_error(monkeypatch) -> None:
@@ -311,7 +311,7 @@ def test_stale_job_does_not_produce_green() -> None:
         "conclusion": "success",
         "jobs": [_job("stale", "completed", "stale")],
     }
-    assert run_watch.evaluate(run)[0] == "failed"
+    assert run_watch.evaluate(run)[0] is run_watch.EvalState.FAILED
 
 
 def test_confirmed_failure_does_not_wait_for_later_unavailable_pages(monkeypatch) -> None:
@@ -328,7 +328,7 @@ def test_confirmed_failure_does_not_wait_for_later_unavailable_pages(monkeypatch
     monkeypatch.setattr(run_watch, "api_get", page)
     result = run_watch.fetch(123, "owner/repo")
     assert result is not None
-    assert run_watch.evaluate(result)[0] == "failed"
+    assert run_watch.evaluate(result)[0] is run_watch.EvalState.FAILED
     assert len(pages) == 1
 
 
@@ -357,7 +357,7 @@ def test_confirmed_failure_survives_run_completing_during_read(monkeypatch) -> N
     result = run_watch.fetch(123, "owner/repo")
     assert result is not None
     assert result["status"] == "completed"
-    assert run_watch.evaluate(result)[0] == "failed"
+    assert run_watch.evaluate(result)[0] is run_watch.EvalState.FAILED
 
 
 def test_enterprise_repo_host_is_preserved_explicitly_and_when_inferred(monkeypatch) -> None:
@@ -382,7 +382,7 @@ def test_enterprise_repo_host_is_preserved_explicitly_and_when_inferred(monkeypa
         run_watch._TERMINAL_RUNS.clear()
         result = run_watch.fetch(123, repo)
         assert result is not None
-        assert run_watch.evaluate(result) == ("success", [])
+        assert run_watch.evaluate(result) == (run_watch.EvalState.SUCCESS, [])
     assert len([args for args in calls if args[0] == "api" and "/jobs?" in args[2]]) == 2
 
 
@@ -494,7 +494,7 @@ def test_zero_step_cancelled_job_is_ignored_while_run_is_in_progress() -> None:
             _job("Cache Budget", "in_progress"),
         ],
     }
-    assert run_watch.evaluate(run) == ("pending", [])
+    assert run_watch.evaluate(run) == (run_watch.EvalState.PENDING, [])
 
 
 def test_zero_step_cancelled_job_with_only_queued_steps_is_ignored() -> None:
@@ -513,7 +513,7 @@ def test_zero_step_cancelled_job_with_only_queued_steps_is_ignored() -> None:
             _job("Cache Budget", "in_progress"),
         ],
     }
-    assert run_watch.evaluate(run) == ("pending", [])
+    assert run_watch.evaluate(run) == (run_watch.EvalState.PENDING, [])
 
 
 def test_wait_complete_keeps_waiting_past_cancelled_and_failed_jobs_until_completed(
@@ -550,9 +550,14 @@ def test_wait_complete_keeps_waiting_past_cancelled_and_failed_jobs_until_comple
             _job("slow-sibling", "completed", "success"),
         ],
     }
-    assert run_watch.evaluate(in_progress_cancelled)[0] == "failed"
-    assert run_watch.evaluate(in_progress_cancelled, wait_complete=True) == ("pending", [])
-    assert run_watch.evaluate(completed_cancelled, wait_complete=True)[0] == "failed"
+    assert run_watch.evaluate(in_progress_cancelled)[0] is run_watch.EvalState.FAILED
+    assert run_watch.evaluate(in_progress_cancelled, wait_complete=True) == (
+        run_watch.EvalState.PENDING,
+        [],
+    )
+    assert (
+        run_watch.evaluate(completed_cancelled, wait_complete=True)[0] is run_watch.EvalState.FAILED
+    )
 
     for flag in ("--wait-complete", "--until-completed"):
         samples = iter([in_progress_cancelled, in_progress_cancelled, completed_cancelled])
@@ -591,7 +596,7 @@ def test_wait_complete_fetch_waits_for_completed_status_before_reading_jobs(monk
     result = run_watch.fetch(123, "o/r", wait_complete=True)
     assert result is not None
     assert result["status"] == "in_progress"
-    assert run_watch.evaluate(result, wait_complete=True) == ("pending", [])
+    assert run_watch.evaluate(result, wait_complete=True) == (run_watch.EvalState.PENDING, [])
     assert api_calls == []
 
 

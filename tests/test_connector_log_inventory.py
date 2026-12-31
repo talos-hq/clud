@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from bench.connector_logs.inventory import (
+    Attribution,
     attribute_bridge,
     inventory_bridge,
     inventory_transcript,
@@ -12,7 +13,7 @@ from bench.connector_logs.inventory import (
     safe_error_labels,
     safe_http_status,
 )
-from ci.ci_types import JsonValue
+from tests.json_types import JsonValue
 
 
 def write_jsonl(path: Path, records: list[dict[str, JsonValue]]) -> None:
@@ -76,7 +77,7 @@ def test_inventory_attributes_bridge_without_emitting_raw_error_text(tmp_path: P
     bridge = inventory_bridge(bridge_path)
     attribute_bridge(bridge, [transcript], window_seconds=120)
     assert bridge.usable
-    assert bridge.attribution == "exact"
+    assert bridge.attribution is Attribution.EXACT
     assert bridge.providers == ["codex"]
     assert bridge.codes == {"context_length_exceeded": 1}
 
@@ -122,7 +123,7 @@ def test_unmatched_bridge_stays_unattributed(tmp_path: Path) -> None:
     bridge = inventory_bridge(bridge_path)
     attribute_bridge(bridge, [], window_seconds=120)
     assert not bridge.usable
-    assert bridge.attribution == "unattributed"
+    assert bridge.attribution is Attribution.UNATTRIBUTED
 
 
 def test_correlated_bridge_with_rust_test_process_is_rejected(tmp_path: Path) -> None:
@@ -145,7 +146,7 @@ def test_correlated_bridge_with_rust_test_process_is_rejected(tmp_path: Path) ->
     bridge = inventory_bridge(bridge_path)
     attribute_bridge(bridge, [transcript], window_seconds=120)
     assert not bridge.usable
-    assert bridge.attribution == "test_contaminated"
+    assert bridge.attribution is Attribution.TEST_CONTAMINATED
     assert bridge.contamination_reasons == ["rust_build_or_test_process"]
 
 

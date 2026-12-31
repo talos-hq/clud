@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from ci import refresh_model_contexts as producer
+from ci.ci_types import StrIntMap
 
 FIXTURE = Path(__file__).parent / "fixtures" / "openrouter_models_sample.json"
 ASSET = Path(__file__).parent.parent / "crates" / "clud-bin" / "assets" / "server-settings.json"
@@ -23,12 +24,16 @@ def _fixture_rows() -> list[dict]:
     return json.loads(FIXTURE.read_text(encoding="utf-8"))["data"]
 
 
+def _normalize(rows: list) -> StrIntMap:
+    return producer.normalize(producer.parse_rows(rows))
+
+
 def _asset_text() -> str:
     return ASSET.read_text(encoding="utf-8")
 
 
 def test_fixture_replay_normalizes_to_sorted_exact_windows() -> None:
-    windows = producer.normalize(_fixture_rows())
+    windows = _normalize(_fixture_rows())
     # The bug that motivated #1258: a 1M model the harness would otherwise
     # clamp to its 200k unknown-model default.
     assert windows["xiaomi/mimo-v2.6-flash"] == 1_048_576
@@ -37,7 +42,7 @@ def test_fixture_replay_normalizes_to_sorted_exact_windows() -> None:
     assert list(windows) == sorted(windows)
     assert all(isinstance(value, int) for value in windows.values())
     # Deterministic: replaying the same payload yields the same map.
-    assert producer.normalize(_fixture_rows()) == windows
+    assert _normalize(_fixture_rows()) == windows
 
 
 def test_normalize_rejects_malformed_rows() -> None:
@@ -56,12 +61,12 @@ def test_normalize_rejects_malformed_rows() -> None:
     ]
     for row in cases:
         with pytest.raises(producer.RefreshError):
-            producer.normalize([row])
+            _normalize([row])
     # A non-object row and a duplicate id also fail loudly.
     with pytest.raises(producer.RefreshError):
-        producer.normalize(["not-an-object"])
+        _normalize(["not-an-object"])
     with pytest.raises(producer.RefreshError):
-        producer.normalize([valid, dict(valid)])
+        _normalize([valid, dict(valid)])
 
 
 def test_rewrite_touches_only_its_section() -> None:
@@ -134,7 +139,7 @@ def test_main_exits_nonzero_on_an_empty_or_malformed_datasheet(monkeypatch, tmp_
     monkeypatch.setattr(producer, "ASSET_PATH", asset)
 
     for payload in ([], [{"id": "x/y", "context_length": None}]):
-        monkeypatch.setattr(producer, "fetch_rows", lambda payload=payload: payload)
+        monkeypatch.setattr(producer, "fetch_rows", lambda rows=payload: producer.parse_rows(rows))
         assert producer.main([]) != 0
     assert asset.read_text(encoding="utf-8") == _asset_text()  # untouched
 
@@ -158,7 +163,7 @@ def test_main_refreshes_then_reports_no_change(monkeypatch, tmp_path) -> None:
     asset = tmp_path / "server-settings.json"
     asset.write_text(original, encoding="utf-8")
     monkeypatch.setattr(producer, "ASSET_PATH", asset)
-    monkeypatch.setattr(producer, "fetch_rows", lambda: _fixture_rows())
+    monkeypatch.setattr(producer, "fetch_rows", lambda: producer.parse_rows(_fixture_rows()))
 
     assert producer.main([]) == 0
     written = asset.read_text(encoding="utf-8")
@@ -206,7 +211,7 @@ SERVED_WINDOW_ROWS: list[dict] = [
 
 
 def test_publishes_the_served_window_never_the_endpoint_maximum() -> None:
-    windows = producer.normalize(SERVED_WINDOW_ROWS)
+    windows = _normalize(SERVED_WINDOW_ROWS)
     assert windows["xiaomi/mimo-v2.6-flash"] == 1_048_576
     assert windows["z-ai/glm-4.7"] == 202_752
     assert windows["~anthropic/claude-sonnet-latest"] == 1_000_000
@@ -216,7 +221,7 @@ def test_publishes_the_served_window_never_the_endpoint_maximum() -> None:
 
 def test_top_provider_above_the_advertised_window_is_clamped_down() -> None:
     row = {"id": "a/b", "context_length": 131_072, "top_provider": {"context_length": 262_144}}
-    assert producer.normalize([row]) == {"a/b": 131_072}
+    assert _normalize([row]) == {"a/b": 131_072}
 
 
 def test_malformed_top_provider_fails_loudly() -> None:
@@ -230,4 +235,4 @@ def test_malformed_top_provider_fails_loudly() -> None:
     for top in bad_tops:
         row = {"id": "a/b", "context_length": 1_048_576, "top_provider": top}
         with pytest.raises(producer.RefreshError):
-            producer.normalize([row])
+            _normalize([row])

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import argparse
 import struct
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,7 +47,9 @@ def test_non_linux_runner_does_not_wrap_cargo(monkeypatch) -> None:
 
 def test_soldr_strategy_routes_linking_builds_through_blessed_surface() -> None:
     target = "x86_64-pc-windows-msvc"
-    assert xbuild.cargo_argv(["build", "--workspace", "--bins"], target, "soldr") == [
+    assert xbuild.cargo_argv(
+        ["build", "--workspace", "--bins"], target, xbuild.CrossStrategy.SOLDR
+    ) == [
         "soldr",
         "build",
         "--workspace",
@@ -61,7 +62,9 @@ def test_soldr_strategy_routes_linking_builds_through_blessed_surface() -> None:
 def test_soldr_strategy_routes_non_build_verbs_through_the_target_hook() -> None:
     """setup-soldr's target hooks (#648): `soldr cargo <verb> --target`."""
     target = "aarch64-apple-darwin"
-    assert xbuild.cargo_argv(["test", "--workspace", "--no-run"], target, "soldr") == [
+    assert xbuild.cargo_argv(
+        ["test", "--workspace", "--no-run"], target, xbuild.CrossStrategy.SOLDR
+    ) == [
         "soldr",
         "cargo",
         "test",
@@ -87,7 +90,7 @@ def test_gnu_linux_build_routes_through_the_blessed_soldr_surface() -> None:
     """soldr#2299: GNU/Linux is soldr-owned now, so its linking build goes
     through `soldr build`, never the zig cross."""
     target = "aarch64-unknown-linux-gnu"
-    argv = xbuild.cargo_argv(["build", "--workspace", "--bins"], target, "soldr")
+    argv = xbuild.cargo_argv(["build", "--workspace", "--bins"], target, xbuild.CrossStrategy.SOLDR)
     assert argv == ["soldr", "build", "--workspace", "--bins", "--target", target]
 
 
@@ -98,7 +101,7 @@ def test_gnu_linux_zigbuild_is_refused() -> None:
 
     for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
         with pytest.raises(ValueError, match="soldr"):
-            xbuild.cargo_argv(["build"], target, "zigbuild")
+            xbuild.cargo_argv(["build"], target, xbuild.CrossStrategy.ZIGBUILD)
 
 
 def test_static_musl_zigbuild_is_refused() -> None:
@@ -106,7 +109,7 @@ def test_static_musl_zigbuild_is_refused() -> None:
 
     for target in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"):
         with pytest.raises(ValueError, match="soldr"):
-            xbuild.cargo_argv(["build"], target, "zigbuild")
+            xbuild.cargo_argv(["build"], target, xbuild.CrossStrategy.ZIGBUILD)
 
 
 @pytest.mark.parametrize("profile", ["dev", "release"])
@@ -162,8 +165,11 @@ def test_static_musl_build_stages_one_verified_native_binary(
             or SimpleNamespace(returncode=0, stdout="clud 2.9.0\n", stderr="")
         ),
     )
-    args = argparse.Namespace(
-        target=target, strategy="soldr", profile=profile, defer_native_version_check=defer
+    args = xbuild.XbuildArgs(
+        target=target,
+        strategy=xbuild.CrossStrategy.SOLDR,
+        profile=xbuild.BuildProfile(profile),
+        defer_native_version_check=defer,
     )
     assert xbuild.cmd_standalone(args) == 0
     expected = ["soldr", "build", "-p", "clud", "--bin", "clud"]
@@ -207,7 +213,9 @@ def test_candidate_build_stages_exact_head_and_dev_binary(tmp_path, monkeypatch)
     commands = []
     monkeypatch.setattr(xbuild, "run", lambda argv, _env: commands.append(argv) or 0)
     monkeypatch.setattr(xbuild.process, "check_output", lambda *_args, **_kwargs: "a" * 40)
-    args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
+    args = xbuild.XbuildArgs(
+        target=target, strategy=xbuild.CrossStrategy.SOLDR, profile=xbuild.BuildProfile.DEV
+    )
 
     assert xbuild.cmd_candidate(args) == 0
     assert ["--features", "installer-ci-fixture"] == commands[0][6:8]
@@ -216,7 +224,7 @@ def test_candidate_build_stages_exact_head_and_dev_binary(tmp_path, monkeypatch)
     assert stripped_paths[0][1] == target
     assert stripped_paths[0][0].read_bytes() == stripped
     assert source.read_bytes() == original
-    args.profile = "release"
+    args = replace(args, profile=xbuild.BuildProfile.RELEASE)
     with pytest.raises(ValueError, match="dev"):
         xbuild.cmd_candidate(args)
 
@@ -257,8 +265,10 @@ def test_release_linux_wheel_env_sets_no_whisper_vars(monkeypatch) -> None:
         return 1
 
     monkeypatch.setattr(xbuild, "run", fake_run)
-    args = argparse.Namespace(
-        target="x86_64-unknown-linux-gnu", strategy="soldr", profile="release"
+    args = xbuild.XbuildArgs(
+        target="x86_64-unknown-linux-gnu",
+        strategy=xbuild.CrossStrategy.SOLDR,
+        profile=xbuild.BuildProfile.RELEASE,
     )
     assert xbuild.cmd_wheel(args) == 1
 
@@ -298,7 +308,9 @@ def test_release_wheel_stripping_receives_the_explicit_cross_target(monkeypatch,
     monkeypatch.setattr(wheel_repair, "repair_windows_gnu_wheel", lambda _wheel: None)
     monkeypatch.setattr(xbuild, "collect_debuginfo", lambda *_args: [])
 
-    args = argparse.Namespace(target=target, strategy="soldr", profile="release")
+    args = xbuild.XbuildArgs(
+        target=target, strategy=xbuild.CrossStrategy.SOLDR, profile=xbuild.BuildProfile.RELEASE
+    )
     assert xbuild.cmd_wheel(args) == 0
     assert stripped == [_StripCall(wheel, target)]
 
@@ -330,7 +342,9 @@ def test_windows_wheel_resolves_cargo_target_dir_for_binaries_and_companion(
         lambda _wheel, companion, _target, **_kw: seen.update(companion=companion),
     )
 
-    args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
+    args = xbuild.XbuildArgs(
+        target=target, strategy=xbuild.CrossStrategy.SOLDR, profile=xbuild.BuildProfile.DEV
+    )
     assert xbuild.cmd_wheel(args) == 0
     assert seen["target_dir"] == tmp_path / "build-output"
     assert seen["companion"] == tmp_path / "build-output" / target / "debug" / "clud-webterm.exe"
@@ -384,7 +398,9 @@ def test_cmd_wheel_skips_webterm_compile_on_verified_cache_hit(monkeypatch, tmp_
     monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
     monkeypatch.setattr(webterm_wheel, "add_companion", lambda *_args, **_kw: None)
 
-    args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
+    args = xbuild.XbuildArgs(
+        target=target, strategy=xbuild.CrossStrategy.SOLDR, profile=xbuild.BuildProfile.DEV
+    )
     assert xbuild.cmd_wheel(args) == 0
     assert commands == [], f"expected clud-webterm compile to be skipped, got {commands}"
     expected = tmp_path / "build-output" / target / "debug" / "clud-webterm.exe"
@@ -427,7 +443,9 @@ def test_cmd_wheel_honors_webterm_target_dir_override(monkeypatch, tmp_path) -> 
     monkeypatch.setattr(xbuild, "verify_wheel_modes", lambda _wheel: 0)
     monkeypatch.setattr(webterm_wheel, "add_companion", record_companion)
 
-    args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
+    args = xbuild.XbuildArgs(
+        target=target, strategy=xbuild.CrossStrategy.SOLDR, profile=xbuild.BuildProfile.DEV
+    )
     assert xbuild.cmd_wheel(args) == 0
     assert seen.webterm_cargo_target_dir == str(tmp_path / "off-tmpfs")
     assert seen.companion == tmp_path / "off-tmpfs" / target / "debug" / "clud-webterm.exe"
@@ -446,13 +464,13 @@ def test_no_soldr_cross_verb_falls_through_to_bare_cargo() -> None:
     """Every verb clud runs under the soldr strategy uses soldr's surface (#648)."""
     for target in ("aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "x86_64-apple-darwin"):
         for verb in (["clippy", "--workspace"], ["test", "--no-run"], ["test", "--doc"]):
-            argv = xbuild.cargo_argv(verb, target, "soldr")
+            argv = xbuild.cargo_argv(verb, target, xbuild.CrossStrategy.SOLDR)
             assert argv[:3] == ["soldr", "cargo", verb[0]], argv
             assert argv[-2:] == ["--target", target]
 
 
 def test_native_strategy_stays_on_plain_cargo() -> None:
-    argv = xbuild.cargo_argv(["clippy"], "x86_64-unknown-linux-gnu", "native")
+    argv = xbuild.cargo_argv(["clippy"], "x86_64-unknown-linux-gnu", xbuild.CrossStrategy.NATIVE)
     assert argv == ["cargo", "clippy", "--target", "x86_64-unknown-linux-gnu"]
 
 
@@ -492,7 +510,7 @@ def test_soldr_build_env_dedupes_prepared_windows_xwin_rustflags() -> None:
     prepared = "-C linker-flavor=lld-link -C link-arg=/LIBPATH:/opt/xwin/sdk/lib/um/x86_64"
     cleaned = xbuild._dedupe_soldr_build_env(
         "x86_64-pc-windows-msvc",
-        "soldr",
+        xbuild.CrossStrategy.SOLDR,
         {rustflags_key: prepared, "KEEP": "1"},
     )
     assert rustflags_key not in cleaned
@@ -501,7 +519,7 @@ def test_soldr_build_env_dedupes_prepared_windows_xwin_rustflags() -> None:
     # Non-soldr builds keep the prepared variable untouched.
     native = xbuild._dedupe_soldr_build_env(
         "x86_64-pc-windows-msvc",
-        "native",
+        xbuild.CrossStrategy.NATIVE,
         {rustflags_key: prepared},
     )
     assert native[rustflags_key] == prepared
@@ -587,9 +605,9 @@ def test_linux_x64_release_optimizes_for_wheel_size(monkeypatch) -> None:
 
     monkeypatch.setattr(ci.env, "build_env", lambda: {})
     key = "CARGO_PROFILE_RELEASE_OPT_LEVEL"
-    assert xbuild.build_env("x86_64-unknown-linux-gnu", "soldr")[key] == "s"
-    assert key not in xbuild.build_env("aarch64-unknown-linux-gnu", "soldr")
-    assert key not in xbuild.build_env("x86_64-unknown-linux-musl", "soldr")
+    assert xbuild.build_env("x86_64-unknown-linux-gnu", xbuild.CrossStrategy.SOLDR)[key] == "s"
+    assert key not in xbuild.build_env("aarch64-unknown-linux-gnu", xbuild.CrossStrategy.SOLDR)
+    assert key not in xbuild.build_env("x86_64-unknown-linux-musl", xbuild.CrossStrategy.SOLDR)
 
 
 def test_apple_release_builds_request_a_dsym(monkeypatch) -> None:
@@ -597,11 +615,13 @@ def test_apple_release_builds_request_a_dsym(monkeypatch) -> None:
 
     monkeypatch.setattr(ci.env, "build_env", lambda: {})
     assert (
-        xbuild.build_env("aarch64-apple-darwin", "soldr")["CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO"]
+        xbuild.build_env("aarch64-apple-darwin", xbuild.CrossStrategy.SOLDR)[
+            "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO"
+        ]
         == "packed"
     )
     assert "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO" not in xbuild.build_env(
-        "x86_64-unknown-linux-gnu", "soldr"
+        "x86_64-unknown-linux-gnu", xbuild.CrossStrategy.SOLDR
     )
 
 

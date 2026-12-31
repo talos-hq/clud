@@ -51,7 +51,7 @@ def test_runs_on_families_map_to_their_triples(ct, tmp_path: Path) -> None:
         "        os: [ubuntu-24.04, windows-latest, macos-latest, macos-13, ubuntu-24.04-arm,"
         " windows-11-arm]\n",
     )
-    assert _triples(ct.discover(repo)) == {
+    assert _triples(ct.discover(repo).to_wire()) == {
         "x86_64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
         "aarch64-apple-darwin",
@@ -68,8 +68,11 @@ def test_explicit_target_triples_and_the_host_exclusion(ct, tmp_path: Path) -> N
         "  - run: cargo check --target x86_64-pc-windows-msvc # from linux\n"
         "  # cargo check --target aarch64-apple-darwin is only a comment\n",
     )
-    assert _triples(ct.discover(repo)) == {"x86_64-unknown-linux-musl", "x86_64-pc-windows-msvc"}
-    assert _triples(ct.discover(repo, host="x86_64-unknown-linux-musl")) == {
+    assert _triples(ct.discover(repo).to_wire()) == {
+        "x86_64-unknown-linux-musl",
+        "x86_64-pc-windows-msvc",
+    }
+    assert _triples(ct.discover(repo, host="x86_64-unknown-linux-musl").to_wire()) == {
         "x86_64-pc-windows-msvc"
     }
 
@@ -82,7 +85,7 @@ def test_rust_toolchain_targets_count(ct, tmp_path: Path) -> None:
             'targets = ["aarch64-apple-darwin", "wasm32-unknown-unknown"]\n'
         ),
     )
-    result = ct.discover(repo)
+    result = ct.discover(repo).to_wire()
     assert _triples(result) == {"aarch64-apple-darwin"}
     assert result["skipped"] == [
         {
@@ -94,7 +97,7 @@ def test_rust_toolchain_targets_count(ct, tmp_path: Path) -> None:
 
 def test_a_triple_soldr_cannot_prepare_is_skipped_with_a_reason(ct, tmp_path: Path) -> None:
     repo = _repo(tmp_path, "steps:\n  - run: cargo check --target i686-pc-windows-gnu\n")
-    result = ct.discover(repo)
+    result = ct.discover(repo).to_wire()
     assert result["targets"] == []
     assert [s["triple"] for s in result["skipped"]] == ["i686-pc-windows-gnu"]
     assert result["skipped"][0]["reason"]
@@ -102,7 +105,7 @@ def test_a_triple_soldr_cannot_prepare_is_skipped_with_a_reason(ct, tmp_path: Pa
 
 def test_a_non_rust_repo_prints_one_line_and_no_stage(ct, tmp_path: Path, capsys) -> None:
     (tmp_path / "package.json").write_text("{}", encoding="utf-8")
-    assert ct.discover(tmp_path) == {"rust": False, "targets": [], "skipped": []}
+    assert ct.discover(tmp_path).to_wire() == {"rust": False, "targets": [], "skipped": []}
     assert ct.main(["--root", str(tmp_path)]) == ct.EXIT_OK
     assert capsys.readouterr().out.strip() == "not a Rust project"
 

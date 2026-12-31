@@ -11,14 +11,17 @@ import json
 import shlex
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
 import tomllib
 
 from ci import process
-from ci.ci_types import JsonValue
+from ci.ci_types import StrMap
+from ci.release_wire import parse_required_int, parse_required_str, parse_str
 
 
 @dataclass(frozen=True)
@@ -30,14 +33,29 @@ class ProjectMeta:
 @dataclass(frozen=True)
 class HttpIncludeResponse:
     status: int
-    headers: dict[str, JsonValue]
+    headers: StrMap
     body: str
+
+
+class RunStatus(Enum):
+    COMPLETED = "completed"
+    OTHER = "other"
+
+
+@dataclass(frozen=True)
+class RunState:
+    """A release run; ``conclusion`` is GitHub's text for the failure message."""
+
+    status: RunStatus
+    succeeded: bool
+    conclusion: str | None
+    html_url: str
 
 
 @dataclass(frozen=True)
 class RunLookup:
     etag: str | None
-    run: dict[str, JsonValue] | None
+    run: RunState | None
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -84,10 +102,44 @@ def run_capture_allow_failure(
     )
 
 
+def parse_project_meta(text: str) -> ProjectMeta:
+    """Decode the `[project]` name and version of a pyproject.toml."""
+    project = tomllib.loads(text)["project"]
+    return ProjectMeta(
+        name=parse_required_str(project["name"], "pyproject.toml project name"),
+        version=parse_required_str(project["version"], "pyproject.toml project version"),
+    )
+
+
+def parse_run_ids(raw: str) -> list[int]:
+    """Decode `gh run list --json databaseId`; no output means no runs."""
+    rows: object = json.loads(raw or "[]")
+    if not isinstance(rows, list):
+        raise ValueError("gh run list must return a list")
+    return [
+        parse_required_int(
+            row.get("databaseId") if isinstance(row, Mapping) else None, "run databaseId"
+        )
+        for row in rows
+    ]
+
+
+def parse_run_state(raw: str) -> RunState:
+    """Decode a GitHub Actions run object."""
+    doc: object = json.loads(raw)
+    if not isinstance(doc, Mapping):
+        raise ValueError("release run must be a mapping")
+    completed = doc.get("status") == RunStatus.COMPLETED.value
+    return RunState(
+        status=RunStatus.COMPLETED if completed else RunStatus.OTHER,
+        succeeded=doc.get("conclusion") == "success",
+        conclusion=parse_str(doc.get("conclusion")),
+        html_url=parse_str(doc.get("html_url")) or "",
+    )
+
+
 def read_project_meta() -> ProjectMeta:
-    with (ROOT / "pyproject.toml").open("rb") as handle:
-        project = tomllib.load(handle)["project"]
-    return ProjectMeta(name=project["name"], version=project["version"])
+    return parse_project_meta((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
 
 def detect_repo() -> str:
@@ -139,7 +191,7 @@ def trigger(repo: str, version: str) -> int:
             "databaseId",
         ]
     )
-    existing = {row["databaseId"] for row in json.loads(existing_raw or "[]")}
+    existing = set(parse_run_ids(existing_raw))
 
     run(
         [
@@ -173,9 +225,9 @@ def trigger(repo: str, version: str) -> int:
                 "databaseId,status",
             ]
         )
-        for row in json.loads(result or "[]"):
-            if row["databaseId"] not in existing:
-                return int(row["databaseId"])
+        for run_id in parse_run_ids(result):
+            if run_id not in existing:
+                return run_id
     raise SystemExit(f"timed out waiting for {RELEASE_WORKFLOW} to start")
 
 
@@ -185,7 +237,7 @@ def split_include(text: str) -> HttpIncludeResponse:
     lines = head.split("\n")
     parts = lines[0].split()
     status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-    headers: dict[str, JsonValue] = {}
+    headers = StrMap()
     for line in lines[1:]:
         name, sep, value = line.partition(":")
         if sep:
@@ -207,11 +259,7 @@ def read_run(repo: str, run_id: int, etag: str | None) -> RunLookup:
         return RunLookup(etag=etag, run=None)
     if parsed.status != 200:
         raise SystemExit(f"could not read run {run_id}: {result.stderr.strip() or parsed.status}")
-    raw_etag = parsed.headers.get("etag")
-    return RunLookup(
-        etag=str(raw_etag) if raw_etag is not None else None,
-        run=json.loads(parsed.body),
-    )
+    return RunLookup(etag=parsed.headers.get("etag"), run=parse_run_state(parsed.body))
 
 
 def wait_for_run(repo: str, run_id: int) -> None:
@@ -220,12 +268,9 @@ def wait_for_run(repo: str, run_id: int) -> None:
     while time.time() - started < RELEASE_WAIT_SEC:
         lookup = read_run(repo, run_id, etag)
         etag, state = lookup.etag, lookup.run
-        if state is not None and state.get("status") == "completed":
-            if state.get("conclusion") != "success":
-                raise SystemExit(
-                    f"release failed: {state.get('conclusion')} "
-                    f"{state.get('html_url', '')}".rstrip()
-                )
+        if state is not None and state.status is RunStatus.COMPLETED:
+            if not state.succeeded:
+                raise SystemExit(f"release failed: {state.conclusion} {state.html_url}".rstrip())
             log(f"  {RELEASE_WORKFLOW} completed in {int(time.time() - started)}s")
             return
         time.sleep(RELEASE_POLL_SEC)

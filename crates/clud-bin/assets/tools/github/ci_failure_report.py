@@ -26,7 +26,9 @@ import stat
 import sys
 import tempfile
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
+from typing import TypeAlias, TypedDict
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
@@ -44,6 +46,52 @@ ERROR = re.compile(
     r"^(?:error(?:\[E\d+\])?:|FAILED \S|FAIL\s+\[|E\s+\S|##\[error\]|Error:|Diff in )"
 )
 GENERIC = re.compile(r"^(?:error: could not compile|##\[error\]Process completed with exit code)")
+
+
+# Text shown as is, never compared.
+FreeText: TypeAlias = str
+
+
+class HostPlatform(Enum):
+    DARWIN = "darwin"
+    WINDOWS = "windows"
+    POSIX = "posix"
+
+
+class JobWire(TypedDict, total=False):
+    """GitHub's job record; unvalidated, so readers must tolerate missing fields."""
+
+    run_id: int
+    status: FreeText | None
+    conclusion: FreeText | None
+
+
+@dataclass(frozen=True)
+class JobMetadata:
+    run_id: int | None
+    status_text: str
+    completed: bool
+    failed: bool
+
+
+def parse_host_platform() -> HostPlatform:
+    if sys.platform == "darwin":
+        return HostPlatform.DARWIN
+    if os.name == "nt":
+        return HostPlatform.WINDOWS
+    return HostPlatform.POSIX
+
+
+def parse_job_metadata(raw: bytes) -> JobMetadata:
+    job: JobWire = json.loads(raw)
+    if not isinstance(job, dict):
+        return JobMetadata(run_id=None, status_text="None", completed=False, failed=False)
+    return JobMetadata(
+        run_id=job.get("run_id"),
+        status_text=str(job.get("status")),
+        completed=job.get("status") == "completed",
+        failed=job.get("conclusion") in ("failure", "cancelled", "timed_out", "startup_failure"),
+    )
 
 
 def clean(line: str) -> str:
@@ -217,10 +265,11 @@ def github_get(path: str, hostname: str | None = None) -> bytes:
         )
     except (OSError, TimeoutError, TimeoutExpired) as exc:
         raise RuntimeError(f"GitHub request failed: {exc}") from exc
-    if b"clud: gh read broker: rate-limit reserve" in (result.stderr or b""):
+    stderr: bytes = result.stderr or b""
+    if b"clud: gh read broker: rate-limit reserve" in stderr:
         raise RuntimeError("GitHub broker returned stale data; retry later")
     if result.returncode != 0:
-        message = (result.stderr or b"").decode("utf-8", "replace").strip()
+        message = stderr.decode("utf-8", "replace").strip()
         raise RuntimeError(f"GitHub request failed: {message[:500]}")
     return result.stdout or b""
 
@@ -240,7 +289,7 @@ def github_download(path: str, destination: Path, hostname: str | None) -> None:
         )
     except (OSError, TimeoutError, TimeoutExpired) as exc:
         raise RuntimeError(f"GitHub log request failed: {exc}") from exc
-    stderr = result.stderr or b""
+    stderr: bytes = result.stderr or b""
     if b"clud: gh read broker: rate-limit reserve" in stderr:
         raise RuntimeError("GitHub broker returned stale data; retry later")
     if result.returncode != 0:
@@ -259,7 +308,7 @@ def quote_path(path: Path, windows: bool | None = None) -> str:
     value = str(path)
     safe_display_path(path)
     if windows is None:
-        windows = os.name == "nt"
+        windows = parse_host_platform() is HostPlatform.WINDOWS
     if windows:
         if any(c in value for c in '%!"&|<>^$`'):
             raise ValueError("artifact path contains unsupported Windows shell characters")
@@ -277,9 +326,10 @@ def check_ancestor(info) -> None:
 
 
 def platform_check() -> None:
-    if sys.platform == "darwin":
+    platform = parse_host_platform()
+    if platform is HostPlatform.DARWIN:
         raise ValueError("macOS artifact ACL verification is not available yet")
-    if os.name == "nt":
+    if platform is HostPlatform.WINDOWS:
         raise ValueError("Windows artifact privacy verification is not available yet")
 
 
@@ -435,12 +485,12 @@ def read_job(repo: str, run: int, job: int) -> JobLogTarget:
     if run < 1 or job < 1:
         raise ValueError("run and job IDs must be positive")
     path = f"repos/{owner_repo}/actions/jobs/{job}"
-    metadata = json.loads(github_get(path, host) if host else github_get(path))
-    if not isinstance(metadata, dict) or metadata.get("run_id") != run:
+    metadata = parse_job_metadata(github_get(path, host) if host else github_get(path))
+    if metadata.run_id != run:
         raise ValueError("job does not belong to the requested run")
-    if metadata.get("status") != "completed":
-        raise ValueError(f"job status is {metadata.get('status')!s}; log may be incomplete")
-    if metadata.get("conclusion") not in ("failure", "cancelled", "timed_out", "startup_failure"):
+    if not metadata.completed:
+        raise ValueError(f"job status is {metadata.status_text}; log may be incomplete")
+    if not metadata.failed:
         raise ValueError("job is not a completed failed job")
     return JobLogTarget(path + "/logs", host)
 
@@ -452,7 +502,7 @@ def nonempty_log(stream) -> bool:
     return False
 
 
-def print_unsaved(log_path: str, host: str | None, reason: str) -> int:
+def print_unsaved(log_path: str, host: str | None, reason: FreeText) -> int:
     """No safe directory for the raw log: print the report on stdout (#3333).
 
     A chaperone whose role caps refuse `gh api` has no other way to read a

@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from ci.ci_types import JsonValue
+from tests.json_types import JsonValue
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "crates/clud-bin/assets/workflows/grind-coord.js"
@@ -45,6 +45,18 @@ def _linter():
 
 
 LW = _linter()
+
+
+def _parsed(args: dict[str, JsonValue]) -> Any:
+    return LW.parse_args(json.dumps(args))
+
+
+def _simulate_raw(tmp_path: Path, args: dict[str, JsonValue], sc: Any) -> dict:
+    return json.loads(LW.run_harness(shutil.which("node"), TEMPLATE, _parsed(args), sc, tmp_path))
+
+
+def _check(args: dict[str, JsonValue], sc: Any, run: dict) -> list[Any]:
+    return LW.check_trace(_parsed(args), sc, LW.parse_run(json.dumps(run)))
 
 
 def _args(**extra: JsonValue) -> dict[str, JsonValue]:
@@ -70,15 +82,14 @@ def _args(**extra: JsonValue) -> dict[str, JsonValue]:
 
 
 def _lint(script: Path, args: dict[str, JsonValue], only: list[str] | None = None) -> list[Any]:
-    findings, ran = LW.lint(script, args, only)
+    findings, ran = LW.lint(script, _parsed(args), only)
     assert ran
     return findings
 
 
 def _sim(tmp_path: Path, args: dict[str, JsonValue], scenario: str = "happy") -> dict:
-    pol = LW.Policy.of(args)
-    sc = next(s for s in LW.scenarios(args, pol) if s.name == scenario)
-    return LW.simulate(shutil.which("node"), TEMPLATE, args, sc, tmp_path)
+    sc = next(s for s in LW.scenarios(_parsed(args)) if s.name == scenario)
+    return _simulate_raw(tmp_path, args, sc)
 
 
 def _labels(run: dict) -> list[str]:
@@ -263,13 +274,13 @@ def test_fixups_run_in_the_central_checkout_before_new_tasks(tmp_path: Path) -> 
     labels = _labels(run)
     # Every runnable task went red once, and each got exactly one fixup, all
     # through the central checkout (one worker-type agent at a time).
-    runnable = [str(t["id"]) for t in LW.runnable(args)]
+    runnable = [t.id for t in LW.runnable(_parsed(args))]
     assert sorted(lab for lab in labels if lab.startswith("fixup:")) == sorted(
         f"fixup:{t}#1" for t in runnable
     )
     # The trace check owns the ordering rule (GS104) and exclusivity (GS102).
-    sc = next(s for s in LW.scenarios(args, LW.Policy.of(args)) if s.name == "fix_while_producing")
-    assert LW.check_trace(args, LW.Policy.of(args), sc, run) == []
+    sc = next(s for s in LW.scenarios(_parsed(args)) if s.name == "fix_while_producing")
+    assert _check(args, sc, run) == []
 
 
 def test_human_gate_and_its_dependents_wait(tmp_path: Path) -> None:
@@ -291,12 +302,11 @@ def test_critical_path_head_starts_first(tmp_path: Path) -> None:
 def test_failed_worker_blocks_only_its_dependents(tmp_path: Path) -> None:
     args = _args()
     args["tasks"] = [{"id": "a"}, {"id": "b", "after": ["a"]}, {"id": "c"}]
-    pol = LW.Policy.of(args)
-    sc = LW.Scenario("a_fails", "", {}, {"a": "failed"})
-    run = LW.simulate(shutil.which("node"), TEMPLATE, args, sc, tmp_path)
+    sc = LW.Scenario("a_fails", "", {"a": LW.MockAnswers(worker="failed")})
+    run = _simulate_raw(tmp_path, args, sc)
     by_task = {t["task"]: t["status"] for t in run["result"]["tasks"]}
     assert by_task == {"a": "failed", "b": "blocked", "c": "merged"}
-    assert LW.check_trace(args, pol, sc, run) == []
+    assert _check(args, sc, run) == []
 
 
 def test_feature_branch_mode_targets_the_feature_and_opens_the_final_pr(tmp_path: Path) -> None:
@@ -343,7 +353,7 @@ def test_cli_reports_ok_and_json(tmp_path: Path) -> None:
 
 
 def _run(tmp_path: Path, args: dict[str, JsonValue], sc: Any) -> dict:
-    run = LW.simulate(shutil.which("node"), TEMPLATE, args, sc, tmp_path)
+    run = _simulate_raw(tmp_path, args, sc)
     assert "error" not in run, run["error"]
     return run
 
@@ -353,37 +363,44 @@ def _chain_args() -> dict[str, JsonValue]:
 
 
 def test_open_covering_pr_blocks_dependents_until_it_merges(tmp_path: Path) -> None:
-    run = _run(tmp_path, _chain_args(), LW.Scenario("open", "", {}, {"a": "covered"}))
+    run = _run(
+        tmp_path, _chain_args(), LW.Scenario("open", "", {"a": LW.MockAnswers(worker="covered")})
+    )
     by_task = {t["task"]: t["status"] for t in run["result"]["tasks"]}
     assert by_task == {"a": "covered_open", "b": "blocked", "c": "merged"}
     assert "work:b" not in _labels(run)
 
 
 def test_merged_covering_pr_releases_dependents(tmp_path: Path) -> None:
-    run = _run(tmp_path, _chain_args(), LW.Scenario("merged", "", {}, {"a": "covered_merged"}))
+    run = _run(
+        tmp_path,
+        _chain_args(),
+        LW.Scenario("merged", "", {"a": LW.MockAnswers(worker="covered_merged")}),
+    )
     assert "work:b" in _labels(run)
 
 
 def test_a_fixup_with_nothing_to_change_is_not_repeated(tmp_path: Path) -> None:
     args = _chain_args()
     sc = LW.Scenario(
-        "nc", "", {"a": ["red_check", "red_check", "merged"]}, fixup={"a": "no_change"}
+        "nc",
+        "",
+        {"a": LW.MockAnswers(chaperone=("red_check", "red_check", "merged"), fixup="no_change")},
     )
     run = _run(tmp_path, args, sc)
     assert [lab for lab in _labels(run) if lab.startswith("fixup:")] == ["fixup:a#1"]
     by_task = {t["task"]: t["status"] for t in run["result"]["tasks"]}
     assert by_task["a"] == "merged"
-    assert LW.check_trace(args, LW.Policy.of(args), sc, run) == []
+    assert _check(args, sc, run) == []
 
 
 def test_a_checkout_that_stays_dirty_halts_central_work_and_still_reports(tmp_path: Path) -> None:
     args = _chain_args()
-    sc = LW.Scenario("dirty", "", {}, {}, ["a"])
-    sc.__dict__["stuck_dirty"] = True
+    sc = LW.Scenario("dirty", "", {}, ["a"], stuck_dirty=True)
     run = _run(tmp_path, args, sc)
     labels = _labels(run)
     cleanups = [lab for lab in labels if lab.startswith("cleanup:")]
-    assert len(cleanups) == LW.Policy.of(args).max_cleanups + 1
+    assert len(cleanups) == _parsed(args).policy.max_cleanups + 1
     # Nothing central runs after the last cleanup, but a's chaperone drains.
     after = labels[labels.index(cleanups[-1]) + 1 :]
     assert not [lab for lab in after if lab.startswith(("work:", "fixup:"))]
@@ -393,5 +410,5 @@ def test_a_checkout_that_stays_dirty_halts_central_work_and_still_reports(tmp_pa
 
 
 def test_null_policy_values_use_the_defaults() -> None:
-    pol = LW.Policy.of({"policy": {"maxInFlight": None, "maxFixups": None}})
+    pol = _parsed({"policy": {"maxInFlight": None, "maxFixups": None}}).policy
     assert (pol.max_in_flight, pol.max_fixups) == (6, 3)

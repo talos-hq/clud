@@ -17,8 +17,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from ci.ci_types import JsonValue
-
 REPO = Path(__file__).resolve().parents[1]
 REGISTRY = REPO / "docs" / "env.json"
 MODULE = REPO / "src" / "clud" / "_env_keys.py"
@@ -63,17 +61,17 @@ def python_spellable(name: str) -> bool:
 
 
 def parse_registry(raw_json: str) -> EnvRegistry:
-    raw = cast(JsonValue, json.loads(raw_json))
+    raw: object = json.loads(raw_json)
     if not isinstance(raw, dict):
         raise ValueError("docs/env.json root must be a JSON object")
-    raw_keys = raw.get("keys")
+    raw_keys = cast(dict[object, object], raw).get("keys")
     if not isinstance(raw_keys, list):
         raise ValueError("docs/env.json must contain a 'keys' list")
     names: list[str] = []
-    for entry in raw_keys:
+    for entry in cast(list[object], raw_keys):
         if not isinstance(entry, dict):
             raise ValueError("each docs/env.json entry must be a JSON object")
-        name = entry.get("name")
+        name = cast(dict[object, object], entry).get("name")
         if not isinstance(name, str):
             raise ValueError("each docs/env.json entry must have a string 'name'")
         names.append(name)

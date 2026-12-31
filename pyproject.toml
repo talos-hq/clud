@@ -101,10 +101,11 @@ test = [
 ]
 dev = [
     { include-group = "test" },
-    # pyrighter v0.4.0 adds AST safety rules (subprocess encoding, os.system,
+    # pyrighter v0.6.0 catches uniform record dicts and dict-keyed stringly
+    # comparisons (v0.5.0); v0.4.0 added AST safety rules (subprocess encoding, os.system,
     # space-joined CLI args, KeyboardInterrupt handling, file length, etc.) on
     # top of v0.3.0's `**/.*` auto-exclude fix.
-    "pyrighter @ https://github.com/forge-ci/pyrighter/releases/download/v0.4.0/pyrighter-0.4.0-py3-none-any.whl",
+    "pyrighter @ https://github.com/forge-ci/pyrighter/releases/download/v0.6.0/pyrighter-0.6.0-py3-none-any.whl",
     "cmake>=3.26",
 ]
 # soldr is intentionally NOT a Python dev dep — install it via ./install
@@ -176,6 +177,9 @@ markers = [
 typeCheckingMode = "basic"
 pythonVersion = "3.11"
 reportMatchNotExhaustive = "error"
+# `object` parameters and returns hide dict and string payloads from the
+# typed-record rules above; name the type or narrow it in a `parse_*` edge.
+reportUntypedObjectSignature = "error"
 include = [
     "src",
     "ci",

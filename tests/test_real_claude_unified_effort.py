@@ -20,9 +20,10 @@ from typing import ClassVar
 
 import pytest
 
-from ci.ci_types import EnvDict, JsonValue, StrMap
+from ci.ci_types import EnvDict, StrMap
 from ci.platforms import IS_WINDOWS
 from tests import process
+from tests.json_types import JsonValue
 
 DISCOVERY_ID = "clud-claude-codex-terra"
 EFFORTS = ("low", "high", "xhigh", "max")

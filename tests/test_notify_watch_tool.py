@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -44,14 +45,14 @@ def test_emit_dedupes_by_key_across_reloads(base) -> None:
     watch.save_state(base, data)
     data = watch.load_state(base)
     assert watch.emit(base, data, "pr-merged", "o/r#1", "x", "pr-merged:o/r#1:abc") is None
-    assert [e["seq"] for e in watch.read_events(base)] == [1]
+    assert [e.seq for e in watch.read_events(base)] == [1]
 
 
 def test_seen_set_is_bounded(base) -> None:
     data = watch.load_state(base)
-    data["seen"] = [f"k{i}" for i in range(watch.SEEN_LIMIT + 50)]
+    data.seen = [f"k{i}" for i in range(watch.SEEN_LIMIT + 50)]
     watch.save_state(base, data)
-    assert len(watch.load_state(base)["seen"]) == watch.SEEN_LIMIT
+    assert len(watch.load_state(base).seen) == watch.SEEN_LIMIT
 
 
 def test_since_prints_only_newer_events_and_cursor(base, capsys) -> None:
@@ -69,15 +70,19 @@ def test_parse_pty_running_stops_at_api_table() -> None:
     assert watch.parse_pty_running(text) == {"sess-1-10"}
 
 
+def _record(raw):
+    return watch.parse_session(json.dumps(raw).encode())
+
+
 def test_session_verdict_reads_latest_sealed_turn() -> None:
     record = {
         "state": "idle",
         "turns": [{"id": "t1", "state": "completed", "disposition": "exit_0"}],
         "events": [{"turn_id": "t1", "data": {"result": "all done"}}],
     }
-    assert watch.session_verdict(record) == watch.SessionTurn("t1", "exit_0", "all done")
+    assert watch.session_verdict(_record(record)) == watch.SessionTurn("t1", "exit_0", "all done")
     record["turns"][0]["state"] = "running"
-    assert watch.session_verdict(record) is None
+    assert watch.session_verdict(_record(record)) is None
 
 
 def _pr(**kw):
@@ -89,36 +94,38 @@ def _pr(**kw):
         "commits": {"nodes": []},
     }
     pr.update(kw)
-    return pr
+    return watch.parse_pull_request(json.dumps({"data": {"repository": {"pullRequest": pr}}}))
 
 
 def kinds(evs):
-    return [e.event_type for e in evs]
+    return [e.event_type.to_wire() for e in evs]
 
 
 def test_pr_transitions_queue_eject_merge_and_timeout() -> None:
     entry = {"state": "QUEUED", "enqueuedAt": "2026-01-01T00:00:00Z"}
     now = watch.datetime.fromisoformat("2026-01-01T00:10:00+00:00").timestamp()
-    assert kinds(watch.pr_transitions("o/r#1", _pr(mergeQueueEntry=entry), {}, now, 3600)) == [
-        "pr-queued"
-    ]
+    assert kinds(
+        watch.pr_transitions("o/r#1", _pr(mergeQueueEntry=entry), watch.PrWatch(), now, 3600)
+    ) == ["pr-queued"]
     late = now + 3600
-    assert kinds(watch.pr_transitions("o/r#1", _pr(mergeQueueEntry=entry), {}, late, 3600)) == [
+    assert kinds(
+        watch.pr_transitions("o/r#1", _pr(mergeQueueEntry=entry), watch.PrWatch(), late, 3600)
+    ) == [
         "pr-queued",
         "checks-timed-out",
     ]
-    ejected = watch.pr_transitions("o/r#1", _pr(), {"enqueued_at": entry["enqueuedAt"]}, now, 3600)
+    ejected = watch.pr_transitions("o/r#1", _pr(), watch.PrWatch(entry["enqueuedAt"]), now, 3600)
     assert kinds(ejected) == ["pr-ejected"]
     merged = watch.pr_transitions(
-        "o/r#1", _pr(merged=True, mergeCommit={"oid": "abc"}), {}, now, 3600
+        "o/r#1", _pr(merged=True, mergeCommit={"oid": "abc"}), watch.PrWatch(), now, 3600
     )
     assert merged[0].key == "pr-merged:o/r#1:abc"
 
 
 def test_pr_failed_keyed_by_head_sha() -> None:
     pr = _pr(commits={"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]})
-    (event,) = watch.pr_transitions("o/r#2", pr, {}, 0, 3600)
-    assert event.event_type == "pr-failed"
+    (event,) = watch.pr_transitions("o/r#2", pr, watch.PrWatch(), 0, 3600)
+    assert event.event_type is watch.WatchKind.PR_FAILED
     assert event.key.endswith("h" * 40)
 
 
@@ -128,11 +135,11 @@ def test_unknown_session_and_dead_daemon_are_error_events(base, monkeypatch) -> 
 
     monkeypatch.setattr(watch, "daemon_info", down)
     data = watch.load_state(base)
-    data["sessions"]["sess-x"] = {}
+    data.sessions["sess-x"] = watch.SessionWatch()
     assert watch.poll_sessions(base, data).errored
     (event,) = watch.read_events(base)
-    assert event["kind"] == "error"
-    assert "connection refused" in event["detail"]
+    assert event.kind == "error"
+    assert "connection refused" in event.detail
 
 
 def test_bad_pr_subject_is_rejected() -> None:
@@ -143,13 +150,13 @@ def test_bad_pr_subject_is_rejected() -> None:
 def test_missing_telegram_credentials_is_a_loud_error(base) -> None:
     data = watch.load_state(base)
     assert watch.deliver(base, data, watch.TelegramCreds("", "")) is True
-    assert watch.read_events(base)[0]["subject"] == "config"
+    assert watch.read_events(base)[0].subject == "config"
 
 
 def _session_daemon(monkeypatch, record):
     monkeypatch.setattr(watch, "daemon_info", lambda: watch.DaemonApi("http://x", "t"))
     monkeypatch.setattr(watch, "pty_running_ids", set)
-    monkeypatch.setattr(watch, "fetch_session", lambda *_: record)
+    monkeypatch.setattr(watch, "fetch_session", lambda *_: _record(record))
 
 
 def _running(cursor=5):
@@ -170,23 +177,23 @@ def _advance_clock(monkeypatch, minutes):
 def test_frozen_session_emits_exactly_one_stall(base, monkeypatch) -> None:
     _session_daemon(monkeypatch, _running())
     data = watch.load_state(base)
-    data["sessions"]["sess-s"] = {"label": "agent"}
+    data.sessions["sess-s"] = watch.SessionWatch(label="agent")
     watch.poll_sessions(base, data, 10)
     assert watch.read_events(base) == []
     _advance_clock(monkeypatch, 11)
     for _ in range(3):
         watch.poll_sessions(base, data, 10)
     (event,) = watch.read_events(base)
-    assert event["kind"] == "session-stalled"
-    assert event["minutes_idle"] >= 10
-    assert "crates.io zccache" in event["detail"]
+    assert event.kind == "session-stalled"
+    assert json.loads(event.json_text)["minutes_idle"] >= 10
+    assert "crates.io zccache" in event.detail
 
 
 def test_stall_fires_again_after_progress_resumes(base, monkeypatch) -> None:
     record = _running()
     _session_daemon(monkeypatch, record)
     data = watch.load_state(base)
-    data["sessions"]["sess-s"] = {}
+    data.sessions["sess-s"] = watch.SessionWatch()
     watch.poll_sessions(base, data, 10)
     _advance_clock(monkeypatch, 11)
     watch.poll_sessions(base, data, 10)
@@ -196,8 +203,8 @@ def test_stall_fires_again_after_progress_resumes(base, monkeypatch) -> None:
     _advance_clock(monkeypatch, 25)
     watch.poll_sessions(base, data, 10)
     events = watch.read_events(base)
-    assert [e["kind"] for e in events] == ["session-stalled"] * 2
-    assert events[0]["key"] != events[1]["key"]
+    assert [e.kind for e in events] == ["session-stalled"] * 2
+    assert json.loads(events[0].json_text)["key"] != json.loads(events[1].json_text)["key"]
 
 
 def _finished(state, disposition):
@@ -218,14 +225,14 @@ def _finished(state, disposition):
 def test_terminal_outcomes_are_distinct(base, monkeypatch, state, disposition, kind, phrase):
     _session_daemon(monkeypatch, _finished(state, disposition))
     data = watch.load_state(base)
-    data["sessions"]["sess-k"] = {}
+    data.sessions["sess-k"] = watch.SessionWatch()
     watch.poll_sessions(base, data)
     (event,) = watch.read_events(base)
-    assert event["kind"] == kind
-    assert event["ok"] is (kind == "session-sealed")
-    assert event["disposition"] == disposition
-    assert phrase in event["detail"]
-    assert "sess-k" not in data["sessions"]
+    assert event.kind == kind
+    assert event.ok is (kind == "session-sealed")
+    assert json.loads(event.json_text)["disposition"] == disposition
+    assert phrase in event.detail
+    assert "sess-k" not in data.sessions
 
 
 def test_cursor_pages_over_new_kinds(base, capsys) -> None:
@@ -238,3 +245,29 @@ def test_cursor_pages_over_new_kinds(base, capsys) -> None:
     assert [e.get("kind") for e in lines[:-1]] == ["session-terminated", "session-sealed"]
     assert lines[0]["ok"] is False
     assert lines[-1] == {"cursor": 3}
+
+
+def test_state_file_and_list_keep_their_wire_format(base, capsys) -> None:
+    stored = {
+        "prs": {"o/r#1": {"enqueued_at": None}},
+        "seen": ["k"],
+        "seq": 7,
+        "sessions": {
+            "sess-a": {
+                "added": 1.5,
+                "label": "",
+                "progress_at": 2.0,
+                "progress_mark": "5:5",
+                "seen_running": True,
+            },
+            "sess-b": {"added": 2.5, "label": "b"},
+        },
+        "telegram_cursor": 3,
+    }
+    text = json.dumps(stored, indent=1, sort_keys=True)
+    (base / "state.json").write_text(text, encoding="utf-8")
+    watch.save_state(base, watch.load_state(base))
+    assert (base / "state.json").read_text(encoding="utf-8") == text
+    assert watch.main(["list"]) == 0
+    listed = {key: stored[key] for key in ("seq", "sessions", "prs")}
+    assert capsys.readouterr().out == json.dumps(listed, indent=1) + "\n"

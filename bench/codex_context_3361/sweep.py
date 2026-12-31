@@ -14,7 +14,7 @@ import shutil
 import tempfile
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -32,9 +32,26 @@ from bench.codex_context_3361.fixtures import (
     trace_tool_burst_jump,
     trace_usage_drop_3351,
 )
-from ci.ci_types import EnvDict, JsonValue
+from bench.codex_context_3361.wire import (
+    CaseResultWire,
+    DiscoveryPage,
+    DiscoveryRow,
+    ErrorBody,
+    FileArguments,
+    MessageBody,
+    MessageDelta,
+    MessagesFrame,
+    MessagesUsage,
+    RequestKind,
+    RequestRecordWire,
+    StopReason,
+    SweepCaseWire,
+    SweepMode,
+    SweepReportWire,
+)
+from ci.ci_types import EnvDict
 
-CODEX_DISCOVERY_ROWS = [
+CODEX_DISCOVERY_ROWS: list[DiscoveryRow] = [
     {"id": "clud-claude-codex-astra", "display_name": "Codex · gpt-6.3-astra", "type": "model"},
     {"id": "clud-claude-codex-sol", "display_name": "Codex · gpt-6.2-sol", "type": "model"},
     {"id": "clud-claude-codex-terra", "display_name": "Codex · gpt-6.1-terra", "type": "model"},
@@ -47,7 +64,7 @@ CODEX_DISCOVERY_ROWS = [
 @dataclass
 class RequestRecord:
     seq: int
-    kind: str
+    kind: RequestKind
     model: str
     max_tokens: int | None
     effort: str | None
@@ -62,6 +79,26 @@ class RequestRecord:
     status: int
     oracle_over_budget: bool
     message_guard_rejected: bool
+
+    def to_wire(self) -> RequestRecordWire:
+        return {
+            "seq": self.seq,
+            "kind": self.kind.to_wire(),
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "effort": self.effort,
+            "message_count": self.message_count,
+            "tool_count": self.tool_count,
+            "body_bytes": self.body_bytes,
+            "has_thinking": self.has_thinking,
+            "has_context_management": self.has_context_management,
+            "returned_input_tokens": self.returned_input_tokens,
+            "returned_cached_tokens": self.returned_cached_tokens,
+            "returned_output_tokens": self.returned_output_tokens,
+            "status": self.status,
+            "oracle_over_budget": self.oracle_over_budget,
+            "message_guard_rejected": self.message_guard_rejected,
+        }
 
 
 @dataclass
@@ -79,6 +116,22 @@ class SweepCase:
     output_cap: int | None = None
     true_inputs: tuple[int, ...] = ()
 
+    def to_wire(self) -> SweepCaseWire:
+        return {
+            "case_id": self.case_id,
+            "model": self.model,
+            "max_context_tokens": self.max_context_tokens,
+            "auto_compact_window": self.auto_compact_window,
+            "autocompact_pct_override": self.autocompact_pct_override,
+            "disable_auto_compact": self.disable_auto_compact,
+            "effort": self.effort,
+            "trace_name": self.trace_name,
+            "oracle_budget": self.oracle_budget,
+            "message_guard": self.message_guard,
+            "output_cap": self.output_cap,
+            "true_inputs": list(self.true_inputs),
+        }
+
 
 @dataclass(frozen=True)
 class HttpPayload:
@@ -93,38 +146,96 @@ class MatrixCase:
     fixture: TraceFixture
 
 
-def _classify_request(payload: dict[str, JsonValue]) -> str:
-    tools = payload.get("tools")
-    raw_messages = payload.get("messages")
-    messages = raw_messages if isinstance(raw_messages, list) else []
-    last_text = _extract_text(messages[-1]) if messages else ""
-    lower = last_text.lower()
-    if "summarize" in lower and (
-        "conversation" in lower or "compact" in lower or "text only" in lower
-    ):
-        return "compact_summary"
-    if isinstance(tools, list) and len(tools) == 0 and "thinking" not in payload:
-        return "side_call"
-    return "main"
+@dataclass(frozen=True)
+class MessagesRequest:
+    """The parts of a ``/v1/messages`` body the synthetic server reacts to."""
+
+    kind: RequestKind
+    model: str
+    max_tokens: int | None
+    effort: str | None
+    message_count: int
+    tool_count: int
+    body_bytes: int
+    has_thinking: bool
+    has_context_management: bool
+    stream: bool
 
 
-def _extract_text(msg: Any) -> str:
+@dataclass(frozen=True)
+class Reply:
+    """What the server answers: a Read call on ``tool_file``, or ``text``."""
+
+    sample: UsageSample
+    text: str = ""
+    tool_file: str | None = None
+    call_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PreCompactEvent:
+    seq: int
+    main_turns: int
+    last_reported_total: int
+    reactive_after_error: bool
+
+
+@dataclass(frozen=True)
+class HookEvent:
+    seq: int
+    main_turns: int
+
+
+def parse_message_text(msg: object) -> str:
     if not isinstance(msg, dict):
         return ""
     content = msg.get("content")
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts = []
-        for block in content:
-            if isinstance(block, dict) and isinstance(block.get("text"), str):
-                parts.append(block["text"])
-        return " ".join(parts)
+        texts = (block.get("text") for block in content if isinstance(block, dict))
+        return " ".join(text for text in texts if isinstance(text, str))
     return ""
 
 
-def _sse_frame(event: str, body: dict[str, JsonValue]) -> bytes:
-    return f"event: {event}\ndata: {json.dumps(body)}\n\n".encode()
+def parse_request_kind(last_text: str, *, side_call: bool) -> RequestKind:
+    lower = last_text.lower()
+    if "summarize" in lower and (
+        "conversation" in lower or "compact" in lower or "text only" in lower
+    ):
+        return RequestKind.COMPACT_SUMMARY
+    return RequestKind.SIDE_CALL if side_call else RequestKind.MAIN
+
+
+def parse_messages_request(raw: bytes) -> MessagesRequest:
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("expected a JSON object")
+    raw_tools, raw_messages = payload.get("tools"), payload.get("messages")
+    messages = raw_messages if isinstance(raw_messages, list) else []
+    max_tokens, out_cfg = payload.get("max_tokens"), payload.get("output_config")
+    effort = out_cfg.get("effort") if isinstance(out_cfg, dict) else None
+    return MessagesRequest(
+        kind=parse_request_kind(
+            parse_message_text(messages[-1]) if messages else "",
+            side_call=raw_tools == [] and "thinking" not in payload,
+        ),
+        model=str(payload.get("model", "")),
+        max_tokens=max_tokens
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool)
+        else None,
+        effort=effort if isinstance(effort, str) else None,
+        message_count=len(messages),
+        tool_count=len(raw_tools) if isinstance(raw_tools, list) else 0,
+        body_bytes=len(raw),
+        has_thinking="thinking" in payload,
+        has_context_management="context_management" in payload,
+        stream=bool(payload.get("stream", True)),
+    )
+
+
+def _sse_frame(body: MessagesFrame) -> bytes:
+    return f"event: {body['type']}\ndata: {json.dumps(body)}\n\n".encode()
 
 
 def _build_sse_response(
@@ -136,7 +247,7 @@ def _build_sse_response(
     call_id: str | None,
     text: str,
 ) -> bytes:
-    start_usage: dict[str, JsonValue] = {"input_tokens": 0, "output_tokens": 0}
+    start_usage: MessagesUsage = {"input_tokens": 0, "output_tokens": 0}
     if sample.usage_on_start and not sample.omit_usage:
         start_usage = {
             "input_tokens": 0 if sample.zero_usage else sample.uncached_input_tokens,
@@ -146,7 +257,6 @@ def _build_sse_response(
             start_usage["cache_read_input_tokens"] = sample.cached_tokens
     frames = [
         _sse_frame(
-            "message_start",
             {
                 "type": "message_start",
                 "message": {
@@ -164,9 +274,9 @@ def _build_sse_response(
     ]
     idx = 0
     if tool_file and call_id:
+        arguments: FileArguments = {"file_path": tool_file}
         frames.append(
             _sse_frame(
-                "content_block_start",
                 {
                     "type": "content_block_start",
                     "index": idx,
@@ -181,25 +291,21 @@ def _build_sse_response(
         )
         frames.append(
             _sse_frame(
-                "content_block_delta",
                 {
                     "type": "content_block_delta",
                     "index": idx,
                     "delta": {
                         "type": "input_json_delta",
-                        "partial_json": json.dumps({"file_path": tool_file}),
+                        "partial_json": json.dumps(arguments),
                     },
                 },
             )
         )
-        frames.append(
-            _sse_frame("content_block_stop", {"type": "content_block_stop", "index": idx})
-        )
-        stop_reason = "tool_use"
+        frames.append(_sse_frame({"type": "content_block_stop", "index": idx}))
+        stop_reason = StopReason.TOOL_USE
     else:
         frames.append(
             _sse_frame(
-                "content_block_start",
                 {
                     "type": "content_block_start",
                     "index": idx,
@@ -209,7 +315,6 @@ def _build_sse_response(
         )
         frames.append(
             _sse_frame(
-                "content_block_delta",
                 {
                     "type": "content_block_delta",
                     "index": idx,
@@ -217,17 +322,15 @@ def _build_sse_response(
                 },
             )
         )
-        frames.append(
-            _sse_frame("content_block_stop", {"type": "content_block_stop", "index": idx})
-        )
-        stop_reason = "end_turn"
+        frames.append(_sse_frame({"type": "content_block_stop", "index": idx}))
+        stop_reason = StopReason.END_TURN
 
-    delta_body: dict[str, JsonValue] = {
+    delta_body: MessageDelta = {
         "type": "message_delta",
-        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+        "delta": {"stop_reason": stop_reason.to_wire(), "stop_sequence": None},
     }
     if not sample.omit_usage:
-        usage: dict[str, JsonValue] = {
+        usage: MessagesUsage = {
             "input_tokens": 0 if sample.zero_usage else sample.uncached_input_tokens,
             "output_tokens": 0 if sample.zero_usage else sample.output_tokens,
         }
@@ -236,8 +339,8 @@ def _build_sse_response(
         if not sample.zero_usage and sample.cache_creation_tokens > 0:
             usage["cache_creation_input_tokens"] = sample.cache_creation_tokens
         delta_body["usage"] = usage
-    frames.append(_sse_frame("message_delta", delta_body))
-    frames.append(_sse_frame("message_stop", {"type": "message_stop"}))
+    frames.append(_sse_frame(delta_body))
+    frames.append(_sse_frame({"type": "message_stop"}))
     return b"".join(frames)
 
 
@@ -254,84 +357,25 @@ class SyntheticHarnessState:
         self.post_compact_turns = 0
         self.compacted = False
         self.pending_compact_summary = False
-        self.pre_compact_events: list[dict[str, JsonValue]] = []
-        self.post_compact_events: list[dict[str, JsonValue]] = []
-        self.compact_finished_events: list[dict[str, JsonValue]] = []
+        self.pre_compact_events: list[PreCompactEvent] = []
+        self.post_compact_events: list[HookEvent] = []
+        self.compact_finished_events: list[HookEvent] = []
         self.requests: list[RequestRecord] = []
         self.last_reported_total = 0
 
-    def next_response(self, payload: dict[str, JsonValue], body_bytes: int) -> HttpPayload:
+    def next_response(self, request: MessagesRequest) -> HttpPayload:
         with self.lock:
             self.seq += 1
-            seq = self.seq
-            kind = "compact_summary" if self.pending_compact_summary else _classify_request(payload)
-            if kind == "compact_summary":
-                self.pending_compact_summary = False
-            model = str(payload.get("model", ""))
-            raw_max_tokens = payload.get("max_tokens")
-            max_tokens = (
-                raw_max_tokens
-                if isinstance(raw_max_tokens, int) and not isinstance(raw_max_tokens, bool)
-                else None
-            )
-            out_cfg = payload.get("output_config")
-            raw_effort = out_cfg.get("effort") if isinstance(out_cfg, dict) else None
-            effort = raw_effort if isinstance(raw_effort, str) else None
-            raw_messages = payload.get("messages")
-            messages = raw_messages if isinstance(raw_messages, list) else []
-            raw_tools = payload.get("tools")
-            tools = raw_tools if isinstance(raw_tools, list) else []
-
-            if kind == "side_call":
+            kind = RequestKind.COMPACT_SUMMARY if self.pending_compact_summary else request.kind
+            if kind is RequestKind.SIDE_CALL:
                 sample = UsageSample(input_tokens=600, cached_tokens=0, output_tokens=32)
-                return self._finish_ok(
-                    seq,
-                    kind,
-                    model,
-                    max_tokens,
-                    effort,
-                    len(messages),
-                    len(tools),
-                    body_bytes,
-                    payload,
-                    sample,
-                    None,
-                    None,
-                    "synthetic-side-ok",
-                    False,
-                )
-
-            if kind == "compact_summary":
+                reply = Reply(sample, text="synthetic-side-ok")
+                return self._finish_ok(kind, request, reply, oracle_hit=False)
+            if kind is RequestKind.COMPACT_SUMMARY:
+                self.pending_compact_summary = False
                 self.compacted = True
-                sample = UsageSample(
-                    input_tokens=max(8_000, self.last_reported_total),
-                    cached_tokens=0,
-                    output_tokens=450,
-                )
-                return self._finish_ok(
-                    seq,
-                    kind,
-                    model,
-                    max_tokens,
-                    effort,
-                    len(messages),
-                    len(tools),
-                    body_bytes,
-                    payload,
-                    sample,
-                    None,
-                    None,
-                    (
-                        "<summary>COMPACT_SUMMARY_SENTINEL: preserved F01, F02, F06; "
-                        "T14 pending; sample.txt read.</summary>"
-                    ),
-                    False,
-                )
+                return self._finish_ok(kind, request, self._summary_reply(), oracle_hit=False)
 
-            # Main turn
-            msg_guard_hit = (
-                self.case.message_guard is not None and len(messages) >= self.case.message_guard
-            )
             # Pre-scripted input at this dispatch, independent of SSE and guard.
             inputs = self.case.true_inputs or tuple(s.input_tokens for s in self.fixture.samples)
             oracle_hit = (
@@ -339,193 +383,129 @@ class SyntheticHarnessState:
                 and self.main_turn < len(inputs)
                 and inputs[self.main_turn] > self.case.oracle_budget
             )
-            if msg_guard_hit:
-                self.requests.append(
-                    RequestRecord(
-                        seq=seq,
-                        kind=kind,
-                        model=model,
-                        max_tokens=max_tokens,
-                        effort=effort,
-                        message_count=len(messages),
-                        tool_count=len(tools),
-                        body_bytes=body_bytes,
-                        has_thinking="thinking" in payload,
-                        has_context_management="context_management" in payload,
-                        returned_input_tokens=0,
-                        returned_cached_tokens=0,
-                        returned_output_tokens=0,
-                        status=400,
-                        oracle_over_budget=oracle_hit,
-                        message_guard_rejected=True,
-                    )
-                )
-                err = json.dumps(
-                    {
-                        "type": "error",
-                        "error": {
-                            "type": "invalid_request_error",
-                            "message": "prompt is too long: synthetic message guard",
-                        },
-                    }
-                ).encode("utf-8")
-                return HttpPayload(400, "application/json", err)
+            guard = self.case.message_guard
+            if guard is not None and request.message_count >= guard:
+                return self._reject_by_guard(request, oracle_hit=oracle_hit)
+            reply = self._post_compact_reply() if self.compacted else self._scripted_reply()
+            return self._finish_ok(kind, request, reply, oracle_hit=oracle_hit)
 
-            if self.compacted:
-                self.post_compact_turns += 1
-                sample = UsageSample(
-                    input_tokens=18_000 + self.post_compact_turns * 4_000,
-                    cached_tokens=12_000,
-                    output_tokens=300,
-                )
-                if self.post_compact_turns == 1:
-                    return self._finish_ok(
-                        seq,
-                        kind,
-                        model,
-                        max_tokens,
-                        effort,
-                        len(messages),
-                        len(tools),
-                        body_bytes,
-                        payload,
-                        sample,
-                        str(self.fixture_file),
-                        f"call_post_{seq}",
-                        "",
-                        oracle_hit,
-                    )
-                return self._finish_ok(
-                    seq,
-                    kind,
-                    model,
-                    max_tokens,
-                    effort,
-                    len(messages),
-                    len(tools),
-                    body_bytes,
-                    payload,
-                    sample,
-                    None,
-                    None,
-                    "DONE_AFTER_COMPACT",
-                    oracle_hit,
-                )
+    def _summary_reply(self) -> Reply:
+        return Reply(
+            UsageSample(
+                input_tokens=max(8_000, self.last_reported_total),
+                cached_tokens=0,
+                output_tokens=450,
+            ),
+            text=(
+                "<summary>COMPACT_SUMMARY_SENTINEL: preserved F01, F02, F06; "
+                "T14 pending; sample.txt read.</summary>"
+            ),
+        )
 
-            idx = self.main_turn
-            self.main_turn += 1
-            if idx < len(self.fixture.samples):
-                sample = self.fixture.samples[idx]
-                if not sample.omit_usage and not sample.zero_usage:
-                    self.last_reported_total = sample.input_tokens
-                want_tool = idx < len(self.fixture.samples) - 1
-                return self._finish_ok(
-                    seq,
-                    kind,
-                    model,
-                    max_tokens,
-                    effort,
-                    len(messages),
-                    len(tools),
-                    body_bytes,
-                    payload,
-                    sample,
-                    str(self.fixture_file) if want_tool else None,
-                    f"call_turn_{seq}" if want_tool else None,
-                    "DONE_NO_COMPACT",
-                    oracle_hit,
-                )
+    def _post_compact_reply(self) -> Reply:
+        self.post_compact_turns += 1
+        sample = UsageSample(
+            input_tokens=18_000 + self.post_compact_turns * 4_000,
+            cached_tokens=12_000,
+            output_tokens=300,
+        )
+        if self.post_compact_turns == 1:
+            return Reply(sample, tool_file=str(self.fixture_file), call_id=f"call_post_{self.seq}")
+        return Reply(sample, text="DONE_AFTER_COMPACT")
 
+    def _scripted_reply(self) -> Reply:
+        idx = self.main_turn
+        self.main_turn += 1
+        if idx >= len(self.fixture.samples):
             sample = UsageSample(
                 input_tokens=self.last_reported_total, cached_tokens=0, output_tokens=200
             )
-            return self._finish_ok(
-                seq,
-                kind,
-                model,
-                max_tokens,
-                effort,
-                len(messages),
-                len(tools),
-                body_bytes,
-                payload,
+            return Reply(sample, text="DONE_EXHAUSTED")
+        sample = self.fixture.samples[idx]
+        if not sample.omit_usage and not sample.zero_usage:
+            self.last_reported_total = sample.input_tokens
+        if idx < len(self.fixture.samples) - 1:
+            return Reply(
                 sample,
-                None,
-                None,
-                "DONE_EXHAUSTED",
-                oracle_hit,
+                text="DONE_NO_COMPACT",
+                tool_file=str(self.fixture_file),
+                call_id=f"call_turn_{self.seq}",
             )
+        return Reply(sample, text="DONE_NO_COMPACT")
 
-    def _finish_ok(
+    def _record(
         self,
-        seq: int,
-        kind: str,
-        model: str,
-        max_tokens: int | None,
-        effort: str | None,
-        msg_count: int,
-        tool_count: int,
-        body_bytes: int,
-        payload: dict[str, JsonValue],
-        sample: UsageSample,
-        tool_file: str | None,
-        call_id: str | None,
-        text: str,
+        kind: RequestKind,
+        request: MessagesRequest,
+        *,
+        returned: UsageSample | None,
         oracle_hit: bool,
-    ) -> HttpPayload:
+    ) -> None:
+        """Log the request; ``returned`` is ``None`` when the guard rejected it."""
+        hidden = returned is None or returned.omit_usage or returned.zero_usage
+        reported = UsageSample(0, 0, 0) if returned is None or hidden else returned
         self.requests.append(
             RequestRecord(
-                seq=seq,
+                seq=self.seq,
                 kind=kind,
-                model=model,
-                max_tokens=max_tokens,
-                effort=effort,
-                message_count=msg_count,
-                tool_count=tool_count,
-                body_bytes=body_bytes,
-                has_thinking="thinking" in payload,
-                has_context_management="context_management" in payload,
-                returned_input_tokens=0
-                if (sample.omit_usage or sample.zero_usage)
-                else sample.input_tokens,
-                returned_cached_tokens=0
-                if (sample.omit_usage or sample.zero_usage)
-                else sample.cached_tokens,
-                returned_output_tokens=0
-                if (sample.omit_usage or sample.zero_usage)
-                else sample.output_tokens,
-                status=200,
+                model=request.model,
+                max_tokens=request.max_tokens,
+                effort=request.effort,
+                message_count=request.message_count,
+                tool_count=request.tool_count,
+                body_bytes=request.body_bytes,
+                has_thinking=request.has_thinking,
+                has_context_management=request.has_context_management,
+                returned_input_tokens=reported.input_tokens,
+                returned_cached_tokens=reported.cached_tokens,
+                returned_output_tokens=reported.output_tokens,
+                status=400 if returned is None else 200,
                 oracle_over_budget=oracle_hit,
-                message_guard_rejected=False,
+                message_guard_rejected=returned is None,
             )
         )
-        stream = bool(payload.get("stream", True))
-        if stream:
+
+    def _reject_by_guard(self, request: MessagesRequest, *, oracle_hit: bool) -> HttpPayload:
+        self._record(RequestKind.MAIN, request, returned=None, oracle_hit=oracle_hit)
+        error: ErrorBody = {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "prompt is too long: synthetic message guard",
+            },
+        }
+        return HttpPayload(400, "application/json", json.dumps(error).encode("utf-8"))
+
+    def _finish_ok(
+        self, kind: RequestKind, request: MessagesRequest, reply: Reply, *, oracle_hit: bool
+    ) -> HttpPayload:
+        sample = reply.sample
+        self._record(kind, request, returned=sample, oracle_hit=oracle_hit)
+        msg_id = f"msg_syn_{self.seq:04d}"
+        if request.stream:
             body = _build_sse_response(
-                msg_id=f"msg_syn_{seq:04d}",
-                model=model,
+                msg_id=msg_id,
+                model=request.model,
                 sample=sample,
-                tool_file=tool_file,
-                call_id=call_id,
-                text=text,
+                tool_file=reply.tool_file,
+                call_id=reply.call_id,
+                text=reply.text,
             )
             return HttpPayload(200, "text/event-stream", body)
-        body = json.dumps(
-            {
-                "id": f"msg_syn_{seq:04d}",
-                "type": "message",
-                "role": "assistant",
-                "model": model,
-                "content": [{"type": "text", "text": text}],
-                "stop_reason": "end_turn",
-                "usage": {
-                    "input_tokens": sample.uncached_input_tokens,
-                    "cache_read_input_tokens": sample.cached_tokens,
-                    "output_tokens": sample.output_tokens,
-                },
-            }
-        ).encode("utf-8")
-        return HttpPayload(200, "application/json", body)
+        message: MessageBody = {
+            "id": msg_id,
+            "type": "message",
+            "role": "assistant",
+            "model": request.model,
+            "content": [{"type": "text", "text": reply.text}],
+            "stop_reason": StopReason.END_TURN.to_wire(),
+            "usage": {
+                "input_tokens": sample.uncached_input_tokens,
+                "cache_read_input_tokens": sample.cached_tokens,
+                "output_tokens": sample.output_tokens,
+            },
+        }
+        return HttpPayload(200, "application/json", json.dumps(message).encode("utf-8"))
 
 
 def _dispatch_post(state: SyntheticHarnessState, path: str, raw: bytes) -> HttpPayload:
@@ -534,27 +514,26 @@ def _dispatch_post(state: SyntheticHarnessState, path: str, raw: bytes) -> HttpP
             had_guard_reject = any(r.message_guard_rejected for r in state.requests)
             state.pending_compact_summary = True
             state.pre_compact_events.append(
-                {
-                    "seq": state.seq,
-                    "main_turns": state.main_turn,
-                    "last_reported_total": state.last_reported_total,
-                    "reactive_after_error": had_guard_reject,
-                }
+                PreCompactEvent(
+                    seq=state.seq,
+                    main_turns=state.main_turn,
+                    last_reported_total=state.last_reported_total,
+                    reactive_after_error=had_guard_reject,
+                )
             )
         return HttpPayload(204, "application/json", b"")
     if path == "/_hook/post-compact":
         with state.lock:
-            state.post_compact_events.append({"seq": state.seq, "main_turns": state.main_turn})
+            state.post_compact_events.append(HookEvent(state.seq, state.main_turn))
         return HttpPayload(204, "application/json", b"")
     if path == "/_hook/compact-finished":
         with state.lock:
-            state.compact_finished_events.append({"seq": state.seq, "main_turns": state.main_turn})
+            state.compact_finished_events.append(HookEvent(state.seq, state.main_turn))
         return HttpPayload(204, "application/json", b"")
     if path.startswith("/v1/messages/count_tokens"):
         return HttpPayload(200, "application/json", b'{"input_tokens": 1000}')
     if path.startswith("/v1/messages"):
-        payload = json.loads(raw.decode("utf-8"))
-        return state.next_response(payload, len(raw))
+        return state.next_response(parse_messages_request(raw))
     return HttpPayload(404, "application/json", b'{"error":"not_found"}')
 
 
@@ -565,8 +544,8 @@ def _make_handler(state: SyntheticHarnessState) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:
             if self.path.startswith("/v1/models"):
-                body = json.dumps({"data": CODEX_DISCOVERY_ROWS, "has_more": False}).encode()
-                self._send(200, "application/json", body)
+                page: DiscoveryPage = {"data": CODEX_DISCOVERY_ROWS, "has_more": False}
+                self._send(200, "application/json", json.dumps(page).encode())
                 return
             self._send(404, "application/json", b'{"error":"not_found"}')
 
@@ -622,7 +601,7 @@ def _build_child_env(case: SweepCase, base_url: str, config_dir: Path) -> EnvDic
 
 def run_case(
     claude_bin: str, case: SweepCase, fixture: TraceFixture, timeout_s: int = 90
-) -> dict[str, JsonValue]:
+) -> CaseResultWire:
     """Run one offline case against real Claude Code and return redacted metrics."""
     tmp = Path(tempfile.mkdtemp(prefix="clud3361-sweep-"))
     try:
@@ -715,10 +694,10 @@ def _summarize_case(
     state: SyntheticHarnessState,
     exit_code: int,
     elapsed_ms: int,
-) -> dict[str, JsonValue]:
-    main_reqs = [r for r in state.requests if r.kind == "main"]
-    compact_reqs = [r for r in state.requests if r.kind == "compact_summary"]
-    side_reqs = [r for r in state.requests if r.kind == "side_call"]
+) -> CaseResultWire:
+    main_reqs = [r for r in state.requests if r.kind is RequestKind.MAIN]
+    compact_reqs = [r for r in state.requests if r.kind is RequestKind.COMPACT_SUMMARY]
+    side_reqs = [r for r in state.requests if r.kind is RequestKind.SIDE_CALL]
     trigger_input = None
     pre_compact_msgs = None
     post_compact_msgs = None
@@ -731,12 +710,10 @@ def _summarize_case(
             pre_compact_msgs = before[-1].message_count
         if after:
             post_compact_msgs = after[0].message_count
-    max_tokens_seen: list[JsonValue] = [
-        *sorted({r.max_tokens for r in main_reqs if r.max_tokens is not None})
-    ]
+    max_tokens_seen = sorted({r.max_tokens for r in main_reqs if r.max_tokens is not None})
     return {
         "schema": FIXTURE_SCHEMA_VERSION,
-        "case": asdict(case),
+        "case": case.to_wire(),
         "trace_hazard": fixture.expected_hazard,
         "exit_code": exit_code,
         "elapsed_ms": elapsed_ms,
@@ -746,12 +723,8 @@ def _summarize_case(
         "pre_compact_hooks": len(state.pre_compact_events),
         "post_compact_hooks": len(state.post_compact_events),
         "compact_finished_hooks": len(state.compact_finished_events),
-        "proactive_pre_compact": any(
-            not e.get("reactive_after_error") for e in state.pre_compact_events
-        ),
-        "reactive_pre_compact": any(
-            e.get("reactive_after_error") for e in state.pre_compact_events
-        ),
+        "proactive_pre_compact": any(not e.reactive_after_error for e in state.pre_compact_events),
+        "reactive_pre_compact": any(e.reactive_after_error for e in state.pre_compact_events),
         "triggered_after_input_tokens": trigger_input,
         "pre_compact_messages": pre_compact_msgs,
         "post_compact_messages": post_compact_msgs,
@@ -759,14 +732,14 @@ def _summarize_case(
         "oracle_over_budget_attempts": sum(1 for r in main_reqs if r.oracle_over_budget),
         "message_guard_rejections": sum(1 for r in main_reqs if r.message_guard_rejected),
         "max_tokens_sent": max_tokens_seen,
-        "requests": [asdict(r) for r in state.requests],
+        "requests": [r.to_wire() for r in state.requests],
     }
 
 
-def build_default_matrix(mode: str) -> list[MatrixCase]:
+def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
     """Build the paired offline sweep cases for Phase 2."""
     pr3360 = trace_3360_replay()
-    if mode == "smoke":
+    if mode is SweepMode.SMOKE:
         return [
             MatrixCase(
                 SweepCase(
@@ -1190,9 +1163,10 @@ def main() -> int:
     parser.add_argument("--claude", default=shutil.which("claude") or "claude")
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
+    mode = SweepMode(args.mode)
 
-    matrix = build_bracket_matrix() if args.mode == "bracket" else build_default_matrix(args.mode)
-    results = []
+    matrix = build_bracket_matrix() if mode is SweepMode.BRACKET else build_default_matrix(mode)
+    results: list[CaseResultWire] = []
     for entry in matrix:
         case, fixture = entry.case, entry.fixture
         res = run_case(args.claude, case, fixture)
@@ -1210,9 +1184,9 @@ def main() -> int:
             f"oracle_over={res['oracle_over_budget_attempts']}"
         )
 
-    payload = {
+    payload: SweepReportWire = {
         "schema": FIXTURE_SCHEMA_VERSION,
-        "mode": args.mode,
+        "mode": mode.to_wire(),
         "results": results,
     }
     if args.output:

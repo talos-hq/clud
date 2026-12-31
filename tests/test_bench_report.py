@@ -11,19 +11,22 @@ from bench.idle_cpu.harness import (
 )
 from bench.idle_cpu.report import (
     EVENT_LINE_SLACK,
+    BenchMode,
+    IdleReportWire,
+    ProcessRole,
     ProcessSample,
     assemble_report,
     budget_violations,
 )
 
 
-def _report() -> dict:
+def _report() -> IdleReportWire:
     return assemble_report(
         head="abc123",
         timestamp="2026-07-22T00:00:00+00:00",
         sessions=1,
         window_secs=60,
-        roles={10: "daemon", 20: "client-root"},
+        roles={10: ProcessRole.DAEMON, 20: ProcessRole.CLIENT_ROOT},
         before={
             10: ProcessSample(cpu_seconds=4.0, ctx_switches=100),
             20: ProcessSample(cpu_seconds=1.0, ctx_switches=10),
@@ -81,8 +84,8 @@ def test_budget_pass_and_fail_boundaries() -> None:
         "daemon_cpu_seconds": 1.21,
         "event_lines_appended": 11 + EVENT_LINE_SLACK,
     }
-    assert budget_violations(passing, baseline) == []
-    assert len(budget_violations(failing, baseline)) == 3
+    assert budget_violations(passing["totals"], baseline["totals"]) == []
+    assert len(budget_violations(failing["totals"], baseline["totals"])) == 3
 
 
 def test_report_json_shape_is_stable() -> None:
@@ -139,11 +142,11 @@ def test_baseline_files_parse() -> None:
 def test_pty_mode_has_its_own_baselines() -> None:
     from bench.idle_cpu.harness import _baseline_name
 
-    assert _baseline_name("daemon", 1) == "baseline_n1.json"
-    assert _baseline_name("pty", 6) == "baseline_pty_n6.json"
+    assert _baseline_name(BenchMode.DAEMON, 1) == "baseline_n1.json"
+    assert _baseline_name(BenchMode.PTY, 6) == "baseline_pty_n6.json"
     root = Path(__file__).resolve().parents[1] / "bench" / "idle_cpu"
     for sessions in (1, 6):
-        path = root / _baseline_name("pty", sessions)
+        path = root / _baseline_name(BenchMode.PTY, sessions)
         baseline = json.loads(path.read_text(encoding="utf-8"))
         assert baseline["mode"] == "pty"
         assert baseline["sessions"] == sessions

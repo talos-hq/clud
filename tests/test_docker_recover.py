@@ -102,7 +102,7 @@ def test_custom_wsl_distro_dir_resolves_configured_disk_not_c_default(dr):
         }
     )
     resolution = dr.resolve_windows_docker_disks(
-        {"CustomWslDistroDir": configured},
+        dr.DockerSettings(custom_wsl_distro_dir=configured),
         probe,
         localappdata=r"C:\Users\me\AppData\Local",
     )
@@ -127,10 +127,10 @@ def test_custom_wsl_and_datafolder_are_distinguished(dr):
         }
     )
     resolution = dr.resolve_windows_docker_disks(
-        {
-            "CustomWslDistroDir": r"E:\docker\wsl",
-            "DataFolder": r"C:\ProgramData\DockerDesktop\vm-data",
-        },
+        dr.DockerSettings(
+            custom_wsl_distro_dir=r"E:\docker\wsl",
+            data_folder=r"C:\ProgramData\DockerDesktop\vm-data",
+        ),
         probe,
         localappdata=r"C:\Users\me\AppData\Local",
     )
@@ -175,7 +175,7 @@ def test_junction_resolution_scores_configured_parent(dr):
     active = r"F:\real\docker\wsl\disk\docker_data.vhdx"
     probe = FakeProbe({active: INCIDENT_DISK_SIZE}, resolve={configured: resolved_root})
     resolution = dr.resolve_windows_docker_disks(
-        {"CustomWslDistroDir": configured}, probe, localappdata=r"C:\x"
+        dr.DockerSettings(custom_wsl_distro_dir=configured), probe, localappdata=r"C:\x"
     )
     assert resolution.chosen is not None
     assert resolution.chosen.path == active
@@ -210,12 +210,12 @@ def test_read_docker_settings_prefers_settings_store_then_legacy(dr):
 
     probe = FakeProbe({}, settings_text={store: '{"CustomWslDistroDir": "E:\\\\d"}'})
     data, source = dr.read_docker_settings(appdata, probe)
-    assert data == {"CustomWslDistroDir": "E:\\d"}
+    assert data == dr.DockerSettings(custom_wsl_distro_dir="E:\\d")
     assert source == store
 
     probe = FakeProbe({}, settings_text={legacy: '{"DataFolder": "C:\\\\vm"}'})
     data, source = dr.read_docker_settings(appdata, probe)
-    assert data == {"DataFolder": "C:\\vm"}
+    assert data == dr.DockerSettings(data_folder="C:\\vm")
     assert source == legacy
 
     data, source = dr.read_docker_settings(appdata, FakeProbe({}))
@@ -304,7 +304,7 @@ def test_disk_action_gate_refuses_without_confirmation(dr):
     active = r"E:\docker\wsl\disk\docker_data.vhdx"
     probe = FakeProbe({active: INCIDENT_DISK_SIZE})
     resolution = dr.resolve_windows_docker_disks(
-        {"CustomWslDistroDir": r"E:\docker\wsl"}, probe, localappdata=r"C:\x"
+        dr.DockerSettings(custom_wsl_distro_dir=r"E:\docker\wsl"), probe, localappdata=r"C:\x"
     )
     assert resolution.chosen is not None  # unambiguous
 
@@ -374,7 +374,7 @@ def test_windows_restart_prefers_guarded_cli_launch(dr, monkeypatch):
         lambda: True,
     )
 
-    details = dr._execute_restart("Windows", hard=False)
+    details = dr._execute_restart(dr.HostOs.WINDOWS, hard=False)
 
     assert guard_calls == [True]
     assert any("guarded CLI" in detail for detail in details)
@@ -411,7 +411,7 @@ def test_windows_restart_falls_back_to_cli_when_direct_launch_is_unobserved(dr, 
         dr, "_wait_for_windows_desktop_launch", lambda **_kwargs: next(observations)
     )
 
-    details = dr._execute_restart("Windows", hard=False)
+    details = dr._execute_restart(dr.HostOs.WINDOWS, hard=False)
 
     assert ["docker", "desktop", "start"] in cli_calls
     assert any("trying CLI fallback" in detail for detail in details)
@@ -441,7 +441,7 @@ def test_windows_restart_falls_back_to_cli_when_executable_missing(dr, monkeypat
         lambda **_kwargs: "new Docker runtime process observed after CLI launch: Docker Desktop",
     )
 
-    details = dr._execute_restart("Windows", hard=False)
+    details = dr._execute_restart(dr.HostOs.WINDOWS, hard=False)
 
     assert "env" not in cli_kwargs
     assert any("direct Docker Desktop launch unavailable" in detail for detail in details)
@@ -467,7 +467,7 @@ def test_windows_restart_falls_back_to_cli_after_direct_launch_failure(dr, monke
     )
     monkeypatch.setattr(dr, "_run", lambda *_args, **_kwargs: cli)
 
-    details = dr._execute_restart("Windows", hard=False)
+    details = dr._execute_restart(dr.HostOs.WINDOWS, hard=False)
 
     assert any("direct Docker Desktop launch failed" in detail for detail in details)
     assert any("docker desktop start: exit 1" in detail.lower() for detail in details)
@@ -1071,7 +1071,7 @@ def test_disk_plan_dismounts_the_surface_attached_vhd(dr):
     """
     path = "E:\\Docker\\wsl\\disk\\docker_data.vhdx"
     for action in ("delete", "compact"):
-        plan = dr.windows_disk_plan(action, path)
+        plan = dr.windows_disk_plan(dr.parse_disk_action(action), path)
         text = "\n".join(plan)
         assert "Dismount-DiskImage" in text, action
         assert "Get-DiskImage" in text, action
@@ -1090,7 +1090,7 @@ def test_disk_plan_dismounts_the_surface_attached_vhd(dr):
 
 def test_disk_plan_stops_service_first_and_rechecks_processes(dr):
     """Gap 5: the UI respawns and can re-attach the disk mid-operation."""
-    plan = dr.windows_disk_plan("delete", "E:\\d\\docker_data.vhdx")
+    plan = dr.windows_disk_plan(dr.DiskAction.DELETE, "E:\\d\\docker_data.vhdx")
     service = next(i for i, s in enumerate(plan) if "com.docker.service" in s)
     shutdown = next(i for i, s in enumerate(plan) if "wsl --shutdown" in s)
     recheck = next(i for i, s in enumerate(plan) if "respawned" in s)
@@ -1102,7 +1102,9 @@ def test_disk_plan_stops_service_first_and_rechecks_processes(dr):
 def test_non_mutating_disk_actions_skip_the_unlock(dr):
     """`prune` and `reset` never touch the VHD file, so no dismount."""
     for action in ("prune", "reset"):
-        text = "\n".join(dr.windows_disk_plan(action, "E:\\d\\docker_data.vhdx"))
+        text = "\n".join(
+            dr.windows_disk_plan(dr.parse_disk_action(action), "E:\\d\\docker_data.vhdx")
+        )
         assert "Dismount-DiskImage" not in text, action
 
 
@@ -1157,7 +1159,7 @@ def test_cmd_disk_actually_prints_the_unlock_plan(dr, monkeypatch, capsys):
         resolved_path=path,
         size_bytes=INCIDENT_DISK_SIZE,
         kind=dr.KIND_WSL,
-        source="CustomWslDistroDir",
+        source=dr.DiskSource.CUSTOM_WSL_DIR,
         score=100,
         signals=["configured-parent-match"],
     )
@@ -1314,7 +1316,7 @@ def test_guard_failure_still_reaches_the_direct_launch_fallback(dr, monkeypatch)
     monkeypatch.setattr(dr, "_launch_windows_docker_desktop", direct)
     monkeypatch.setattr(dr, "_wait_for_windows_desktop_launch", lambda check: "desktop observed")
 
-    details = dr._execute_restart("Windows", hard=False)
+    details = dr._execute_restart(dr.HostOs.WINDOWS, hard=False)
 
     assert launched == [desktop], "the guard failure must not skip the fallback"
     assert any("guard launch failed" in d for d in details)

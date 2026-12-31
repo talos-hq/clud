@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import struct
 import zipfile
 from pathlib import Path
@@ -173,7 +172,9 @@ def test_release_wheel_records_the_build_id_when_a_sidecar_was_staged(
         xbuild, "collect_debuginfo", lambda *_args: [debuginfo / f"clud-{target}.debug"]
     )
 
-    args = argparse.Namespace(target=target, strategy="soldr", profile="release")
+    args = xbuild.XbuildArgs(
+        target=target, strategy=xbuild.CrossStrategy.SOLDR, profile=xbuild.BuildProfile.RELEASE
+    )
     assert xbuild.cmd_wheel(args) == 0
     assert (debuginfo / f"clud-{target}.build-id").read_text() == f"{BUILD_ID.hex()}  {target}\n"
 

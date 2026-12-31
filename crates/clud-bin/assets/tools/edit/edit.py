@@ -54,19 +54,37 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import difflib
+import enum
 import os
 import re
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Union
 
 import tomllib
 
 
 class EditError(Exception):
     """A missing or ambiguous target; exit 2."""
+
+
+class Family(enum.Enum):
+    TOML = "toml"
+    NIX = "nix"
+    MD = "md"
+    TEXT = "text"
+
+
+class Verb(enum.Enum):
+    GET = "get"
+    SET = "set"
+    DELETE = "delete"
+    TABLE_ROW = "table-row"
+    REPLACE = "replace"
 
 
 # --------------------------------------------------------------------- io
@@ -304,10 +322,10 @@ class Section:
 
 def toml_sections(lines: list[str]) -> list[Section]:
     secs = [Section([], False, -1, len(lines))]
-    in_multi = None
+    in_multi: MultilineQuote | None = None
     for i, line in enumerate(lines):
         in_multi = _multiline_state(line, in_multi)
-        if in_multi is not None and not line.startswith(in_multi):
+        if in_multi is not None and not line.startswith(QUOTE_TEXT[in_multi]):
             continue
         m = HEADER_RE.match(line.rstrip("\r\n"))
         if m and in_multi is None:
@@ -324,14 +342,93 @@ def toml_sections(lines: list[str]) -> list[Section]:
     return secs
 
 
-def _multiline_state(line: str, state: str | None) -> str | None:
-    for q in ('"""', "'''"):
-        n = line.count(q)
-        if state == q and n % 2 == 1:
+class MultilineQuote(enum.Enum):
+    BASIC = enum.auto()
+    LITERAL = enum.auto()
+
+
+QUOTE_TEXT: dict[MultilineQuote, str] = {
+    MultilineQuote.BASIC: '"""',
+    MultilineQuote.LITERAL: "'''",
+}
+
+
+def _multiline_state(line: str, state: MultilineQuote | None) -> MultilineQuote | None:
+    for q, text in QUOTE_TEXT.items():
+        n = line.count(text)
+        if state is q and n % 2 == 1:
             return None
         if state is None and n % 2 == 1:
             return q
     return state
+
+
+TomlScalar = Union[str, int, float, bool, dt.datetime, dt.date, dt.time]
+
+
+@dataclass(frozen=True)
+class TomlLeaf:
+    value: TomlScalar
+
+    def text(self) -> str:
+        return str(self.value)
+
+
+@dataclass(frozen=True)
+class TomlArray:
+    items: tuple[TomlNode, ...]
+    python_text: str = field(compare=False)
+
+    def text(self) -> str:
+        return self.python_text
+
+
+@dataclass(frozen=True)
+class TomlEntry:
+    key: str
+    node: TomlNode
+
+
+@dataclass(frozen=True)
+class TomlTable:
+    entries: tuple[TomlEntry, ...]  # sorted by key, so equality ignores file order
+    python_text: str = field(compare=False)
+
+    def get(self, key: str) -> TomlNode | None:
+        return next((entry.node for entry in self.entries if entry.key == key), None)
+
+    def text(self) -> str:
+        return self.python_text
+
+
+TomlNode = Union[TomlLeaf, TomlArray, TomlTable]
+
+
+def parse_toml_node(raw: object) -> TomlNode:
+    if isinstance(raw, dict):
+        entries = (TomlEntry(str(key), parse_toml_node(raw[key])) for key in sorted(raw))
+        return TomlTable(tuple(entries), str(raw))
+    if isinstance(raw, list):
+        return TomlArray(tuple(parse_toml_node(v) for v in raw), str(raw))
+    if isinstance(raw, (str, int, float, dt.datetime, dt.date, dt.time)):
+        return TomlLeaf(raw)
+    raise TypeError(f"unexpected TOML value: {raw!r}")
+
+
+def parse_toml_document(text: str) -> TomlNode:
+    return parse_toml_node(tomllib.loads(text))
+
+
+def parse_toml_literal(text: str) -> TomlNode:
+    return parse_toml_node(tomllib.loads("v = " + text)["v"])
+
+
+def _selector_value(text: str) -> TomlNode:
+    """A selector's right-hand side: a TOML literal, or else the bare text."""
+    try:
+        return parse_toml_literal(text)
+    except tomllib.TOMLDecodeError:
+        return TomlLeaf(text)
 
 
 def _sel_matches(lines: list[str], sec: Section, sel: str, index: int) -> bool:
@@ -344,14 +441,10 @@ def _sel_matches(lines: list[str], sec: Section, sel: str, index: int) -> bool:
     if hit is None:
         return False
     try:
-        got = tomllib.loads("v = " + hit.value)["v"]
+        got = parse_toml_literal(hit.value)
     except tomllib.TOMLDecodeError:
         return hit.value == v
-    try:
-        want = tomllib.loads("v = " + v)["v"]
-    except tomllib.TOMLDecodeError:
-        want = v
-    return got == want or str(got) == v
+    return got == _selector_value(v) or got.text() == v
 
 
 @dataclass
@@ -457,7 +550,7 @@ def toml_value(raw: str, as_string: bool) -> str:
     if as_string:
         return '"' + raw.replace("\\", "\\\\").replace('"', '\\"') + '"'
     try:
-        tomllib.loads("v = " + raw)
+        parse_toml_literal(raw)
     except tomllib.TOMLDecodeError as err:
         raise EditError(
             f"VALUE {raw!r} is not a TOML literal ({err}); quote strings or pass --string"
@@ -465,26 +558,32 @@ def toml_value(raw: str, as_string: bool) -> str:
     return raw
 
 
-def _lookup(data, segs: list[Seg]):
+def _lookup(data: TomlNode, segs: list[Seg]) -> TomlNode:
     cur = data
     for seg in segs:
-        if not isinstance(cur, dict) or seg.key not in cur:
+        found = cur.get(seg.key) if isinstance(cur, TomlTable) else None
+        if found is None:
             raise KeyError(seg.key)
-        cur = cur[seg.key]
+        cur = found
         if seg.sel is not None:
             cur = _select(cur, seg.sel)
     return cur
 
 
-def _select(items, sel: str):
+def _select(array: TomlNode, sel: str) -> TomlNode:
+    if not isinstance(array, TomlArray):
+        raise KeyError(sel)
     if sel.isdigit():
-        return items[int(sel)]
+        return array.items[int(sel)]
     k, v = (s.strip() for s in sel.split("=", 1))
-    try:
-        want = tomllib.loads("v = " + v)["v"]
-    except tomllib.TOMLDecodeError:
-        want = v
-    hits = [t for t in items if k in t and (t[k] == want or str(t[k]) == v)]
+    want = _selector_value(v)
+    hits = [
+        t
+        for t in array.items
+        if isinstance(t, TomlTable)
+        and (node := t.get(k)) is not None
+        and (node == want or node.text() == v)
+    ]
     if len(hits) != 1:
         raise KeyError(sel)
     return hits[0]
@@ -496,22 +595,22 @@ def _require_value(value: str | None) -> str:
     return value
 
 
-def toml_edit(text: str, verb: str, path: str, value: str | None, create: bool) -> str:
+def toml_edit(text: str, verb: Verb, path: str, value: str | None, create: bool) -> str:
     segs = parse_path(path)
     lines = text.splitlines(keepends=True)
     resolved = toml_resolve(lines, segs)
     sec, rest = resolved.section, resolved.keys
     hit = _find_kv(lines, sec, rest)
-    if verb == "get":
+    if verb is Verb.GET:
         if hit is None:
             raise EditError(f"{path}: not found")
         return hit.value
-    if verb == "delete":
+    if verb is Verb.DELETE:
         if hit is None:
             raise EditError(f"{path}: not found (pass --create to add it)")
         del lines[hit.line]
     elif hit is None:
-        if not (verb == "set" and create):
+        if not (verb is Verb.SET and create):
             raise EditError(f"{path}: not found (pass --create to add it)")
         _insert_kv(lines, sec, rest, _require_value(value))
     else:
@@ -533,18 +632,18 @@ def _insert_kv(lines: list[str], sec: Section, rest: list[str], value: str) -> N
     lines.insert(at, f"{key} = {value}{eol}")
 
 
-def _verify_toml(new: str, segs: list[Seg], verb: str, value: str | None) -> None:
+def _verify_toml(new: str, segs: list[Seg], verb: Verb, value: str | None) -> None:
     try:
-        data = tomllib.loads(new)
+        data = parse_toml_document(new)
     except tomllib.TOMLDecodeError as err:
         raise EditError(f"edit would produce invalid TOML: {err}") from err
     try:
         got = _lookup(data, segs)
     except (KeyError, IndexError, TypeError):
-        if verb == "delete":
+        if verb is Verb.DELETE:
             return
         raise EditError("edit did not land on the requested path; refusing") from None
-    if verb == "delete" or got != tomllib.loads("v = " + _require_value(value))["v"]:
+    if verb is Verb.DELETE or got != parse_toml_literal(_require_value(value)):
         raise EditError("edit did not land on the requested path; refusing")
 
 
@@ -565,6 +664,23 @@ class AttrPath:
 
 
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_'-]*")
+
+
+class NixKeyword(enum.Enum):
+    WITH = "with"
+    ASSERT = "assert"
+    LET = "let"
+    IN = "in"
+    INHERIT = "inherit"
+
+
+def parse_nix_keyword(word: re.Match[str] | None) -> NixKeyword | None:
+    if word is None:
+        return None
+    try:
+        return NixKeyword(word.group(0))
+    except ValueError:
+        return None
 
 
 class NixScanner:
@@ -648,10 +764,11 @@ class NixScanner:
             else:
                 i += 1
 
-    def keyword(self, word: re.Match) -> int:
-        if word.group(0) in ("with", "assert"):
+    def keyword(self, word: re.Match[str]) -> int:
+        keyword = parse_nix_keyword(word)
+        if keyword in (NixKeyword.WITH, NixKeyword.ASSERT):
             return self.skip_expr_until(word.end(), ";") + 1
-        if word.group(0) == "let":
+        if keyword is NixKeyword.LET:
             return self.let_bindings(word.end())
         return word.end()
 
@@ -659,9 +776,10 @@ class NixScanner:
         while True:
             i = self.skip_ws(i)
             m = IDENT.match(self.s, i)
-            if m and m.group(0) == "in":
+            keyword = parse_nix_keyword(m)
+            if m and keyword is NixKeyword.IN:
                 return m.end()
-            if m and m.group(0) == "inherit":
+            if m and keyword is NixKeyword.INHERIT:
                 i = self.skip_expr_until(m.end(), ";") + 1
                 continue
             i = self.attrpath(i).next_index
@@ -714,7 +832,7 @@ class NixScanner:
             if s[i] == "}":
                 return i + 1
             m = IDENT.match(s, i)
-            if m and m.group(0) == "inherit":
+            if m and parse_nix_keyword(m) is NixKeyword.INHERIT:
                 i = self.skip_expr_until(m.end(), ";") + 1
                 continue
             parsed = self.attrpath(i)
@@ -733,7 +851,7 @@ class NixScanner:
         return self.bindings
 
 
-def nix_edit(text: str, verb: str, path: str, value: str | None) -> str:
+def nix_edit(text: str, verb: Verb, path: str, value: str | None) -> str:
     want = [s.key for s in parse_path(path)]
     if any(s.sel for s in parse_path(path)):
         raise EditError("nix paths take no [selectors]")
@@ -745,7 +863,7 @@ def nix_edit(text: str, verb: str, path: str, value: str | None) -> str:
         where = ", ".join(str(line_of(text, b.start)) for b in hits)
         raise EditError(f"{path}: ambiguous, bound {len(hits)} times (lines {where})")
     b = hits[0]
-    if verb == "get":
+    if verb is Verb.GET:
         return text[b.start : b.end].rstrip()
     old_val = text[b.start : b.end]
     trail = old_val[len(old_val.rstrip()) :]
@@ -781,15 +899,16 @@ def build_parser() -> argparse.ArgumentParser:
     tp = fam.add_parser("toml")
     tp.add_argument("file", type=Path)
     t = tp.add_subparsers(dest="verb", required=True)
-    for verb in ("get", "set", "delete"):
-        sp = t.add_parser(verb)
-        sp.add_argument("path")
-        if verb == "set":
-            sp.add_argument("value")
-            sp.add_argument("--string", action="store_true")
-            sp.add_argument("--create", action="store_true")
-        if verb != "get":
-            sp.add_argument("--dry-run", action="store_true")
+    t.add_parser("get").add_argument("path")
+    ts = t.add_parser("set")
+    ts.add_argument("path")
+    ts.add_argument("value")
+    ts.add_argument("--string", action="store_true")
+    ts.add_argument("--create", action="store_true")
+    ts.add_argument("--dry-run", action="store_true")
+    td = t.add_parser("delete")
+    td.add_argument("path")
+    td.add_argument("--dry-run", action="store_true")
 
     n = fam.add_parser("nix")
     n.add_argument("file", type=Path)
@@ -830,12 +949,13 @@ def build_parser() -> argparse.ArgumentParser:
 def run(args: argparse.Namespace) -> int:
     text = read_text(args.file)
     dry = getattr(args, "dry_run", False)
-    if args.family == "toml":
-        value = toml_value(args.value, args.string) if args.verb == "set" else None
-        out = toml_edit(text, args.verb, args.path, value, getattr(args, "create", False))
-    elif args.family == "nix":
-        out = nix_edit(text, args.verb, args.path, getattr(args, "value", None))
-    elif args.family == "md":
+    family, verb = Family(args.family), Verb(args.verb)
+    if family is Family.TOML:
+        value = toml_value(args.value, args.string) if verb is Verb.SET else None
+        out = toml_edit(text, verb, args.path, value, getattr(args, "create", False))
+    elif family is Family.NIX:
+        out = nix_edit(text, verb, args.path, getattr(args, "value", None))
+    elif family is Family.MD:
         if args.key_column < 1:
             raise EditError("--key-column is 1-based")
         out = md_table_row(text, args)
@@ -847,7 +967,7 @@ def run(args: argparse.Namespace) -> int:
             raise EditError("--expect-count must be >= 1")
         out = text_replace(text, old, new, args.expect_count)
         return finish(args.file, text, out, dry, f"replace {args.expect_count} occurrence(s)")
-    if args.verb == "get":
+    if verb is Verb.GET:
         print(out)
         return 0
     return finish(args.file, text, out, dry, f"{args.verb} {args.path}")

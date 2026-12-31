@@ -25,8 +25,10 @@ import shutil
 import sys
 import threading
 import time
+from typing import NewType
 
-GUARDED = ("cargo", "rustc", "rustfmt")
+CARGO = "cargo"
+GUARDED = (CARGO, "rustc", "rustfmt")
 # cargo subcommands that are validation runs: an agent harness reads their whole
 # pass/cache stream back into its transcript, so they are the ones worth pointing
 # at Soldr's bounded `--porcelain` mode (forge-ci/soldr#3924).
@@ -46,6 +48,10 @@ STDIN_READ_CHUNK_BYTES = 64 * 1024
 STDIN_READ_MAX_BYTES = 1024 * 1024
 STDIN_READ_IDLE_TIMEOUT_SEC = 0.25
 STDIN_READ_DEADLINE_SEC = 2.0
+
+
+#: Free text shown to the agent whose command was refused.
+DenialReason = NewType("DenialReason", str)
 
 
 def first_command(cmd: str) -> str | None:
@@ -72,7 +78,7 @@ def cargo_verb(cmd: str) -> str | None:
     """
     tokens = cmd.split()
     for index, token in enumerate(tokens):
-        if normalize(token) == "cargo":
+        if normalize(token) == CARGO:
             rest = tokens[index + 1 :]
             break
     else:
@@ -98,7 +104,9 @@ def porcelain_hint(cmd: str) -> str:
     return ""
 
 
-def extract_command(payload: dict) -> str | None:
+def parse_command(raw: str) -> str | None:
+    """The shell command of a hook payload, else None."""
+    payload = json.loads(raw)
     tool_input = payload.get("tool_input") or payload.get("toolInput") or {}
     if isinstance(tool_input, dict):
         command = tool_input.get("command")
@@ -112,7 +120,7 @@ def extract_command(payload: dict) -> str | None:
     return None
 
 
-def deny(reason: str) -> int:
+def deny(reason: DenialReason) -> int:
     print(reason, file=sys.stderr)
     return 2
 
@@ -168,12 +176,11 @@ def main() -> int:
         raw = read_stdin_bounded()
         if not raw.strip():
             return 0
-        payload = json.loads(raw)
+        command = parse_command(raw)
     except Exception:
         return 0
 
-    command = extract_command(payload)
-    if not isinstance(command, str):
+    if command is None:
         return 0
 
     head = first_command(command)
@@ -186,8 +193,10 @@ def main() -> int:
     if base == "soldr":
         if not soldr_present:
             return deny(
-                "soldr is not installed but the command requires it.\n"
-                + INSTALL_HINT
+                DenialReason(
+                    "soldr is not installed but the command requires it.\n"
+                    + INSTALL_HINT
+                )
             )
         return 0
 
@@ -196,16 +205,20 @@ def main() -> int:
 
     if not soldr_present:
         return deny(
-            f"`{base}` is blocked: this repo requires Rust toolchain calls to "
-            "go through soldr (https://github.com/zackees/soldr), but soldr "
-            "is not on PATH.\n" + INSTALL_HINT
+            DenialReason(
+                f"`{base}` is blocked: this repo requires Rust toolchain calls to "
+                "go through soldr (https://github.com/zackees/soldr), but soldr "
+                "is not on PATH.\n" + INSTALL_HINT
+            )
         )
 
     return deny(
-        f"`{base}` is blocked: prefix Rust toolchain calls with `soldr` so "
-        "they resolve through the rustup-managed toolchain. "
-        f"Re-run as: soldr {base} ... (preserves remaining args)."
-        + porcelain_hint(command)
+        DenialReason(
+            f"`{base}` is blocked: prefix Rust toolchain calls with `soldr` so "
+            "they resolve through the rustup-managed toolchain. "
+            f"Re-run as: soldr {base} ... (preserves remaining args)."
+            + porcelain_hint(command)
+        )
     )
 
 

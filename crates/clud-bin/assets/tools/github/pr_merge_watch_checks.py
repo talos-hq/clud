@@ -43,6 +43,7 @@ def _w() -> Any:
 
 if TYPE_CHECKING:
     from pr_merge_watch_models import (
+        CheckItemWire, CommitStatusWire, JsonScalar, StepWire, WorkflowRunWire,
         ACTIVE_RUN_STATUSES, BrokerOutcome, CANCEL_MODE_CHOICES, CANCEL_ON_CHOICES,
         CANCEL_ON_DEFAULTS, CARGO_TEST_OUTCOME, CLASSIFIERS, CODERABBIT_ABSENT_GRACE_SEC,
         CODERABBIT_CONFIG_FILES, CODERABBIT_RECHECK_POLLS, CODERABBIT_STATUS_CONTEXT, CancelTrigger,
@@ -55,17 +56,17 @@ if TYPE_CHECKING:
         EXIT_STALE, EXIT_TIMEOUT, EXIT_UNMERGEABLE, EXIT_USAGE,
         EnqueueRefusal, EnvKey, GENERIC_STEP_EXIT, GHA_ANNOTATION,
         GH_CALL_TIMEOUT_SEC, GhBackend, GhResult, GhSubcmd,
-        GhdOutcome, HeadBranchAction, HeadBranchView, JsonObj,
+        GhdOutcome, HeadBranchAction, HeadBranchView,
         JudgmentState, LOG_LINE_PREFIX, LegacyCommitStatus,
         MAX_CONSECUTIVE_API_FAILURES, MAX_LOG_LINES, MERGEABLE_UNKNOWN_MAX_POLLS, MergeMethodKind,
         MergeState, NO_CHECKS_SETTLE_SEC, PRState, QUEUED_STATUSES,
         QueueDropReason, RulesetEnforcement, RulesetRuleType, RulesetTarget,
         RunIdMap, RunStatus, SKIP_CI_MARKER, VerdictState,
         WatchExit, WatchLog, WatchLogEvent, WorkflowEvent,
-        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser, _env_flag_one,
-        _has_reason_key, _parse_bucket, _print_triggers, _repo_slug,
+        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser,
+        _parse_bucket, _print_triggers, _repo_slug,
         _resolve_cancel_options, _utc_now, _utc_text, _watch_root,
-        as_json_obj, check_counts, normalize_log, parse_args,
+        check_counts, normalize_log, parse_args,
         parse_broker_outcome, parse_cancel_triggers, parse_check_status, parse_coderabbit_outcome,
         parse_commit_status, parse_commit_status_state, parse_conclusion, parse_enqueue_refusal,
         parse_gh_subcmd, parse_ghd_outcome, parse_head_branch_action, parse_is_legacy_status_workflow,
@@ -112,7 +113,7 @@ if TYPE_CHECKING:
         READY_QUERY, Readiness, ReadinessProblem, RemovalCandidate,
         Strategy, StrategyKey, StrategyKind, _GREEN_CONCLUSIONS,
         _METHOD_FLAGS, _PENDING_STATUS_STATES, _STATE_CODES, _UNTIL_MERGED_LABELS,
-        _complete_queue_response, _drop_allows_requeue, _enqueue_step, _history_uses_merge_commits,
+        _drop_allows_requeue, _enqueue_step, _history_uses_merge_commits,
         _id_text, _merge_group_verdict, _merge_rejected, _poll_queue,
         _pr_gate_problem, _queue_probe, _queue_rulesets, _queue_verdict,
         _read_queue, _refuse, _removal, _required_check_problem,
@@ -135,9 +136,9 @@ PER_PAGE = 100
 class HeadChecks:
     """Raw REST data for one head commit, as GitHub returned it."""
 
-    check_runs: list[JsonObj]
-    workflow_runs: list[JsonObj]
-    statuses: list[JsonObj] = field(default_factory=list)
+    check_runs: list[CheckItemWire]
+    workflow_runs: list[WorkflowRunWire]
+    statuses: list[CommitStatusWire] = field(default_factory=list)
 
 @dataclass
 class CheckJudgment:
@@ -182,13 +183,13 @@ class Verdict:
     def cancellation_derived(self) -> bool:
         return any(j.cancelled for j in self.failing)
 
-def _as_int(value: object) -> int | None:
+def _as_int(value: JsonScalar) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
-def _lower(value: object) -> str:
+def _lower(value: JsonScalar) -> str:
     return str(value or "").lower()
 
-def _workflow_key(run: JsonObj) -> str:
+def _workflow_key(run: WorkflowRunWire) -> str:
     """The workflow's file path (or id), never its display `name:`."""
     path = run.get("path")
     if isinstance(path, str) and path:
@@ -198,14 +199,14 @@ def _workflow_key(run: JsonObj) -> str:
         return f"workflow:{workflow_id}"
     return f"run:{run.get('id')}"
 
-def _is_cancelled(check: JsonObj) -> bool:
+def _is_cancelled(check: CheckItemWire | WorkflowRunWire) -> bool:
     return (
         parse_check_status(check) is CheckRunStatus.COMPLETED
         and parse_conclusion(check) is CheckConclusion.CANCELLED
     )
 
 # pyrighter: edge
-def _step_ran(step: object) -> bool:
+def _step_ran(step: StepWire | None) -> bool:
     if not isinstance(step, dict):
         return False
     raw_status = parse_raw_status_text(step)
@@ -213,8 +214,30 @@ def _step_ran(step: object) -> bool:
         return True
     return bool(_lower(step.get("conclusion")) or step.get("started_at") or step.get("startedAt"))
 
-# pyrighter: edge  # stringly: edge
-def is_zero_step_cancelled_job(item: JsonObj) -> bool:
+class StartEvidence(Enum):
+    """What a job's record says about whether it ever started."""
+
+    NEVER_STARTED = "never_started"
+    STARTED = "started"
+    NOT_RECORDED = "not_recorded"
+
+def parse_start_evidence(item: CheckItemWire) -> StartEvidence:
+    if "steps" in item:
+        steps = item.get("steps")
+        never = steps is None or (
+            isinstance(steps, list) and not any(_step_ran(s) for s in steps)
+        )
+    elif "started_at" in item or "startedAt" in item:
+        started = item.get("started_at") if "started_at" in item else item.get("startedAt")
+        completed = item.get("completed_at") if "completed_at" in item else item.get("completedAt")
+        never = started is None or (
+            isinstance(started, str) and bool(started) and started == completed
+        )
+    else:
+        return StartEvidence.NOT_RECORDED
+    return StartEvidence.NEVER_STARTED if never else StartEvidence.STARTED
+
+def is_zero_step_cancelled_job(item: CheckItemWire) -> bool:
     """True when GitHub cancelled a job before any step ran (#3008).
 
     Concurrency-group cancellations (e.g. `cancel-in-progress: false` dropping
@@ -223,20 +246,9 @@ def is_zero_step_cancelled_job(item: JsonObj) -> bool:
     `completed_at`. Those are not real failures and must never trigger
     fail-fast exits or run cancellation.
     """
-    if not _is_cancelled(item):
-        return False
-    if "steps" in item:
-        steps = item.get("steps")
-        return steps is None or (isinstance(steps, list) and not any(_step_ran(s) for s in steps))
-    if "started_at" in item or "startedAt" in item:
-        started = item.get("started_at") if "started_at" in item else item.get("startedAt")
-        completed = item.get("completed_at") if "completed_at" in item else item.get("completedAt")
-        return started is None or (
-            isinstance(started, str) and bool(started) and started == completed
-        )
-    return False
+    return _is_cancelled(item) and parse_start_evidence(item) is StartEvidence.NEVER_STARTED
 
-def _matching_job(jobs: list[JsonObj], judgment: CheckJudgment) -> JsonObj | None:
+def _matching_job(jobs: list[CheckItemWire], judgment: CheckJudgment) -> CheckItemWire | None:
     if judgment.check_run_id is not None:
         for job in jobs:
             if _as_int(job.get("id")) == judgment.check_run_id:
@@ -259,8 +271,8 @@ class RunOrderKey:
 
 @dataclass(frozen=True)
 class CheckRunEntry:
-    check: JsonObj
-    run: JsonObj | None
+    check: CheckItemWire
+    run: WorkflowRunWire | None
 
 @dataclass(frozen=True)
 class CheckGroupKey:
@@ -286,13 +298,13 @@ def _find_zero_step_cancelled_ids(verdict: Verdict, repo: str) -> set[int]:
                 ignored.add(j.check_run_id)
     return ignored
 
-def _is_skipped(check: JsonObj) -> bool:
+def _is_skipped(check: CheckItemWire) -> bool:
     return (
         parse_check_status(check) is CheckRunStatus.COMPLETED
         and parse_conclusion(check) is CheckConclusion.SKIPPED
     )
 
-def _run_succeeded(run: JsonObj | None) -> bool:
+def _run_succeeded(run: WorkflowRunWire | None) -> bool:
     """The workflow run finished, and GitHub concluded it `success`."""
     return (
         run is not None
@@ -300,7 +312,7 @@ def _run_succeeded(run: JsonObj | None) -> bool:
         and parse_conclusion(run) is CheckConclusion.SUCCESS
     )
 
-def _run_order(run: JsonObj) -> RunOrderKey:
+def _run_order(run: WorkflowRunWire) -> RunOrderKey:
     """Creation order of a workflow run: `created_at`, then `run_number` (#1710).
 
     Never the run id alone: two runs created in one second (a PR opened with a
@@ -312,7 +324,7 @@ def _run_order(run: JsonObj) -> RunOrderKey:
         _as_int(run.get("id")) or 0,
     )
 
-def _created_before(run: JsonObj, anchor: JsonObj | None) -> bool:
+def _created_before(run: WorkflowRunWire, anchor: WorkflowRunWire | None) -> bool:
     """`run` was provably created before `anchor` (#1710).
 
     The same second, or a missing timestamp, is ambiguous: not before.
@@ -323,7 +335,7 @@ def _created_before(run: JsonObj, anchor: JsonObj | None) -> bool:
     theirs = _w()._parse_iso(anchor.get("created_at"))
     return mine is not None and theirs is not None and mine < theirs
 
-def _from_older_attempt(check: JsonObj, run: JsonObj | None) -> bool:
+def _from_older_attempt(check: CheckItemWire, run: WorkflowRunWire | None) -> bool:
     """The check finished before its run's current attempt started (#1449).
 
     `gh run rerun --failed` keeps the run id and head SHA, and the old
@@ -336,7 +348,7 @@ def _from_older_attempt(check: JsonObj, run: JsonObj | None) -> bool:
     started = _w()._parse_iso(run.get("run_started_at"))
     return completed is not None and started is not None and completed < started
 
-def _pass_is_superseded(check: JsonObj, run: JsonObj | None, head_runs: list[JsonObj]) -> bool:
+def _pass_is_superseded(check: CheckItemWire, run: WorkflowRunWire | None, head_runs: list[WorkflowRunWire]) -> bool:
     """A passing check that a still-unfinished run may overturn (#2338).
 
     True when a newer run of the same workflow on the head has not completed,
@@ -384,12 +396,12 @@ def _effective(entries: list[CheckRunEntry]) -> CheckRunEntry:
 
 # pyrighter: edge
 def judge_check_runs(  # noqa: C901
-    check_runs: list[JsonObj],
-    workflow_runs: list[JsonObj],
+    check_runs: list[CheckItemWire],
+    workflow_runs: list[WorkflowRunWire],
     head_sha: str,
     required: set[str] | None,
     *,
-    statuses: list[JsonObj] | None = None,
+    statuses: list[CommitStatusWire] | None = None,
     head_branch: str | None = None,
     require_re: re.Pattern[str] | None = None,
     runs_grace_elapsed: bool = False,
@@ -413,8 +425,8 @@ def judge_check_runs(  # noqa: C901
             return True
         return name in required
 
-    runs_by_id: dict[int, JsonObj] = {}
-    runs_by_suite: dict[int, JsonObj] = {}
+    runs_by_id: dict[int, WorkflowRunWire] = {}
+    runs_by_suite: dict[int, WorkflowRunWire] = {}
     for run in workflow_runs:
         if not isinstance(run, dict):
             continue
@@ -426,7 +438,7 @@ def judge_check_runs(  # noqa: C901
         if suite is not None:
             runs_by_suite[suite] = run
 
-    def on_head(run: JsonObj) -> bool:
+    def on_head(run: WorkflowRunWire) -> bool:
         if (
             parse_run_head_sha(run) != head_sha
             or parse_workflow_event(run) is WorkflowEvent.MERGE_GROUP
@@ -437,14 +449,14 @@ def judge_check_runs(  # noqa: C901
 
     head_runs = [run for run in runs_by_id.values() if on_head(run)]
 
-    def siblings(key: str, run_id: int) -> list[JsonObj]:
+    def siblings(key: str, run_id: int) -> list[WorkflowRunWire]:
         return [r for r in head_runs if _workflow_key(r) == key and r["id"] != run_id]
 
-    def newer_runs(key: str, run_id: int) -> list[JsonObj]:
+    def newer_runs(key: str, run_id: int) -> list[WorkflowRunWire]:
         own = _run_order(runs_by_id[run_id])
         return [r for r in siblings(key, run_id) if _run_order(r) > own]
 
-    def replacements(key: str, run_id: int) -> list[JsonObj]:
+    def replacements(key: str, run_id: int) -> list[WorkflowRunWire]:
         """The runs that stand in for a cancelled run (#1710): any newer run,
         and any sibling that was not itself cancelled. A concurrency group
         cancels whichever run entered it first, so neither the id nor the
@@ -479,7 +491,7 @@ def judge_check_runs(  # noqa: C901
         name = check.get("name")
         if _as_int(check.get("id")) is None or not isinstance(name, str):
             continue
-        run: JsonObj | None = None
+        run: WorkflowRunWire | None = None
         linked = _w()._extract_run_id_from_link(check.get("details_url") or check.get("html_url"))
         if linked:
             run = runs_by_id.get(int(linked))
@@ -749,7 +761,7 @@ def judge_check_runs(  # noqa: C901
     return Verdict(verdict_state, judgments, failing, advisory, failing_run_ids, missing, notes)
 
 # pyrighter: edge
-def _is_head_workflow_run(run: object, head_sha: str, head_branch: str | None = None) -> bool:
+def _is_head_workflow_run(run: WorkflowRunWire | None, head_sha: str, head_branch: str | None = None) -> bool:
     """True when `run` is a non-merge-group Actions run on `head_sha`."""
     if not isinstance(run, dict):
         return False
@@ -762,7 +774,7 @@ def _is_head_workflow_run(run: object, head_sha: str, head_branch: str | None = 
     return not (head_branch and branch and branch != head_branch)
 
 def has_active_head_workflow_run(
-    workflow_runs: list[JsonObj],
+    workflow_runs: list[WorkflowRunWire],
     head_sha: str,
     *,
     head_branch: str | None = None,
@@ -774,14 +786,14 @@ def has_active_head_workflow_run(
         for run in workflow_runs
     )
 
-def fetch_head_workflow_runs(repo: str, head_sha: str) -> list[JsonObj] | None:
+def fetch_head_workflow_runs(repo: str, head_sha: str) -> list[WorkflowRunWire] | None:
     """All Actions workflow runs for one commit, every page; None if unreadable."""
     if not head_sha:
         return None
     return _w().paginate(f"repos/{repo}/actions/runs?head_sha={head_sha}", "workflow_runs")
 
 def fetch_head_checks(
-    repo: str, head_sha: str, statuses: list[JsonObj] | None = None
+    repo: str, head_sha: str, statuses: list[CommitStatusWire] | None = None
 ) -> HeadChecks | None:
     """All check runs and workflow runs for one commit, every page."""
     if not head_sha:

@@ -217,6 +217,9 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from pr_merge_watch_models import (
+        ApiReply, CheckItemWire, MergeFieldsWire, Mergeability, NoChecksReason,
+        WorkflowRunWire, WatchReply, WatchRequestWire,
+        parse_broker_flag, parse_daemon_address, parse_mergeability, parse_watch_reply,
         ACTIVE_RUN_STATUSES, BrokerOutcome, CANCEL_MODE_CHOICES, CANCEL_ON_CHOICES,
         CANCEL_ON_DEFAULTS, CARGO_TEST_OUTCOME, CLASSIFIERS, CODERABBIT_ABSENT_GRACE_SEC,
         CODERABBIT_CONFIG_FILES, CODERABBIT_RECHECK_POLLS, CODERABBIT_STATUS_CONTEXT, CancelTrigger,
@@ -229,17 +232,17 @@ if TYPE_CHECKING:
         EXIT_STALE, EXIT_TIMEOUT, EXIT_UNMERGEABLE, EXIT_USAGE,
         EnqueueRefusal, EnvKey, GENERIC_STEP_EXIT, GHA_ANNOTATION,
         GH_CALL_TIMEOUT_SEC, GhBackend, GhResult, GhSubcmd,
-        GhdOutcome, HeadBranchAction, HeadBranchView, JsonObj,
+        GhdOutcome, HeadBranchAction, HeadBranchView,
         JudgmentState, LOG_LINE_PREFIX, LegacyCommitStatus,
         MAX_CONSECUTIVE_API_FAILURES, MAX_LOG_LINES, MERGEABLE_UNKNOWN_MAX_POLLS, MergeMethodKind,
         MergeState, NO_CHECKS_SETTLE_SEC, PRState, QUEUED_STATUSES,
         QueueDropReason, RulesetEnforcement, RulesetRuleType, RulesetTarget,
         RunIdMap, RunStatus, SKIP_CI_MARKER, VerdictState,
         WatchExit, WatchLog, WatchLogEvent, WorkflowEvent,
-        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser, _env_flag_one,
-        _has_reason_key, _parse_bucket, _print_triggers, _repo_slug,
+        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser,
+        _parse_bucket, _print_triggers, _repo_slug,
         _resolve_cancel_options, _utc_now, _utc_text, _watch_root,
-        as_json_obj, check_counts, normalize_log, parse_args,
+        check_counts, normalize_log, parse_args,
         parse_broker_outcome, parse_cancel_triggers, parse_check_status, parse_coderabbit_outcome,
         parse_commit_status, parse_commit_status_state, parse_conclusion, parse_enqueue_refusal,
         parse_gh_subcmd, parse_ghd_outcome, parse_head_branch_action, parse_is_legacy_status_workflow,
@@ -302,7 +305,7 @@ if TYPE_CHECKING:
         READY_QUERY, Readiness, ReadinessProblem, RemovalCandidate,
         Strategy, StrategyKey, StrategyKind, _GREEN_CONCLUSIONS,
         _METHOD_FLAGS, _PENDING_STATUS_STATES, _STATE_CODES, _UNTIL_MERGED_LABELS,
-        _complete_queue_response, _drop_allows_requeue, _enqueue_step, _history_uses_merge_commits,
+        _drop_allows_requeue, _enqueue_step, _history_uses_merge_commits,
         _id_text, _merge_group_verdict, _merge_rejected, _poll_queue,
         _pr_gate_problem, _queue_probe, _queue_rulesets, _queue_verdict,
         _read_queue, _refuse, _removal, _required_check_problem,
@@ -351,11 +354,7 @@ for _sib in _SIBLING_MODS:
 def _env_get(key: EnvKey, default: str = "") -> str:
     return os.environ.get(key.value, default)
 
-# stringly: edge
-def _env_is_one(key: EnvKey) -> bool:
-    raw = os.environ.get(key.value)
-    if raw is None:
-        return False
+def parse_env_flag(raw: str) -> bool:
     try:
         from clud._env import flag_value
     except ImportError:
@@ -366,6 +365,10 @@ def _env_is_one(key: EnvKey) -> bool:
             "on",
         }  # env-flag-ok: standalone PEP 723 tool fallback mirroring clud._env
     return flag_value(raw)
+
+def _env_is_one(key: EnvKey) -> bool:
+    raw = os.environ.get(key.value)
+    return raw is not None and parse_env_flag(raw)
 
 # pyrighter: edge  # stringly: edge
 def _gh_backend() -> GhBackend:
@@ -509,7 +512,7 @@ def shared_reads() -> bool:
 @dataclass(frozen=True)
 class CachedResponse:
     etag: str
-    body: object
+    body: ApiReply
 
 class HttpHeaders(dict[str, str]):
     """Lower-cased HTTP response headers."""
@@ -538,7 +541,7 @@ def _split_include(text: str) -> HttpResponseParts:
             headers[name.strip().lower()] = value.strip()
     return HttpResponseParts(status, headers, body)
 
-def api_get(path: str) -> object | None:
+def api_get(path: str) -> ApiReply | None:
     """One REST GET, parsed; None on any failure. It is always conditional:
     in a clud session the read broker, or ghd when gh routes through it,
     revalidates it with the ETag it holds (and shares the answer with every
@@ -547,7 +550,7 @@ def api_get(path: str) -> object | None:
     which GitHub does not count against the rate limit."""
     if shared_reads():
         r = gh("api", path)
-        return _parse_json(r)
+        return parse_gh_reply(r)
     cached = _CONDITIONAL_CACHE.get(path)
     noted = LAST_GH_ERROR
     if cached is None:
@@ -561,7 +564,7 @@ def api_get(path: str) -> object | None:
         return cached.body
     if not r.ok or parsed.http_code != 200:
         return None
-    data = _parse_json(GhResult(0, parsed.body, ""))
+    data = parse_gh_reply(GhResult(0, parsed.body, ""))
     etag = parsed.headers.get("etag")
     if etag and data is not None:
         _CONDITIONAL_CACHE[path] = CachedResponse(etag, data)
@@ -571,7 +574,8 @@ def _restore_gh_error(text: str) -> None:
     global LAST_GH_ERROR
     LAST_GH_ERROR = text
 
-def _parse_json(r: GhResult) -> object | None:
+def parse_gh_reply(r: GhResult) -> ApiReply | None:
+    """The JSON `gh` printed; None when the call failed or printed none."""
     if not r.ok or not r.stdout.strip():
         return None
     try:
@@ -579,7 +583,7 @@ def _parse_json(r: GhResult) -> object | None:
     except json.JSONDecodeError:
         return None
 
-def gh_json(*args: str) -> object | None:
+def gh_json(*args: str) -> ApiReply | None:
     """Run gh and parse stdout as JSON; return None on any failure. A plain
     REST GET (`gh_json("api", path)`) is sent conditionally ([`api_get`])."""
     if (
@@ -589,7 +593,7 @@ def gh_json(*args: str) -> object | None:
         and parse_gh_subcmd(args[1]) is not GhSubcmd.GRAPHQL
     ):
         return api_get(args[1])
-    return _parse_json(gh(*args))
+    return parse_gh_reply(gh(*args))
 
 @dataclass
 class PRSnapshot:
@@ -628,17 +632,23 @@ class PRSnapshot:
             merge_state=MergeState.from_wire(data.get("mergeStateStatus") or "UNKNOWN"),
         )
 
-def paginate(path: str, key: str) -> list[dict] | None:
+def parse_page_items(page: ApiReply | None, key: str) -> list[CheckItemWire | WorkflowRunWire] | None:
+    """The list under `key` of one REST page, whole; None if there is none."""
+    items = page.get(key) if isinstance(page, dict) else None
+    return items if isinstance(items, list) else None
+
+def paginate(path: str, key: str) -> list[CheckItemWire | WorkflowRunWire] | None:
     """Every page of a REST list endpoint; None if any page is unreadable."""
     sep = "&" if "?" in path else "?"
-    items: list[dict] = []
+    items: list[CheckItemWire | WorkflowRunWire] = []
     for page in range(1, MAX_PAGES + 1):
-        data = gh_json("api", f"{path}{sep}per_page={PER_PAGE}&page={page}")
-        if not isinstance(data, dict) or not isinstance(data.get(key), list):
+        found = parse_page_items(
+            gh_json("api", f"{path}{sep}per_page={PER_PAGE}&page={page}"), key
+        )
+        if found is None:
             return None
-        batch = [item for item in data[key] if isinstance(item, dict)]
-        items.extend(batch)
-        if len(data[key]) < PER_PAGE:
+        items.extend(item for item in found if isinstance(item, dict))
+        if len(found) < PER_PAGE:
             break
     return items
 
@@ -713,27 +723,27 @@ class BrokerSubscription:
         """The session's broker, or None outside a session that uses one."""
         environ = dict(os.environ if environ is None else environ)
         gh_target = environ.get("CLUD_GH_SHIM_TARGET", "")
-        if not _env_flag_one(environ.get("CLUD_GH_READ_BROKER")) or not gh_target:
+        if not parse_broker_flag(environ.get("CLUD_GH_READ_BROKER")) or not gh_target:
             return None
         state = environ.get("CLUD_DAEMON_STATE_DIR") or str(Path.home() / ".clud" / "state")
         try:
-            info = json.loads((Path(state) / "daemon.json").read_text(encoding="utf-8"))
+            address = parse_daemon_address(
+                (Path(state) / "daemon.json").read_text(encoding="utf-8")
+            )
         except (OSError, ValueError):
             return None
-        port = info.get("dashboard_port") if isinstance(info, dict) else None
-        token = info.get("dashboard_token") if isinstance(info, dict) else None
-        if not isinstance(port, int) or not isinstance(token, str) or not token:
+        if address is None:
             return None
         return cls(
-            url=f"http://127.0.0.1:{port}{BROKER_WATCH_PATH}",
-            token=token,
+            url=f"http://127.0.0.1:{address.port}{BROKER_WATCH_PATH}",
+            token=address.token,
             gh=gh_target,
             env=[[key, environ[key]] for key in BROKER_FORWARDED_ENV if key in environ],
             session_id=environ.get("CLUD_SESSION_ID") or None,
         )
 
-    def _call(self, wait_sec: float) -> dict | None:
-        body = {
+    def _call(self, wait_sec: float) -> WatchReply | None:
+        body: WatchRequestWire = {
             "gh": self.gh,
             "hostname": None,
             "env": self.env,
@@ -754,12 +764,9 @@ class BrokerSubscription:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
             with opener.open(request, timeout=wait_sec + 15) as response:
-                reply = json.loads(response.read())
+                return parse_watch_reply(response.read())
         except (OSError, ValueError):
             return None
-        if not isinstance(reply, dict) or not isinstance(reply.get("digests"), list):
-            return None
-        return reply
 
     def wait(self, keys: list[str], wait_sec: float) -> str:
         """Block until a watched read changes or `wait_sec` runs out.
@@ -773,15 +780,15 @@ class BrokerSubscription:
             baseline = self._call(0)
             if baseline is None:
                 return "unavailable"
-            self.seen = baseline["digests"]
+            self.seen = baseline.digests
         deadline = time.monotonic() + wait_sec
         while (left := deadline - time.monotonic()) > 0:
             reply = self._call(min(left, BROKER_WAIT_SEC))
             if reply is None:
                 return "unavailable"
-            self.seen = reply["digests"]
-            self.deferred_until = reply.get("deferred_until_s")
-            if reply.get("changed"):
+            self.seen = reply.digests
+            self.deferred_until = reply.deferred_until
+            if reply.changed:
                 return "changed"
         return "quiet"
 
@@ -883,7 +890,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
     seen_head = snapshot.head_sha
     # Empty-rollup bookkeeping (#1418), reset whenever the head moves.
     idle_since: float | None = None
-    no_checks_reasons: dict[str, str | None] = {}
+    no_checks_reasons: dict[str, NoChecksReason | None] = {}
     api_failures = 0
     # Consecutive polls whose rollup showed a required failure but no REST
     # check-run data to judge it by (#1742).
@@ -996,10 +1003,11 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
             green_since = None
             last_wait_state = None
             ignored_cancelled_ids.clear()
-        merge_fields = JsonObj(
-            mergeable=snapshot.mergeable,
-            merge_state_status=snapshot.merge_state.to_wire(),
-        )
+        merge_fields: MergeFieldsWire = {
+            "mergeable": snapshot.mergeable,
+            "merge_state_status": snapshot.merge_state.to_wire(),
+        }
+        mergeability = parse_mergeability(snapshot.mergeable)
         if snapshot.state is not PRState.OPEN:
             print(f"PR-STATE  #{pr} state={snapshot.state.to_wire()}")
             if log:
@@ -1119,7 +1127,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
                 no_checks_reasons[snapshot.head_sha] = immediate_no_checks_reason(
                     repo_for_protection, snapshot
                 )
-            if snapshot.mergeable == "CONFLICTING" or snapshot.merge_state is MergeState.DIRTY:
+            if mergeability is Mergeability.CONFLICTING or snapshot.merge_state is MergeState.DIRTY:
                 _exit_conflict(pr, snapshot, log, merge_fields)
             immediate = no_checks_reasons[snapshot.head_sha]
             idle_for = poll_started - idle_since if idle_since is not None else 0.0
@@ -1190,7 +1198,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
         unjudged_polls = 0
 
         # A conflict never resolves by waiting (#1418).
-        if snapshot.mergeable == "CONFLICTING" or snapshot.merge_state is MergeState.DIRTY:
+        if mergeability is Mergeability.CONFLICTING or snapshot.merge_state is MergeState.DIRTY:
             _exit_conflict(pr, snapshot, log, merge_fields)
 
         if not coderabbit_probe_complete or recheck_coderabbit:
@@ -1238,7 +1246,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
         queued = snapshot.merge_pending
         unknown_polls = (
             unknown_polls + 1
-            if checks_green and snapshot.mergeable == "UNKNOWN" and not queued
+            if checks_green and mergeability is Mergeability.UNKNOWN and not queued
             else 0
         )
         if unknown_polls >= MERGEABLE_UNKNOWN_MAX_POLLS:
@@ -1250,7 +1258,7 @@ def watch(config: WatchConfig) -> int:  # noqa: C901
         if not checks_green:
             green_since = None
             last_wait_state = None
-        if checks_green and (snapshot.mergeable == "MERGEABLE" or queued):
+        if checks_green and (mergeability is Mergeability.MERGEABLE or queued):
             coderabbit_note: str | None = "absent"
             if (review_state.coderabbit_enabled or coderabbit_in_rollup) and (
                 coderabbit_suppressed is None

@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 
 from ci import pytest_shard, run_bundle
+from ci.bundle import BundleManifest
 from ci.ci_matrix import LINUX_X64_UNIT_SHARDS, MACOS_X64_INTEGRATION_SHARDS, MACOS_X64_TIERS
 from ci.ci_types import EnvDict
 from ci.env import is_clud_session_var
@@ -368,6 +369,17 @@ def test_the_shard_option_is_not_an_environment_variable() -> None:
 # ---------------------------------------------------------- run_bundle glue --
 
 
+_MANIFEST: BundleManifest = {
+    "target": "x86_64-unknown-linux-gnu",
+    "profile": "dev",
+    "profile_dir": "debug",
+    "sha": "0" * 40,
+    "binaries": [],
+    "harnesses": [],
+    "wheels": [],
+}
+
+
 @dataclass(frozen=True)
 class _PytestCall:
     marker: str
@@ -386,7 +398,7 @@ class _RecordedCalls:
 def recorded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _RecordedCalls:
     calls = _RecordedCalls()
 
-    def fake_harnesses(bundle: Path, manifest: dict, env: dict[str, str]) -> int:
+    def fake_harnesses(bundle: Path, manifest: BundleManifest, env: dict[str, str]) -> int:
         calls.harnesses += 1
         return 0
 
@@ -404,7 +416,7 @@ def recorded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _RecordedCalls:
 
 
 def test_rust_shard_runs_harnesses_and_no_pytest(recorded: _RecordedCalls) -> None:
-    assert run_unit_suite(Path("b"), {}, {}, parse_shard("rust"), []) == 0
+    assert run_unit_suite(Path("b"), _MANIFEST, {}, parse_shard("rust"), []) == 0
     assert recorded.harnesses == 1
     assert recorded.pytest == []
 
@@ -412,7 +424,7 @@ def test_rust_shard_runs_harnesses_and_no_pytest(recorded: _RecordedCalls) -> No
 def test_python_shard_runs_pytest_with_its_slice_and_no_harnesses(
     recorded: _RecordedCalls,
 ) -> None:
-    assert run_unit_suite(Path("b"), {}, {"X": "1"}, parse_shard("py2of2"), ["-q"]) == 0
+    assert run_unit_suite(Path("b"), _MANIFEST, {"X": "1"}, parse_shard("py2of2"), ["-q"]) == 0
     assert recorded.harnesses == 0
     (call,) = recorded.pytest
     assert (call.marker, call.suite) == ("not integration", "unit")
@@ -421,7 +433,7 @@ def test_python_shard_runs_pytest_with_its_slice_and_no_harnesses(
 
 
 def test_all_runs_everything_unsharded(recorded: _RecordedCalls) -> None:
-    assert run_unit_suite(Path("b"), {}, {}, parse_shard("all"), []) == 0
+    assert run_unit_suite(Path("b"), _MANIFEST, {}, parse_shard("all"), []) == 0
     assert recorded.harnesses == 1
     (call,) = recorded.pytest
     assert SHARD_OPTION not in call.extra
@@ -434,7 +446,7 @@ def test_a_failing_rust_shard_skips_pytest(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(run_bundle, "run_harnesses", lambda *_: 1)
     monkeypatch.setattr(run_bundle, "run_pytest", no_pytest)
-    assert run_unit_suite(Path("b"), {}, {}, parse_shard("all"), []) == 1
+    assert run_unit_suite(Path("b"), _MANIFEST, {}, parse_shard("all"), []) == 1
 
 
 def test_a_shard_that_did_not_filter_fails_instead_of_running_everything(
@@ -444,7 +456,7 @@ def test_a_shard_that_did_not_filter_fails_instead_of_running_everything(
     monkeypatch.setattr(run_bundle, "run_pytest", lambda *a, **k: 0)
     monkeypatch.setattr(run_bundle, "LOG_DIR", tmp_path)
     (tmp_path / "pytest-unit.log").write_text("collected 1652 items\n1449 passed\n")
-    assert run_unit_suite(Path("b"), {}, {}, parse_shard("py1of2"), []) == 1
+    assert run_unit_suite(Path("b"), _MANIFEST, {}, parse_shard("py1of2"), []) == 1
     assert "did not filter the collection" in capsys.readouterr().err
     assert not shard_was_applied("1/2")
     (tmp_path / "pytest-unit.log").write_text(f"{applied_marker('1/2')} 800 of 1652 tests\n")

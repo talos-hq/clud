@@ -15,14 +15,15 @@ from __future__ import annotations
 import json
 import sys
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final, TypedDict
 
-from ci.ci_types import JsonValue, StrIntMap
+from ci.ci_types import StrIntMap
 
 DATASHEET_URL = "https://openrouter.ai/api/v1/models"
 ASSET_PATH = Path(__file__).resolve().parent.parent / "crates/clud-bin/assets/server-settings.json"
-SECTION_KEY = "model_contexts"
+SECTION_KEY: Final = "model_contexts"
 
 # Bounds and charset mirror `ModelContexts::validate` in
 # server_settings/sections.rs; change both together. The acceptance-relevant
@@ -39,15 +40,43 @@ class RefreshError(RuntimeError):
     """A datasheet row or response that must not be published."""
 
 
-def fetch_rows(timeout: float = 30.0) -> list[dict[str, JsonValue]]:
-    with urllib.request.urlopen(DATASHEET_URL, timeout=timeout) as response:
-        document = json.load(response)
+@dataclass(frozen=True)
+class ModelWindow:
+    model_id: str
+    window: int
+
+
+class SettingsSections(TypedDict, total=False):
+    """The one section this producer owns; the others pass through untouched."""
+
+    model_contexts: dict[str, int]
+
+
+class SettingsDocument(TypedDict):
+    sections: SettingsSections
+
+
+def parse_datasheet(raw: str | bytes) -> list[ModelWindow]:
+    document = json.loads(raw)
     if not isinstance(document, dict):
         raise RefreshError("datasheet root is not an object")
     rows = document.get("data")
     if not isinstance(rows, list) or not rows:
         raise RefreshError("datasheet has no `data` rows")
-    return rows
+    return parse_rows(rows)
+
+
+def parse_rows(rows: list[Any]) -> list[ModelWindow]:
+    """A malformed row fails the whole run: skipping it would silently shrink
+    the published map, which is exactly the failure this producer exists to
+    prevent.
+    """
+    return [parse_row(row, index) for index, row in enumerate(rows)]
+
+
+def fetch_rows(timeout: float = 30.0) -> list[ModelWindow]:
+    with urllib.request.urlopen(DATASHEET_URL, timeout=timeout) as response:
+        return parse_datasheet(response.read())
 
 
 def _validate_model_id(model_id: Any, index: int) -> str:
@@ -62,7 +91,7 @@ def _validate_model_id(model_id: Any, index: int) -> str:
     return model_id
 
 
-def _served_window(model_id: str, top_provider: Any) -> int | None:
+def parse_served_window(model_id: str, top_provider: Any) -> int | None:
     """``top_provider.context_length``, or ``None`` when the row has none.
 
     Router rows (``openrouter/auto-beta``) publish ``null``; they keep the
@@ -88,42 +117,52 @@ def _served_window(model_id: str, top_provider: Any) -> int | None:
     return served
 
 
-def normalize(rows: list[Any]) -> StrIntMap:
-    """``{wire id: served window}`` sorted by wire id (deterministic diffs).
+def parse_row(row: Any, index: int) -> ModelWindow:
+    """One wire id with its served window.
 
     The served window is ``min(context_length, top_provider.context_length)``
     (#1634, DD-126): never more than the default-routed endpoint accepts.
-
-    A malformed row fails the whole run: skipping it would silently shrink
-    the published map, which is exactly the failure this producer exists to
-    prevent.
     """
+    if not isinstance(row, dict):
+        raise RefreshError(f"row {index} is not an object")
+    model_id = _validate_model_id(row.get("id"), index)
+    context = row.get("context_length")
+    if not isinstance(context, int) or isinstance(context, bool):
+        raise RefreshError(
+            f"{model_id}: `context_length` is missing or not an integer: {context!r}"
+        )
+    if not MIN_CONTEXT_TOKENS <= context <= MAX_CONTEXT_TOKENS:
+        raise RefreshError(
+            f"{model_id}: `context_length` {context} outside "
+            f"{MIN_CONTEXT_TOKENS}..={MAX_CONTEXT_TOKENS}"
+        )
+    served = parse_served_window(model_id, row.get("top_provider"))
+    if served is not None:
+        # #1634 / DD-126: the top-level value is the maximum over every
+        # endpoint; the default-routed endpoint may accept less.
+        context = min(context, served)
+    return ModelWindow(model_id=model_id, window=context)
+
+
+def normalize(rows: list[ModelWindow]) -> StrIntMap:
+    """``{wire id: served window}`` sorted by wire id (deterministic diffs)."""
     windows: dict[str, int] = {}
-    for index, row in enumerate(rows):
-        if not isinstance(row, dict):
-            raise RefreshError(f"row {index} is not an object")
-        model_id = _validate_model_id(row.get("id"), index)
-        context = row.get("context_length")
-        if not isinstance(context, int) or isinstance(context, bool):
-            raise RefreshError(
-                f"{model_id}: `context_length` is missing or not an integer: {context!r}"
-            )
-        if not MIN_CONTEXT_TOKENS <= context <= MAX_CONTEXT_TOKENS:
-            raise RefreshError(
-                f"{model_id}: `context_length` {context} outside "
-                f"{MIN_CONTEXT_TOKENS}..={MAX_CONTEXT_TOKENS}"
-            )
-        served = _served_window(model_id, row.get("top_provider"))
-        if served is not None:
-            # #1634 / DD-126: the top-level value is the maximum over every
-            # endpoint; the default-routed endpoint may accept less.
-            context = min(context, served)
-        if model_id in windows:
-            raise RefreshError(f"{model_id}: duplicate id in the datasheet")
-        windows[model_id] = context
+    for row in rows:
+        if row.model_id in windows:
+            raise RefreshError(f"{row.model_id}: duplicate id in the datasheet")
+        windows[row.model_id] = row.window
     if not windows:
         raise RefreshError("datasheet produced no context windows")
     return StrIntMap(sorted(windows.items()))
+
+
+def parse_settings(document_text: str) -> SettingsDocument:
+    document = json.loads(document_text)
+    if not isinstance(document, dict):
+        raise RefreshError("server-settings root is not an object")
+    if not isinstance(document.get("sections"), dict):
+        raise RefreshError("server-settings has no `sections` object")
+    return SettingsDocument(**document)
 
 
 def rewrite(document_text: str, windows: dict[str, int]) -> str:
@@ -132,13 +171,8 @@ def rewrite(document_text: str, windows: dict[str, int]) -> str:
     JSON round-tripping preserves the order of every other key, so untouched
     sections come back byte-for-byte identical (pinned by a test).
     """
-    document = json.loads(document_text)
-    if not isinstance(document, dict):
-        raise RefreshError("server-settings root is not an object")
-    sections = document.get("sections")
-    if not isinstance(sections, dict):
-        raise RefreshError("server-settings has no `sections` object")
-    sections[SECTION_KEY] = dict(sorted(windows.items()))
+    document = parse_settings(document_text)
+    document["sections"][SECTION_KEY] = dict(sorted(windows.items()))
     return json.dumps(document, indent=2) + "\n"
 
 

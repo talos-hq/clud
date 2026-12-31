@@ -17,8 +17,8 @@ from typing import Any
 
 import pytest
 
-from ci.ci_types import JsonValue
 from tests import process
+from tests.json_types import JsonValue
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / "crates/clud-bin/assets/workflows/grind-run.js"

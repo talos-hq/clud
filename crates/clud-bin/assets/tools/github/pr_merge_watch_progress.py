@@ -27,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO, TypedDict
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
@@ -45,6 +45,8 @@ def _w() -> Any:
 if TYPE_CHECKING:
     from pr_merge_watch import PRSnapshot
     from pr_merge_watch_models import (
+        CheckItemWire, GhdDocumentWire, LogFieldsWire, MergeFieldsWire, NoChecksReason, QueuedJobWire,
+        StepWire, StuckJobWire, WireSpelling,
         ACTIVE_RUN_STATUSES, BrokerOutcome, CANCEL_MODE_CHOICES, CANCEL_ON_CHOICES,
         CANCEL_ON_DEFAULTS, CARGO_TEST_OUTCOME, CLASSIFIERS, CODERABBIT_ABSENT_GRACE_SEC,
         CODERABBIT_CONFIG_FILES, CODERABBIT_RECHECK_POLLS, CODERABBIT_STATUS_CONTEXT, CancelTrigger,
@@ -57,17 +59,17 @@ if TYPE_CHECKING:
         EXIT_STALE, EXIT_TIMEOUT, EXIT_UNMERGEABLE, EXIT_USAGE,
         EnqueueRefusal, EnvKey, GENERIC_STEP_EXIT, GHA_ANNOTATION,
         GH_CALL_TIMEOUT_SEC, GhBackend, GhResult, GhSubcmd,
-        GhdOutcome, HeadBranchAction, HeadBranchView, JsonObj,
+        GhdOutcome, HeadBranchAction, HeadBranchView,
         JudgmentState, LOG_LINE_PREFIX, LegacyCommitStatus,
         MAX_CONSECUTIVE_API_FAILURES, MAX_LOG_LINES, MERGEABLE_UNKNOWN_MAX_POLLS, MergeMethodKind,
         MergeState, NO_CHECKS_SETTLE_SEC, PRState, QUEUED_STATUSES,
         QueueDropReason, RulesetEnforcement, RulesetRuleType, RulesetTarget,
         RunIdMap, RunStatus, SKIP_CI_MARKER, VerdictState,
         WatchExit, WatchLog, WatchLogEvent, WorkflowEvent,
-        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser, _env_flag_one,
-        _has_reason_key, _parse_bucket, _print_triggers, _repo_slug,
+        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser,
+        _parse_bucket, _print_triggers, _repo_slug,
         _resolve_cancel_options, _utc_now, _utc_text, _watch_root,
-        as_json_obj, check_counts, normalize_log, parse_args,
+        check_counts, normalize_log, parse_args,
         parse_broker_outcome, parse_cancel_triggers, parse_check_status, parse_coderabbit_outcome,
         parse_commit_status, parse_commit_status_state, parse_conclusion, parse_enqueue_refusal,
         parse_gh_subcmd, parse_ghd_outcome, parse_head_branch_action, parse_is_legacy_status_workflow,
@@ -115,7 +117,7 @@ if TYPE_CHECKING:
         READY_QUERY, Readiness, ReadinessProblem, RemovalCandidate,
         Strategy, StrategyKey, StrategyKind, _GREEN_CONCLUSIONS,
         _METHOD_FLAGS, _PENDING_STATUS_STATES, _STATE_CODES, _UNTIL_MERGED_LABELS,
-        _complete_queue_response, _drop_allows_requeue, _enqueue_step, _history_uses_merge_commits,
+        _drop_allows_requeue, _enqueue_step, _history_uses_merge_commits,
         _id_text, _merge_group_verdict, _merge_rejected, _poll_queue,
         _pr_gate_problem, _queue_probe, _queue_rulesets, _queue_verdict,
         _read_queue, _refuse, _removal, _required_check_problem,
@@ -325,7 +327,7 @@ def fetch_workflow_texts(repo: str, ref: str) -> WorkflowTexts | None:
         texts[name] = base64.b64decode(content).decode("utf-8", errors="replace")
     return texts
 
-def immediate_no_checks_reason(repo: str, snapshot: PRSnapshot) -> str | None:
+def immediate_no_checks_reason(repo: str, snapshot: PRSnapshot) -> NoChecksReason | None:
     """Why no check can ever report on this head, known without waiting."""
     # A PR adding the repo's first workflow runs it from its own ref, so the
     # repo has no workflows only when neither side does.
@@ -333,23 +335,23 @@ def immediate_no_checks_reason(repo: str, snapshot: PRSnapshot) -> str | None:
         _w().fetch_workflow_presence(repo, snapshot.base_ref) is False
         and _w().fetch_workflow_presence(repo, snapshot.head_sha) is False
     ):
-        return "no_workflows"
+        return NoChecksReason.NO_WORKFLOWS
     # #1893: workflows exist, but none triggers on a PR into this base (a
     # `branches:` filter). A re-push cannot help, so say so at once.
     texts = _w().fetch_workflow_texts(repo, snapshot.head_sha)
     if texts and not triggers_for_base(texts, snapshot.base_ref)["pr_workflows"]:
-        return "no_trigger_for_base"
+        return NoChecksReason.NO_TRIGGER_FOR_BASE
     message = _w().fetch_head_commit_message(repo, snapshot.head_sha)
     if message and SKIP_CI_MARKER.search(message):
-        return "skip_ci_marker"
+        return NoChecksReason.SKIP_CI_MARKER
     return None
 
 # pyrighter: edge
-def fetch_queued_jobs(repo: str, run_id: int) -> list[JsonObj]:
+def fetch_queued_jobs(repo: str, run_id: int) -> list[QueuedJobWire]:
     data = _w().gh_json("api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
     jobs = data.get("jobs") if isinstance(data, dict) else None
     return [
-        JsonObj({"name": str(j.get("name", "?")), "labels": list(j.get("labels") or [])})
+        {"name": str(j.get("name", "?")), "labels": list(j.get("labels") or [])}
         for j in jobs or []
         if isinstance(j, dict) and _w()._lower(j.get("status")) in QUEUED_STATUSES
     ]
@@ -376,8 +378,67 @@ def _parse_iso(ts: str | None) -> float | None:
     except (ValueError, TypeError):
         return None
 
+class RunViewJobWire(TypedDict):
+    name: str | None
+    status: WireSpelling | None
+    conclusion: WireSpelling
+    startedAt: str | None
+    completedAt: str | None
+    steps: list[StepWire]
+
+class RunViewWire(TypedDict):
+    """What `gh run view --json jobs,status,...` prints."""
+
+    status: WireSpelling | None
+    conclusion: WireSpelling
+    createdAt: str | None
+    updatedAt: str | None
+    workflowName: str | None
+    jobs: list[RunViewJobWire]
+
+class JobCountsWire(TypedDict):
+    total: int
+    queued: int
+    in_progress: int
+    completed: int
+    failed: int
+
+class CurrentStepWire(TypedDict):
+    name: str | None
+    number: int | None
+    started_at: str | None
+    elapsed_sec: int | None
+
+class CurrentJobWire(TypedDict):
+    name: str | None
+    started_at: str | None
+    elapsed_sec: int | None
+    current_step: CurrentStepWire | None
+
+class JobAggregateWire(TypedDict):
+    counts: JobCountsWire
+    percent_complete: int
+    current_jobs: list[CurrentJobWire]
+    warnings: list[str]
+
+class ProgressReportWire(TypedDict):
+    """The per-poll JSONL line on stdout."""
+
+    v: int
+    ts_ms: int
+    pr: int
+    run_id: str
+    sha: str | None
+    workflow: str | None
+    status: WireSpelling | None
+    conclusion: WireSpelling | None
+    jobs: JobCountsWire
+    percent_complete: int
+    current_jobs: list[CurrentJobWire]
+    warnings: list[str]
+
 # pyrighter: edge
-def fetch_run_jobs(run_id: str, repo: str | None) -> JsonObj | None:
+def fetch_run_jobs(run_id: str, repo: str | None) -> RunViewWire | None:
     """One run and its jobs, in the shape `gh run view --json
     jobs,status,conclusion,createdAt,updatedAt,workflowName` prints, read
     through two REST calls the session broker revalidates by ETag (the
@@ -385,26 +446,27 @@ def fetch_run_jobs(run_id: str, repo: str | None) -> JsonObj | None:
     if not repo:
         return None
     run = _w().gh_json("api", f"repos/{repo}/actions/runs/{run_id}")
-    jobs = _w().paginate(f"repos/{repo}/actions/runs/{run_id}/jobs", "jobs")
+    jobs: list[CheckItemWire] | None = _w().paginate(
+        f"repos/{repo}/actions/runs/{run_id}/jobs", "jobs"
+    )
     if not isinstance(run, dict) or jobs is None:
         return None
 
-    # pyrighter: edge
-    def step(raw: JsonObj) -> JsonObj:
-        return JsonObj(
-            {
-                "name": raw.get("name"),
-                "number": raw.get("number"),
-                "status": raw.get("status"),
-                "conclusion": raw.get("conclusion"),
-                "startedAt": raw.get("started_at"),
-                "completedAt": raw.get("completed_at"),
-            }
-        )
+    def steps(job: CheckItemWire) -> list[StepWire]:
+        return [step(raw) for raw in job.get("steps") or [] if isinstance(raw, dict)]
 
-    return JsonObj(
-        {
-            "status": run.get("status"),
+    def step(raw: StepWire) -> StepWire:
+        return {
+            "name": raw.get("name"),
+            "number": raw.get("number"),
+            "status": raw.get("status"),
+            "conclusion": raw.get("conclusion"),
+            "startedAt": raw.get("started_at"),
+            "completedAt": raw.get("completed_at"),
+        }
+
+    return {
+        "status": run.get("status"),
         "conclusion": run.get("conclusion") or "",
         "createdAt": run.get("created_at"),
         "updatedAt": run.get("updated_at"),
@@ -416,21 +478,26 @@ def fetch_run_jobs(run_id: str, repo: str | None) -> JsonObj | None:
                 "conclusion": job.get("conclusion") or "",
                 "startedAt": job.get("started_at"),
                 "completedAt": job.get("completed_at"),
-                "steps": [step(as_json_obj(raw)) for raw in job.get("steps") or [] if isinstance(raw, dict)],
+                "steps": steps(job),
             }
             for job in jobs
             if isinstance(job, dict)
         ],
-        }
-    )
+    }
 
 # pyrighter: edge
-def aggregate_jobs(run_info: JsonObj) -> JsonObj:
+def aggregate_jobs(run_info: RunViewWire) -> JobAggregateWire:
     """Compute per-poll aggregate stats + per-job rows from a
     `gh run view --json jobs` payload."""
     jobs = run_info.get("jobs", []) or []
-    counts = {"total": len(jobs), "queued": 0, "in_progress": 0, "completed": 0, "failed": 0}
-    current: list[JsonObj] = []
+    counts: JobCountsWire = {
+        "total": len(jobs),
+        "queued": 0,
+        "in_progress": 0,
+        "completed": 0,
+        "failed": 0,
+    }
+    current: list[CurrentJobWire] = []
     warnings: list[str] = []
     now = time.time()
     for j in jobs:
@@ -454,47 +521,41 @@ def aggregate_jobs(run_info: JsonObj) -> JsonObj:
                 counts["failed"] += 1
     total = counts["total"] or 1  # avoid div-by-zero
     percent = round((counts["completed"] / total) * 100)
-    return JsonObj(
-        {
-            "counts": counts,
-            "percent_complete": percent,
-            "current_jobs": current,
-            "warnings": warnings,
-        }
-    )
+    return {
+        "counts": counts,
+        "percent_complete": percent,
+        "current_jobs": current,
+        "warnings": warnings,
+    }
 
 # pyrighter: edge
-def _summarize_job(j: JsonObj, now: float, warnings: list[str]) -> JsonObj:
+def _summarize_job(j: RunViewJobWire, now: float, warnings: list[str]) -> CurrentJobWire:
     name = j.get("name", "?")
     started = _parse_iso(j.get("startedAt"))
     elapsed_sec = int(now - started) if started else None
-    current_step = None
+    current_step: CurrentStepWire | None = None
     for step in j.get("steps", []) or []:
         if parse_check_status(step.get("status")) is CheckRunStatus.IN_PROGRESS:
             step_started = _parse_iso(step.get("startedAt"))
             step_elapsed = int(now - step_started) if step_started else None
-            current_step = JsonObj(
-                {
-                    "name": step.get("name", "?"),
-                    "number": step.get("number"),
-                    "started_at": step.get("startedAt"),
-                    "elapsed_sec": step_elapsed,
-                }
-            )
+            current_step = {
+                "name": step.get("name", "?"),
+                "number": step.get("number"),
+                "started_at": step.get("startedAt"),
+                "elapsed_sec": step_elapsed,
+            }
             if step_elapsed and step_elapsed > STEP_WARN_SEC:
                 warnings.append(
                     f"{name}: step '{step.get('name', '?')}' has held "
                     f"for {step_elapsed}s (> {STEP_WARN_SEC}s threshold)"
                 )
             break
-    return JsonObj(
-        {
-            "name": name,
-            "started_at": j.get("startedAt"),
-            "elapsed_sec": elapsed_sec,
-            "current_step": current_step,
-        }
-    )
+    return {
+        "name": name,
+        "started_at": j.get("startedAt"),
+        "elapsed_sec": elapsed_sec,
+        "current_step": current_step,
+    }
 
 # pyrighter: edge
 def emit_progress_report(
@@ -515,14 +576,13 @@ def emit_progress_report(
         if not run_id or run_id in seen_runs:
             continue
         seen_runs.add(run_id)
-        info = _w().fetch_run_jobs(run_id, repo)
+        info: RunViewWire | None = _w().fetch_run_jobs(run_id, repo)
         if not info:
             continue
         agg = aggregate_jobs(info)
-        report = JsonObj(
-            {
-                "v": 1,
-                "ts_ms": _now_epoch_ms(),
+        report: ProgressReportWire = {
+            "v": 1,
+            "ts_ms": _now_epoch_ms(),
             "pr": pr,
             "run_id": run_id,
             "sha": snapshot.head_sha[:7] if snapshot.head_sha else None,
@@ -532,9 +592,8 @@ def emit_progress_report(
             "jobs": agg["counts"],
             "percent_complete": agg["percent_complete"],
             "current_jobs": agg["current_jobs"],
-                "warnings": agg["warnings"],
-            }
-        )
+            "warnings": agg["warnings"],
+        }
         print(json.dumps(report))
         # Human-readable rows on stderr so stdout stays machine-parseable.
         c1 = agg["counts"]
@@ -583,12 +642,10 @@ def _exit_green(
             print(f"FOLLOWING  #{pr} green; waiting for the merge")
             _w().follow_merge(pr, repo, log)
     if log:
-        fields = JsonObj(
-            {
-                "mergeable": "MERGEABLE",
-                "checks": {k: v for k, v in counts.items()},
-            }
-        )
+        fields: LogFieldsWire = {
+            "mergeable": "MERGEABLE",
+            "checks": {k: v for k, v in counts.items()},
+        }
         if coderabbit:
             fields["coderabbit"] = coderabbit
         log.emit("green", **fields)
@@ -603,7 +660,7 @@ def _exit_green(
     )
 
 def _exit_conflict(
-    pr: int, snapshot: PRSnapshot, log: WatchLog | None, merge_fields: JsonObj
+    pr: int, snapshot: PRSnapshot, log: WatchLog | None, merge_fields: MergeFieldsWire
 ) -> None:
     print(
         f"CONFLICT  #{pr} mergeable={snapshot.mergeable} "
@@ -649,11 +706,11 @@ class WaitingGreen:
     counts: CheckCounts
 
 class EmptyRollupDecision(NamedTuple):
-    detail: str | None
+    detail: NoChecksReason | None
     active_run_seen: bool
 
 def _empty_rollup_exit_reason(
-    immediate: str | None,
+    immediate: NoChecksReason | None,
     grace_elapsed: bool,
     required_names: set[str] | None,
     require_re: re.Pattern[str] | None,
@@ -681,10 +738,10 @@ def _empty_rollup_exit_reason(
         return EmptyRollupDecision(None, False)
     if _has_active_head_run(repo, snapshot, head_checks):
         return EmptyRollupDecision(None, True)
-    return EmptyRollupDecision("empty_after_grace", False)
+    return EmptyRollupDecision(NoChecksReason.EMPTY_AFTER_GRACE, False)
 
 def _exit_no_checks(
-    reason: str,
+    reason: NoChecksReason,
     snapshot: PRSnapshot,
     required: set[str] | None,
     require_re: re.Pattern[str] | None,
@@ -696,18 +753,18 @@ def _exit_no_checks(
         missing = (
             sorted(required) if required and require_re is None else ([require_re.pattern] if require_re is not None else [])
         )
-        print(f"NEVER-REPORTED  {', '.join(missing)}: required, but no check runs ({reason})")
+        print(f"NEVER-REPORTED  {', '.join(missing)}: required, but no check runs ({reason.to_wire()})")
         if log:
-            log.emit("never_reported", checks=missing, reason=reason)
+            log.emit("never_reported", checks=missing, reason=reason.to_wire())
         _w()._finish_exit(EXIT_NEVER_REPORTED, "never_reported", log)
     print(
-        f"NO-CHECKS  #{snapshot.number} reason={reason} "
+        f"NO-CHECKS  #{snapshot.number} reason={reason.to_wire()} "
         f"mergeStateStatus={snapshot.merge_state.to_wire()}"
     )
     if log:
         log.emit(
             "no_checks",
-            reason=reason,
+            reason=reason.to_wire(),
             merge_state_status=snapshot.merge_state.to_wire(),
             mergeable=snapshot.mergeable,
             head_sha=snapshot.head_sha,
@@ -735,15 +792,17 @@ def _exit_if_queued_too_long(
     ]
     if not stuck:
         return
-    jobs: list[JsonObj] = []
+    jobs: list[StuckJobWire] = []
     for run in stuck:
         run_id = _w()._as_int(run.get("id"))
         if run_id is None:
             continue
-        found = _w().fetch_queued_jobs(repo, run_id)
+        found: list[QueuedJobWire] = _w().fetch_queued_jobs(repo, run_id)
         if not found:
-            found = [JsonObj({"name": str(run.get("name") or run_id), "labels": []})]
-        jobs += [JsonObj({**job, "run_id": run_id}) for job in found]
+            found = [{"name": str(run.get("name") or run_id), "labels": []}]
+        for queued in found:
+            stuck_job: StuckJobWire = {**queued, "run_id": run_id}
+            jobs.append(stuck_job)
     for job in jobs:
         labels = ", ".join(job["labels"]) or "?"
         print(f"QUEUED  {job['name']} (run {job['run_id']}) waiting for a runner: {labels}")
@@ -998,6 +1057,7 @@ def _ghd_supported(executable: str, log: WatchLog, deadline: float) -> bool:
 
 # pyrighter: edge
 def _ghd_result(code: int, stdout: str, log: WatchLog) -> WatchExit | None:
+    document: GhdDocumentWire
     try:
         document = json.loads(stdout)
     except (ValueError, TypeError):

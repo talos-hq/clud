@@ -8,16 +8,15 @@ allowlisted-signer, attested head must leave every job running hosted.
 
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 from prooft import Repo
 
 from ci import attest, attest_queue
-from ci.ci_types import JsonValue
 from tests import process
 
 pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
@@ -75,9 +74,11 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _graphql(
     head: str, *, login: str = "maintainer", valid: bool = True, fork: bool = False
 ) -> attest_queue.GraphQL:
-    def answer(_query: str, variables: Any) -> dict[str, JsonValue]:
+    def answer(
+        _query: str, variables: attest_queue.SignatureVariables
+    ) -> attest_queue.SignatureReply:
         assert variables["number"] == NUMBER
-        return {
+        reply = {
             "data": {
                 "repository": {
                     "pullRequest": {
@@ -95,6 +96,7 @@ def _graphql(
                 }
             }
         }
+        return attest_queue.parse_signature_reply(json.dumps(reply))
 
     return answer
 
@@ -199,11 +201,11 @@ def test_an_unattested_head_runs_hosted(repo: Path) -> None:
 
 
 def test_the_switch_file_enables_signed_forwarding() -> None:
-    shipped = attest_queue.QueuePolicy.parse(
+    shipped = attest_queue.parse_queue_policy(
         (attest.ROOT / attest_queue.QUEUE_POLICY).read_text(encoding="utf-8")
     )
     assert shipped.mode is attest_queue.QueueMode.ON
     assert shipped.signers
-    assert attest_queue.QueuePolicy.parse(None).mode is attest_queue.QueueMode.OFF
+    assert attest_queue.parse_queue_policy(None).mode is attest_queue.QueueMode.OFF
     with pytest.raises(ValueError, match="forward must be"):
-        attest_queue.QueuePolicy.parse('forward = "yes"\n')
+        attest_queue.parse_queue_policy('forward = "yes"\n')

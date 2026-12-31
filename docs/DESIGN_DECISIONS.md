@@ -9770,3 +9770,24 @@ prompt. Crush's permissions are its own, outside clud's hooks. The pins need a
 manual bump. macOS, Windows and arm64 archives are checked only against the
 release digests, and a live model reply has not been tested on any platform. See
 [crush.md](architecture/crush.md).
+
+## DD-264: Stringly and dictly Python has no baseline
+
+**Context.** The forge-ci policy (`docs/policy-python.md`, STR001-005, DICT001,
+PY-002) asks for enums and typed records inside, strings and dicts only at the
+edge. clud ran the lints, but 263 `lint_stringly` hits and about 2,400 pyrighter
+findings sat in shrink-only baselines, and several patterns passed unseen.
+
+**Decision.** Every finding fails, and there is no baseline to raise.
+`lint_stringly.py` covers all production Python and also reports capitalized
+tags, `case "tag":`, closed-set `str` parameters, `dict` subclasses that rename
+an untyped bag (DICT001), and `# stringly: edge` on predicates (EDGE001).
+pyrighter enforces the type-aware half, including `reportUntypedObjectSignature`.
+Its baseline may still hold other rules' debt; BASE001 rejects any string or dict
+finding recorded there. The Rust Dylint covers fields named exactly `kind`,
+`mode`, `state` and so on, and struct-like enum variants, not only `_kind`
+suffixes.
+
+**Consequences.** New JSON goes through a `parse_*` function that returns a
+dataclass, enum or concrete `TypedDict`. `ci_lint`'s CMD001/CMD002 (typed command
+launchers) is a separate policy and is not enforced here.

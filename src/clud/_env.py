@@ -62,7 +62,7 @@ def get(key: EnvKey, default: None) -> str | None: ...
 def get(key: EnvKey, default: _T) -> str | _T: ...
 
 
-def get(key: EnvKey, default: object = None) -> object:
+def get(key: EnvKey, default: _T | None = None) -> str | _T | None:
     """``os.environ.get(key, default)``."""
     return os.environ.get(key.value, default)
 
@@ -152,7 +152,7 @@ class EnvMap(dict[str, str]):
     @overload
     def get_key(self, key: EnvKey, default: _T) -> str | _T: ...
 
-    def get_key(self, key: EnvKey, default: object = None) -> object:
+    def get_key(self, key: EnvKey, default: _T | None = None) -> str | _T | None:
         """Read ``key`` from this environment snapshot."""
         return self.get(key.value, default)
 

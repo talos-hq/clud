@@ -1248,7 +1248,7 @@ def test_a_failed_cancel_is_classified_and_never_raises(
         watcher.GhResult(1, "", stderr),
         watcher.CancelOptions(**_opts(watcher)),
         None,
-        "runs",
+        watcher.CancelMode.RUNS,
     )
     out = capsys.readouterr().out
     assert f"CANCEL  id=123 status={status}" in out

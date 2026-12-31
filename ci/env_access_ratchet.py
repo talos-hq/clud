@@ -31,6 +31,7 @@ import re
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path, PurePosixPath
 
 from ci import process
@@ -253,13 +254,15 @@ def _typed_child_env(scoped: ScopedKeyword) -> bool:
     return isinstance(value, ast.Name) and _adapter_built_name(value.id, scoped.scope)
 
 
-# stringly: edge
+_OS_MODULE = "os"
+
+
 def _python_os_env_count(tree: ast.AST) -> int:
     imported: set[str] = set()
     os_attr_count = 0
     load_names: list[str] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module == "os":
+        if isinstance(node, ast.ImportFrom) and node.module == _OS_MODULE:
             for alias in node.names:
                 if alias.name in PY_OS_ENV_NAMES:
                     imported.add(alias.asname or alias.name)
@@ -267,7 +270,7 @@ def _python_os_env_count(tree: ast.AST) -> int:
             isinstance(node, ast.Attribute)
             and node.attr in PY_OS_ENV_NAMES
             and isinstance(node.value, ast.Name)
-            and node.value.id == "os"
+            and node.value.id == _OS_MODULE
         ):
             os_attr_count += 1
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -369,6 +372,21 @@ def resolve_base(base_ref: str, base_sha: str | None = None, root: Path = REPO_R
     return sha if res.returncode == 0 and sha else None
 
 
+class GitChange(Enum):
+    """The `git diff --name-status` letters the ratchet follows."""
+
+    ADDED = "A"
+    MODIFIED = "M"
+    RENAMED = "R"
+    COPIED = "C"
+    OTHER = "other"
+
+
+def parse_git_change(status: str) -> GitChange:
+    """Classify a status such as `M` or `R100`; the score is ignored."""
+    return next((change for change in GitChange if change.value == status[0]), GitChange.OTHER)
+
+
 def _parse_name_status_z(output: str) -> list[ChangedFile]:
     tokens = output.split("\0")
     pairs: list[ChangedFile] = []
@@ -378,8 +396,8 @@ def _parse_name_status_z(output: str) -> list[ChangedFile]:
         idx += 1
         if not status:
             continue
-        code = status[0]
-        if code in ("R", "C"):
+        change = parse_git_change(status)
+        if change in (GitChange.RENAMED, GitChange.COPIED):
             if idx + 1 >= len(tokens):
                 break
             old_path, new_path = tokens[idx], tokens[idx + 1]
@@ -390,9 +408,9 @@ def _parse_name_status_z(output: str) -> list[ChangedFile]:
                 break
             path = tokens[idx]
             idx += 1
-            if code == "A":
+            if change is GitChange.ADDED:
                 pairs.append(ChangedFile(path, None))
-            elif code == "M":
+            elif change is GitChange.MODIFIED:
                 pairs.append(ChangedFile(path, path))
     return pairs
 

@@ -1,7 +1,9 @@
 """Recovery retains source, asset and acceptance gates; it never republishes bytes."""
 
+import json
 import os
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,7 @@ from running_process import PIPE, RunningProcess
 
 from ci import release_resume
 from ci.platforms import IS_POSIX
+from ci.public_release import AssetRecord, PrereleaseSnapshot, parse_release
 
 TAG = "v2.8.65"
 SHA = "a" * 40
@@ -31,6 +34,15 @@ def proof():
     return run, jobs
 
 
+def require_run(run, jobs):
+    release_resume.require_run(
+        release_resume.parse_run(json.dumps(run)),
+        release_resume.parse_jobs(json.dumps({"jobs": jobs})),
+        TAG,
+        SHA,
+    )
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -46,7 +58,7 @@ def test_wrong_original_run_is_rejected(field, value):
     run, jobs = proof()
     run[field] = value
     with pytest.raises(ValueError, match="unchanged tag"):
-        release_resume.require_run(run, jobs, TAG, SHA)
+        require_run(run, jobs)
 
 
 @pytest.mark.parametrize("prefix", release_resume.REQUIRED)
@@ -61,14 +73,14 @@ def test_every_original_build_and_smoke_proof_is_required(prefix, state):
     else:
         selected["conclusion"] = state
     with pytest.raises(ValueError, match="incomplete"):
-        release_resume.require_run(run, jobs, TAG, SHA)
+        require_run(run, jobs)
 
 
 @pytest.mark.parametrize("event", ["push", "workflow_dispatch"])
 def test_complete_failed_original_run_is_accepted(event):
     run, jobs = proof()
     run["event"] = event
-    release_resume.require_run(run, jobs, TAG, SHA)
+    require_run(run, jobs)
 
 
 def test_nested_build_runner_selection_is_not_build_proof():
@@ -81,12 +93,12 @@ def test_nested_build_runner_selection_is_not_build_proof():
                     "conclusion": "skipped",
                 }
             )
-    release_resume.require_run(run, jobs, TAG, SHA)
+    require_run(run, jobs)
     for prefix in ("Build wheels (", "Build static musl clud ("):
         build = next(job for job in jobs if job["name"].startswith(prefix))
         jobs.remove(build)
         with pytest.raises(ValueError, match="original release proof is incomplete"):
-            release_resume.require_run(run, jobs, TAG, SHA)
+            require_run(run, jobs)
         jobs.append(build)
 
 
@@ -97,7 +109,7 @@ def test_paginated_original_proof_and_dispatch_origin(monkeypatch):
     responses = iter(
         [run, {"jobs": [{"name": "other", "conclusion": "success"}] * 100}, {"jobs": jobs}]
     )
-    monkeypatch.setattr(release_resume, "api", lambda _path: next(responses))
+    monkeypatch.setattr(release_resume, "api", lambda _path: json.dumps(next(responses)))
     release_resume.validate_run("123", TAG, SHA)
     monkeypatch.setenv("GITHUB_REF", "refs/heads/feature")
     with pytest.raises(ValueError, match="dispatched from main"):
@@ -120,7 +132,11 @@ def snapshot_fixture():
             }
         ],
     }
-    snapshot = {"release_id": 1, "tag": TAG, "assets": release_resume.asset_snapshot(release)}
+    snapshot = PrereleaseSnapshot(
+        release_id=1,
+        tag=TAG,
+        assets=release_resume.asset_snapshot(parse_release(json.dumps(release))),
+    )
     return release, snapshot
 
 
@@ -143,11 +159,12 @@ def test_published_identity_cannot_change(change):
         key = "id" if change == "asset-id" else change
         release["assets"][0][key] = "sha256:" + "b" * 64 if key == "digest" else 999
     with pytest.raises(ValueError, match="identity or bytes"):
-        release_resume.require_snapshot(release, snapshot, TAG)
+        release_resume.require_snapshot(parse_release(json.dumps(release)), snapshot, TAG)
 
 
 def test_unchanged_public_prerelease_is_accepted():
-    release_resume.require_snapshot(*snapshot_fixture(), TAG)
+    release, snapshot = snapshot_fixture()
+    release_resume.require_snapshot(parse_release(json.dumps(release)), snapshot, TAG)
 
 
 def test_workflow_resume_still_runs_full_ci_and_public_acceptance():
@@ -196,14 +213,19 @@ def test_resume_allows_only_acceptance_harness_repairs():
     )
 
 
-@pytest.mark.parametrize("key", ["release_id", "tag", "assets"])
-def test_fresh_proof_cannot_adopt_replaced_public_assets(key):
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"release_id": 2},
+        {"tag": "changed"},
+        {"assets": {"binary": AssetRecord(asset_id=3, size=100, digest="sha256:" + "b" * 64)}},
+    ],
+)
+def test_fresh_proof_cannot_adopt_replaced_public_assets(change):
     _, original = snapshot_fixture()
-    current = deepcopy(original)
-    release_resume.require_same_proof(original, current)
-    current[key] = "changed"
+    release_resume.require_same_proof(original, deepcopy(original))
     with pytest.raises(ValueError, match="original asset identity"):
-        release_resume.require_same_proof(original, current)
+        release_resume.require_same_proof(original, replace(original, **change))
 
 
 @pytest.fixture
@@ -332,7 +354,7 @@ def test_github_harness_comparison_fails_closed(monkeypatch, change):
         comparison["merge_base_commit"]["sha"] = "b" * 40
     elif change == "diverged":
         comparison["status"] = "diverged"
-    monkeypatch.setattr(release_resume, "api", lambda _path: comparison)
+    monkeypatch.setattr(release_resume, "api", lambda _path: json.dumps(comparison))
     if change == "valid":
         release_resume.validate_harness(SHA, "b" * 40)
     else:

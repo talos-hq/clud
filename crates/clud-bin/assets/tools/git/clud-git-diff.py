@@ -29,31 +29,67 @@ import json
 import re
 import sys
 from dataclasses import dataclass, field
-from typing import TypeAlias
+from enum import Enum
+from typing import TypeAlias, TypedDict
 
 import webview  # pyright: ignore[reportMissingImports]
 from running_process import RunningProcess
 
-JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+# Wire spelling of an enum member, produced only by its `to_wire`.
+WireSpelling: TypeAlias = str
 
 
 # ---------- diff parsing ----------
 
 
+class LineTag(Enum):
+    """The first column of a unified-diff body line."""
+
+    CONTEXT = " "
+    REMOVED = "-"
+    ADDED = "+"
+
+
+class RowKind(Enum):
+    """A rendered row; the wire spelling is also its CSS class."""
+
+    CONTEXT = "ctx"
+    REMOVED = "del"
+    ADDED = "add"
+    BLANK = "blank"
+
+
+class RowWire(TypedDict):
+    ln: int | None
+    kind: WireSpelling
+    text: str
+
+
+class SectionWire(TypedDict):
+    header: str
+    left: list[RowWire]
+    right: list[RowWire]
+
+
+class FileWire(TypedDict):
+    path: str
+    sections: list[SectionWire]
+
+
 @dataclass(frozen=True)
 class DiffLine:
-    tag: str
+    tag: LineTag
     text: str
 
 
 @dataclass(frozen=True)
 class SideBySideRow:
     ln: int | None
-    tag: str
+    kind: RowKind
     text: str
 
-    def to_dict(self) -> dict[str, JsonValue]:
-        return {"ln": self.ln, "kind": self.tag, "text": self.text}
+    def to_wire(self) -> RowWire:
+        return {"ln": self.ln, "kind": self.kind.value, "text": self.text}
 
 
 @dataclass(frozen=True)
@@ -67,7 +103,6 @@ class Hunk:
     old_start: int
     new_start: int
     raw_lines: list[DiffLine] = field(default_factory=list)
-    # raw_lines: list of DiffLine(tag, text) where tag ∈ {" ", "-", "+"}.
 
 
 @dataclass
@@ -122,9 +157,9 @@ def parse_diff(diff_text: str) -> list[FileDiff]:  # noqa: C901
             current_hunk = Hunk(old_start=old_start, new_start=new_start)
         elif current_hunk is not None:
             if not raw:
-                current_hunk.raw_lines.append(DiffLine(" ", ""))
+                current_hunk.raw_lines.append(DiffLine(LineTag.CONTEXT, ""))
             elif raw[0] in " +-":
-                current_hunk.raw_lines.append(DiffLine(raw[0], raw[1:]))
+                current_hunk.raw_lines.append(DiffLine(LineTag(raw[0]), raw[1:]))
             # "\ No newline at end of file" etc. just gets dropped.
         else:
             # File header lines (index, ---, +++).
@@ -155,43 +190,43 @@ def hunk_to_side_by_side(
         n = max(len(pending_l), len(pending_r))
         for i in range(n):
             if i < len(pending_l):
-                left.append(SideBySideRow(old_ln, "del", pending_l[i]))
+                left.append(SideBySideRow(old_ln, RowKind.REMOVED, pending_l[i]))
                 old_ln += 1
             else:
-                left.append(SideBySideRow(None, "blank", ""))
+                left.append(SideBySideRow(None, RowKind.BLANK, ""))
             if i < len(pending_r):
-                right.append(SideBySideRow(new_ln, "add", pending_r[i]))
+                right.append(SideBySideRow(new_ln, RowKind.ADDED, pending_r[i]))
                 new_ln += 1
             else:
-                right.append(SideBySideRow(None, "blank", ""))
+                right.append(SideBySideRow(None, RowKind.BLANK, ""))
         pending_l.clear()
         pending_r.clear()
 
     for line in hunk.raw_lines:
-        if line.tag == " ":
+        if line.tag is LineTag.CONTEXT:
             flush()
-            left.append(SideBySideRow(old_ln, "ctx", line.text))
-            right.append(SideBySideRow(new_ln, "ctx", line.text))
+            left.append(SideBySideRow(old_ln, RowKind.CONTEXT, line.text))
+            right.append(SideBySideRow(new_ln, RowKind.CONTEXT, line.text))
             old_ln += 1
             new_ln += 1
-        elif line.tag == "-":
+        elif line.tag is LineTag.REMOVED:
             pending_l.append(line.text)
-        elif line.tag == "+":
+        elif line.tag is LineTag.ADDED:
             pending_r.append(line.text)
     flush()
     return SideBySideColumns(left, right)
 
 
-def file_to_payload(file: FileDiff) -> dict[str, JsonValue]:
-    sections: list[JsonValue] = []
+def file_to_payload(file: FileDiff) -> FileWire:
+    sections: list[SectionWire] = []
     for hunk in file.hunks:
         cols = hunk_to_side_by_side(hunk)
         header = f"@@ -{hunk.old_start} +{hunk.new_start} @@"
         sections.append(
             {
                 "header": header,
-                "left": [row.to_dict() for row in cols.left],
-                "right": [row.to_dict() for row in cols.right],
+                "left": [row.to_wire() for row in cols.left],
+                "right": [row.to_wire() for row in cols.right],
             }
         )
     return {"path": file.path, "sections": sections}

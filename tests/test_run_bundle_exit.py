@@ -20,6 +20,7 @@ from pathlib import Path
 
 from ci import platforms as host_platform
 from ci import run_bundle
+from ci.bundle import BundleManifest
 from ci.ci_types import EnvDict
 from ci.run_bundle import (
     _pytest_ok,
@@ -297,6 +298,17 @@ def test_ci_marker_selects_real_harness_tests_without_running_them() -> None:
     assert "test_success_codes_are_unchanged" not in output
 
 
+_MANIFEST: BundleManifest = {
+    "target": "x86_64-unknown-linux-gnu",
+    "profile": "dev",
+    "profile_dir": "debug",
+    "sha": "0" * 40,
+    "binaries": [],
+    "harnesses": [],
+    "wheels": [],
+}
+
+
 def _make_fake_harness(path: Path, body: str) -> Path:
     """Create a runnable script that mimics a Rust libtest harness."""
     if host_platform.is_windows():
@@ -333,7 +345,7 @@ def test_run_harnesses_names_failed_tests_despite_interleaved_fixture_output(
         ),
     )
 
-    rc = run_bundle.run_harnesses(bundle, {}, os.environ.copy())
+    rc = run_bundle.run_harnesses(bundle, _MANIFEST, os.environ.copy())
     assert rc == 1
     captured = capsys.readouterr()
     assert "daemon::gc_service::a_real_tick" in captured.err
@@ -358,7 +370,7 @@ def test_run_harnesses_reports_log_and_exit_when_no_failed_line_was_printed(
         "import sys\nprint('running 1 test')\nsys.exit(42)\n",
     )
 
-    rc = run_bundle.run_harnesses(bundle, {}, os.environ.copy())
+    rc = run_bundle.run_harnesses(bundle, _MANIFEST, os.environ.copy())
     assert rc == 1
     captured = capsys.readouterr()
     assert harness.name in captured.err
@@ -384,7 +396,7 @@ def test_run_harnesses_passes_quiet_flag_to_libtest(tmp_path: Path, monkeypatch)
         ),
     )
 
-    rc = run_bundle.run_harnesses(bundle, {}, os.environ.copy())
+    rc = run_bundle.run_harnesses(bundle, _MANIFEST, os.environ.copy())
     assert rc == 0
     assert "--quiet" in json.loads(args_file.read_text(encoding="utf-8"))
 

@@ -42,6 +42,7 @@ import tempfile
 import urllib.request
 import zipfile
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 from ci import process
@@ -49,14 +50,18 @@ from ci.ci_types import StrBytesMap
 from ci.wheel_rewrite import rewrite_wheel
 
 
+class SignatureVerdict(Enum):
+    VALID = "Valid"
+    OTHER = "other"
+
+
 @dataclass(frozen=True)
 class AuthenticodeStatus:
+    """Windows' signature verdict; ``verdict_text`` is its wording for reports."""
+
+    verdict: SignatureVerdict
     verdict_text: str
     subject: str
-
-    @property
-    def status(self) -> str:
-        return self.verdict_text
 
 
 JSIGN_VERSION = "7.6"
@@ -109,7 +114,7 @@ def _required_env(env: dict[str, str], name: str) -> str:
     return value
 
 
-def publisher_common_name(publisher: str) -> str:
+def parse_publisher_common_name(publisher: str) -> str:
     """Accept either a bare name or a full subject DN (``CN=..., O=...``)."""
     for part in publisher.split(","):
         key, _, value = part.strip().partition("=")
@@ -123,7 +128,7 @@ def config_from_env(env: dict[str, str]) -> SigningConfig:
         endpoint_host=endpoint_host(_required_env(env, "AZURE_SIGNING_ENDPOINT")),
         account=_required_env(env, "AZURE_SIGNING_ACCOUNT"),
         profile=_required_env(env, "AZURE_SIGNING_PROFILE"),
-        publisher=publisher_common_name(_required_env(env, "AZURE_SIGN_PUBLISHER")),
+        publisher=parse_publisher_common_name(_required_env(env, "AZURE_SIGN_PUBLISHER")),
     )
 
 
@@ -356,6 +361,17 @@ AUTHENTICODE_PS = (
 )
 
 
+def parse_authenticode_output(text: str) -> AuthenticodeStatus:
+    """Decode the ``Status|Subject`` line that AUTHENTICODE_PS writes."""
+    status, _, subject = text.strip().partition("|")
+    valid = status == SignatureVerdict.VALID.value
+    return AuthenticodeStatus(
+        verdict=SignatureVerdict.VALID if valid else SignatureVerdict.OTHER,
+        verdict_text=status,
+        subject=subject,
+    )
+
+
 def authenticode_status(path: Path) -> AuthenticodeStatus:
     """Windows' own verdict (chain, timestamp, hash) via Get-AuthenticodeSignature."""
     completed = process.run(
@@ -366,8 +382,7 @@ def authenticode_status(path: Path) -> AuthenticodeStatus:
         check=True,
         timeout=60,
     )
-    status, _, subject = completed.stdout.strip().partition("|")
-    return AuthenticodeStatus(verdict_text=status, subject=subject)
+    return parse_authenticode_output(completed.stdout)
 
 
 def smoke_dist(dist_dir: Path, version: str | None) -> None:
@@ -381,10 +396,9 @@ def smoke_dist(dist_dir: Path, version: str | None) -> None:
                 path.parent.mkdir()
                 path.write_bytes(data)
                 res = authenticode_status(path)
-                status, subject = res.status, res.subject
-                print(f"{status}: {wheel.name}:{name} [{subject}]")
-                if status != "Valid":
-                    bad.append(f"  {wheel.name}:{name}: {status}")
+                print(f"{res.verdict_text}: {wheel.name}:{name} [{res.subject}]")
+                if res.verdict is not SignatureVerdict.VALID:
+                    bad.append(f"  {wheel.name}:{name}: {res.verdict_text}")
                 if name.endswith(".data/scripts/clud.exe"):
                     clud_exe = path
             if clud_exe is None:

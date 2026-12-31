@@ -107,7 +107,7 @@ def test_bursts_retain_main_runs_and_retry_without_blind_post_retries():
     assert preflight["steps"][0]["with"]["ref"] == "${{ github.sha }}"
 
 
-def cargo(version):
+def cargo(version) -> auto_tag.CargoDocDict:
     return {"workspace": {"package": {"version": version}}}
 
 
@@ -206,7 +206,9 @@ def remote(monkeypatch):
 
 
 def push_event(**changes):
-    return {"ref": "refs/heads/main", "before": BEFORE, "after": LANDED, **changes}
+    return auto_tag.parse_push_event(
+        {"ref": "refs/heads/main", "before": BEFORE, "after": LANDED, **changes}
+    )
 
 
 def test_bump_creates_one_annotated_tag_and_dispatches_landed_sha(remote):

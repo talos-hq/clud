@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -159,7 +158,9 @@ def test_cmd_wheel_routes_through_soldr_wheel_and_strips_porcelain(
         return 1
 
     monkeypatch.setattr(xbuild, "run", fake_run)
-    args = argparse.Namespace(target=target, strategy=strategy, profile=profile)
+    args = xbuild.XbuildArgs(
+        target=target, strategy=xbuild.CrossStrategy(strategy), profile=xbuild.BuildProfile(profile)
+    )
     assert xbuild.cmd_wheel(args) == 1
 
     wheel_calls = [call for call in calls if call.argv[1] == "wheel"]

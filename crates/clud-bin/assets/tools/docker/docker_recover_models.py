@@ -25,13 +25,69 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, NewType
 
 from running_process import CompletedProcess
 
 
-class DockerSettingsMap(dict[str, object]):
-    """Parsed Docker Desktop JSON settings mapping."""
+SettingsPath = NewType("SettingsPath", str)
+
+
+class HostOs(Enum):
+    WINDOWS = "Windows"
+    MACOS = "Darwin"
+    LINUX = "Linux"
+    OTHER = ""
+
+
+def parse_host_os(system: str) -> HostOs:
+    """The `platform.system()` name as an enum; unknown hosts are OTHER."""
+    try:
+        return HostOs(system)
+    except ValueError:
+        return HostOs.OTHER
+
+
+def host_os() -> HostOs:
+    return parse_host_os(platform.system())
+
+
+@dataclass(frozen=True)
+class DockerSettings:
+    """The Docker Desktop settings that locate its data disks."""
+
+    custom_wsl_distro_dir: str | None = None
+    data_folder: str | None = None
+
+
+def parse_docker_settings(raw: str) -> DockerSettings | None:
+    """None when the JSON document is not an object."""
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        return None
+    return DockerSettings(
+        custom_wsl_distro_dir=parse_setting_text(data.get("CustomWslDistroDir")),
+        data_folder=parse_setting_text(data.get("DataFolder")),
+    )
+
+
+def parse_setting_text(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+class DiskSource(Enum):
+    """Where a storage candidate was discovered."""
+
+    CUSTOM_WSL_DIR = "CustomWslDistroDir"
+    CUSTOM_WSL_DIR_SCAN = "CustomWslDistroDir(scan)"
+    DATA_FOLDER = "DataFolder"
+    FALLBACK = "fallback"
+    FALLBACK_SCAN = "fallback(scan)"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class DiskAction(Enum):
@@ -366,7 +422,7 @@ class DiskCandidate:
     resolved_path: str
     size_bytes: int | None
     kind: DiskKind
-    source: str
+    source: DiskSource
     score: int
     signals: list[str] = field(default_factory=list)
 
@@ -384,7 +440,7 @@ class DiskResolution:
     chosen: DiskCandidate | None
     ambiguous: bool
     settings_present: bool
-    settings_source: str | None
+    settings_source: SettingsPath | None
     used_fallback: bool
     notes: list[str] = field(default_factory=list)
 
@@ -438,14 +494,9 @@ class SystemDiskProbe:
                 continue
         return out
 
-def _clean_str(value: object) -> str | None:
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    return None
-
 class DockerSettingsRead(NamedTuple):
-    settings: DockerSettingsMap | None
-    source: str | None
+    settings: DockerSettings | None
+    source: SettingsPath | None
 
 class CandidateScore(NamedTuple):
     score: int
@@ -494,7 +545,7 @@ def read_docker_settings(
 ) -> DockerSettingsRead:
     """Read Docker Desktop settings, current name first then legacy.
 
-    Returns (settings_dict, source_path) or (None, None) when nothing
+    Returns (settings, source_path) or (None, None) when nothing
     parseable is found.
     """
     if not appdata:
@@ -505,11 +556,11 @@ def read_docker_settings(
         if raw is None:
             continue
         try:
-            data = json.loads(raw)
+            settings = parse_docker_settings(raw)
         except (ValueError, TypeError):
             continue
-        if isinstance(data, dict):
-            return DockerSettingsRead(DockerSettingsMap(data), path)
+        if settings is not None:
+            return DockerSettingsRead(settings, SettingsPath(path))
     return DockerSettingsRead(None, None)
 
 def _score_candidate(
@@ -543,7 +594,7 @@ def _consider(
     path: str,
     *,
     kind: DiskKind,
-    source: str,
+    source: DiskSource,
     configured_parent: str | None,
 ) -> None:
     if not probe.exists(path):
@@ -679,7 +730,7 @@ def windows_disk_unlock_steps(path: str) -> list[str]:
         "then retry, and restart the services afterwards.",
     ]
 
-def windows_disk_plan(action: str, path: str) -> list[str]:
+def windows_disk_plan(action: DiskAction, path: str) -> list[str]:
     """The vetted manual plan for a Windows disk action, as testable text.
 
     Extracted from `cmd_disk` so the dismount/verify sequence is asserted by
@@ -694,23 +745,22 @@ def windows_disk_plan(action: str, path: str) -> list[str]:
         "Docker Desktop.",
         "Confirm Docker Desktop and WSL are fully stopped (`wsl --shutdown`).",
     ]
-    parsed_action = parse_disk_action(action)
-    if parsed_action in (DiskAction.DELETE, DiskAction.COMPACT):
+    if action in (DiskAction.DELETE, DiskAction.COMPACT):
         steps.extend(windows_disk_unlock_steps(path))
         steps.append(
             "Re-check for respawned Docker Desktop / com.docker.backend / "
             "com.docker.build processes immediately before mutating the disk."
         )
-    if parsed_action is DiskAction.COMPACT:
+    if action is DiskAction.COMPACT:
         steps.append(f"Compact: `Optimize-VHD -Path '{path}' -Mode Full` (admin).")
-    elif parsed_action is DiskAction.PRUNE:
+    elif action is DiskAction.PRUNE:
         # ci-lint: allow GEN-030 human opt-in recovery instruction text, never executed
         steps.append(
             "Prune from a HEALTHY daemon: `docker system prune` (opt-in)."  # ci-lint: allow GEN-030 text only
         )
-    elif parsed_action is DiskAction.DELETE:
+    elif action is DiskAction.DELETE:
         steps.append(f"Delete only after backup: remove {path}; Docker recreates it.")
-    elif parsed_action is DiskAction.RESET:
+    elif action is DiskAction.RESET:
         steps.append(
             "Factory reset via Docker Desktop > Troubleshoot (wipes images/volumes)."
         )
@@ -752,10 +802,10 @@ def linux_restart_plan() -> list[str]:
         "/var/lib/docker) are PRESERVED.",
     ]
 
-def restart_plan_for(system: str) -> list[str]:
-    if system == "Windows":
+def restart_plan_for(system: HostOs) -> list[str]:
+    if system is HostOs.WINDOWS:
         return windows_restart_plan()
-    if system == "Darwin":
+    if system is HostOs.MACOS:
         return macos_restart_plan()
     return linux_restart_plan()
 
@@ -794,13 +844,13 @@ def host_free_disk(path: str | None = None) -> int | None:
         return None
 
 def host_free_memory_impl(run_fn: Callable[..., CompletedProcess | None]) -> int | None:
-    system = platform.system()
+    system = host_os()
     try:
-        if system == "Linux":
+        if system is HostOs.LINUX:
             return _linux_free_mem()
-        if system == "Windows":
+        if system is HostOs.WINDOWS:
             return _windows_free_mem()
-        if system == "Darwin":
+        if system is HostOs.MACOS:
             return _macos_free_mem(run_fn)
     except (OSError, ValueError, RuntimeError):
         return None
@@ -889,7 +939,7 @@ class GcResult:
 
 def _parse_docker_size(text: str) -> int:
     """Parse a Docker human size ('1.22GB', '512MB', '0B') into bytes."""
-    units = {
+    units: dict[str, int] = {
         "B": 1,
         "KB": 10**3,
         "MB": 10**6,
@@ -1083,7 +1133,7 @@ def _print_resolution(out, resolution: DiskResolution) -> None:
             f"  {marker} [{cand.kind.to_wire()}] {cand.path} "
             f"size={_human_bytes(cand.size_bytes)} "
             f"confidence={cand.confidence} score={cand.score} "
-            f"({', '.join(cand.signals)}) via {cand.source}\n"
+            f"({', '.join(cand.signals)}) via {cand.source.to_wire()}\n"
         )
     if resolution.chosen is not None:
         out.write(f"  active WSL disk: {resolution.chosen.path}\n")

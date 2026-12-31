@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -56,10 +56,10 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc conflict.rs
 
 def test_status_parses_branch_upstream_and_every_entry_kind() -> None:
     parsed = state.parse_status(STATUS)
-    assert parsed["branch"] == "feat/x"
-    assert parsed["head"] == "0123456789ab"
-    assert (parsed["upstream"], parsed["ahead"], parsed["behind"]) == ("origin/feat/x", 2, 1)
-    assert parsed["changes"] == [
+    assert parsed.branch == "feat/x"
+    assert parsed.head == "0123456789ab"
+    assert (parsed.upstream, parsed.ahead, parsed.behind) == ("origin/feat/x", 2, 1)
+    assert parsed.to_wire()["changes"] == [
         {"xy": ".M", "path": "src/main.rs"},
         {"xy": "R.", "path": "new name.rs"},
         {"xy": "UU", "path": "conflict.rs"},
@@ -69,9 +69,8 @@ def test_status_parses_branch_upstream_and_every_entry_kind() -> None:
 
 def test_a_detached_head_without_upstream() -> None:
     parsed = state.parse_status("# branch.oid abcdefabcdefabcdef\n# branch.head (detached)\n")
-    assert parsed["branch"] is None
-    assert parsed["upstream"] is None
-    parsed.update(commits=[], stashes=[], worktrees=[])
+    assert parsed.branch is None
+    assert parsed.upstream is None
     assert "branch: (detached at abcdefabcdef)" in state.render(parsed)
 
 
@@ -79,9 +78,9 @@ def test_worktrees_with_a_stash_render_together() -> None:
     trees = state.parse_worktrees(
         "worktree /r\nHEAD aa\nbranch refs/heads/main\n\nworktree /r/wt\nHEAD bb\ndetached\n"
     )
-    assert trees == [{"path": "/r", "branch": "main"}, {"path": "/r/wt", "branch": None}]
+    assert trees == [state.Worktree("/r", "main"), state.Worktree("/r/wt", None)]
     parsed = state.parse_status(STATUS)
-    parsed.update(commits=["abc fix"], stashes=["stash@{0} WIP"], worktrees=trees)
+    parsed = replace(parsed, commits=["abc fix"], stashes=["stash@{0} WIP"], worktrees=trees)
     text = state.render(parsed)
     assert "upstream: origin/feat/x ahead 2 behind 1" in text
     assert "stashes: 1" in text
@@ -95,22 +94,19 @@ def test_worktrees_with_a_stash_render_together() -> None:
 # stays byte-identical to the unbounded form, and `--all` still prints it all.
 
 
-def _state(**overrides) -> dict:
-    parsed = state.parse_status(STATUS)
-    parsed.update(
+def _state(**overrides):
+    parsed = replace(
+        state.parse_status(STATUS),
         commits=["abc fix", "def feat", "012 chore", "345 docs"],
         stashes=[f"stash@{{{i}}} WIP {i}" for i in range(8)],
-        worktrees=[
-            {"path": f"/r/wt{i}", "branch": f"b{i}" if i % 2 == 0 else None} for i in range(7)
-        ],
+        worktrees=[state.Worktree(f"/r/wt{i}", f"b{i}" if i % 2 == 0 else None) for i in range(7)],
     )
-    parsed.update(overrides)
-    return parsed
+    return replace(parsed, **overrides)
 
 
 def test_capped_list_names_the_continuation_and_keeps_the_total() -> None:
     parsed = _state()
-    parsed["limits"] = {"files": 20, "stashes": 5, "worktrees": 5}
+    parsed.limits = state.Limits(files=20, stashes=5, worktrees=5)
     text = state.render(parsed)
     assert "stashes: 8" in text
     assert "  +3 more (--stashes N or --all)" in text
@@ -122,8 +118,8 @@ def test_capped_list_names_the_continuation_and_keeps_the_total() -> None:
 
 
 def test_a_list_that_fits_is_printed_whole_and_unchanged() -> None:
-    parsed = _state(stashes=["stash@{0} only"], worktrees=[{"path": "/r", "branch": None}])
-    parsed["limits"] = {"files": 20, "stashes": 5, "worktrees": 5}
+    parsed = _state(stashes=["stash@{0} only"], worktrees=[state.Worktree("/r")])
+    parsed.limits = state.Limits(files=20, stashes=5, worktrees=5)
     text = state.render(parsed)
     assert "stashes: 1\n  stash@{0} only\n" in text
     assert "more" not in text
@@ -133,8 +129,7 @@ def test_files_cap_trims_an_untracked_flood() -> None:
     flood = state.parse_status(
         "# branch.head main\n" + "".join(f"? out/{i}.log\n" for i in range(40))
     )
-    flood.update(commits=[], stashes=[], worktrees=[])
-    flood["limits"] = {"files": 20}
+    flood.limits = state.Limits(files=20)
     text = state.render(flood)
     assert "changes: 40" in text
     assert "  +20 more (--files N or --all)" in text

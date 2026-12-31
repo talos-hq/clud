@@ -26,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO, TypedDict
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
@@ -43,6 +43,9 @@ def _w() -> Any:
 
 if TYPE_CHECKING:
     from pr_merge_watch_models import (
+        CheckItemWire, CommitWire, FreeText, GraphqlReplyWire, JsonScalar, Mergeability,
+        PullWire, RollupConnectionWire, RollupNodeWire, WorkflowRunWire,
+        parse_graphql_repository, parse_mergeability,
         ACTIVE_RUN_STATUSES, BrokerOutcome, CANCEL_MODE_CHOICES, CANCEL_ON_CHOICES,
         CANCEL_ON_DEFAULTS, CARGO_TEST_OUTCOME, CLASSIFIERS, CODERABBIT_ABSENT_GRACE_SEC,
         CODERABBIT_CONFIG_FILES, CODERABBIT_RECHECK_POLLS, CODERABBIT_STATUS_CONTEXT, CancelTrigger,
@@ -55,17 +58,17 @@ if TYPE_CHECKING:
         EXIT_STALE, EXIT_TIMEOUT, EXIT_UNMERGEABLE, EXIT_USAGE,
         EnqueueRefusal, EnvKey, GENERIC_STEP_EXIT, GHA_ANNOTATION,
         GH_CALL_TIMEOUT_SEC, GhBackend, GhResult, GhSubcmd,
-        GhdOutcome, HeadBranchAction, HeadBranchView, JsonObj,
+        GhdOutcome, HeadBranchAction, HeadBranchView,
         JudgmentState, LOG_LINE_PREFIX, LegacyCommitStatus,
         MAX_CONSECUTIVE_API_FAILURES, MAX_LOG_LINES, MERGEABLE_UNKNOWN_MAX_POLLS, MergeMethodKind,
         MergeState, NO_CHECKS_SETTLE_SEC, PRState, QUEUED_STATUSES,
         QueueDropReason, RulesetEnforcement, RulesetRuleType, RulesetTarget,
         RunIdMap, RunStatus, SKIP_CI_MARKER, VerdictState,
         WatchExit, WatchLog, WatchLogEvent, WorkflowEvent,
-        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser, _env_flag_one,
-        _has_reason_key, _parse_bucket, _print_triggers, _repo_slug,
+        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser,
+        _parse_bucket, _print_triggers, _repo_slug,
         _resolve_cancel_options, _utc_now, _utc_text, _watch_root,
-        as_json_obj, check_counts, normalize_log, parse_args,
+        check_counts, normalize_log, parse_args,
         parse_broker_outcome, parse_cancel_triggers, parse_check_status, parse_coderabbit_outcome,
         parse_commit_status, parse_commit_status_state, parse_conclusion, parse_enqueue_refusal,
         parse_gh_subcmd, parse_ghd_outcome, parse_head_branch_action, parse_is_legacy_status_workflow,
@@ -120,6 +123,31 @@ if TYPE_CHECKING:
         fetch_run_jobs, fetch_workflow_presence, fetch_workflow_texts, immediate_no_checks_reason,
         triggers_for_base, workflow_triggers,
     )
+
+class RepoWire(TypedDict, total=False):
+    default_branch: str | None
+    delete_branch_on_merge: bool | None
+    allow_squash_merge: bool
+    allow_merge_commit: bool
+    allow_rebase_merge: bool
+
+class RefNameWire(TypedDict, total=False):
+    include: list[str]
+    exclude: list[str]
+
+class RulesetConditionsWire(TypedDict, total=False):
+    ref_name: RefNameWire | None
+
+class RulesetRuleWire(TypedDict, total=False):
+    type: str
+
+class RulesetWire(TypedDict, total=False):
+    id: int
+    name: str | None
+    rules: list[RulesetRuleWire]
+    target: str
+    enforcement: str
+    conditions: RulesetConditionsWire | None
 
 ENQUEUE_GRACE_POLLS = 3
 
@@ -190,7 +218,7 @@ class QueueRemoval:
     removed_at: datetime | None
 
 # pyrighter: edge
-def _removal(pr: JsonObj) -> QueueRemoval:
+def _removal(pr: PullWire) -> QueueRemoval:
     nodes = (pr.get("timelineItems") or {}).get("nodes") or []
     node = nodes[-1] if nodes and isinstance(nodes[-1], dict) else {}
     stamp = node.get("createdAt")
@@ -200,21 +228,15 @@ def _removal(pr: JsonObj) -> QueueRemoval:
         raise ValueError("invalid queue removal reason")
     return QueueRemoval((reason.strip() or None) if reason is not None else None, when)
 
-def parse_queue_state(data: object) -> QueueState | None:
+def parse_queue_state(data: GraphqlReplyWire | None) -> QueueState | None:
     if not isinstance(data, dict) or data.get("errors"):
         return None
-    try:
-        pr = as_json_obj(as_json_obj(as_json_obj(data).get("data")).get("repository")).get("pullRequest")
-    except (KeyError, TypeError):
-        return None
-    if not isinstance(pr, dict):
-        return None
-    pr_obj = as_json_obj(pr)
-    if not _complete_queue_response(pr_obj):
+    pr = parse_queue_pull(parse_graphql_repository(data).get("pullRequest"))
+    if pr is None:
         return None
     entry = pr.get("mergeQueueEntry") or {}
     try:
-        removal = _removal(pr_obj)
+        removal = _removal(pr)
         reason, removed_at = removal.detail, removal.removed_at
         if removed_at is not None and removed_at.utcoffset() is None:
             return None
@@ -232,7 +254,7 @@ def parse_queue_state(data: object) -> QueueState | None:
         enqueued_at=_stamp(entry.get("enqueuedAt")) if entry else None,
     )
 
-def _stamp(value: object) -> datetime | None:
+def _stamp(value: str | None) -> datetime | None:
     if not isinstance(value, str):
         return None
     try:
@@ -240,33 +262,39 @@ def _stamp(value: object) -> datetime | None:
     except ValueError:
         return None
 
-# pyrighter: edge
-def _complete_queue_response(pr: JsonObj) -> bool:
-    state = pr.get("state")
-    if not isinstance(state, str) or state not in {"OPEN", "CLOSED", "MERGED"}:
-        return False
-    if not isinstance(pr.get("baseRefName"), str) or not pr["baseRefName"]:
-        return False
+def parse_queue_pull(pr: PullWire | None) -> PullWire | None:
+    """`pr` when it carries every queue field, else None: a partial GraphQL
+    reply must not read as "not in the queue"."""
+    state = pr.get("state") if isinstance(pr, dict) else None
+    if (
+        not isinstance(pr, dict)
+        or not isinstance(state, str)
+        or state not in {"OPEN", "CLOSED", "MERGED"}
+    ):
+        return None
+    base = pr.get("baseRefName")
+    if not isinstance(base, str) or not base:
+        return None
     if "autoMergeRequest" not in pr or "mergeQueueEntry" not in pr:
-        return False
-    auto = pr["autoMergeRequest"]
+        return None
+    auto = pr.get("autoMergeRequest")
     if auto is not None and (
         not isinstance(auto, dict) or not isinstance(auto.get("enabledAt"), str)
     ):
-        return False
+        return None
     timeline = pr.get("timelineItems")
     if not isinstance(timeline, dict) or not isinstance(timeline.get("nodes"), list):
-        return False
-    nodes = timeline["nodes"]
+        return None
+    nodes = timeline.get("nodes")
     if nodes and (
         not isinstance(nodes[-1], dict)
-        or not _has_reason_key(nodes[-1])
+        or "reason" not in nodes[-1]
         or not isinstance(nodes[-1].get("createdAt"), str)
     ):
-        return False
-    entry = pr["mergeQueueEntry"]
+        return None
+    entry = pr.get("mergeQueueEntry")
     if entry is None:
-        return True
+        return pr
     if (
         not isinstance(entry, dict)
         or not isinstance(entry.get("state"), str)
@@ -274,9 +302,11 @@ def _complete_queue_response(pr: JsonObj) -> bool:
         or not isinstance(entry.get("position"), int)
         or "headCommit" not in entry
     ):
-        return False
-    head = entry["headCommit"]
-    return head is None or (isinstance(head, dict) and isinstance(head.get("oid"), str))
+        return None
+    head = entry.get("headCommit")
+    if head is not None and not (isinstance(head, dict) and isinstance(head.get("oid"), str)):
+        return None
+    return pr
 
 def fetch_queue_state(repo: str, pr: int) -> QueueState | None:
     owner, _, name = repo.partition("/")
@@ -295,12 +325,12 @@ def fetch_queue_state(repo: str, pr: int) -> QueueState | None:
     return parse_queue_state(data)
 
 class MergeGroupRunJobs(NamedTuple):
-    run: JsonObj
-    jobs: list[JsonObj]
+    run: WorkflowRunWire
+    jobs: list[CheckItemWire]
 
 class FailedMergeGroupJob(NamedTuple):
-    run: JsonObj
-    job: JsonObj
+    run: WorkflowRunWire
+    job: CheckItemWire
 
 @dataclass(frozen=True)
 class QueuePosition:
@@ -342,7 +372,7 @@ def merge_group_failure(
     name = str(job.get("name") or "")
     return f"{run.get('name') or 'workflow'} / {name}: {conclusion} {job.get('html_url') or ''}".rstrip()
 
-def merge_group_cause(repo: str, run: JsonObj, job: JsonObj) -> str:
+def merge_group_cause(repo: str, run: WorkflowRunWire, job: CheckItemWire) -> str:
     """The ejecting job's first error line, so no follow-up log read is needed."""
     first_err, _label, unavailable = _w().classify_failure_explained(
         repo,
@@ -353,7 +383,7 @@ def merge_group_cause(repo: str, run: JsonObj, job: JsonObj) -> str:
         return f"\n  first error: {first_err}"
     return f"\n  log unavailable: {unavailable}" if unavailable else ""
 
-def _id_text(value: object) -> str | None:
+def _id_text(value: JsonScalar) -> str | None:
     return str(value) if value not in (None, "") else None
 
 # pyrighter: edge
@@ -374,7 +404,9 @@ def fetch_merge_group_jobs(
     return result
 
 # pyrighter: edge
-def current_attempt_runs(runs: list, since: datetime | None) -> list[JsonObj]:
+def current_attempt_runs(
+    runs: list[WorkflowRunWire], since: datetime | None
+) -> list[WorkflowRunWire]:
     """Runs from this queue attempt; one created before `since` is stale (#2481)."""
     kept = []
     for run in runs:
@@ -448,11 +480,10 @@ def _merge_group_verdict(repo: str, q: QueueState, seen: MergeFollow) -> QueueEx
         seen.required_read = True
     jobs = _w().fetch_merge_group_jobs(repo, q.queue_sha, q.enqueued_at)
     failed = merge_group_failure(jobs, seen.required)
-    if not failed:
-        return None
     found = failed_merge_group_job(jobs, seen.required)
-    run, job = (found.run, found.job) if found is not None else (JsonObj(), JsonObj())
-    cause = merge_group_cause(repo, run, job)
+    if not failed or found is None:
+        return None
+    cause = merge_group_cause(repo, found.run, found.job)
     return QueueExit(EXIT_EJECTED, f"required merge-group check failed: {failed}{cause}")
 
 READY_QUERY = """
@@ -504,15 +535,39 @@ class ReadinessProblem:
     code: str
     detail: str
 
-def _status_problem(node: JsonObj) -> ReadinessProblem | None:
+class RequiredCheckState(Enum):
+    GREEN = "green"
+    PENDING = "pending"
+    FAILING = "failing"
+
+def parse_required_status(node: RollupNodeWire) -> RequiredCheckState:
+    """A `StatusContext`, by its state."""
     state = node.get("state")
     if state == "SUCCESS":
+        return RequiredCheckState.GREEN
+    if state in _PENDING_STATUS_STATES:
+        return RequiredCheckState.PENDING
+    return RequiredCheckState.FAILING
+
+def parse_required_check_run(node: RollupNodeWire) -> RequiredCheckState:
+    """A `CheckRun`, by its status and then its conclusion."""
+    if node.get("status") != "COMPLETED":
+        return RequiredCheckState.PENDING
+    if node.get("conclusion") in _GREEN_CONCLUSIONS:
+        return RequiredCheckState.GREEN
+    return RequiredCheckState.FAILING
+
+def _status_problem(node: RollupNodeWire) -> ReadinessProblem | None:
+    required = parse_required_status(node)
+    if required is RequiredCheckState.GREEN:
         return None
-    code = "check-pending" if state in _PENDING_STATUS_STATES else "check-failing"
-    return ReadinessProblem(code, f"required status {node.get('context')} is {state}")
+    code = "check-pending" if required is RequiredCheckState.PENDING else "check-failing"
+    return ReadinessProblem(
+        code, f"required status {node.get('context')} is {node.get('state')}"
+    )
 
 # pyrighter: edge
-def _required_check_problem(contexts: JsonObj) -> ReadinessProblem | None:
+def _required_check_problem(contexts: RollupConnectionWire) -> ReadinessProblem | None:
     """(NOT-READY code, detail) for the first unready required check, else None."""
     if (contexts.get("pageInfo") or {}).get("hasNextPage"):
         return ReadinessProblem(
@@ -522,16 +577,17 @@ def _required_check_problem(contexts: JsonObj) -> ReadinessProblem | None:
         if not isinstance(node, dict) or not node.get("isRequired"):
             continue
         if node.get("context") is not None:
-            problem = _status_problem(as_json_obj(node))
+            problem = _status_problem(node)
             if problem:
                 return problem
             continue
-        if node.get("status") != "COMPLETED":
+        required = parse_required_check_run(node)
+        if required is RequiredCheckState.PENDING:
             return ReadinessProblem(
                 "check-pending",
                 f"required check {node.get('name')} is pending ({node.get('status')})",
             )
-        if node.get("conclusion") not in _GREEN_CONCLUSIONS:
+        if required is RequiredCheckState.FAILING:
             return ReadinessProblem(
                 "check-failing",
                 f"required check {node.get('name')} is {node.get('conclusion')}",
@@ -547,24 +603,30 @@ _STATE_CODES = {
     "HAS_HOOKS": "has-hooks",
 }
 
-# pyrighter: edge
-def judge_readiness(data: object) -> Readiness:
+def parse_last_commit(pr: PullWire) -> CommitWire | None:
+    """The PR's last commit; empty when its node is malformed, None without nodes."""
+    commits = pr.get("commits")
+    nodes = commits.get("nodes") if isinstance(commits, dict) else None
+    if not isinstance(nodes, list) or not nodes:
+        return None
+    last = nodes[-1]
+    commit = last.get("commit") if isinstance(last, dict) else None
+    return commit if isinstance(commit, dict) else {}
+
+def parse_rollup_contexts(commit: CommitWire) -> RollupConnectionWire:
+    """The commit's check contexts; empty when it has no rollup."""
+    rollup = commit.get("statusCheckRollup")
+    contexts = rollup.get("contexts") if isinstance(rollup, dict) else None
+    return contexts if isinstance(contexts, dict) else {}
+
+def judge_readiness(data: GraphqlReplyWire | None) -> Readiness:
     """Whether a PR may be enqueued now, from one READY_QUERY response."""
-    try:
-        pr_raw = as_json_obj(as_json_obj(as_json_obj(data).get("data")).get("repository")).get("pullRequest")
-        if not isinstance(pr_raw, dict):
-            return Readiness(False, "PR state unreadable")
-        pr = as_json_obj(pr_raw)
-        commits = as_json_obj(pr.get("commits"))
-        nodes = commits.get("nodes")
-        if not isinstance(nodes, list) or not nodes:
-            return Readiness(False, "PR state unreadable")
-        commit = as_json_obj(as_json_obj(nodes[-1]).get("commit"))
-    except (KeyError, TypeError, IndexError):
+    pr = parse_graphql_repository(data).get("pullRequest")
+    commit = parse_last_commit(pr) if isinstance(pr, dict) else None
+    if not isinstance(pr, dict) or commit is None:
         return Readiness(False, "PR state unreadable")
-    entry_raw = pr.get("mergeQueueEntry")
-    if isinstance(entry_raw, dict):
-        entry = as_json_obj(entry_raw)
+    entry = pr.get("mergeQueueEntry")
+    if isinstance(entry, dict):
         pos = entry.get("position")
         return Readiness(False, "already queued", "queued", queued_position=pos if isinstance(pos, int) else None)
     head = pr.get("headRefOid")
@@ -573,7 +635,7 @@ def judge_readiness(data: object) -> Readiness:
         return Readiness(False, gate.detail, gate.code, head_sha=str(head or ""))
     if not head or commit.get("oid") != head:
         return Readiness(False, "head commit checks unreadable", "checks-unreadable")
-    problem = _required_check_problem(as_json_obj(as_json_obj(commit.get("statusCheckRollup")).get("contexts")))
+    problem = _required_check_problem(parse_rollup_contexts(commit))
     if problem:
         return Readiness(False, problem.detail, problem.code, head_sha=str(head))
     return Readiness(
@@ -585,16 +647,16 @@ def judge_readiness(data: object) -> Readiness:
         base_ref=str(pr.get("baseRefName") or ""),
     )
 
-def _pr_gate_problem(pr: JsonObj) -> ReadinessProblem | None:
+def _pr_gate_problem(pr: PullWire) -> ReadinessProblem | None:
     """(code, detail) when the PR's own state forbids landing it."""
-    if pr.get("state") != "OPEN":
+    if PRState.from_wire(pr.get("state")) is not PRState.OPEN:
         return ReadinessProblem("not-open", f"PR is {pr.get('state')}")
     if pr.get("isDraft"):
         return ReadinessProblem("draft", "draft")
-    if pr.get("mergeable") == "CONFLICTING":
+    if parse_mergeability(pr.get("mergeable")) is Mergeability.CONFLICTING:
         return ReadinessProblem("conflict", "merge conflict with the base (mergeable=CONFLICTING)")
     status = pr.get("mergeStateStatus")
-    if status != "CLEAN":
+    if MergeState.from_wire(status) is not MergeState.CLEAN:
         return ReadinessProblem(
             _STATE_CODES.get(str(status), "not-clean"), f"mergeStateStatus={status}"
         )
@@ -629,10 +691,9 @@ def enqueue_pr(pr_id: str, head_sha: str) -> int | None:
         "-F",
         f"sha={head_sha}",
     )
-    try:
-        entry = as_json_obj(as_json_obj(as_json_obj(data).get("data")).get("enqueuePullRequest")).get("mergeQueueEntry")
-    except (KeyError, TypeError):
-        return None
+    reply = data.get("data") if isinstance(data, dict) else None
+    payload = reply.get("enqueuePullRequest") if isinstance(reply, dict) else None
+    entry = payload.get("mergeQueueEntry") if isinstance(payload, dict) else None
     return entry.get("position") if isinstance(entry, dict) else None
 
 def maybe_enqueue(repo: str, pr: int, seen: MergeFollow) -> bool:
@@ -658,7 +719,7 @@ def maybe_enqueue(repo: str, pr: int, seen: MergeFollow) -> bool:
     print(f"ENQUEUED-BY-WATCH  #{pr} position={position} head={ready.head_sha[:12]}{again}")
     return True
 
-def is_timeout_drop(reason: str | None) -> bool:
+def is_timeout_drop(reason: FreeText | None) -> bool:
     """A queue removal caused by merge-group checks timing out, not by the PR."""
     text = (reason or "").casefold().replace("_", " ")
     return bool(_TIMEOUT_DROP_RE.search(text))
@@ -752,10 +813,10 @@ class StrategyKind(Enum):
 class Strategy:
     kind: StrategyKind
     evidence: str
-    repo_info: JsonObj
+    repo_info: RepoWire
 
 # pyrighter: edge
-def _ruleset_targets(ruleset: JsonObj, base: str, default_branch: str) -> bool:
+def _ruleset_targets(ruleset: RulesetWire, base: str, default_branch: str) -> bool:
     if (
         parse_ruleset_target(ruleset.get("target", "branch")) is not RulesetTarget.BRANCH
         or parse_ruleset_enforcement(ruleset.get("enforcement")) is not RulesetEnforcement.ACTIVE
@@ -764,7 +825,7 @@ def _ruleset_targets(ruleset: JsonObj, base: str, default_branch: str) -> bool:
     ref = ((ruleset.get("conditions") or {}).get("ref_name")) or {}
     names = {base, f"refs/heads/{base}"}
 
-    def hit(patterns: object) -> bool:
+    def hit(patterns: list[str] | None) -> bool:
         for pat in patterns if isinstance(patterns, list) else []:
             pat = str(pat)
             if pat == "~ALL" or (pat == "~DEFAULT_BRANCH" and base == default_branch):
@@ -787,20 +848,21 @@ def _queue_rulesets(repo: str, base: str, default_branch: str) -> list[str] | No
     for item in listed:
         if not isinstance(item, dict) or item.get("id") is None:
             return None
-        full = _w().gh_json("api", f"repos/{repo}/rulesets/{item['id']}")
-        if not isinstance(full, dict) or not isinstance(full.get("rules"), list):
+        full: RulesetWire | None = _w().gh_json("api", f"repos/{repo}/rulesets/{item['id']}")
+        rules = full.get("rules") if isinstance(full, dict) else None
+        if not isinstance(full, dict) or not isinstance(rules, list):
             return None
-        if not _ruleset_targets(as_json_obj(full), base, default_branch):
+        if not _ruleset_targets(full, base, default_branch):
             continue
-        if any(isinstance(r, dict) and parse_ruleset_rule_type(r.get("type")) is RulesetRuleType.MERGE_QUEUE for r in full["rules"]):
-            hits.append(f"{full['id']}:{full.get('name') or '?'}")
+        if any(isinstance(r, dict) and parse_ruleset_rule_type(r.get("type")) is RulesetRuleType.MERGE_QUEUE for r in rules):
+            hits.append(f"{full.get('id')}:{full.get('name') or '?'}")
     return hits
 
 # pyrighter: edge
 def _queue_probe(repo: str, base: str) -> bool | None:
     """GitHub's own answer to "does `base` have a merge queue"; None if unreadable."""
     owner, _, name = repo.partition("/")
-    data = _w().gh_json(
+    data: GraphqlReplyWire | None = _w().gh_json(
         "api",
         "graphql",
         "-f",
@@ -812,32 +874,27 @@ def _queue_probe(repo: str, base: str) -> bool | None:
         "-F",
         f"branch={base}",
     )
-    try:
-        repo_node = as_json_obj(as_json_obj(data).get("data")).get("repository")
-    except (KeyError, TypeError):
-        return None
-    return isinstance(repo_node, dict) and repo_node.get("mergeQueue") is not None
+    return parse_graphql_repository(data).get("mergeQueue") is not None
 
 # pyrighter: edge
 def detect_strategy(repo: str, base: str) -> Strategy | None:
     """Queue vs direct from the base branch's rulesets, cross-checked; None = refuse."""
-    info = _w().gh_json("api", f"repos/{repo}")
+    info: RepoWire | None = _w().gh_json("api", f"repos/{repo}")
     if not isinstance(info, dict) or not base:
         return None
     hits = _queue_rulesets(repo, base, str(info.get("default_branch") or ""))
     probe = _queue_probe(repo, base)
     if hits is None or probe is None:
         return None
-    info_obj = as_json_obj(info)
     if hits:
-        return Strategy(StrategyKind.QUEUE, f"merge_queue rule in ruleset {', '.join(hits)}", info_obj)
+        return Strategy(StrategyKind.QUEUE, f"merge_queue rule in ruleset {', '.join(hits)}", info)
     if probe:
         # A queue the rulesets do not explain (classic protection): still a queue.
-        return Strategy(StrategyKind.QUEUE, f"mergeQueue({base}) exists outside rulesets", info_obj)
+        return Strategy(StrategyKind.QUEUE, f"mergeQueue({base}) exists outside rulesets", info)
     return Strategy(
         StrategyKind.DIRECT,
         f"no active ruleset on {base} has a merge_queue rule; mergeQueue({base}) is null",
-        info_obj,
+        info,
     )
 
 def cached_strategy(repo: str, base: str) -> Strategy | None:
@@ -866,7 +923,7 @@ def _history_uses_merge_commits(repo: str, base: str) -> bool:
 def choose_merge_method(
     repo: str,
     base: str,
-    info: JsonObj,
+    info: RepoWire,
     explicit: str | None,
 ) -> MergeMethodChoice:
     """Chosen merge method and explanation; method None means refuse."""
@@ -919,9 +976,11 @@ def maybe_merge_direct(repo: str, pr: int, seen: MergeFollow) -> bool:
     if not ready.ready:
         return _refuse(pr, seen, ready.code, ready.reason)
     strategy = _w()._STRATEGY_CACHE.get(StrategyKey(repo, ready.base_ref)) if ready.base_ref else None
-    info = strategy.repo_info if strategy else (_w().gh_json("api", f"repos/{repo}") or {})
+    info: RepoWire | None = (
+        strategy.repo_info if strategy else _w().gh_json("api", f"repos/{repo}")
+    )
     chosen = choose_merge_method(
-        repo, ready.base_ref, as_json_obj(info), _w().MERGE_METHOD
+        repo, ready.base_ref, info if isinstance(info, dict) else {}, _w().MERGE_METHOD
     )
     method, why = chosen.method, chosen.detail
     if method is None:
@@ -1138,7 +1197,7 @@ def follow_merge(pr: int, repo: str | None, log: WatchLog | None) -> int:
 
 # pyrighter: edge
 def head_branch_decision(
-    view: JsonObj, setting: object, ref_sha: str | None, stacked: list[int], keep: bool
+    view: PullWire, setting: bool | None, ref_sha: str | None, stacked: list[int], keep: bool
 ) -> HeadBranchDecision:
     """Pure: ("delete" | "keep" | "gone", reason) for a merged PR's head branch.
 
@@ -1182,7 +1241,7 @@ def after_merge_branch(repo: str, pr: int) -> None:
     if _w()._env_is_one(EnvKey.CLUD_PR_MERGE_WATCH_NO_BRANCH_CLEANUP):
         return
     try:
-        view = _w().gh_json(
+        view: PullWire | None = _w().gh_json(
             "pr",
             "view",
             str(pr),
@@ -1193,7 +1252,7 @@ def after_merge_branch(repo: str, pr: int) -> None:
         )
         if not isinstance(view, dict) or not view.get("headRefName"):
             return
-        branch = str(view["headRefName"])
+        branch = str(view.get("headRefName"))
         info = _w().gh_json("api", f"repos/{repo}")
         setting = info.get("delete_branch_on_merge") if isinstance(info, dict) else None
         ref = _w().gh_json("api", f"repos/{repo}/git/ref/heads/{branch}")
@@ -1217,7 +1276,7 @@ def after_merge_branch(repo: str, pr: int) -> None:
         )  # ci-lint: allow GHAPI-001 once per merge, after the watch ended
         stacked = _stacked_pr_numbers(stacked_raw)
         action, why = head_branch_decision(
-            as_json_obj(view), branch_view.delete_branch_on_merge, branch_view.ref_sha, stacked, _w().KEEP_BRANCH
+            view, branch_view.delete_branch_on_merge, branch_view.ref_sha, stacked, _w().KEEP_BRANCH
         )
         if parse_head_branch_action(action) is HeadBranchAction.DELETE:
             res = _w().gh("api", "-X", "DELETE", f"repos/{repo}/git/refs/heads/{branch}")

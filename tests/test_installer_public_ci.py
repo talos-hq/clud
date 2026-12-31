@@ -15,8 +15,22 @@ import pytest
 from running_process import PseudoTerminalProcess
 
 from ci.installer_candidate import TARGETS
-from ci.installer_public_catalog import executable_bytes, native_row
-from ci.installer_public_evidence import require_evidence, require_guest_evidence
+from ci.installer_public_catalog import (
+    PlatformRow,
+    ReleaseEvidenceMode,
+    executable_bytes,
+    native_row,
+    parse_platform_row,
+    parse_platform_rows,
+    resolve,
+)
+from ci.installer_public_evidence import (
+    ExpectedAssetInfo,
+    parse_guest_evidence,
+    parse_host_evidence,
+    require_evidence,
+    require_guest_evidence,
+)
 from ci.platforms import IS_MACOS, IS_WINDOWS
 from installer.catalog import (
     ONLINE_URL,
@@ -35,33 +49,32 @@ def test_public_executable_flavor_accepts_catalog_rows_without_variant(os_name: 
         "platform": {"os": os_name},
         "asset": {"media_type": "application/octet-stream"},
     }
-    assert public_executable_flavor(row) is None
+    assert public_executable_flavor(parse_platform_row(row)) is None
 
 
 def test_public_executable_flavor_preserves_linux_static_musl() -> None:
-    assert public_executable_flavor({"variant": {"flavor": "static-musl"}}) == "static-musl"
+    row = parse_platform_row({"variant": {"flavor": "static-musl"}})
+    assert public_executable_flavor(row) == "static-musl"
 
 
-def _row(os_name: str, arch: str, media: str, variant: dict | None = None) -> dict:
+def _row(os_name: str, arch: str, media: str, variant: dict | None = None) -> PlatformRow:
     row = {"platform": {"os": os_name, "arch": arch}, "asset": {"media_type": media}}
     if variant is not None:
         row["variant"] = variant
-    return row
+    return parse_platform_row(row)
 
 
 def test_native_row_falls_back_to_the_macos_wheel_only() -> None:
     """#2863: macOS releases ship a universal binary the catalog cannot name."""
     direct = _row("darwin", "aarch64", "application/octet-stream")
     wheel = _row("darwin", "aarch64", "application/zip")
-    assert native_row({"platforms": [direct, wheel]}, "darwin", "aarch64") is direct
-    assert native_row({"platforms": [wheel]}, "darwin", "aarch64") is wheel
+    assert native_row((direct, wheel), "darwin", "aarch64") is direct
+    assert native_row((wheel,), "darwin", "aarch64") is wheel
     linux_wheel = _row("linux", "x86_64", "application/zip", {"flavor": "gnu"})
     with pytest.raises(ValueError, match="one exact native asset"):
-        native_row({"platforms": [linux_wheel]}, "linux", "x86_64")
+        native_row((linux_wheel,), "linux", "x86_64")
     with pytest.raises(ValueError, match="one exact native asset"):
-        native_row(
-            {"platforms": [_row("windows", "x86_64", "application/zip")]}, "windows", "x86_64"
-        )
+        native_row((_row("windows", "x86_64", "application/zip"),), "windows", "x86_64")
 
 
 def test_executable_bytes_extracts_the_wheel_clud() -> None:
@@ -168,8 +181,8 @@ def test_public_release_probe_still_skips_a_local_run_that_owes_no_row(
         test_public_release_installs_by_name(None, tmp_path)  # type: ignore[arg-type]
 
 
-def public_executable_flavor(row: dict) -> str | None:
-    return row.get("variant", {}).get("flavor")
+def public_executable_flavor(row: PlatformRow) -> str | None:
+    return row.flavor
 
 
 def assert_public_lookup(
@@ -384,11 +397,11 @@ def assert_older_installer_discovery(
         }
     assert version_key(prior_version) < version_key(version)
     release = next(row for row in catalog["releases"] if row["version"] == prior_version)
-    row = native_row(release, os_name, arch)
-    asset = row["asset"]
-    payload = public_bytes(asset["urls"][0])
-    assert len(payload) == asset["size_bytes"]
-    assert hashlib.sha256(payload).hexdigest() == asset["sha256"]
+    row = native_row(parse_platform_rows(release["platforms"]), os_name, arch)
+    asset = row.asset
+    payload = public_bytes(asset.urls[0])
+    assert len(payload) == asset.size_bytes
+    assert hashlib.sha256(payload).hexdigest() == asset.sha256
     executable = executable_bytes(row, payload)
     verify_direct_executable(executable, os_name, arch, public_executable_flavor(row))
     binary = directory / f"clud-{prior_version}-prior"
@@ -403,12 +416,78 @@ def assert_older_installer_discovery(
     assert_public_latest_install(binary, env, destination, version, digest, transcript)
     return {
         "source_version": prior_version,
-        "source_sha256": asset["sha256"],
-        "source_url": asset["urls"][0],
+        "source_sha256": asset.sha256,
+        "source_url": asset.urls[0],
         "selected_version": version,
         "installed_sha256": digest,
         "transcript": transcript.name,
     }
+
+
+def require_hosts(rows: list[dict], *args) -> None:
+    require_evidence([parse_host_evidence(row) for row in rows], *args)
+
+
+def require_guests(nixos: list[dict], distros: list[dict], *args) -> None:
+    require_guest_evidence(
+        [parse_guest_evidence(row) for row in nixos],
+        [parse_guest_evidence(row) for row in distros],
+        *args,
+    )
+
+
+def test_resolve_checks_channels_url_and_wire_shape(monkeypatch) -> None:
+    """The workflow passes raw mode text and indexes the returned dict."""
+    from io import BytesIO
+
+    from ci import installer_public_catalog
+
+    name = "clud-2.9.0-x86_64-unknown-linux-musl"
+    url = f"https://github.com/talos-hq/clud/releases/download/v2.9.0/{name}"
+    channels = {"latest-stable": "2.9.0"}
+    row = {
+        "platform": {"os": "linux", "arch": "x86_64"},
+        "variant": {"flavor": "static-musl"},
+        "asset": {
+            "filename": name,
+            "media_type": "application/octet-stream",
+            "size_bytes": 100,
+            "sha256": "a" * 64,
+            "urls": [url],
+        },
+    }
+    catalog = {"channels": channels, "releases": [{"version": "2.9.0", "platforms": [row]}]}
+
+    class Response(BytesIO):
+        def geturl(self) -> str:
+            return ONLINE_URL
+
+    monkeypatch.setattr(
+        installer_public_catalog,
+        "urlopen",
+        lambda *_args, **_kwargs: Response(json.dumps(catalog).encode()),
+    )
+    expected = {
+        "version": "2.9.0",
+        "sha256": "a" * 64,
+        "size_bytes": 100,
+        "url": url,
+        "filename": name,
+    }
+    assert resolve("released", "v2.9.0", "linux", "x86_64") == expected
+    with pytest.raises(ValueError, match="invalid public installer mode"):
+        resolve("other", "v2.9.0", "linux", "x86_64")
+    with pytest.raises(ValueError, match="different version"):
+        resolve("candidate", "v2.9.0", "linux", "x86_64")
+    channels["candidate"] = "2.9.0"
+    with pytest.raises(ValueError, match="became latest stable"):
+        resolve("candidate", "v2.9.0", "linux", "x86_64")
+    with pytest.raises(ValueError, match="exposes a candidate channel"):
+        resolve("released", "v2.9.0", "linux", "x86_64")
+    del channels["candidate"]
+    row["asset"]["urls"] = [url + "?x"]
+    with pytest.raises(ValueError, match="not fixed to the release tag"):
+        resolve("released", "v2.9.0", "linux", "x86_64")
 
 
 def test_public_aggregate_rejects_missing_and_changed_host_bytes() -> None:
@@ -420,7 +499,7 @@ def test_public_aggregate_rejects_missing_and_changed_host_bytes() -> None:
     for target, (os_name, arch, _kind, _suffix) in TARGETS.items():
         url = f"https://github.com/talos-hq/clud/releases/download/{tag}/clud-{tag}-{target}"
         digest = "c" * 64 if target == "aarch64-unknown-linux-musl" else "a" * 64
-        expected[target] = {"version": tag, "sha256": digest, "size_bytes": 100, "url": url}
+        expected[target] = ExpectedAssetInfo(tag, digest, 100, url)
         all_rows[target] = {
             "mode": "candidate",
             "tag": tag,
@@ -433,13 +512,13 @@ def test_public_aggregate_rejects_missing_and_changed_host_bytes() -> None:
             "resolved_path": "/user/bin/clud",
         }
 
-    for mode in ("candidate", "released"):
-        rows = [{**all_rows[t], "mode": mode} for t in REQUIRED_PUBLIC_HOST_TARGETS[mode]]
-        require_evidence(rows, expected, mode, tag)
+    for mode in ReleaseEvidenceMode:
+        rows = [{**all_rows[t], "mode": mode.value} for t in REQUIRED_PUBLIC_HOST_TARGETS[mode]]
+        require_hosts(rows, expected, mode, tag)
         with pytest.raises(ValueError, match="missing"):
-            require_evidence(rows[:-1], expected, mode, tag)
+            require_hosts(rows[:-1], expected, mode, tag)
         with pytest.raises(ValueError, match="differs"):
-            require_evidence([*rows[:-1], {**rows[-1], "sha256": "b" * 64}], expected, mode, tag)
+            require_hosts([*rows[:-1], {**rows[-1], "sha256": "b" * 64}], expected, mode, tag)
 
     nixos = [
         {
@@ -448,7 +527,7 @@ def test_public_aggregate_rejects_missing_and_changed_host_bytes() -> None:
             "version": tag,
             "host_arch": arch,
             "nix_ld": state,
-            "sha256": expected[f"{arch}-unknown-linux-musl"]["sha256"],
+            "sha256": expected[f"{arch}-unknown-linux-musl"].sha256,
             "resolved_path": "/home/alice/.local/bin/clud",
         }
         for arch in ("x86_64", "aarch64")
@@ -461,7 +540,7 @@ def test_public_aggregate_rejects_missing_and_changed_host_bytes() -> None:
             "version": tag,
             "host_arch": arch,
             "distro": distro,
-            "sha256": expected[f"{arch}-unknown-linux-musl"]["sha256"],
+            "sha256": expected[f"{arch}-unknown-linux-musl"].sha256,
             "resolved_path": "/home/alice/.local/bin/clud",
         }
         for distro, arch in (
@@ -475,46 +554,52 @@ def test_public_aggregate_rejects_missing_and_changed_host_bytes() -> None:
             ("fedora", "aarch64"),
         )
     ]
-    require_guest_evidence(nixos, distros, expected, "candidate", tag)
+    require_guests(nixos, distros, expected, ReleaseEvidenceMode.CANDIDATE, tag)
     for index in range(len(nixos)):
         with pytest.raises(ValueError, match="missing"):
-            require_guest_evidence(
-                nixos[:index] + nixos[index + 1 :], distros, expected, "candidate", tag
-            )
+            require_guests(nixos[:index] + nixos[index + 1 :], distros, expected, "candidate", tag)
     with pytest.raises(ValueError, match="missing"):
-        require_guest_evidence([*nixos[:-1], nixos[0]], distros, expected, "candidate", tag)
+        require_guests(
+            [*nixos[:-1], nixos[0]], distros, expected, ReleaseEvidenceMode.CANDIDATE, tag
+        )
     for index in range(len(distros)):
         with pytest.raises(ValueError, match="missing"):
-            require_guest_evidence(
-                nixos, distros[:index] + distros[index + 1 :], expected, "candidate", tag
+            require_guests(
+                nixos,
+                distros[:index] + distros[index + 1 :],
+                expected,
+                ReleaseEvidenceMode.CANDIDATE,
+                tag,
             )
     with pytest.raises(ValueError, match="missing"):
-        require_guest_evidence(nixos, [*distros[:-1], distros[0]], expected, "candidate", tag)
-    wrong_arch = {**distros[-1], "sha256": expected["x86_64-unknown-linux-musl"]["sha256"]}
+        require_guests(
+            nixos, [*distros[:-1], distros[0]], expected, ReleaseEvidenceMode.CANDIDATE, tag
+        )
+    wrong_arch = {**distros[-1], "sha256": expected["x86_64-unknown-linux-musl"].sha256}
     with pytest.raises(ValueError, match="differs"):
-        require_guest_evidence(
+        require_guests(
             nixos,
             [*distros[:-1], wrong_arch],
             expected,
-            "candidate",
+            ReleaseEvidenceMode.CANDIDATE,
             tag,
         )
     with pytest.raises(ValueError, match="missing"):
-        require_guest_evidence(
+        require_guests(
             nixos,
             [row for row in distros if row["distro"] != "debian"],
             expected,
-            "candidate",
+            ReleaseEvidenceMode.CANDIDATE,
             tag,
         )
     with pytest.raises(ValueError, match="missing"):
-        require_guest_evidence(nixos[:-1], distros, expected, "candidate", tag)
+        require_guests(nixos[:-1], distros, expected, ReleaseEvidenceMode.CANDIDATE, tag)
     with pytest.raises(ValueError, match="differs"):
-        require_guest_evidence(
+        require_guests(
             nixos,
             [*distros[:-1], {**distros[-1], "sha256": "b" * 64}],
             expected,
-            "candidate",
+            ReleaseEvidenceMode.CANDIDATE,
             tag,
         )
 
@@ -546,11 +631,11 @@ def test_public_release_installs_by_name(installer_target, tmp_path: Path) -> No
     arch = platform.machine().lower()
     arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(arch, arch)
     release = next(row for row in catalog["releases"] if row["version"] == version)
-    row = native_row(release, os_name, arch)
-    asset = row["asset"]
-    payload = public_bytes(asset["urls"][0])
-    assert len(payload) == asset["size_bytes"]
-    assert hashlib.sha256(payload).hexdigest() == asset["sha256"]
+    row = native_row(parse_platform_rows(release["platforms"]), os_name, arch)
+    asset = row.asset
+    payload = public_bytes(asset.urls[0])
+    assert len(payload) == asset.size_bytes
+    assert hashlib.sha256(payload).hexdigest() == asset.sha256
     # macOS rows are wheels since #2863; the installer extracts their clud.
     executable = executable_bytes(row, payload)
     digest = hashlib.sha256(executable).hexdigest()
@@ -617,9 +702,9 @@ def test_public_release_installs_by_name(installer_target, tmp_path: Path) -> No
         "version": version,
         "os": os_name,
         "arch": arch,
-        "sha256": asset["sha256"],
+        "sha256": asset.sha256,
         "size_bytes": len(payload),
-        "asset_url": asset["urls"][0],
+        "asset_url": asset.urls[0],
         "resolved_path": lines[0],
         "older_installer": older_installer,
     }

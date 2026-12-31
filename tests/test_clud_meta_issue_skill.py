@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from ci.ci_types import JsonValue
+from tests.json_types import JsonValue
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "crates" / "clud-bin" / "assets" / "skills"

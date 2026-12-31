@@ -124,12 +124,12 @@ def test_installer_result_is_found_among_interleaved_progress_lines() -> None:
     """Proof run 44829402554 (arm64): stderr progress followed the result."""
     result = '{"schema":"clud-installer-result/v1","status":"complete","version":"2.8.70"}'
     output = f"Selected version: 2.8.70\n{result}\n# >>> clud installer PATH >>>\nnot json {{\n"
-    assert pkg.installer_result(output)["status"] == "complete"
+    assert pkg.parse_installer_result(output).status is pkg.InstallStatus.COMPLETE
     # Proof run 44832773691: no newline after the JSON, stderr glued on.
     glued = f'{result}Selected version: 2.8.70\ncase "$PATH" in {{\n'
-    assert pkg.installer_result(glued)["version"] == "2.8.70"
+    assert pkg.parse_installer_result(glued).version == "2.8.70"
     with pytest.raises(pkg.SigningError, match="no clud-installer-result/v1 line"):
-        pkg.installer_result('{"schema":"other"}\nprogress\n')
+        pkg.parse_installer_result('{"schema":"other"}\nprogress\n')
 
 
 def test_offline_gate_is_first_assessment_and_rejects_warm_control(tmp_path, monkeypatch):

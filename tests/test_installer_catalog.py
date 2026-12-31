@@ -20,6 +20,14 @@ from installer.catalog import (
 )
 from installer.site import build_site, published_paths, render_page
 from installer.verify_site import verify
+from installer.wire import (
+    CatalogAssetWire,
+    GithubRelease,
+    PlatformRowWire,
+    parse_catalog,
+    parse_github_release,
+    parse_verified_assets,
+)
 
 
 def wheel(executable: str, data: bytes) -> bytes:
@@ -58,6 +66,25 @@ def release(version: str, url: str, payload: bytes) -> dict:
     }
 
 
+def asset_of(row: PlatformRowWire) -> CatalogAssetWire:
+    assert "asset" in row
+    return row["asset"]
+
+
+def flavor_of(row: PlatformRowWire) -> str:
+    assert "variant" in row
+    assert "flavor" in row["variant"]
+    return row["variant"]["flavor"]
+
+
+def reusable(published: catalog.CatalogWire):
+    return parse_verified_assets(json.dumps(published), catalog.ACCEPTED_ONLINE_URLS)
+
+
+def parsed(*releases: dict) -> list[GithubRelease]:
+    return [parse_github_release(release) for release in releases]
+
+
 def test_semantic_version_sort_and_prerelease_not_latest() -> None:
     data = wheel("clud.exe", b"MZpayload")
     releases = [
@@ -65,7 +92,7 @@ def test_semantic_version_sort_and_prerelease_not_latest() -> None:
         release("2.10.0-rc.1", "https://example.com/210rc", data),
         release("2.10.0", "https://example.com/210", data),
     ]
-    catalog = catalog_from_releases(releases, lambda _: data)
+    catalog = catalog_from_releases(parsed(*releases), lambda _: data)
     assert [entry["version"] for entry in catalog["releases"]] == ["2.10.0", "2.9.0"]
     assert catalog["channels"]["latest-stable"] == "2.10.0"
     assert version_key("2.10.0") > version_key("2.9.0")
@@ -77,7 +104,7 @@ def test_reject_changed_published_bytes() -> None:
     data = wheel("clud.exe", b"MZpayload")
     with pytest.raises(ValueError, match="digest/size mismatch"):
         catalog_from_releases(
-            [release("2.9.0", "https://example.com", data)], lambda _: data + b"changed"
+            parsed(release("2.9.0", "https://example.com", data)), lambda _: data + b"changed"
         )
 
 
@@ -85,13 +112,13 @@ def test_cached_catalog_reuses_only_unchanged_verified_release_assets() -> None:
     old_wheel = wheel("clud.exe", b"MZprevious")
     new_wheel = wheel("clud.exe", b"MZnew-release")
     old_release = release("2.9.0", "https://example.com/29", old_wheel)
-    cached = catalog_from_releases([old_release], lambda _: old_wheel)
+    cached = catalog_from_releases(parsed(old_release), lambda _: old_wheel)
     new_release = release("2.10.0", "https://example.com/210", new_wheel)
 
     catalog = catalog_from_releases(
-        [old_release, new_release],
+        parsed(old_release, new_release),
         lambda url: new_wheel if url.endswith("210") else pytest.fail("unchanged asset fetched"),
-        verified_catalog=cached,
+        verified_assets=reusable(cached),
     )
 
     assert catalog["channels"]["latest-stable"] == "2.10.0"
@@ -103,18 +130,18 @@ def test_cached_catalog_refetches_release_asset_when_digest_changes() -> None:
     changed_wheel = wheel("clud.exe", b"MZchanged")
     old_release = release("2.9.0", "https://example.com/29", old_wheel)
     changed_release = release("2.9.0", "https://example.com/29", changed_wheel)
-    cached = catalog_from_releases([old_release], lambda _: old_wheel)
+    cached = catalog_from_releases(parsed(old_release), lambda _: old_wheel)
 
     catalog = catalog_from_releases(
-        [changed_release], lambda _: changed_wheel, verified_catalog=cached
+        parsed(changed_release), lambda _: changed_wheel, verified_assets=reusable(cached)
     )
 
     asset = next(
-        entry["asset"]
+        asset_of(entry)
         for entry in catalog["releases"][0]["platforms"]
         if entry["platform"]["os"] == "windows" and entry["platform"]["arch"] == "x86_64"
     )
-    assert asset["sha256"] != cached["releases"][0]["platforms"][0]["asset"]["sha256"]
+    assert asset["sha256"] != asset_of(cached["releases"][0]["platforms"][0])["sha256"]
 
 
 def test_reject_wheel_without_real_clud() -> None:
@@ -129,7 +156,7 @@ def test_pages_paths_root_serves_page_and_only_manifest_link(tmp_path) -> None:
 
     data = wheel("clud.exe", b"MZpayload")
     catalog = build_site(
-        tmp_path, [release("2.9.0", "https://example.com/29", data)], lambda _: data
+        tmp_path, parsed(release("2.9.0", "https://example.com/29", data)), lambda _: data
     )
     root = (tmp_path / "index.html").read_text(encoding="utf-8")
     page = (tmp_path / "install" / "index.html").read_text(encoding="utf-8")
@@ -182,7 +209,7 @@ def test_page_links_only_verified_native_asset_from_selected_stable(tmp_path) ->
     )
     build_site(
         tmp_path,
-        [item],
+        parsed(item),
         lambda url: direct if url == direct_url else data,
     )
     page = (tmp_path / "install" / "index.html").read_text(encoding="utf-8")
@@ -235,7 +262,7 @@ def test_page_prefers_static_musl_and_escapes_catalog_urls() -> None:
             }
         ],
     }
-    page = render_page(catalog)
+    page = render_page(parse_catalog(json.dumps(catalog)))
     assert 'value="https://example.com/static?a=1&amp;b=2"' in page
     assert 'href="/clud/downloads/linux/x86_64/clud-2.10.0-x86_64-unknown-linux-musl"' in page
     assert "https://example.com/gnu" not in page
@@ -248,7 +275,7 @@ def test_issue_1480_site_inventory_covers_added_asset(tmp_path, monkeypatch) -> 
 
     monkeypatch.setattr(site, "STATIC_ASSETS", {"install/site.css": b"body {}"})
     data = wheel("clud.exe", b"MZpayload")
-    build_site(tmp_path, [release("2.9.0", "https://example.com/29", data)], lambda _: data)
+    build_site(tmp_path, parsed(release("2.9.0", "https://example.com/29", data)), lambda _: data)
     rendered = {
         path.relative_to(tmp_path).as_posix()
         for path in tmp_path.rglob("*")
@@ -272,9 +299,11 @@ def test_direct_binary_wins_over_wheel_for_same_target() -> None:
             "size": len(direct),
         }
     )
-    catalog = catalog_from_releases([item], lambda url: direct if url.endswith("direct") else data)
+    catalog = catalog_from_releases(
+        parsed(item), lambda url: direct if url.endswith("direct") else data
+    )
     asset = next(
-        entry["asset"]
+        asset_of(entry)
         for entry in catalog["releases"][0]["platforms"]
         if entry["platform"]["os"] == "windows" and entry["platform"]["arch"] == "x86_64"
     )
@@ -299,7 +328,7 @@ def test_direct_binary_rejects_wrong_architecture() -> None:
         }
     )
     with pytest.raises(ValueError, match="PE architecture mismatch"):
-        catalog_from_releases([item], lambda url: direct if url.endswith("direct") else data)
+        catalog_from_releases(parsed(item), lambda url: direct if url.endswith("direct") else data)
 
 
 def test_published_prerelease_flag_cannot_displace_stable() -> None:
@@ -307,7 +336,7 @@ def test_published_prerelease_flag_cannot_displace_stable() -> None:
     stable = release("2.9.0", "https://example.com/stable", data)
     candidate = release("2.10.0", "https://example.com/candidate", data)
     candidate["prerelease"] = True
-    catalog = catalog_from_releases([candidate, stable], lambda _: data)
+    catalog = catalog_from_releases(parsed(candidate, stable), lambda _: data)
     assert catalog["channels"]["latest-stable"] == "2.9.0"
     assert [entry["version"] for entry in catalog["releases"]] == ["2.9.0"]
 
@@ -315,19 +344,23 @@ def test_published_prerelease_flag_cannot_displace_stable() -> None:
 def test_versioned_candidate_catalog_preserves_prior_stable() -> None:
     data = wheel("clud.exe", b"MZpayload")
     stable = catalog_from_releases(
-        [release("2.9.0", "https://example.com/stable", data)], lambda _: data
+        parsed(release("2.9.0", "https://example.com/stable", data)), lambda _: data
     )
     candidate = release("2.10.0", "https://example.com/candidate", data)
     candidate["prerelease"] = True
-    result = candidate_catalog_from_release(candidate, stable, lambda _: data)
+    result = candidate_catalog_from_release(parse_github_release(candidate), stable, lambda _: data)
     assert result["channels"] == {"latest-stable": "2.9.0", "candidate": "2.10.0"}
     assert [row["version"] for row in result["releases"]] == ["2.10.0", "2.9.0"]
     with pytest.raises(ValueError, match="complete"):
         candidate_catalog_from_release(
-            {**candidate, "assets": candidate["assets"][:-1]}, stable, lambda _: data
+            parse_github_release({**candidate, "assets": candidate["assets"][:-1]}),
+            stable,
+            lambda _: data,
         )
     with pytest.raises(ValueError, match="prerelease"):
-        candidate_catalog_from_release({**candidate, "prerelease": False}, stable, lambda _: data)
+        candidate_catalog_from_release(
+            parse_github_release({**candidate, "prerelease": False}), stable, lambda _: data
+        )
 
 
 def test_incomplete_newer_release_cannot_displace_complete_stable() -> None:
@@ -335,7 +368,7 @@ def test_incomplete_newer_release_cannot_displace_complete_stable() -> None:
     stable = release("2.9.0", "https://example.com/stable", data)
     incomplete = release("2.10.0", "https://example.com/incomplete", data)
     incomplete["assets"].pop()
-    catalog = catalog_from_releases([incomplete, stable], lambda _: data)
+    catalog = catalog_from_releases(parsed(incomplete, stable), lambda _: data)
     assert catalog["channels"]["latest-stable"] == "2.9.0"
     assert catalog["releases"][0]["version"] == "2.10.0"
 
@@ -358,14 +391,15 @@ def test_linux_gnu_history_is_classified_as_host_specific() -> None:
         }
     )
     catalog = catalog_from_releases(
-        [item],
+        parsed(item),
         lambda url: payload if url.endswith("linux") else windows_wheel,
     )
     linux = next(
         entry for entry in catalog["releases"][0]["platforms"] if entry["platform"]["os"] == "linux"
     )
+    assert "libc" in linux["platform"]
     assert linux["platform"]["libc"] == "glibc"
-    assert linux["variant"]["flavor"] == "gnu"
+    assert flavor_of(linux) == "gnu"
 
 
 def test_linux_musl_and_gnu_variants_remain_distinct() -> None:
@@ -391,7 +425,7 @@ def test_linux_musl_and_gnu_variants_remain_distinct() -> None:
             }
         )
     catalog = catalog_from_releases(
-        [item],
+        parsed(item),
         lambda url: payload if url.endswith(("musl", "gnu")) else wheel("clud.exe", b"MZpayload"),
     )
     linux = [
@@ -400,8 +434,8 @@ def test_linux_musl_and_gnu_variants_remain_distinct() -> None:
         if entry["platform"]["os"] == "linux" and entry["platform"]["arch"] == "x86_64"
     ]
     assert len(linux) == 2
-    assert {entry["variant"]["flavor"] for entry in linux} == {"static-musl", "gnu"}
-    musl = next(entry for entry in linux if entry["variant"]["flavor"] == "static-musl")
+    assert {flavor_of(entry) for entry in linux} == {"static-musl", "gnu"}
+    musl = next(entry for entry in linux if flavor_of(entry) == "static-musl")
     assert musl["platform"] == {"os": "linux", "arch": "x86_64"}
 
 
@@ -434,7 +468,7 @@ def test_public_site_rejects_incomplete_latest(tmp_path) -> None:
     import json
 
     data = wheel("clud.exe", b"MZpayload")
-    build_site(tmp_path, [release("2.9.0", "https://example.com/29", data)], lambda _: data)
+    build_site(tmp_path, parsed(release("2.9.0", "https://example.com/29", data)), lambda _: data)
     manifest = tmp_path / "install" / "manifest.json"
     catalog = json.loads(manifest.read_text(encoding="utf-8"))
     catalog["releases"][0]["platforms"].pop()
@@ -447,7 +481,7 @@ def test_page_does_not_link_unverified_installer_asset(tmp_path) -> None:
     data = wheel("clud.exe", b"MZpayload")
     item = release("2.9.0", "https://example.com/29", data)
     item["assets"].append({"name": "clud-installer.exe"})
-    build_site(tmp_path, [item], lambda _: data)
+    build_site(tmp_path, parsed(item), lambda _: data)
     page = (tmp_path / "install" / "index.html").read_text(encoding="utf-8")
     assert "releases/latest/download/clud-installer.exe" not in page
     assert "No native downloads are available" in page
@@ -479,7 +513,7 @@ def test_site_refuses_changed_native_bytes(tmp_path) -> None:
         ],
     }
     with pytest.raises(ValueError, match="download checksum changed"):
-        publish_downloads(tmp_path, catalog, lambda _: b"changed")
+        publish_downloads(tmp_path, parse_catalog(json.dumps(catalog)), lambda _: b"changed")
     assert not (tmp_path / "downloads").exists()
 
 
@@ -553,7 +587,7 @@ def test_published_releases_drops_drafts_an_authenticated_listing_shows() -> Non
     def fake_fetch(url: str) -> bytes:
         return json.dumps(pages[int(url.rsplit("page=", 1)[1])]).encode()
 
-    tags = [release["tag_name"] for release in catalog.published_releases(fake_fetch)]
+    tags = [release.tag for release in catalog.published_releases(fake_fetch)]
     assert "9.9.9" not in tags
     assert "0.0.9" not in tags
     assert tags[-1] == "0.1.0"
@@ -624,9 +658,9 @@ def test_filter_excluded_tag_omits_candidate_release_for_rollback_site() -> None
         {"tag_name": "v2.8.76", "prerelease": False},
         {"tag_name": "2.8.75", "prerelease": False},
     ]
-    filtered = filter_excluded_tag(releases, "2.8.77")
-    assert [r["tag_name"] for r in filtered] == ["v2.8.76", "2.8.75"]
-    assert [r["tag_name"] for r in filter_excluded_tag(releases, "2.8.76")] == [
+    filtered = filter_excluded_tag(parsed(*releases), "2.8.77")
+    assert [r.tag for r in filtered] == ["v2.8.76", "2.8.75"]
+    assert [r.tag for r in filter_excluded_tag(parsed(*releases), "2.8.76")] == [
         "2.8.77",
         "2.8.75",
     ]

@@ -42,6 +42,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict
 
 # Bounded stdout (#1676, docs/architecture/bounded-output.md): a result over
 # STDOUT_CAP_BYTES prints its head, a truncation notice, and the path of an
@@ -78,6 +79,7 @@ def emit_bounded(text: str, name: str, cap: int = STDOUT_CAP_BYTES) -> None:
 
 
 DEFAULT_SRC_PATTERNS = ("src", "app", "lib")
+TEST_DIR_NAMES = frozenset({"tests", "test"})
 DEFAULT_TEST_PATTERNS = ("tests", "test", "conftest.py")
 
 
@@ -86,10 +88,7 @@ def is_test_path(path: Path) -> bool:
     name = path.name.lower()
     if name == "conftest.py" or name.endswith("_test.py") or name.startswith("test_"):
         return True
-    for p in parts:
-        if p in {"tests", "test"}:
-            return True
-    return False
+    return not TEST_DIR_NAMES.isdisjoint(parts)
 
 
 @dataclass(frozen=True)
@@ -130,11 +129,33 @@ def _under_any(path: Path, parents: list[Path]) -> bool:
     return False
 
 
+class DeadSymbol(TypedDict):
+    file: str
+    name: str
+    line: int
+    type: str
+    confidence: int
+    size: int
+    reachable_from_tests: bool
+
+
+class DeadCodeReport(TypedDict):
+    v: int
+    deadcode: list[DeadSymbol]
+    files_scanned: int
+
+
+class EmptyReport(TypedDict):
+    v: int
+    deadcode: list[DeadSymbol]
+    note: str
+
+
 def run_vulture(
     src_files: list[Path],
     test_files: list[Path],
     min_confidence: int,
-) -> list[dict]:
+) -> list[DeadSymbol]:
     """Run vulture once and return structured items for src_files.
 
     Test files are passed too so vulture's call-graph awareness sees that
@@ -148,7 +169,7 @@ def run_vulture(
     v.scavenge(paths)
 
     test_set = {str(p.resolve()) for p in test_files}
-    items: list[dict] = []
+    items: list[DeadSymbol] = []
     for item in v.get_unused_code(min_confidence=min_confidence):
         file_str = str(Path(item.filename).resolve())
         if file_str in test_set:
@@ -222,15 +243,12 @@ def main(argv: list[str] | None = None) -> int:
     discovered = discover_python_files(roots, args.exclude)
     src_files, test_files = discovered.src_files, discovered.test_files
     if not src_files:
-        print(
-            json.dumps(
-                {
-                    "v": 1,
-                    "deadcode": [],
-                    "note": "no Python source files found",
-                }
-            )
-        )
+        empty: EmptyReport = {
+            "v": 1,
+            "deadcode": [],
+            "note": "no Python source files found",
+        }
+        print(json.dumps(empty))
         return 0
 
     try:
@@ -239,7 +257,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"lint_deadcode: vulture failed: {exc}", file=sys.stderr)
         return 2
 
-    payload = {"v": 1, "deadcode": items, "files_scanned": len(src_files)}
+    payload: DeadCodeReport = {
+        "v": 1,
+        "deadcode": items,
+        "files_scanned": len(src_files),
+    }
     emit_bounded(json.dumps(payload, indent=2), "lint_deadcode")
     return 1 if items else 0
 

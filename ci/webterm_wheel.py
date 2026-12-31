@@ -12,6 +12,7 @@ from enum import Enum
 from pathlib import Path
 from uuid import uuid4
 
+from ci.platforms import OsFamily, is_windows_target, parse_target_os
 from ci.wheel_rewrite import new_entry, rewrite_wheel, wheel_dist_info_dir
 
 
@@ -42,11 +43,11 @@ _IGNORED_DIRS = frozenset({"target", ".git", "__pycache__"})
 
 
 def desktop_target(target: str) -> bool:
-    return "windows" in target or "apple-darwin" in target
+    return parse_target_os(target) in (OsFamily.WINDOWS, OsFamily.MACOS)
 
 
 def companion_name(target: str) -> str:
-    return "clud-webterm.exe" if "windows" in target else "clud-webterm"
+    return "clud-webterm.exe" if is_windows_target(target) else "clud-webterm"
 
 
 def webterm_input_digest(
@@ -115,7 +116,7 @@ def restore_cached_companion(
     tmp = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
     try:
         tmp.write_bytes(data)
-        if "windows" not in target:
+        if not is_windows_target(target):
             tmp.chmod(0o755)
         tmp.replace(destination)
     finally:
@@ -145,7 +146,7 @@ def store_cached_companion(
     tmp = dest.with_name(f".{dest.name}.{uuid4().hex}.tmp")
     try:
         shutil.copyfile(source, tmp)
-        if "windows" not in target:
+        if not is_windows_target(target):
             tmp.chmod(0o755)
         tmp.replace(dest)
     except OSError:

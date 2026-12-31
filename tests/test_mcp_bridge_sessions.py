@@ -20,7 +20,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ci.ci_types import JsonValue, StrMap
+from ci.ci_types import StrMap
+from clud._json_node import parse_json_tree
+from tests.json_types import JsonValue
 from tests.test_mcp_server import _fake_clud, _FakeCtx
 
 
@@ -363,23 +365,25 @@ def test_session_start_announces_seal_once(
     bridge, monkeypatch, turn_state, disposition, state, exit_code, first_line
 ):
     endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
-    sealed = bridge.SessionRecord.from_wire(
-        {
-            "state": "running",  # A newer turn started before the watcher saw the seal.
-            "turns": [
-                {
-                    "id": "turn-1",
-                    "state": turn_state,
-                    "disposition": disposition,
-                    "created_at_ms": 1000,
-                    "completed_at_ms": 2250,
-                },
-                {"id": "turn-2", "state": "running"},
-            ],
-        }
+    sealed = bridge.SessionRecord.parse_wire(
+        parse_json_tree(
+            {
+                "state": "running",  # A newer turn started before the watcher saw the seal.
+                "turns": [
+                    {
+                        "id": "turn-1",
+                        "state": turn_state,
+                        "disposition": disposition,
+                        "created_at_ms": 1000,
+                        "completed_at_ms": 2250,
+                    },
+                    {"id": "turn-2", "state": "running"},
+                ],
+            }
+        )
     )
-    waiting = bridge.SessionRecord.from_wire(
-        {"state": "running", "turns": [{"id": "turn-1", "state": "running"}]}
+    waiting = bridge.SessionRecord.parse_wire(
+        parse_json_tree({"state": "running", "turns": [{"id": "turn-1", "state": "running"}]})
     )
     poller = AsyncMock(side_effect=[waiting, sealed])
     monkeypatch.setattr(bridge, "_session_record", poller)
@@ -432,8 +436,8 @@ def test_session_start_announces_seal_once(
 
 def test_seal_watcher_swallows_send_failure(bridge, monkeypatch, caplog):
     endpoint = bridge.DaemonEndpoint(base_url="http://127.0.0.1:1", token="tok")
-    sealed = bridge.SessionRecord.from_wire(
-        {"state": "failed", "turns": [{"id": "turn-1", "state": "failed"}]}
+    sealed = bridge.SessionRecord.parse_wire(
+        parse_json_tree({"state": "failed", "turns": [{"id": "turn-1", "state": "failed"}]})
     )
     monkeypatch.setattr(
         bridge, "_wait_for_turn", AsyncMock(return_value=bridge.TurnWaitResult(sealed, 0))
@@ -989,11 +993,14 @@ def test_collect_events_filters_turn_id_before_cap_and_reports_truncated(
         page_idx = after // 128
         if page_idx >= len(pages):
             return bridge.ApiResponse(
-                200, {"events": [], "next_cursor": after, "retention_gap": False}
+                200, parse_json_tree({"events": [], "next_cursor": after, "retention_gap": False})
             )
         evs = pages[page_idx]
         return bridge.ApiResponse(
-            200, {"events": evs, "next_cursor": after + len(evs), "retention_gap": False}
+            200,
+            parse_json_tree(
+                {"events": evs, "next_cursor": after + len(evs), "retention_gap": False}
+            ),
         )
 
     monkeypatch.setattr(bridge, "_api", fake_api)
@@ -1015,13 +1022,15 @@ def test_collect_events_filters_turn_id_before_cap_and_reports_truncated(
         if path == "/v1/sessions/sess-1":
             return bridge.ApiResponse(
                 200,
-                {
-                    "id": "sess-1",
-                    "backend": "codex",
-                    "state": "idle",
-                    "current_turn_id": "turn-1",
-                    "turns": [{"id": "turn-1", "state": "completed"}],
-                },
+                parse_json_tree(
+                    {
+                        "id": "sess-1",
+                        "backend": "codex",
+                        "state": "idle",
+                        "current_turn_id": "turn-1",
+                        "turns": [{"id": "turn-1", "state": "completed"}],
+                    }
+                ),
             )
         return await fake_api(ep, method, path, body, headers)
 

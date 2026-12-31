@@ -29,6 +29,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from xml.etree import ElementTree
 
+_ASSEMBLY_IDENTITY_TAG = "assemblyIdentity"
+
 
 @dataclass(frozen=True)
 class PeSection:
@@ -227,7 +229,7 @@ def has_common_controls_v6_manifest(pe_bytes: bytes) -> bool:
     if root is None:
         return False
     for element in root.iter():
-        if element.tag.rsplit("}", 1)[-1] != "assemblyIdentity":
+        if element.tag.rsplit("}", 1)[-1] != _ASSEMBLY_IDENTITY_TAG:
             continue
         attrs = element.attrib
         if (

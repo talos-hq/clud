@@ -26,6 +26,8 @@ from typing import Protocol, cast
 
 import tomllib
 
+from ci.ci_types import parse_object
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE_PATH = ROOT / "ci" / "py_lint_baseline.json"
 DEFAULT_FLAGS_PATH = ROOT / "ci" / "feature_flags.json"
@@ -92,27 +94,26 @@ class RatchetReport:
         return not self.violations
 
 
+def parse_cargo_version(text: str) -> SemVer:
+    raw = parse_object(tomllib.loads(text)).child("workspace").child("package").text("version")
+    if raw is None:
+        raise ValueError("Cargo.toml missing [workspace.package].version")
+    return SemVer.parse(raw)
+
+
+def parse_pyproject_version(text: str) -> SemVer | None:
+    raw = parse_object(tomllib.loads(text)).child("project").text("version")
+    return None if raw is None else SemVer.parse(raw)
+
+
 def read_workspace_version(repo_root: Path = ROOT) -> SemVer:
     """Read and verify lockstep SemVer across `Cargo.toml` and `pyproject.toml`."""
-    cargo_doc = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
-    ws = cast(dict[str, object], cargo_doc.get("workspace") or {})
-    pkg = cast(dict[str, object], ws.get("package") or {})
-    cargo_raw = pkg.get("version")
-    if not isinstance(cargo_raw, str):
-        raise ValueError("Cargo.toml missing [workspace.package].version")
-    cargo_ver = SemVer.parse(cargo_raw)
-
+    cargo_ver = parse_cargo_version((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
     pyproject_path = repo_root / "pyproject.toml"
     if pyproject_path.is_file():
-        py_doc = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-        proj = cast(dict[str, object], py_doc.get("project") or {})
-        py_raw = proj.get("version")
-        if isinstance(py_raw, str):
-            py_ver = SemVer.parse(py_raw)
-            if py_ver != cargo_ver:
-                raise ValueError(
-                    f"version mismatch: Cargo.toml={cargo_ver} vs pyproject.toml={py_ver}"
-                )
+        py_ver = parse_pyproject_version(pyproject_path.read_text(encoding="utf-8"))
+        if py_ver is not None and py_ver != cargo_ver:
+            raise ValueError(f"version mismatch: Cargo.toml={cargo_ver} vs pyproject.toml={py_ver}")
     return cargo_ver
 
 
@@ -199,6 +200,24 @@ def parse_feature_gates(doc: _JsonMapping) -> tuple[FeatureGate, ...]:
     return tuple(gates)
 
 
+@dataclass(frozen=True)
+class DebtBaseline:
+    """The parts of `py_lint_baseline.json` the ratchet reads."""
+
+    total: int
+    caps: tuple[VersionCap, ...]
+
+
+def parse_debt_baseline(text: str) -> DebtBaseline:
+    doc = json.loads(text)
+    return DebtBaseline(parse_baseline_total(doc), parse_version_caps(doc))
+
+
+def parse_feature_flags(text: str) -> tuple[FeatureGate, ...]:
+    doc = json.loads(text)
+    return parse_feature_gates(doc)
+
+
 def validate_version_caps_schema(caps: Sequence[VersionCap]) -> list[str]:
     """Ensure caps have strictly increasing SemVer and non-increasing `max_total` ending at 0."""
     errors: list[str] = []
@@ -275,15 +294,13 @@ def check_repo(
     violations: list[str] = []
     total = 0
     if baseline_path is not None or b_path.is_file():
-        baseline_doc = cast(dict[str, object], json.loads(b_path.read_text(encoding="utf-8")))
-        total = parse_baseline_total(baseline_doc)
-        caps = parse_version_caps(baseline_doc)
-        violations.extend(validate_version_caps_schema(caps))
-        violations.extend(evaluate_version_caps(version, total, caps))
+        baseline = parse_debt_baseline(b_path.read_text(encoding="utf-8"))
+        total = baseline.total
+        violations.extend(validate_version_caps_schema(baseline.caps))
+        violations.extend(evaluate_version_caps(version, total, baseline.caps))
 
     if f_path.is_file():
-        flags_doc = cast(dict[str, object], json.loads(f_path.read_text(encoding="utf-8")))
-        gates = parse_feature_gates(flags_doc)
+        gates = parse_feature_flags(f_path.read_text(encoding="utf-8"))
         violations.extend(validate_feature_gates_schema(gates))
         violations.extend(evaluate_expired_gates(version, gates))
 

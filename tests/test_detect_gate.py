@@ -63,7 +63,7 @@ def _write(path: Path, text: str) -> None:
 
 
 def _run_detect(repo: Path, base: str = "main", land: str = "merge_queue") -> _DetectResult:
-    out = DG.detect(repo, base=base, land=land)
+    out = DG.detect(repo, base=base, land=DG.LandMode(land)).to_wire()
     assert isinstance(out, dict)
     att = out["attestation"]
     stk = out["stacking"]

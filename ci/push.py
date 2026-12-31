@@ -63,6 +63,7 @@ EX_TEMPFAIL = 75
 class Step:
     name: str
     argv: tuple[str, ...]
+    opens_pr: bool = False
 
 
 @dataclass(frozen=True)
@@ -98,13 +99,19 @@ def soldr_is_paired(env: Mapping[str, str], *, home: Path | None = None) -> bool
     return False
 
 
+# The value `soldr` and `./push` give their own switches.
+_FLAG_SET = "1"
+# What `git rev-parse --abbrev-ref HEAD` prints on a detached checkout.
+_DETACHED_BRANCH = "HEAD"
+
+
 def should_bypass_remote(*, local: bool, dry_run: bool, env: Mapping[str, str]) -> bool:
     """Mirror soldr's `./push` remote bypass flags and recursion guards."""
     return (
         local
         or dry_run
-        or env.get("SOLDR_PUSH_LOCAL") == "1"
-        or env.get("SOLDR_REMOTE_GATE") == "1"
+        or env.get("SOLDR_PUSH_LOCAL") == _FLAG_SET
+        or env.get("SOLDR_REMOTE_GATE") == _FLAG_SET
     )
 
 
@@ -195,13 +202,14 @@ def plan(branch: str, options: PlanOptions) -> list[Step]:
                         "--head",
                         branch,
                     ),
+                    opens_pr=True,
                 )
             )
     return steps
 
 
 def refusal(branch: str, dirty: bool) -> str | None:
-    if not branch or branch == "HEAD":
+    if not branch or branch == _DETACHED_BRANCH:
         return "detached HEAD: switch to a feature branch first"
     if branch in PROTECTED:
         return f"refusing to push {branch}: open a feature branch (git switch -c <name>)"
@@ -463,7 +471,7 @@ def _execute_steps(
         if dry_run:
             print(f"./push: would run {step.name}: {shlex.join(step.argv)}")
             continue
-        if step.name == "pr":
+        if step.opens_pr:
             res = _out(["gh", "pr", "view", branch, "--json", "url", "-q", ".url"])
             if res.returncode == 0 and res.stdout:
                 print(f"./push: PR {res.stdout}")

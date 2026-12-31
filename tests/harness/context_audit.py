@@ -8,8 +8,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ci.ci_types import JsonValue
 from tests.harness.harness import JsonMapping, ToolResultBlock, WireObject
+from tests.json_types import JsonValue
 
 
 @dataclass(frozen=True)

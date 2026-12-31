@@ -23,7 +23,17 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum, IntEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO, TypeAlias
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    NamedTuple,
+    NoReturn,
+    Required,
+    TextIO,
+    TypeAlias,
+    TypedDict,
+    Unpack,
+)
 
 if TYPE_CHECKING:
     from pr_merge_watch import CancelOptions
@@ -40,8 +50,367 @@ def _w() -> Any:
     return _HOST
 
 
-class JsonObj(dict[str, Any]):
-    """Concrete GitHub API JSON object wrapper."""
+# GitHub's (or a tool's) own spelling of a closed set, kept so it can be printed
+# back unchanged. Compare it only through the matching `parse_*` enum.
+WireSpelling: TypeAlias = str
+# Prose or a caller-supplied label that no code branches on.
+FreeText: TypeAlias = str
+JsonScalar: TypeAlias = "str | int | float | bool | None"
+
+
+# --- GitHub documents -------------------------------------------------------
+# Declared shapes, not validated ones: a field can still be missing or have
+# another type, so every reader keeps its own runtime checks.
+class StepWire(TypedDict, total=False):
+    """A job step, from REST (snake_case) or `gh run view` (camelCase)."""
+
+    name: str | None
+    number: int | None
+    status: WireSpelling | None
+    conclusion: WireSpelling | None
+    started_at: str | None
+    completed_at: str | None
+    startedAt: str | None
+    completedAt: str | None
+
+
+class SuiteRefWire(TypedDict, total=False):
+    id: int
+
+
+class AppRefWire(TypedDict, total=False):
+    slug: str | None
+
+
+class CheckItemWire(TypedDict, total=False):
+    """A check run or an Actions job: GitHub numbers both from one sequence."""
+
+    id: int
+    name: str | None
+    head_sha: str | None
+    status: WireSpelling | None
+    conclusion: WireSpelling | None
+    html_url: str | None
+    details_url: str | None
+    check_suite: SuiteRefWire | None
+    app: AppRefWire | None
+    labels: list[str] | None
+    steps: list[StepWire] | None
+    started_at: str | None
+    completed_at: str | None
+    startedAt: str | None
+    completedAt: str | None
+
+
+class WorkflowRunWire(TypedDict, total=False):
+    id: Required[int]
+    name: str | None
+    path: str | None
+    workflow_id: int
+    check_suite_id: int
+    head_sha: str | None
+    head_branch: str | None
+    event: str | None
+    status: WireSpelling | None
+    conclusion: WireSpelling | None
+    created_at: str | None
+    updated_at: str | None
+    run_started_at: str | None
+    run_number: int
+    run_attempt: int
+    html_url: str | None
+
+
+class CommitStatusWire(TypedDict, total=False):
+    id: int
+    context: str | None
+    state: WireSpelling | None
+    target_url: str | None
+    description: str | None
+    created_at: str | None
+
+
+class ListPageWire(TypedDict, total=False):
+    """One page of a REST list; the endpoint decides which key it has."""
+
+    jobs: list[CheckItemWire]
+    check_runs: list[CheckItemWire]
+    workflow_runs: list[WorkflowRunWire]
+
+
+class PageInfoWire(TypedDict, total=False):
+    hasNextPage: bool
+    hasPreviousPage: bool
+    endCursor: str | None
+
+
+class ActorWire(TypedDict, total=False):
+    login: str | None
+
+
+class ReviewNodeWire(TypedDict, total=False):
+    """A review, a review thread or a comment, from GraphQL or REST."""
+
+    id: str | int
+    databaseId: int
+    state: WireSpelling | None
+    body: str | None
+    isResolved: bool
+    author: ActorWire | None
+    user: ActorWire | None
+    comments: ReviewConnectionWire | None
+
+
+class ReviewConnectionWire(TypedDict, total=False):
+    nodes: list[ReviewNodeWire]
+    pageInfo: PageInfoWire
+
+
+# A `CheckRun` or `StatusContext` in a commit's check rollup. Functional form: a
+# class body would mangle `__typename`.
+RollupNodeWire = TypedDict(
+    "RollupNodeWire",
+    {
+        "__typename": str,
+        "name": "str | None",
+        "status": "WireSpelling | None",
+        "conclusion": "WireSpelling | None",
+        "detailsUrl": "str | None",
+        "context": "str | None",
+        "state": "WireSpelling | None",
+        "targetUrl": "str | None",
+        "isRequired": bool,
+    },
+    total=False,
+)
+
+
+class RollupConnectionWire(TypedDict, total=False):
+    nodes: list[RollupNodeWire]
+    pageInfo: PageInfoWire
+
+
+class RollupWire(TypedDict, total=False):
+    contexts: RollupConnectionWire
+
+
+class CommitWire(TypedDict, total=False):
+    oid: str
+    statusCheckRollup: RollupWire | None
+
+
+class CommitNodeWire(TypedDict, total=False):
+    commit: CommitWire
+
+
+class CommitConnectionWire(TypedDict, total=False):
+    nodes: list[CommitNodeWire]
+
+
+class AutoMergeWire(TypedDict, total=False):
+    enabledAt: str
+
+
+class QueueEntryWire(TypedDict, total=False):
+    state: WireSpelling
+    position: int
+    enqueuedAt: str | None
+    headCommit: CommitWire | None
+
+
+class RemovalNodeWire(TypedDict, total=False):
+    reason: FreeText | None
+    createdAt: str
+
+
+class RemovalTimelineWire(TypedDict, total=False):
+    nodes: list[RemovalNodeWire]
+
+
+class LabelWire(TypedDict, total=False):
+    name: str
+
+
+class PullWire(TypedDict, total=False):
+    """A pull request as GraphQL and `gh pr view --json` spell it."""
+
+    id: str
+    number: int
+    state: WireSpelling
+    isDraft: bool
+    mergeable: str
+    mergeStateStatus: WireSpelling | None
+    mergedAt: str | None
+    headRefOid: str
+    headRefName: str | None
+    baseRefName: str
+    isCrossRepository: bool
+    labels: list[LabelWire] | None
+    autoMergeRequest: AutoMergeWire | None
+    mergeQueueEntry: QueueEntryWire | None
+    timelineItems: RemovalTimelineWire
+    commits: CommitConnectionWire | None
+    reviews: ReviewConnectionWire
+    reviewThreads: ReviewConnectionWire
+    comments: ReviewConnectionWire
+
+
+class PullConnectionWire(TypedDict, total=False):
+    nodes: list[PullWire]
+
+
+class NodeRefWire(TypedDict, total=False):
+    id: str
+
+
+class RepositoryWire(TypedDict, total=False):
+    pullRequest: PullWire | None
+    mergeQueue: NodeRefWire | None
+    object: CommitWire | None
+    recent: PullConnectionWire
+
+
+class EnqueuePayloadWire(TypedDict, total=False):
+    mergeQueueEntry: QueueEntryWire | None
+
+
+class GraphqlDataWire(TypedDict, total=False):
+    repository: RepositoryWire | None
+    enqueuePullRequest: EnqueuePayloadWire | None
+
+
+class GraphqlErrorWire(TypedDict, total=False):
+    message: str
+
+
+class GraphqlReplyWire(TypedDict, total=False):
+    data: GraphqlDataWire | None
+    errors: list[GraphqlErrorWire]
+
+
+class ApiDocWire(GraphqlReplyWire, ListPageWire, PullWire):
+    """One JSON object `gh` printed; the call that asked for it knows which part."""
+
+
+ApiReply: TypeAlias = "ApiDocWire | list[ApiDocWire]"
+
+
+class TriggersWire(TypedDict):
+    """`--triggers-for-base` output."""
+
+    base: str
+    pr_workflows: list[str]
+    dispatchable: list[str]
+
+
+# --- Event log --------------------------------------------------------------
+class QueuedJobWire(TypedDict):
+    name: str
+    labels: list[str]
+
+
+class StuckJobWire(QueuedJobWire):
+    run_id: int
+
+
+class FailedCheckWire(TypedDict):
+    name: str
+    state: WireSpelling
+    link: str | None
+    workflow: str
+
+
+class CodeRabbitLogWire(TypedDict, total=False):
+    state: Required[WireSpelling]
+    sampled_merged_prs: int
+    reason: FreeText
+    unresolved_threads: int
+
+
+class GhdCheckWire(TypedDict, total=False):
+    name: str
+    url: str
+
+
+class GhdDocumentWire(TypedDict, total=False):
+    """`ghd pr-wait` output; logged whole, so its other fields are kept."""
+
+    outcome: WireSpelling
+    reason: FreeText
+    failing_checks: list[GhdCheckWire]
+
+
+class MergeFieldsWire(TypedDict, total=False):
+    mergeable: str
+    merge_state_status: WireSpelling
+
+
+class ExitFieldsWire(MergeFieldsWire, total=False):
+    """Extra fields an `EXIT` event can have beside its code and reason."""
+
+    why: str
+    stderr: str
+    signal: int
+
+
+class LogFieldsWire(ExitFieldsWire, total=False):
+    """Every field an event of the JSONL watch log can have."""
+
+    attempts: int
+    auto_merge: bool
+    cancel_on: list[str]
+    check: str | FailedCheckWire
+    check_name: str
+    checks: CheckCounts | dict[str, int] | list[str]
+    classifier: str | None
+    code: int
+    coderabbit: str | CodeRabbitLogWire
+    consecutive: int
+    deferred_until_s: int | None
+    detail: str
+    entry: WireSpelling | None
+    first_error: str
+    ghd_exit: int
+    head: str
+    head_sha: str
+    item_id: int
+    jobs: list[StuckJobWire]
+    max_queued_sec: int
+    mode: WireSpelling
+    new: str | None
+    note: str
+    old: str
+    outcome: WireSpelling
+    pinned: str
+    position: int | None
+    queue_sha: str | None
+    reason: FreeText
+    required: bool
+    result: GhdDocumentWire
+    retry_after_sec: float
+    run_id: int
+    source: str
+    state: WireSpelling
+    status: WireSpelling
+    timeout: int
+    timeout_sec: int
+    trigger: str
+    wait_cap_sec: float
+    waited_sec: float
+
+
+class LogRecordWire(LogFieldsWire, total=False):
+    """One line of the watch log."""
+
+    v: int
+    ts: str
+    elapsed_sec: float
+    event: str
+    repo: str
+    pr: int
+    log_path: str
+    watcher_pid: int
+    watcher_host: str
 
 
 class WatchLogEvent(Enum):
@@ -130,15 +499,6 @@ class GhdOutcome(Enum):
 
 _TIMEOUT_DROP_RE = re.compile(r"timed out|timeout", re.IGNORECASE)
 _LEGACY_STATUS_WORKFLOW = "status"
-
-
-# pyrighter: edge
-def as_json_obj(value: object) -> JsonObj:
-    if isinstance(value, JsonObj):
-        return value
-    if isinstance(value, dict):
-        return JsonObj(value)
-    return JsonObj()
 
 
 # pyrighter: edge
@@ -268,14 +628,72 @@ def parse_ghd_outcome(raw: object) -> GhdOutcome:
     return GhdOutcome.OTHER
 
 
-# pyrighter: edge  # stringly: edge
-def _env_flag_one(raw: object) -> bool:
+def parse_broker_flag(raw: str | None) -> bool:
+    """`CLUD_GH_READ_BROKER`: clud sets exactly `1`; anything else is off."""
     return raw == "1"
 
 
-# pyrighter: edge  # stringly: edge
-def _has_reason_key(node: object) -> bool:
-    return isinstance(node, dict) and "reason" in node
+class DaemonInfoWire(TypedDict, total=False):
+    """The part of the session daemon's `daemon.json` read here."""
+
+    dashboard_port: int
+    dashboard_token: str
+
+
+class WatchRequestWire(TypedDict):
+    """The body of a `/gh/watch` request."""
+
+    gh: str
+    hostname: str | None
+    env: list[list[str]]
+    session_id: str | None
+    endpoints: list[str] | None
+    seen: list[str | None]
+    wait_ms: int
+
+
+class WatchReplyWire(TypedDict, total=False):
+    digests: list[str | None]
+    changed: bool
+    deferred_until_s: int | None
+
+
+@dataclass(frozen=True)
+class DaemonAddress:
+    port: int
+    token: str
+
+
+@dataclass(frozen=True)
+class WatchReply:
+    digests: list[str | None]
+    changed: bool
+    deferred_until: int | None
+
+
+def parse_daemon_address(text: str) -> DaemonAddress | None:
+    """Where the daemon listens; ValueError when `text` is not JSON."""
+    info: DaemonInfoWire = json.loads(text)
+    port = info.get("dashboard_port") if isinstance(info, dict) else None
+    token = info.get("dashboard_token") if isinstance(info, dict) else None
+    if not isinstance(port, int) or not isinstance(token, str) or not token:
+        return None
+    return DaemonAddress(port, token)
+
+
+def parse_watch_reply(raw: bytes) -> WatchReply | None:
+    reply: WatchReplyWire = json.loads(raw)
+    digests = reply.get("digests") if isinstance(reply, dict) else None
+    if not isinstance(digests, list):
+        return None
+    return WatchReply(digests, bool(reply.get("changed")), reply.get("deferred_until_s"))
+
+
+def parse_graphql_repository(reply: GraphqlReplyWire | None) -> RepositoryWire:
+    """`data.repository` of a GraphQL reply; empty when any level is missing."""
+    data = reply.get("data") if isinstance(reply, dict) else None
+    repository = data.get("repository") if isinstance(data, dict) else None
+    return repository if isinstance(repository, dict) else {}
 
 
 class WatchExit(IntEnum):
@@ -531,42 +949,37 @@ class WatchLog:
         stream = path.open("w", encoding="utf-8", newline="\n")
         log = cls(path, display_path, started_monotonic, stream)
         log._write(
-            JsonObj(
-                {
-                    "v": 1,
+            {
+                "v": 1,
                 "ts": _utc_text(started_at),
                 "elapsed_sec": 0.0,
                 "event": "START",
                 "repo": repo or "origin",
                 "pr": pr,
-                    "log_path": display_path,
-                }
-            )
+                "log_path": display_path,
+            }
         )
         print(f"LOG {display_path}", file=sys.stderr, flush=True)
         return log
 
-    def _write(self, record: JsonObj) -> None:
+    def _write(self, record: LogRecordWire) -> None:
         self.stream.write(json.dumps(record, separators=(",", ":")) + "\n")
         self.stream.flush()
 
-    # pyrighter: edge
-    def emit(self, event: str, **fields: object) -> None:
+    def emit(self, event: str, **fields: Unpack[LogFieldsWire]) -> None:
         if self.closed:
             return
-        record = JsonObj(
-            {
-                "v": 1,
-                "elapsed_sec": round(max(0.0, time.monotonic() - self.started_monotonic), 2),
-                "event": event,
-            }
-        )
+        record: LogRecordWire = {
+            "v": 1,
+            "elapsed_sec": round(max(0.0, time.monotonic() - self.started_monotonic), 2),
+            "event": event,
+        }
         if parse_watch_log_event(event) is WatchLogEvent.CANCEL_ITEM:
             # Which watcher cancelled what: with several watchers on one PR the
             # log must say whose cancel this was (#1332).
-            record.update(watcher_pid=os.getpid(), watcher_host=socket.gethostname())
-        record.update(fields)
-        self._write(record)
+            record["watcher_pid"] = os.getpid()
+            record["watcher_host"] = socket.gethostname()
+        self._write({**record, **fields})
 
     def close(self) -> None:
         if self.closed:
@@ -718,6 +1131,32 @@ class CheckRowState(Enum):
             if member.value == raw:
                 return member
         return cls.UNKNOWN
+
+class Mergeability(Enum):
+    MERGEABLE = "MERGEABLE"
+    CONFLICTING = "CONFLICTING"
+    UNKNOWN = "UNKNOWN"
+    OTHER = "other"
+
+
+def parse_mergeability(raw: str | None) -> Mergeability:
+    for member in Mergeability:
+        if member.value == raw:
+            return member
+    return Mergeability.OTHER
+
+
+class NoChecksReason(Enum):
+    """Why an empty check rollup will stay empty."""
+
+    NO_WORKFLOWS = "no_workflows"
+    NO_TRIGGER_FOR_BASE = "no_trigger_for_base"
+    SKIP_CI_MARKER = "skip_ci_marker"
+    EMPTY_AFTER_GRACE = "empty_after_grace"
+
+    def to_wire(self) -> str:
+        return self.value
+
 
 class JudgmentState(Enum):
     PASS = "pass"
@@ -1041,5 +1480,11 @@ def _print_triggers(repo: str | None, base: str) -> int:
     if texts is None:
         print(f"UNREACHABLE  could not read {repo} workflows", file=sys.stderr)
         return EXIT_GITHUB_UNREACHABLE
-    print(json.dumps({"base": base, **_w().triggers_for_base(texts, base)}))
+    triggers = _w().triggers_for_base(texts, base)
+    report: TriggersWire = {
+        "base": base,
+        "pr_workflows": triggers["pr_workflows"],
+        "dispatchable": triggers["dispatchable"],
+    }
+    print(json.dumps(report))
     return EXIT_GREEN

@@ -96,15 +96,38 @@ def _verify_install_sh() -> None:
         sys.exit("::error::Public install.sh differs from installer/install.sh")
 
 
-def _verify_model_manifest() -> None:
-    models = json.loads(Path("models.json").read_text(encoding="utf-8"))
+class ModelManifestError(ValueError):
+    """The published model manifest decoded to unexpected defaults."""
+
+
+@dataclass(frozen=True)
+class CodexDefaults:
+    model: str
+    effort: str
+
+
+def parse_model_manifest(raw: str) -> CodexDefaults:
+    """Decode the published Codex defaults, naming the first unexpected value."""
+    models = json.loads(raw)
     if models.get("schema_version") != 1:
-        sys.exit(f"::error::Unexpected models schema_version: {models.get('schema_version')!r}")
+        raise ModelManifestError(
+            f"Unexpected models schema_version: {models.get('schema_version')!r}"
+        )
     codex = models["defaults"]["codex"]
-    if not CODEX_MODEL_RE.fullmatch(str(codex.get("model", ""))):
-        sys.exit(f"::error::Unexpected codex default model: {codex.get('model')!r}")
-    if codex.get("effort") not in VALID_EFFORTS:
-        sys.exit(f"::error::Unexpected codex default effort: {codex.get('effort')!r}")
+    model = str(codex.get("model", ""))
+    if not CODEX_MODEL_RE.fullmatch(model):
+        raise ModelManifestError(f"Unexpected codex default model: {codex.get('model')!r}")
+    effort = codex.get("effort")
+    if effort not in VALID_EFFORTS:
+        raise ModelManifestError(f"Unexpected codex default effort: {effort!r}")
+    return CodexDefaults(model=model, effort=str(effort))
+
+
+def _verify_model_manifest() -> None:
+    try:
+        parse_model_manifest(Path("models.json").read_text(encoding="utf-8"))
+    except ModelManifestError as error:
+        sys.exit(f"::error::{error}")
 
 
 def main(argv: list[str] | None = None) -> int:

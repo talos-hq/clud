@@ -21,12 +21,13 @@ import shutil
 import signal
 import sys
 import time
+import types
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO, Unpack
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
@@ -44,6 +45,8 @@ def _w() -> Any:
 if TYPE_CHECKING:
     from pr_merge_watch import PRSnapshot
     from pr_merge_watch_models import (
+        CodeRabbitLogWire, CommitStatusWire, ExitFieldsWire, FreeText, GraphqlReplyWire, ReviewConnectionWire,
+        ReviewNodeWire, RollupConnectionWire, RollupNodeWire, parse_graphql_repository,
         ACTIVE_RUN_STATUSES, BrokerOutcome, CANCEL_MODE_CHOICES, CANCEL_ON_CHOICES,
         CANCEL_ON_DEFAULTS, CARGO_TEST_OUTCOME, CLASSIFIERS, CODERABBIT_ABSENT_GRACE_SEC,
         CODERABBIT_CONFIG_FILES, CODERABBIT_RECHECK_POLLS, CODERABBIT_STATUS_CONTEXT, CancelTrigger,
@@ -56,17 +59,17 @@ if TYPE_CHECKING:
         EXIT_STALE, EXIT_TIMEOUT, EXIT_UNMERGEABLE, EXIT_USAGE,
         EnqueueRefusal, EnvKey, GENERIC_STEP_EXIT, GHA_ANNOTATION,
         GH_CALL_TIMEOUT_SEC, GhBackend, GhResult, GhSubcmd,
-        GhdOutcome, HeadBranchAction, HeadBranchView, JsonObj,
+        GhdOutcome, HeadBranchAction, HeadBranchView,
         JudgmentState, LOG_LINE_PREFIX, LegacyCommitStatus,
         MAX_CONSECUTIVE_API_FAILURES, MAX_LOG_LINES, MERGEABLE_UNKNOWN_MAX_POLLS, MergeMethodKind,
         MergeState, NO_CHECKS_SETTLE_SEC, PRState, QUEUED_STATUSES,
         QueueDropReason, RulesetEnforcement, RulesetRuleType, RulesetTarget,
         RunIdMap, RunStatus, SKIP_CI_MARKER, VerdictState,
         WatchExit, WatchLog, WatchLogEvent, WorkflowEvent,
-        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser, _env_flag_one,
-        _has_reason_key, _parse_bucket, _print_triggers, _repo_slug,
+        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser,
+        _parse_bucket, _print_triggers, _repo_slug,
         _resolve_cancel_options, _utc_now, _utc_text, _watch_root,
-        as_json_obj, check_counts, normalize_log, parse_args,
+        check_counts, normalize_log, parse_args,
         parse_broker_outcome, parse_cancel_triggers, parse_check_status, parse_coderabbit_outcome,
         parse_commit_status, parse_commit_status_state, parse_conclusion, parse_enqueue_refusal,
         parse_gh_subcmd, parse_ghd_outcome, parse_head_branch_action, parse_is_legacy_status_workflow,
@@ -113,7 +116,7 @@ if TYPE_CHECKING:
         READY_QUERY, Readiness, ReadinessProblem, RemovalCandidate,
         Strategy, StrategyKey, StrategyKind, _GREEN_CONCLUSIONS,
         _METHOD_FLAGS, _PENDING_STATUS_STATES, _STATE_CODES, _UNTIL_MERGED_LABELS,
-        _complete_queue_response, _drop_allows_requeue, _enqueue_step, _history_uses_merge_commits,
+        _drop_allows_requeue, _enqueue_step, _history_uses_merge_commits,
         _id_text, _merge_group_verdict, _merge_rejected, _poll_queue,
         _pr_gate_problem, _queue_probe, _queue_rulesets, _queue_verdict,
         _read_queue, _refuse, _removal, _required_check_problem,
@@ -128,8 +131,34 @@ if TYPE_CHECKING:
 
 CODERABBIT_LOGINS = {"coderabbitai", "coderabbitai[bot]", "coderabbit[bot]"}
 
-def _is_coderabbit(login: object) -> bool:
+def _is_coderabbit(login: str | None) -> bool:
     return isinstance(login, str) and login.lower() in CODERABBIT_LOGINS
+
+class ReviewVerdict(Enum):
+    CHANGES_REQUESTED = "CHANGES_REQUESTED"
+    COMMENTED = "COMMENTED"
+    OTHER = "other"
+
+# The human reviews that end a watch: they ask for something.
+_ACTIONABLE_REVIEWS = {ReviewVerdict.CHANGES_REQUESTED, ReviewVerdict.COMMENTED}
+
+def parse_review_verdict(raw: str | None) -> ReviewVerdict:
+    for member in ReviewVerdict:
+        if member.value == raw:
+            return member
+    return ReviewVerdict.OTHER
+
+class RollupKind(Enum):
+    CHECK_RUN = "CheckRun"
+    STATUS_CONTEXT = "StatusContext"
+    OTHER = "other"
+
+def parse_rollup_kind(node: RollupNodeWire) -> RollupKind:
+    raw = node.get("__typename")
+    for member in RollupKind:
+        if member.value == raw:
+            return member
+    return RollupKind.OTHER
 
 class CodeRabbitProbeState(Enum):
     DETECTED = "detected"
@@ -191,8 +220,8 @@ def probe_coderabbit(repo: str) -> CodeRabbitProbe:
 
 # pyrighter: edge
 def classify_coderabbit(  # noqa: C901
-    threads: list[JsonObj],
-    status_comments: list[JsonObj],
+    threads: list[ReviewNodeWire],
+    status_comments: list[ReviewNodeWire],
 ) -> CodeRabbitObservation:
     ids: set[int] = set()
     unresolved = 0
@@ -212,8 +241,9 @@ def classify_coderabbit(  # noqa: C901
             continue
         unresolved += 1
         for comment in coderabbit_comments:
-            if isinstance(comment.get("databaseId"), int):
-                ids.add(comment["databaseId"])
+            comment_id = comment.get("databaseId")
+            if isinstance(comment_id, int):
+                ids.add(comment_id)
     if unresolved:
         return CodeRabbitObservation(
             CodeRabbitState.ACTIONABLE,
@@ -253,43 +283,46 @@ class GateSnapshot:
     # unavailable, in which case the rollup rows above are judged instead.
     head_checks: HeadChecks | None = None
 
-def _rollup_check(node: JsonObj) -> CheckRow | None:
-    kind = node.get("__typename")
-    if kind == "CheckRun":
+_CONCLUSION_BUCKETS = {
+    CheckConclusion.SUCCESS: "pass",
+    CheckConclusion.NEUTRAL: "pass",
+    CheckConclusion.SKIPPED: "skipping",
+    CheckConclusion.CANCELLED: "cancel",
+}
+
+_COMMIT_STATUS_BUCKETS = {
+    CommitStatusState.SUCCESS: "pass",
+    CommitStatusState.PENDING: "pending",
+    CommitStatusState.EXPECTED: "pending",
+}
+
+def _rollup_check(node: RollupNodeWire) -> CheckRow | None:
+    kind = parse_rollup_kind(node)
+    if kind is RollupKind.CHECK_RUN:
         name = str(node.get("name", ""))
         status = str(node.get("status", "")).upper()
         conclusion = str(node.get("conclusion") or "").upper()
-        if status != "COMPLETED":
+        if parse_check_status(status) is not CheckRunStatus.COMPLETED:
             bucket = "pending"
-        elif conclusion in {"SUCCESS", "NEUTRAL"}:
-            bucket = "pass"
-        elif conclusion == "SKIPPED":
-            bucket = "skipping"
-        elif conclusion == "CANCELLED":
-            bucket = "cancel"
         else:
-            bucket = "fail"
+            bucket = _CONCLUSION_BUCKETS.get(parse_conclusion(conclusion), "fail")
         return CheckRow(
             name,
             bucket,
             CheckRowState.from_wire(conclusion or status),
             node.get("detailsUrl") or None,
         )
-    if kind == "StatusContext":
+    if kind is RollupKind.STATUS_CONTEXT:
         name = str(node.get("context", ""))
         state = str(node.get("state", "")).upper()
-        bucket = (
-            "pass"
-            if state == "SUCCESS"
-            else "pending"
-            if state in {"PENDING", "EXPECTED"}
-            else "fail"
-        )
+        bucket = _COMMIT_STATUS_BUCKETS.get(parse_commit_status_state(state), "fail")
         return CheckRow(name, bucket, CheckRowState.from_wire(state), node.get("targetUrl") or None)
     return None
 
 # pyrighter: edge
-def _connection_truncated(connection: object, *, from_end: bool = False) -> bool:
+def _connection_truncated(
+    connection: ReviewConnectionWire | None, *, from_end: bool = False
+) -> bool:
     if not isinstance(connection, dict):
         return True
     page_info = connection.get("pageInfo")
@@ -315,8 +348,8 @@ _MAX_ROLLUP_PAGES = 50
 
 # pyrighter: edge
 def _all_rollup_contexts(
-    owner: str, name: str, head_sha: str, contexts: object
-) -> list[JsonObj] | None:
+    owner: str, name: str, head_sha: str, contexts: RollupConnectionWire | None
+) -> list[RollupNodeWire] | None:
     """Return every rollup context, following `contexts` pagination (#1604).
 
     Later pages are pinned to `head_sha`, the commit the first page came
@@ -324,7 +357,7 @@ def _all_rollup_contexts(
     Any failed, malformed or unbounded page yields None: a partial rollup is
     never reported as the whole one.
     """
-    collected: list[JsonObj] = []
+    collected: list[RollupNodeWire] = []
     for _ in range(_MAX_ROLLUP_PAGES):
         if not isinstance(contexts, dict):
             return None
@@ -332,14 +365,14 @@ def _all_rollup_contexts(
         page_info = contexts.get("pageInfo")
         if not isinstance(nodes, list) or not isinstance(page_info, dict):
             return None
-        collected.extend(as_json_obj(node) for node in nodes if isinstance(node, dict))
+        collected.extend(node for node in nodes if isinstance(node, dict))
         has_next = page_info.get("hasNextPage")
         if has_next is False:
             return collected
         cursor = page_info.get("endCursor")
         if has_next is not True or not isinstance(cursor, str) or not cursor or not head_sha:
             return None
-        data = _w().gh_json(
+        data: GraphqlReplyWire | None = _w().gh_json(
             "api",
             "graphql",
             "-f",
@@ -353,10 +386,7 @@ def _all_rollup_contexts(
             "-f",
             f"after={cursor}",
         )
-        repository = (
-            ((data or {}).get("data") or {}).get("repository") if isinstance(data, dict) else None
-        )
-        commit = repository.get("object") if isinstance(repository, dict) else None
+        commit = parse_graphql_repository(data).get("object")
         rollup = commit.get("statusCheckRollup") if isinstance(commit, dict) else None
         contexts = rollup.get("contexts") if isinstance(rollup, dict) else None
     return None
@@ -394,10 +424,13 @@ query($id:ID!,$after:String!){
 }
 """
 
+def parse_connection(node: ReviewNodeWire | None, field: str) -> ReviewConnectionWire | None:
+    return node.get(field) if isinstance(node, dict) else None
+
 # pyrighter: edge
 def _all_node_connection(
-    node_id: object, field: str, query: str, first: object
-) -> list[JsonObj] | None:
+    node_id: str | int | None, field: str, query: str, first: ReviewConnectionWire | None
+) -> list[ReviewNodeWire] | None:
     """Return every node of `field`, paging through `node(id:)` (#1617).
 
     Follow-up pages are pinned to `node_id` (the pull request or review
@@ -405,8 +438,8 @@ def _all_node_connection(
     `_all_rollup_contexts`: any failed, malformed or unbounded page yields
     None, so a partial list is never treated as the whole one.
     """
-    collected: list[JsonObj] = []
-    connection = first
+    collected: list[ReviewNodeWire] = []
+    connection: ReviewConnectionWire | None = first
     for _ in range(_MAX_ROLLUP_PAGES):
         if not isinstance(connection, dict):
             return None
@@ -414,7 +447,7 @@ def _all_node_connection(
         page_info = connection.get("pageInfo")
         if not isinstance(nodes, list) or not isinstance(page_info, dict):
             return None
-        collected.extend(as_json_obj(node) for node in nodes if isinstance(node, dict))
+        collected.extend(node for node in nodes if isinstance(node, dict))
         has_next = page_info.get("hasNextPage")
         if has_next is False:
             return collected
@@ -431,10 +464,10 @@ def _all_node_connection(
             "api", "graphql", "-f", f"query={query}", "-f", f"id={node_id}", "-f", f"after={cursor}"
         )
         node = ((data or {}).get("data") or {}).get("node") if isinstance(data, dict) else None
-        connection = node.get(field) if isinstance(node, dict) else None
+        connection = parse_connection(node, field)
     return None
 
-def _snapshot_gap(reason: str) -> None:
+def _snapshot_gap(reason: FreeText) -> None:
     """Record why no snapshot was produced, so logs name the real cause."""
     _w().LAST_SNAPSHOT_FAILURE = reason
     return None
@@ -476,7 +509,7 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
   }
 }
 """
-    data = _w().gh_json(
+    data: GraphqlReplyWire | None = _w().gh_json(
         "api",
         "graphql",
         "-f",
@@ -490,11 +523,7 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
         "-F",
         f"includeCoderabbit={'true' if include_coderabbit else 'false'}",
     )
-    repository = (
-        ((data or {}).get("data") or {}).get("repository") if isinstance(data, dict) else None
-    )
-    if not isinstance(repository, dict):
-        return None
+    repository = parse_graphql_repository(data)
     pull = repository.get("pullRequest")
     if not isinstance(pull, dict):
         return None
@@ -507,7 +536,7 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
         return _snapshot_gap("reviews pagination failed or was malformed")
 
     commit_nodes = (pull.get("commits") or {}).get("nodes") or []
-    rollup_nodes: list[JsonObj] = []
+    rollup_nodes: list[RollupNodeWire] = []
     if isinstance(commit_nodes, list) and commit_nodes and isinstance(commit_nodes[-1], dict):
         commit = commit_nodes[-1].get("commit")
         if not isinstance(commit, dict):
@@ -526,22 +555,22 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
         return None
     checks = [row for node in rollup_nodes if (row := _rollup_check(node)) is not None]
     # GitHub already keeps only the newest status per context in the rollup.
-    statuses = [
+    statuses: list[CommitStatusWire] = [
         {
             "context": node.get("context"),
             "state": str(node.get("state", "")).lower(),
             "target_url": node.get("targetUrl"),
         }
         for node in rollup_nodes
-        if node.get("__typename") == "StatusContext"
+        if parse_rollup_kind(node) is RollupKind.STATUS_CONTEXT
     ]
 
     human_ids = frozenset(
-        review["databaseId"]
+        review_id
         for review in review_nodes
-        if isinstance(review.get("databaseId"), int)
+        if isinstance(review_id := review.get("databaseId"), int)
         and "[bot]" not in str((review.get("author") or {}).get("login", ""))
-        and review.get("state") in {"CHANGES_REQUESTED", "COMMENTED"}
+        and parse_review_verdict(review.get("state")) in _ACTIONABLE_REVIEWS
     )
 
     probe: CodeRabbitProbe | None = None
@@ -557,13 +586,14 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
         )
         if threads is None:
             return _snapshot_gap("review-thread pagination failed or was malformed")
+        full_threads: list[ReviewNodeWire] = []
         for thread in threads:
             thread_comments = _all_node_connection(
                 thread.get("id"), "comments", _THREAD_COMMENTS_PAGE_QUERY, thread.get("comments")
             )
             if thread_comments is None:
                 return _snapshot_gap("review-thread comment pagination failed or was malformed")
-            thread["comments"] = {"nodes": thread_comments}
+            full_threads.append({**thread, "comments": {"nodes": thread_comments}})
         recent = repository.get("recent")
         recent_nodes = (recent.get("nodes") or []) if isinstance(recent, dict) else None
         sampled = 0
@@ -596,12 +626,12 @@ query($owner:String!,$name:String!,$number:Int!,$includeCoderabbit:Boolean!){
                 CodeRabbitState.DEGRADED, detail="malformed_payload"
             )
         else:
-            normalized_comments = [
-                JsonObj({"user": comment.get("author") or {}, "body": comment.get("body", "")})
+            normalized_comments: list[ReviewNodeWire] = [
+                {"user": comment.get("author") or {}, "body": comment.get("body", "")}
                 for comment in comments
                 if isinstance(comment, dict)
             ]
-            observation = classify_coderabbit(threads, normalized_comments)
+            observation = classify_coderabbit(full_threads, normalized_comments)
 
     return GateSnapshot(
         pr=_w().PRSnapshot(
@@ -661,10 +691,10 @@ query($owner:String!,$name:String!,$number:Int!){
         return CodeRabbitObservation(CodeRabbitState.DEGRADED, detail="malformed_payload")
     return classify_coderabbit(threads, comments)
 
-def _is_coderabbit_context(context: object) -> bool:
+def _is_coderabbit_context(context: str | None) -> bool:
     return isinstance(context, str) and context.strip().lower() == CODERABBIT_STATUS_CONTEXT
 
-def newest_coderabbit_status(statuses: list[JsonObj]) -> JsonObj | None:
+def newest_coderabbit_status(statuses: list[CommitStatusWire]) -> CommitStatusWire | None:
     """The newest `CodeRabbit` commit status (highest id), or None."""
     found = [
         s for s in statuses if isinstance(s, dict) and _is_coderabbit_context(s.get("context"))
@@ -676,7 +706,7 @@ def newest_coderabbit_status(statuses: list[JsonObj]) -> JsonObj | None:
 
 class CodeRabbitStatusRead(NamedTuple):
     read_ok: bool
-    record: JsonObj | None
+    record: CommitStatusWire | None
 
 @dataclass(frozen=True)
 class YamlPathEntry:
@@ -695,7 +725,7 @@ def fetch_coderabbit_status(repo: str, sha: str) -> CodeRabbitStatusRead:
         return CodeRabbitStatusRead(False, None)
     return CodeRabbitStatusRead(True, newest_coderabbit_status(data))
 
-def coderabbit_status_age(status: JsonObj | None) -> float | None:
+def coderabbit_status_age(status: CommitStatusWire | None) -> float | None:
     """Seconds since a pending `CodeRabbit` status was created, or None.
 
     The age outlives one watch, so a chaperone's short re-watches share one
@@ -712,7 +742,7 @@ def coderabbit_status_age(status: JsonObj | None) -> float | None:
         return None
     return max(0.0, _w()._wall_now() - created.timestamp())
 
-def coderabbit_status_outcome(status: JsonObj) -> str:
+def coderabbit_status_outcome(status: CommitStatusWire) -> str:
     """pending | completed | rate_limited | skipped | <other final state>."""
     state = _w()._lower(status.get("state"))
     if parse_coderabbit_outcome(state) is CodeRabbitOutcome.PENDING:
@@ -725,7 +755,7 @@ def coderabbit_status_outcome(status: JsonObj) -> str:
     return "completed" if parse_coderabbit_outcome(state) is CodeRabbitOutcome.SUCCESS else state or "completed"
 
 def coderabbit_gate_note(
-    read_ok: bool, status: JsonObj | None, waited: float, wait_cap: float
+    read_ok: bool, status: CommitStatusWire | None, waited: float, wait_cap: float
 ) -> str | None:
     """Pure: the note to go green with, or None to keep waiting (#1332).
 
@@ -833,7 +863,7 @@ class ReviewState:
                 if (
                     isinstance(rid, int)
                     and "[bot]" not in user
-                    and review.get("state") in {"CHANGES_REQUESTED", "COMMENTED"}
+                    and parse_review_verdict(review.get("state")) in _ACTIONABLE_REVIEWS
                 ):
                     human_ids.add(rid)
         elif log:
@@ -852,7 +882,7 @@ class ReviewState:
         if self.coderabbit_enabled and observation is not None:
             signature = CodeRabbitSignature(observation.state, observation.reason)
             if signature != self.last_coderabbit_state and log:
-                payload = JsonObj({"state": observation.state.to_wire()})
+                payload: CodeRabbitLogWire = {"state": observation.state.to_wire()}
                 if observation.reason:
                     payload["reason"] = observation.reason
                 if observation.unresolved_threads:
@@ -975,7 +1005,7 @@ def cancel_pr_runs(  # noqa: C901
                         reason="out_of_scope",
                     )
                 continue
-            if rid == limit and _keep_failing_run(repo_arg, rid, log, opts.mode.to_wire()):
+            if rid == limit and _keep_failing_run(repo_arg, rid, log, opts.mode):
                 continue
         if opts.mode is CancelMode.RUNS:
             attempts += 1
@@ -985,7 +1015,7 @@ def cancel_pr_runs(  # noqa: C901
                     log.emit("cancel_item", mode="runs", run_id=rid, status="dry_run")
                 continue
             cancel = _w().gh("api", "-X", "POST", f"repos/{repo_arg}/actions/runs/{rid}/cancel")
-            _report_cancel(rid, cancel, opts, log, "runs")
+            _report_cancel(rid, cancel, opts, log, CancelMode.RUNS)
         elif opts.mode is CancelMode.JOBS:
             jobs_resp = _w().gh_json(
                 "api", f"repos/{repo_arg}/actions/runs/{rid}/jobs?per_page=100"
@@ -1022,11 +1052,11 @@ def cancel_pr_runs(  # noqa: C901
                         log.emit("cancel_item", mode="jobs", item_id=jid, status="dry_run")
                     continue
                 cancel = _w().gh("api", "-X", "POST", f"repos/{repo_arg}/actions/jobs/{jid}/cancel")
-                _report_cancel(jid, cancel, opts, log, "jobs")
+                _report_cancel(jid, cancel, opts, log, CancelMode.JOBS)
     return attempts
 
 # pyrighter: edge
-def _keep_failing_run(repo: str, run_id: int, log: WatchLog | None, mode: str) -> bool:
+def _keep_failing_run(repo: str, run_id: int, log: WatchLog | None, mode: CancelMode) -> bool:
     """True when the failing run must not be cancelled (obs-rust/obs-studio#13).
 
     GitHub cancels whole runs only; it has no per-job cancel. Cancelling the
@@ -1046,7 +1076,7 @@ def _keep_failing_run(repo: str, run_id: int, log: WatchLog | None, mode: str) -
         return False
     print(f"CANCEL  workflow_run={run_id} status=skipped  ({reason}: in-flight results kept)")
     if log:
-        log.emit("cancel_item", mode=mode, run_id=run_id, status="skipped", reason=reason)
+        log.emit("cancel_item", mode=mode.to_wire(), run_id=run_id, status="skipped", reason=reason)
     return True
 
 def _report_cancel(
@@ -1054,12 +1084,12 @@ def _report_cancel(
     res: GhResult,
     opts: CancelOptions,
     log: WatchLog | None,
-    mode: str,
+    mode: CancelMode,
 ) -> None:
     if res.ok:
         print(f"CANCEL  id={item_id} status=cancelled")
         if log:
-            log.emit("cancel_item", mode=mode, item_id=item_id, status="cancelled")
+            log.emit("cancel_item", mode=mode.to_wire(), item_id=item_id, status="cancelled")
         return
     stderr = res.stderr or ""
     err = stderr.strip().splitlines()
@@ -1069,7 +1099,7 @@ def _report_cancel(
         if log:
             log.emit(
                 "cancel_item",
-                mode=mode,
+                mode=mode.to_wire(),
                 item_id=item_id,
                 status="permission_denied",
                 required=opts.require,
@@ -1078,13 +1108,13 @@ def _report_cancel(
         # 409: another watcher on the same PR already cancelled it (#1332).
         print(f"CANCEL  id={item_id} status=already_completed")
         if log:
-            log.emit("cancel_item", mode=mode, item_id=item_id, status="already_completed")
+            log.emit("cancel_item", mode=mode.to_wire(), item_id=item_id, status="already_completed")
     else:
         print(f"CANCEL  id={item_id} status=error  ({err_first})")
         if log:
             log.emit(
                 "cancel_item",
-                mode=mode,
+                mode=mode.to_wire(),
                 item_id=item_id,
                 status="error",
                 required=opts.require,
@@ -1161,6 +1191,10 @@ def _resolve_origin_repo() -> str | None:
     except json.JSONDecodeError:
         return None
 
+def parse_branch_name(raw: str | None) -> str | None:
+    """A branch name; None for git's `HEAD` placeholder (detached) or nothing."""
+    return raw if raw and raw != "HEAD" else None
+
 def resolve_pr_selector(selector: str | None, repo: str | None) -> PrUrlRef | SelectorError:
     """(`owner/name`, PR number) for a PR selector, or (exit code, why).
 
@@ -1180,8 +1214,8 @@ def resolve_pr_selector(selector: str | None, repo: str | None) -> PrUrlRef | Se
         )
     if selector and selector.isdigit():
         return PrUrlRef(repo, int(selector))
-    branch = selector or _git_line("rev-parse", "--abbrev-ref", "HEAD")
-    if not branch or branch == "HEAD":
+    branch = parse_branch_name(selector or _git_line("rev-parse", "--abbrev-ref", "HEAD"))
+    if branch is None:
         return SelectorError(EXIT_USAGE, "no PR selector and no current branch (detached HEAD?)")
     res = _w().gh("pr", "view", branch, "--repo", repo, "--json", "number", "--jq", ".number")
     number = res.stdout.strip()
@@ -1231,7 +1265,12 @@ def _cancel_for_exit(
         if log:
             log.emit("cancel", trigger=on_label, attempts=attempts, mode=opts.mode.to_wire())
 
-def _finish_exit(code: int, reason: str, log: WatchLog | None = None, **fields: object) -> None:
+def _finish_exit(
+    code: int,
+    reason: FreeText,
+    log: WatchLog | None = None,
+    **fields: Unpack[ExitFieldsWire],
+) -> None:
     if log:
         log.emit("EXIT", code=code, reason=reason, **fields)
         log.close()
@@ -1255,7 +1294,7 @@ def install_kill_handlers() -> None:
     and cancels nothing: the caller that killed the watch did not ask for
     cancellation (#1418)."""
 
-    def on_signal(signum: int, _frame: object) -> None:
+    def on_signal(signum: int, _frame: types.FrameType | None) -> None:
         raise WatchKilled(int(signum))
 
     for sig in (signal.SIGINT, signal.SIGTERM):

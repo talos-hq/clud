@@ -26,11 +26,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import NamedTuple, Protocol, cast
+from typing import NamedTuple, NewType, Protocol, TypedDict, cast
 
 import tomllib
 
 from ci import process
+from ci.ci_types import parse_object
 
 DEFAULT_REPO = "talos-hq/clud"
 DEFAULT_TIMEOUT_SECS = 15.0
@@ -78,6 +79,9 @@ class RunConclusion(Enum):
     NONE = ""
     UNKNOWN = "unknown"
 
+    def to_wire(self) -> str:
+        return self.value
+
 
 class Cadence(Enum):
     """Schedule cadence for scheduled GitHub Actions workflows."""
@@ -95,6 +99,9 @@ class SignalCode(Enum):
     CB4_CANCELLED_CHECKS = "CB-4"
     CB5_SCHEDULED_SUITES = "CB-5"
     CB6_RELEASE_BLACKOUT_OR_PATCH_LEASE = "CB-6"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class SignalLevel(Enum):
@@ -354,20 +361,23 @@ def parse_workflow_runs(payload: str, workflow_file: str) -> tuple[WorkflowRun, 
     return tuple(runs)
 
 
+def parse_patch_lease(text: str) -> PatchLease:
+    doc = parse_object(tomllib.loads(text))
+    return PatchLease(
+        active=bool(doc.members.get("active", False)),
+        started_at=parse_timestamp(doc.text("started_at") or ""),
+        note=doc.text("reason") or "",
+    )
+
+
 def load_patch_lease(path: Path) -> PatchLease | None:
     """Read an optional emergency fleet-patch lease TOML file for CB-6."""
     if not path.is_file():
         return None
     try:
-        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+        return parse_patch_lease(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return None
-    active = bool(doc.get("active", False))
-    started_raw = doc.get("started_at")
-    started = parse_timestamp(started_raw) if isinstance(started_raw, str) else None
-    reason_raw = doc.get("reason")
-    reason = reason_raw if isinstance(reason_raw, str) else ""
-    return PatchLease(active=active, started_at=started, note=reason)
 
 
 def _latest_completed(runs: Sequence[WorkflowRun]) -> WorkflowRun | None:
@@ -388,13 +398,13 @@ def evaluate_cb1_main_ci(runs: Sequence[WorkflowRun]) -> SignalReport:
         return SignalReport(
             SignalCode.CB1_MAIN_CI,
             SignalLevel.RED,
-            f"main CI run #{latest.run_id} finished {latest.conclusion.value}",
+            f"main CI run #{latest.run_id} finished {latest.conclusion.to_wire()}",
             urls=urls,
         )
     return SignalReport(
         SignalCode.CB1_MAIN_CI,
         SignalLevel.OK,
-        f"main CI run #{latest.run_id} is {latest.conclusion.value or 'ok'}",
+        f"main CI run #{latest.run_id} is {latest.conclusion.to_wire() or 'ok'}",
     )
 
 
@@ -410,7 +420,7 @@ def evaluate_cb2_merge_queue(
         return SignalReport(
             SignalCode.CB2_MERGE_QUEUE,
             SignalLevel.RED,
-            f"merge_group run #{latest.run_id} finished {latest.conclusion.value}",
+            f"merge_group run #{latest.run_id} finished {latest.conclusion.to_wire()}",
             urls=urls,
         )
     cutoff = now - timedelta(hours=MERGE_QUEUE_WINDOW_HOURS)
@@ -441,13 +451,13 @@ def evaluate_cb3_auto_release(runs: Sequence[WorkflowRun]) -> SignalReport:
         return SignalReport(
             SignalCode.CB3_AUTO_RELEASE,
             SignalLevel.RED,
-            f"Auto Release run #{latest.run_id} finished {latest.conclusion.value}",
+            f"Auto Release run #{latest.run_id} finished {latest.conclusion.to_wire()}",
             urls=urls,
         )
     return SignalReport(
         SignalCode.CB3_AUTO_RELEASE,
         SignalLevel.OK,
-        f"Auto Release run #{latest.run_id} is {latest.conclusion.value or 'ok'}",
+        f"Auto Release run #{latest.run_id} is {latest.conclusion.to_wire() or 'ok'}",
     )
 
 
@@ -567,7 +577,7 @@ def aggregate_signals(
     urls = tuple(dict.fromkeys(u for s in (*red, *degraded) for u in s.urls))
     probe_error = "; ".join(probe_errors) if probe_errors else None
     if red:
-        summary = "; ".join(f"{s.code.value}: {s.summary}" for s in red)
+        summary = "; ".join(f"{s.code.to_wire()}: {s.summary}" for s in red)
         return PipelineHealthReport(
             repo=repo,
             verdict=PipelineVerdict.RED_STOP_THE_LINE,
@@ -577,7 +587,7 @@ def aggregate_signals(
             probe_error=probe_error,
         )
     if degraded or probe_error is not None:
-        parts = [f"{s.code.value}: {s.summary}" for s in degraded]
+        parts = [f"{s.code.to_wire()}: {s.summary}" for s in degraded]
         if probe_error is not None:
             parts.append(f"probe error: {probe_error}")
         return PipelineHealthReport(
@@ -669,6 +679,43 @@ def probe_stop_the_line_fast(
     return evaluate_snapshot(snapshot, now=clock())
 
 
+#: An enum member as the `--json` document spells it.
+WireTag = NewType("WireTag", str)
+
+
+class SignalWire(TypedDict):
+    code: WireTag
+    level: WireTag
+    summary: str
+
+
+class ReportWire(TypedDict):
+    """The `--json` document."""
+
+    repo: str
+    verdict: WireTag
+    summary: str
+    failing_urls: list[str]
+    signals: list[SignalWire]
+
+
+def report_to_wire(report: PipelineHealthReport) -> ReportWire:
+    return {
+        "repo": report.repo,
+        "verdict": WireTag(report.verdict.value),
+        "summary": report.summary,
+        "failing_urls": list(report.failing_urls),
+        "signals": [
+            {
+                "code": WireTag(s.code.value),
+                "level": WireTag(s.level.value),
+                "summary": s.summary,
+            }
+            for s in report.signals
+        ],
+    }
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -682,17 +729,7 @@ def main(
 
     report = probe_stop_the_line_fast(repo=args.repo, runner=runner, timeout=args.timeout)
     if args.as_json:
-        payload = {
-            "repo": report.repo,
-            "verdict": report.verdict.value,
-            "summary": report.summary,
-            "failing_urls": list(report.failing_urls),
-            "signals": [
-                {"code": s.code.value, "level": s.level.value, "summary": s.summary}
-                for s in report.signals
-            ],
-        }
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(report_to_wire(report), indent=2))
     else:
         print(f"pipeline-health ({report.repo}): {report.verdict.value} — {report.summary}")
     if report.verdict is PipelineVerdict.RED_STOP_THE_LINE:

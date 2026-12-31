@@ -26,6 +26,8 @@ import argparse
 import json
 import re
 import sys
+from enum import Enum
+from typing import TypeAlias, TypedDict
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
@@ -46,6 +48,53 @@ ENQUEUE = """mutation($id:ID!, $sha:GitObjectID!) {
 }"""
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 _SHA = re.compile(r"[0-9a-fA-F]{40}\Z")
+
+
+# GitHub's own text for a value `parse_*` turns into an enum.
+WireSpelling: TypeAlias = str
+
+
+class PrState(Enum):
+    OPEN = "OPEN"
+    OTHER = "OTHER"
+
+
+# Replies are unvalidated wire data: every reader below still checks the
+# shape it depends on and raises SubmitError.
+class NodeWire(TypedDict):
+    id: str
+
+
+class PullWire(TypedDict):
+    id: str
+    state: WireSpelling
+    isDraft: bool
+    headRefOid: str
+    baseRefName: str
+    mergeQueueEntry: NodeWire | None
+
+
+class RepositoryWire(TypedDict):
+    pullRequest: PullWire
+    mergeQueue: NodeWire | None
+
+
+class EnqueueWire(TypedDict):
+    mergeQueueEntry: NodeWire
+
+
+class DataWire(TypedDict):
+    repository: RepositoryWire
+    enqueuePullRequest: EnqueueWire
+
+
+class ErrorWire(TypedDict):
+    message: str
+
+
+class ReplyWire(TypedDict):
+    data: DataWire
+    errors: list[ErrorWire]
 
 
 class SubmitError(Exception):
@@ -74,9 +123,13 @@ def gh_command(*args: str) -> str:
     return result.stdout or ""
 
 
-def gh_json(*args: str) -> object:
+def parse_reply(text: str) -> ReplyWire:
+    return json.loads(text)
+
+
+def gh_json(*args: str) -> ReplyWire:
     try:
-        result = json.loads(gh_command(*args))
+        result = parse_reply(gh_command(*args))
     except (ValueError, TypeError) as exc:
         raise SubmitError("gh returned invalid JSON; inspect the PR before retrying") from exc
     if isinstance(result, dict) and result.get("errors"):
@@ -84,7 +137,7 @@ def gh_json(*args: str) -> object:
     return result
 
 
-def _pr(repo: str, number: int) -> dict:
+def _pr(repo: str, number: int) -> PullWire:
     owner, name = repo.split("/", 1)
     payload = gh_json(
         "api", "--hostname", "github.com", "graphql", "-f", f"query={PR_QUERY}",
@@ -120,7 +173,12 @@ def _has_queue(repo: str, base: str) -> bool:
         raise SubmitError("GitHub returned invalid branch queue state") from exc
 
 
-def _queue_entry(pr: dict) -> object:
+def parse_pr_state(raw: WireSpelling | None) -> PrState:
+    return PrState.OPEN if raw == "OPEN" else PrState.OTHER
+
+
+def parse_queue_entry(pr: PullWire) -> NodeWire | None:
+    """The PR's queue entry; an absent field is an error, null means not queued."""
     if "mergeQueueEntry" not in pr:
         raise SubmitError("GitHub returned no PR merge queue entry state")
     entry = pr["mergeQueueEntry"]
@@ -131,11 +189,11 @@ def _queue_entry(pr: dict) -> object:
     return entry
 
 
-def _open_pr_at_head(repo: str, number: int, sha: str, ready: bool) -> dict:
+def _open_pr_at_head(repo: str, number: int, sha: str, ready: bool) -> PullWire:
     """The open PR at exactly `sha`; a draft is readied only when `ready` (#3331)."""
     pr = _pr(repo, number)
     draft = pr.get("isDraft")
-    if pr.get("state") != "OPEN" or draft not in (True, False):
+    if parse_pr_state(pr.get("state")) is not PrState.OPEN or draft not in (True, False):
         raise SubmitError("PR must be open and ready for review")
     head = pr.get("headRefOid")
     if not isinstance(head, str) or head.lower() != sha.lower():
@@ -155,7 +213,7 @@ def submit(repo: str, number: int, sha: str, ready: bool = False) -> str:
             or number <= 0 or not _SHA.fullmatch(sha)):
         raise SubmitError("provide OWNER/REPO, a positive PR number, and a full 40-digit head SHA")
     pr = _open_pr_at_head(repo, number, sha, ready)
-    entry = _queue_entry(pr)
+    entry = parse_queue_entry(pr)
     if entry is not None:
         return "already queued"
     base = pr.get("baseRefName")

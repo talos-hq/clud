@@ -33,10 +33,11 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 import importlib.util
-from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
+from typing import TYPE_CHECKING, NoReturn, TypedDict, cast
 
-from running_process import EOS, PIPE, STDOUT, RunningProcess, TimeoutExpired
+from running_process import PIPE, STDOUT, EndOfStream, RunningProcess, TimeoutExpired
 
 if TYPE_CHECKING:
     from forge_artifact_transfer_io import (
@@ -138,7 +139,8 @@ def _build_parser() -> argparse.ArgumentParser:
         env_get=_env_get,
     )
 
-JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+# Fallback for `clud._env` when this script runs without the package.
+_ON_SPELLINGS = frozenset({"1", "true", "yes", "on"})  # env-flag-ok: standalone CI script
 
 LOCAL_LAN_PROBE_TIMEOUT_SECS = 2.0
 LOCAL_LAN_STREAM_TIMEOUT_SECS = 120.0
@@ -165,63 +167,69 @@ def _default_daemon_url() -> str | None:
     return _env_get("FORGE_ARTIFACT_UPLOADER_URL") or _env_get("FORGE_ARTIFACT_DAEMON_URL") or None
 
 
-# stringly: edge
 def _default_use_oidc() -> bool:
     try:
         from clud import _env as clud_env
         from clud._env import EnvKey
     except ImportError:
         raw = _env_get("FORGE_ARTIFACT_USE_OIDC") or ""
-        on = {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }  # env-flag-ok: standalone CI script fallback mirroring clud._env
-        return raw.strip().lower() in on
+        return raw.strip().lower() in _ON_SPELLINGS
     return clud_env.flag(EnvKey.FORGE_ARTIFACT_USE_OIDC)
 
 
 def _oidc_env_available() -> bool:
     return bool(
-        _optional_str(_env_get("ACTIONS_ID_TOKEN_REQUEST_URL"))
-        and _optional_str(_env_get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
+        parse_optional_str(_env_get("ACTIONS_ID_TOKEN_REQUEST_URL"))
+        and parse_optional_str(_env_get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
     )
 
 
 
-def _optional_str(value: object) -> str | None:
+def parse_optional_str(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _optional_int(value: object) -> int | None:
+def parse_optional_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _first_int(mapping: dict[str, JsonValue], *keys: str) -> int:
-    for key in keys:
-        val = _optional_int(mapping.get(key))
-        if val is not None:
-            return val
-    return 0
+@dataclass(frozen=True)
+class JsonObject:
+    """Narrowing reads over one decoded JSON object, for use inside `parse_*` edges."""
+
+    members: MappingProxyType[object, object]
+
+    def text(self, key: str) -> str | None:
+        return parse_optional_str(self.members.get(key))
+
+    def integer(self, key: str) -> int | None:
+        return parse_optional_int(self.members.get(key))
+
+    def first_integer(self, *keys: str) -> int:
+        """The first of `keys` that holds an integer, else 0."""
+        values = (self.integer(key) for key in keys)
+        return next((value for value in values if value is not None), 0)
 
 
-def _as_json_object(value: object) -> dict[str, JsonValue] | None:
-    if not isinstance(value, dict):
+def parse_object(raw: object) -> JsonObject | None:
+    if not isinstance(raw, dict):
         return None
-    raw = cast(dict[object, object], value)
-    return {str(k): cast(JsonValue, v) for k, v in raw.items()}
+    return JsonObject(MappingProxyType(cast(dict[object, object], raw)))
+
+
+def parse_json_object(text: str) -> JsonObject | None:
+    """Decode `text`; None when it is valid JSON of another shape."""
+    return parse_object(json.loads(text))
 
 
 def _extract_json_str_field(body_text: str, field: str, context: str) -> str:
     try:
-        parsed: object = json.loads(body_text) if body_text.strip() else {}
+        obj = parse_json_object(body_text.strip() or "{}")
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"{context} returned invalid JSON") from exc
-    obj = _as_json_object(parsed)
     if obj is None:
         raise RuntimeError(f"{context} returned non-object JSON")
-    value = _optional_str(obj.get(field))
+    value = obj.text(field)
     if value is None:
         raise RuntimeError(f"{context} missing '{field}'")
     return value
@@ -244,8 +252,8 @@ def exchange_github_oidc_token(
     timeout_s: float = OIDC_TIMEOUT_SECS,
 ) -> str:
     """Exchange a GitHub Actions OIDC JWT for a run-scoped `fo1.*` bearer token."""
-    req_url = _optional_str(_env_get("ACTIONS_ID_TOKEN_REQUEST_URL"))
-    req_token = _optional_str(_env_get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
+    req_url = parse_optional_str(_env_get("ACTIONS_ID_TOKEN_REQUEST_URL"))
+    req_token = parse_optional_str(_env_get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"))
     if not req_url or not req_token:
         raise RuntimeError(
             "GitHub Actions OIDC environment variables "
@@ -279,7 +287,7 @@ def exchange_github_oidc_token(
 
 
 def _resolve_auth_token(args: argparse.Namespace) -> str | None:
-    static_token = _optional_str(getattr(args, "token", None))
+    static_token = parse_optional_str(getattr(args, "token", None))
     use_oidc = bool(getattr(args, "oidc", False)) or _default_use_oidc()
     should_try_oidc = _oidc_env_available() and (use_oidc or not static_token)
     if not should_try_oidc:
@@ -298,13 +306,13 @@ def _resolve_auth_token(args: argparse.Namespace) -> str | None:
 
 
 def _parse_direct_r2_part(item: object, file_size: int) -> DirectR2Part:
-    obj = _as_json_object(item)
+    obj = parse_object(item)
     if obj is None:
         raise RuntimeError("direct-r2/init part entry must be a JSON object")
-    part_number = _optional_int(obj.get("part_number"))
-    offset = _optional_int(obj.get("offset"))
-    size = _optional_int(obj.get("size"))
-    url = _optional_str(obj.get("url"))
+    part_number = obj.integer("part_number")
+    offset = obj.integer("offset")
+    size = obj.integer("size")
+    url = obj.text("url")
     if (
         part_number is None
         or part_number < 1
@@ -319,6 +327,48 @@ def _parse_direct_r2_part(item: object, file_size: int) -> DirectR2Part:
     return DirectR2Part(part_number=part_number, offset=offset, size=size, url=url)
 
 
+def parse_direct_r2_session(body_text: str, file_size: int) -> DirectR2Session | None:
+    """Decode the init reply; None when the server chose another transfer mode."""
+    obj = parse_json_object(body_text.strip() or "{}")
+    if obj is None:
+        raise RuntimeError(f"invalid direct-r2/init JSON: {body_text}")
+    mode = parse_handoff_mode(None, obj.text("mode"), TransferMode.DIRECT)
+    if mode is not TransferMode.DIRECT_R2:
+        return None
+    upload_id = obj.text("upload_id")
+    r2_upload_id = obj.text("r2_upload_id")
+    raw_parts = obj.members.get("parts")
+    if not upload_id or not r2_upload_id or not isinstance(raw_parts, list) or not raw_parts:
+        raise RuntimeError(f"invalid direct-r2/init response: {body_text}")
+    parts = tuple(
+        _parse_direct_r2_part(item, file_size) for item in cast(list[object], raw_parts)
+    )
+    return DirectR2Session(upload_id=upload_id, r2_upload_id=r2_upload_id, parts=parts)
+
+
+class DirectR2File(TypedDict):
+    size_bytes: int
+    sha256: str
+    content_type: str
+
+
+class DirectR2InitRequest(DirectR2File, total=False):
+    ttl_secs: int
+
+
+class DirectR2PartWire(TypedDict):
+    part_number: int
+    etag: str
+
+
+class DirectR2CompleteRequest(TypedDict):
+    upload_id: str
+    r2_upload_id: str
+    parts: list[DirectR2PartWire]
+    sha256: str
+    size_bytes: int
+
+
 def _init_direct_r2_session(
     base: str,
     token: str | None,
@@ -326,7 +376,7 @@ def _init_direct_r2_session(
     file_digest: FileDigest,
     ttl_secs: int | None,
 ) -> DirectR2Session | None:
-    payload: dict[str, JsonValue] = {
+    payload: DirectR2InitRequest = {
         "size_bytes": file_digest.size_bytes,
         "sha256": file_digest.sha256,
         "content_type": "application/octet-stream",
@@ -344,27 +394,7 @@ def _init_direct_r2_session(
         return None
     if not (200 <= resp.status < 300):
         raise RuntimeError(f"direct-r2/init HTTP {resp.status}: {resp.body_text}")
-    parsed: object = json.loads(resp.body_text) if resp.body_text.strip() else {}
-    obj = _as_json_object(parsed)
-    if obj is None:
-        raise RuntimeError(f"invalid direct-r2/init JSON: {resp.body_text}")
-    mode = _optional_str(obj.get("mode"))
-    if parse_handoff_mode(None, mode, TransferMode.DIRECT) is not TransferMode.DIRECT_R2:
-        return None
-    upload_id = _optional_str(obj.get("upload_id"))
-    r2_upload_id = _optional_str(obj.get("r2_upload_id"))
-    raw_parts = obj.get("parts")
-    if not upload_id or not r2_upload_id or not isinstance(raw_parts, list) or not raw_parts:
-        raise RuntimeError(f"invalid direct-r2/init response: {resp.body_text}")
-    parts = tuple(
-        _parse_direct_r2_part(item, file_digest.size_bytes)
-        for item in cast(list[object], raw_parts)
-    )
-    return DirectR2Session(
-        upload_id=upload_id,
-        r2_upload_id=r2_upload_id,
-        parts=parts,
-    )
+    return parse_direct_r2_session(resp.body_text, file_digest.size_bytes)
 
 
 @dataclass(frozen=True)
@@ -469,6 +499,19 @@ def _upload_direct_r2_parts_concurrent(
     return completed
 
 
+def parse_reported_sha256(body_text: str) -> str | None:
+    obj = parse_json_object(body_text.strip() or "{}")
+    return None if obj is None else obj.text("sha256")
+
+
+def _require_same_sha256(remote_sha: str | None, file_digest: FileDigest) -> None:
+    if remote_sha and remote_sha.lower() != file_digest.sha256.lower():
+        raise RuntimeError(
+            f"upload SHA-256 mismatch: expected {file_digest.sha256}, "
+            f"server reported {remote_sha}"
+        )
+
+
 def _complete_direct_r2_upload(
     base: str,
     token: str | None,
@@ -477,7 +520,7 @@ def _complete_direct_r2_upload(
     completed_parts: list[DirectR2CompletedPart],
     file_digest: FileDigest,
 ) -> UploadResult:
-    payload: dict[str, JsonValue] = {
+    payload: DirectR2CompleteRequest = {
         "upload_id": session.upload_id,
         "r2_upload_id": session.r2_upload_id,
         "parts": [{"part_number": p.part_number, "etag": p.etag} for p in completed_parts],
@@ -493,15 +536,7 @@ def _complete_direct_r2_upload(
     )
     if not (200 <= resp.status < 300):
         raise RuntimeError(f"direct-r2/complete HTTP {resp.status}: {resp.body_text}")
-    parsed_body: object = json.loads(resp.body_text) if resp.body_text.strip() else {}
-    body_obj = _as_json_object(parsed_body)
-    if body_obj is not None:
-        remote_sha = _optional_str(body_obj.get("sha256"))
-        if remote_sha and remote_sha.lower() != file_digest.sha256.lower():
-            raise RuntimeError(
-                f"upload SHA-256 mismatch: expected {file_digest.sha256}, "
-                f"server reported {remote_sha}"
-            )
+    _require_same_sha256(parse_reported_sha256(resp.body_text), file_digest)
     return UploadResult(
         size_bytes=file_digest.size_bytes,
         sha256=file_digest.sha256,
@@ -572,15 +607,7 @@ def upload_direct_streaming(
     )
     if not (200 <= resp.status < 300):
         raise RuntimeError(f"direct upload HTTP {resp.status}: {resp.body_text}")
-    parsed_body: object = json.loads(resp.body_text) if resp.body_text.strip() else {}
-    body_obj = _as_json_object(parsed_body)
-    if body_obj is not None:
-        remote_sha = _optional_str(body_obj.get("sha256"))
-        if remote_sha and remote_sha.lower() != file_digest.sha256.lower():
-            raise RuntimeError(
-                f"upload SHA-256 mismatch: expected {file_digest.sha256}, "
-                f"server reported {remote_sha}"
-            )
+    _require_same_sha256(parse_reported_sha256(resp.body_text), file_digest)
     return UploadResult(
         size_bytes=file_digest.size_bytes,
         sha256=file_digest.sha256,
@@ -665,30 +692,30 @@ def _build_native_handoff_cmd(
         cmd += ["--path", norm_p]
     if args.daemon_url:
         cmd += ["--daemon-url", args.daemon_url]
-    resolved_token = token if token is not None else _optional_str(getattr(args, "token", None))
+    resolved_token = token if token is not None else parse_optional_str(getattr(args, "token", None))
     if resolved_token:
         cmd.append("--fallback-direct")
     if args.ttl_secs is not None:
         cmd += ["--ttl-secs", str(args.ttl_secs)]
-    priority = _optional_str(getattr(args, "priority", None)) or DEFAULT_PRIORITY
+    priority = parse_optional_str(getattr(args, "priority", None)) or DEFAULT_PRIORITY
     _maybe_append_native_flag(
         cmd, native, "handoff", "--priority", priority, supported=supports_priority
     )
-    compress = _optional_str(getattr(args, "compress", None)) or DEFAULT_COMPRESS
+    compress = parse_optional_str(getattr(args, "compress", None)) or DEFAULT_COMPRESS
     _maybe_append_native_flag(
         cmd, native, "handoff", "--compress", compress, supported=supports_compress
     )
     return cmd
 
 
-def _decode_stream_piece(raw: object) -> str:
+def _decode_stream_piece(raw: bytes | str | None) -> str:
     if isinstance(raw, bytes):
         return raw.decode("utf-8", "replace")
     return str(raw) if raw is not None else ""
 
 
 def _emit_stderr_line(
-    raw: object,
+    raw: bytes | str | None,
     stderr_lines: list[str],
     *,
     extra_secrets: tuple[str, ...] = (),
@@ -755,7 +782,7 @@ def _stream_stderr_until_eos(
             _kill_and_raise_native_timeout(
                 proc, cmd, timeout_secs, stderr_lines, extra_secrets=extra_secrets
             )
-        if item is EOS:
+        if isinstance(item, EndOfStream):
             return
         _emit_stderr_line(item, stderr_lines, extra_secrets=extra_secrets)
 
@@ -813,21 +840,17 @@ def _run_native_cmd(
         proc.close()
 
 
-def _parse_last_json_object(stdout: str) -> object:
+def _parse_last_json_object(stdout: str) -> JsonObject | None:
     text = stdout.strip()
-    if not text:
-        return None
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
+    candidates = [text] if text else []
     for idx in (text.rfind("\n{"), text.find("{")):
         if idx >= 0:
-            candidate = text[idx:].lstrip()
-            try:
-                return json.loads(candidate)
-            except json.JSONDecodeError:
-                continue
+            candidates.append(text[idx:].lstrip())
+    for candidate in candidates:
+        try:
+            return parse_json_object(candidate)
+        except json.JSONDecodeError:
+            continue
     return None
 
 
@@ -835,27 +858,27 @@ def _parse_native_handoff_telemetry(
     stdout: str, default_mode: TransferMode | str
 ) -> NativeTelemetry:
     fallback = parse_default_transfer_mode(default_mode)
-    parsed = _as_json_object(_parse_last_json_object(stdout))
+    parsed = _parse_last_json_object(stdout)
     if parsed is not None:
-        via = _optional_str(parsed.get("via"))
-        raw_mode = _optional_str(parsed.get("mode"))
+        via = parsed.text("via")
+        raw_mode = parsed.text("mode")
         mode = parse_handoff_mode(via, raw_mode, fallback)
-        size_bytes = _optional_int(parsed.get("size_bytes")) or 0
+        size_bytes = parsed.integer("size_bytes") or 0
         return NativeTelemetry(mode=mode, size_bytes=size_bytes)
     return NativeTelemetry(mode=fallback, size_bytes=0)
 
 
 def _parse_native_fetch_telemetry(stdout: str) -> NativeTelemetry:
-    parsed = _as_json_object(_parse_last_json_object(stdout))
+    parsed = _parse_last_json_object(stdout)
     if parsed is not None:
-        mode = parse_fetch_mode(_optional_str(parsed.get("mode")))
-        size_bytes = _optional_int(parsed.get("size_bytes")) or 0
+        mode = parse_fetch_mode(parsed.text("mode"))
+        size_bytes = parsed.integer("size_bytes") or 0
         return NativeTelemetry(mode=mode, size_bytes=size_bytes)
     return NativeTelemetry(mode=TransferMode.REDIRECT_R2, size_bytes=0)
 
 
 def _run_native_handoff(native: str, args: argparse.Namespace, *, token: str | None = None) -> int:
-    resolved_token = token if token is not None else _optional_str(getattr(args, "token", None))
+    resolved_token = token if token is not None else parse_optional_str(getattr(args, "token", None))
     cmd = _build_native_handoff_cmd(native, args, token=resolved_token)
     extra_env = {"FORGE_ARTIFACT_UPLOAD_TOKEN": resolved_token} if resolved_token else None
     res = _run_native_cmd(cmd, extra_env=extra_env, timeout_secs=NATIVE_HANDOFF_TIMEOUT_SECS)
@@ -868,6 +891,24 @@ def _run_native_handoff(native: str, args: argparse.Namespace, *, token: str | N
             f"bytes={telem.size_bytes} sha256_ok=true"
         )
     return res.returncode
+
+
+@dataclass(frozen=True)
+class DaemonReceipt:
+    """What the daemon says it stored; None where it said nothing usable."""
+
+    size_bytes: int | None = None
+    sha256: str | None = None
+
+
+def parse_daemon_receipt(body_text: str) -> DaemonReceipt:
+    try:
+        obj = parse_json_object(body_text)
+    except json.JSONDecodeError:
+        return DaemonReceipt()
+    if obj is None:
+        return DaemonReceipt()
+    return DaemonReceipt(size_bytes=obj.integer("size_bytes"), sha256=obj.text("sha256"))
 
 
 def _try_daemon_handoff(
@@ -896,23 +937,13 @@ def _try_daemon_handoff(
             timeout=120.0,
         )
         if resp.status in (200, 202):
-            size_bytes = digest.size_bytes
-            if resp.body_text.strip():
-                try:
-                    parsed: object = json.loads(resp.body_text)
-                except json.JSONDecodeError:
-                    parsed = None
-                parsed_obj = _as_json_object(parsed)
-                if parsed_obj is not None:
-                    reported_size = _optional_int(parsed_obj.get("size_bytes"))
-                    if reported_size is not None:
-                        size_bytes = reported_size
-                    remote_sha = _optional_str(parsed_obj.get("sha256"))
-                    if remote_sha and remote_sha.lower() != digest.sha256.lower():
-                        raise RuntimeError(
-                            f"daemon SHA-256 mismatch: expected {digest.sha256}, "
-                            f"daemon reported {remote_sha}"
-                        )
+            receipt = parse_daemon_receipt(resp.body_text)
+            if receipt.sha256 and receipt.sha256.lower() != digest.sha256.lower():
+                raise RuntimeError(
+                    f"daemon SHA-256 mismatch: expected {digest.sha256}, "
+                    f"daemon reported {receipt.sha256}"
+                )
+            size_bytes = digest.size_bytes if receipt.size_bytes is None else receipt.size_bytes
             return DaemonHandoffResult(size_bytes=size_bytes, sha256=digest.sha256)
         print(
             f"forge-artifact: daemon returned HTTP {resp.status}: {resp.body_text}",
@@ -943,7 +974,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         )
         digest = sha256_file(tmp_tar)
         if args.daemon_url:
-            priority = _optional_str(getattr(args, "priority", None)) or DEFAULT_PRIORITY
+            priority = parse_optional_str(getattr(args, "priority", None)) or DEFAULT_PRIORITY
             daemon_res = _try_daemon_handoff(
                 args.daemon_url,
                 args.key,
@@ -1006,7 +1037,7 @@ def _try_local_lan_fetch(
             return None
         if conn.sock is not None:
             conn.sock.settimeout(stream_timeout)
-        expected_sha = _optional_str(resp.getheader("X-Artifact-Sha256"))
+        expected_sha = parse_optional_str(resp.getheader("X-Artifact-Sha256"))
         hasher = hashlib.sha256()
         total = 0
         with dest_file.open("wb") as f:
@@ -1059,7 +1090,7 @@ def _build_native_fetch_cmd(
     ]
     if args.extract:
         cmd.append("--extract")
-    daemon_url = _optional_str(getattr(args, "daemon_url", None))
+    daemon_url = parse_optional_str(getattr(args, "daemon_url", None))
     if daemon_url:
         _maybe_append_native_flag(
             cmd,
@@ -1100,7 +1131,7 @@ def _run_native_fetch(
     max_attempts: int = NATIVE_FETCH_MAX_ATTEMPTS,
     retry_backoff_secs: float = NATIVE_FETCH_RETRY_BACKOFF_SECS,
 ) -> int:
-    resolved_token = token if token is not None else _optional_str(getattr(args, "token", None))
+    resolved_token = token if token is not None else parse_optional_str(getattr(args, "token", None))
     cmd = _build_native_fetch_cmd(native, args, supports_daemon_url=supports_daemon_url)
     extra_env = {"FORGE_ARTIFACT_DOWNLOAD_TOKEN": resolved_token} if resolved_token else None
     extra_secrets = (resolved_token,) if resolved_token and len(resolved_token) >= 6 else ()
@@ -1174,6 +1205,24 @@ def _should_retry_lease(
     return _is_direct_r2_inflight_conflict(resp) and now < direct_r2_deadline
 
 
+def parse_lease(resp: HttpResponse) -> LeaseResponse:
+    try:
+        obj = parse_json_object(resp.body_text or "{}")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"lease returned invalid JSON: {resp.body_text}") from exc
+    if obj is None:
+        raise RuntimeError(f"lease failed HTTP {resp.status}: {resp.body_text}")
+    mode = obj.text("mode")
+    if mode is None:
+        raise RuntimeError(f"lease missing mode: {resp.body_text}")
+    return LeaseResponse(
+        mode=LeaseMode.from_wire(mode),
+        url=obj.text("url"),
+        stream_url=obj.text("stream_url"),
+        sha256=obj.text("sha256"),
+    )
+
+
 def _acquire_lease(
     base: str,
     key: str,
@@ -1204,22 +1253,7 @@ def _acquire_lease(
             raise ArtifactNotFoundError(f"lease failed HTTP {resp.status}: {resp.body_text}")
         if not (200 <= resp.status < 300):
             raise RuntimeError(f"lease failed HTTP {resp.status}: {resp.body_text}")
-        try:
-            parsed: object = json.loads(resp.body_text) if resp.body_text else {}
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"lease returned invalid JSON: {resp.body_text}") from exc
-        parsed_lease = _as_json_object(parsed)
-        if parsed_lease is None:
-            raise RuntimeError(f"lease failed HTTP {resp.status}: {resp.body_text}")
-        mode = _optional_str(parsed_lease.get("mode"))
-        if mode is None:
-            raise RuntimeError(f"lease missing mode: {resp.body_text}")
-        return LeaseResponse(
-            mode=LeaseMode.from_wire(mode),
-            url=_optional_str(parsed_lease.get("url")),
-            stream_url=_optional_str(parsed_lease.get("stream_url")),
-            sha256=_optional_str(parsed_lease.get("sha256")),
-        )
+        return parse_lease(resp)
 
 
 def _head_sha256(base: str, key: str, token: str | None) -> str | None:
@@ -1230,14 +1264,14 @@ def _head_sha256(base: str, key: str, token: str | None) -> str | None:
     )
     try:
         with urllib.request.urlopen(req, timeout=15.0) as resp:
-            return resp.headers.get("X-Artifact-Sha256")
+            return resp.getheader("X-Artifact-Sha256")
     except Exception:
         return None
 
 
 def _resolve_fetch_daemon_url(args: argparse.Namespace) -> str | None:
     if hasattr(args, "daemon_url"):
-        return _optional_str(args.daemon_url)
+        return parse_optional_str(args.daemon_url)
     return _default_daemon_url()
 
 
@@ -1275,7 +1309,7 @@ def _download_from_lease(
     *,
     token: str | None = None,
 ) -> DownloadResult:
-    resolved_token = token if token is not None else _optional_str(getattr(args, "token", None))
+    resolved_token = token if token is not None else parse_optional_str(getattr(args, "token", None))
     expected_sha = lease.sha256
     if lease.mode is LeaseMode.REDIRECT_R2 or lease.mode is LeaseMode.R2_DIRECT:
         if lease.url is None:
@@ -1363,6 +1397,22 @@ def cmd_fetch(args: argparse.Namespace) -> int:
         tmp_tar.unlink(missing_ok=True)
 
 
+def parse_purge_result(body_text: str) -> PurgePrefixResult:
+    """Decode the counts under any of the names servers used; 0 when unreported."""
+    try:
+        obj = parse_json_object(body_text)
+    except json.JSONDecodeError:
+        obj = None
+    if obj is None:
+        return PurgePrefixResult(deleted=0, bytes_reclaimed=0)
+    return PurgePrefixResult(
+        deleted=obj.first_integer(
+            "deleted", "deleted_r2_objects", "deleted_entries", "deleted_count"
+        ),
+        bytes_reclaimed=obj.first_integer("bytes_reclaimed", "reclaimed_bytes", "freed_bytes"),
+    )
+
+
 def purge_prefix(
     cache_url: str,
     prefix: str,
@@ -1374,26 +1424,7 @@ def purge_prefix(
     resp = _http_json_request("DELETE", purge_url, token=token, timeout=timeout_s)
     if not (200 <= resp.status < 300):
         raise RuntimeError(f"purge-prefix HTTP {resp.status}: {resp.body_text}")
-    deleted = 0
-    bytes_reclaimed = 0
-    if resp.body_text.strip():
-        try:
-            parsed: object = json.loads(resp.body_text)
-        except json.JSONDecodeError:
-            parsed = None
-        parsed_purge = _as_json_object(parsed)
-        if parsed_purge is not None:
-            deleted = _first_int(
-                parsed_purge,
-                "deleted",
-                "deleted_r2_objects",
-                "deleted_entries",
-                "deleted_count",
-            )
-            bytes_reclaimed = _first_int(
-                parsed_purge, "bytes_reclaimed", "reclaimed_bytes", "freed_bytes"
-            )
-    return PurgePrefixResult(deleted=deleted, bytes_reclaimed=bytes_reclaimed)
+    return parse_purge_result(resp.body_text)
 
 
 def cmd_purge_prefix(args: argparse.Namespace) -> int:

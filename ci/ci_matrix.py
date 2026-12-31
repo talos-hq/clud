@@ -19,12 +19,17 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import TypedDict, TypeVar, cast
 
-from ci.ci_ok_attempt import ApiObject, as_api_object, config_from_env, fetch_repo_json
-from ci.ci_types import JsonValue
+from ci.ci_ok_attempt import (
+    config_from_env,
+    fetch_repo_json,
+)
+from ci.ci_types import JsonObject, parse_object
 from ci.path_routing import RouteSelection, route_changed_files
+from ci.platforms import OsFamily, parse_target_os
 from ci.windows_sensitive import windows_reasons
-from ci.workflow_plan_dsl import serialize_typed_plan
+from ci.workflow_plan_dsl import BuildTarget, serialize_typed_plan
 
 
 class CiEvent(Enum):
@@ -49,19 +54,16 @@ def _parse_ci_event(raw: str) -> CiEvent:
     return CiEvent.OTHER
 
 
-# stringly: edge
-def _parse_dispatch_tier(raw: str) -> DispatchTier:
+def parse_dispatch_tier(raw: str) -> DispatchTier:
     return DispatchTier.FULL if raw == DispatchTier.FULL.value else DispatchTier.OTHER
 
 
-# stringly: edge
 def _is_windows_x64_target(target: Target) -> bool:
-    return target.triple == "x86_64-pc-windows-msvc"
+    return BuildTarget.from_wire(target.triple) is BuildTarget.WINDOWS_X64
 
 
-# stringly: edge
 def _is_linux_wheel_target(target: Target) -> bool:
-    return "windows" not in target.triple and "apple-darwin" not in target.triple
+    return parse_target_os(target.triple) is OsFamily.LINUX
 
 
 # `zigbuild` is gone: the strategy was retired when soldr took ownership of
@@ -207,7 +209,7 @@ MACOS_X64_INTEGRATION_SHARDS: tuple[str, ...] = ("py1of2", "py2of2")
 
 def resolve_tier(  # noqa: C901
     event_name: str,
-    dispatch_tier: str,
+    dispatch_tier: DispatchTier,
     pr_labels: str,
     candidate_sha: str | None = None,
     event_sha: str | None = None,
@@ -216,11 +218,7 @@ def resolve_tier(  # noqa: C901
     """Pick CI coverage; manual full runs need proven source provenance."""
     event = _parse_ci_event(event_name)
     if event is CiEvent.WORKFLOW_DISPATCH:
-        if (
-            _parse_dispatch_tier(dispatch_tier) is not DispatchTier.FULL
-            or not candidate_sha
-            or len(candidate_sha) != 40
-        ):
+        if dispatch_tier is not DispatchTier.FULL or not candidate_sha or len(candidate_sha) != 40:
             raise ValueError("full dispatch requires a 40-character candidate SHA")
         if not provenance_verified:
             raise ValueError("full dispatch requires verified source/workflow provenance")
@@ -421,7 +419,40 @@ def selected(tier: Mode | TargetTier) -> list[Target]:
     raise ValueError(f"unsupported CI tier: {tier}")
 
 
-def build_matrix(targets: list[Target]) -> dict[str, JsonValue]:
+BuildRow = TypedDict("BuildRow", {"target": str, "strategy": str, "runs-on": str})
+ExecRow = TypedDict("ExecRow", {"target": str, "runs-on": str, "suite": str})
+SmokeRow = TypedDict("SmokeRow", {"target": str, "runs-on": str, "artifact": str})
+StaticMuslRow = TypedDict(
+    "StaticMuslRow", {"target": str, "strategy": str, "runs-on": str, "artifact": str}
+)
+ReleaseRow = TypedDict(
+    "ReleaseRow",
+    {"target": str, "strategy": str, "runs-on": str, "artifact": str, "include-sdist": bool},
+)
+RowT = TypeVar("RowT", ReleaseRow, SmokeRow)
+
+
+class BuildMatrix(TypedDict):
+    include: list[BuildRow]
+
+
+class ExecMatrix(TypedDict):
+    include: list[ExecRow]
+
+
+class ReleaseMatrix(TypedDict):
+    include: list[ReleaseRow]
+
+
+class SmokeMatrix(TypedDict):
+    include: list[SmokeRow]
+
+
+class StaticMuslMatrix(TypedDict):
+    include: list[StaticMuslRow]
+
+
+def build_matrix(targets: list[Target]) -> BuildMatrix:
     """Build-side matrix: one entry per triple, all on the same Linux builder.
 
     Darwin used to need a fallback here: `vendor/whisper-rs-sys/build.rs:27-28`
@@ -443,7 +474,7 @@ def build_matrix(targets: list[Target]) -> dict[str, JsonValue]:
     }
 
 
-def exec_matrix(targets: list[Target]) -> dict[str, JsonValue]:
+def exec_matrix(targets: list[Target]) -> ExecMatrix:
     """Exec-side matrix: triple x suite, always on a native runner.
 
     Splitting unit and integration into separate jobs costs one extra bundle
@@ -458,7 +489,7 @@ def exec_matrix(targets: list[Target]) -> dict[str, JsonValue]:
     }
 
 
-def release_matrix() -> dict[str, JsonValue]:
+def release_matrix() -> ReleaseMatrix:
     """Release-side matrix: all six triples, wheel artifacts, no test bundle.
 
     Deliberately derived from the same TARGETS table -- and therefore the same
@@ -466,23 +497,20 @@ def release_matrix() -> dict[str, JsonValue]:
     while CI only ever exercised cross-built binaries, CI would not be testing
     the artifact that ships.
     """
-    base = build_matrix(list(TARGETS))["include"]
-    assert isinstance(base, list)
-    by_triple = {target.triple: target for target in TARGETS}
+    rows = build_matrix(list(TARGETS))["include"]
     return {
         "include": [
             {
-                **entry,
-                "artifact": by_triple[str(entry["target"])].artifact,
-                "include-sdist": entry["target"] == SDIST_TARGET,
+                **row,
+                "artifact": target.artifact,
+                "include-sdist": target.triple == SDIST_TARGET,
             }
-            for entry in base
-            if isinstance(entry, dict)
+            for row, target in zip(rows, TARGETS, strict=True)
         ]
     }
 
 
-def wheel_smoke_matrix() -> dict[str, JsonValue]:
+def wheel_smoke_matrix() -> SmokeMatrix:
     """Release-wheel install smoke (#1545): Linux native exec runners.
 
     Windows wheels skip the exec-bit contract (no Unix modes). macOS wheel
@@ -502,7 +530,7 @@ def wheel_smoke_matrix() -> dict[str, JsonValue]:
     }
 
 
-def static_musl_matrix() -> dict[str, JsonValue]:
+def static_musl_matrix() -> StaticMuslMatrix:
     """Native Linux downloads built apart from the six PyPI wheel targets."""
     return {
         "include": [
@@ -520,17 +548,9 @@ def static_musl_matrix() -> dict[str, JsonValue]:
     }
 
 
-def macos_only(matrix: dict[str, JsonValue]) -> dict[str, JsonValue]:
+def macos_only(rows: list[RowT]) -> list[RowT]:
     """Keep the ``*-apple-darwin`` rows (the notarize_only proof run builds nothing else)."""
-    include = matrix["include"]
-    assert isinstance(include, list)
-    return {
-        "include": [
-            entry
-            for entry in include
-            if isinstance(entry, dict) and str(entry["target"]).endswith("-apple-darwin")
-        ]
-    }
+    return [row for row in rows if row["target"].endswith("-apple-darwin")]
 
 
 def auto_routing(event_name: str, changed_files: str) -> RouteSelection:
@@ -552,14 +572,39 @@ def auto_routing(event_name: str, changed_files: str) -> RouteSelection:
     return selection
 
 
-def _label_names(pull: ApiObject) -> str:
-    raw = pull.get("labels")
-    if not isinstance(raw, list):
+@dataclass(frozen=True)
+class QueuePull:
+    """The queued PR; `labels` is None when GitHub sent no label list."""
+
+    number: int | None
+    base_ref: str | None
+    base_sha: str | None
+    head_sha: str | None
+    labels: tuple[str | None, ...] | None
+
+
+def parse_queue_pull(pull: JsonObject) -> QueuePull:
+    base = pull.child("base")
+    raw_labels = pull.members.get("labels")
+    labels: tuple[str | None, ...] | None = None
+    if isinstance(raw_labels, list):
+        rows = cast(list[object], raw_labels)
+        labels = tuple(parse_object(row).text("name") for row in rows)
+    return QueuePull(
+        number=pull.integer("number"),
+        base_ref=base.text("ref"),
+        base_sha=base.text("sha"),
+        head_sha=pull.child("head").text("sha"),
+        labels=labels,
+    )
+
+
+def _label_names(pull: QueuePull) -> str:
+    if pull.labels is None:
         raise ValueError("missing queue PR labels")
     names: list[str] = []
-    for item in raw:
-        name = as_api_object(item).get("name")
-        if not isinstance(name, str) or not name.strip():
+    for name in pull.labels:
+        if name is None or not name.strip():
             raise ValueError("invalid queue PR label")
         names.append(name)
     return ",".join(names)
@@ -584,15 +629,13 @@ def queue_labels(env: Mapping[str, str]) -> str:
     config = config_from_env(env)
     if not config.token:
         raise ValueError("missing queue token")
-    pull = fetch_repo_json(config, f"pulls/{match[1]}")
-    target = as_api_object(pull.get("base"))
-    if pull.get("number") != int(match[1]) or target.get("ref") != QUEUE_BASE_BRANCH:
+    pull = fetch_repo_json(config, f"pulls/{match[1]}", parse_queue_pull)
+    if pull.number != int(match[1]) or pull.base_ref != QUEUE_BASE_BRANCH:
         raise ValueError("queue PR identity mismatch")
     labels = _label_names(pull)
     # Compare the head from the same API snapshot as the labels against the
     # pull ref fetched before GATE-008, without another mutable lookup.
-    head = as_api_object(pull.get("head"))
-    if target.get("sha") != base or head.get("sha") != fetched_head:
+    if pull.base_sha != base or pull.head_sha != fetched_head:
         return all_labels
     return labels
 
@@ -643,7 +686,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.release:
         build, smoke = release_matrix(), wheel_smoke_matrix()
         if args.macos_only:
-            build, smoke = macos_only(build), macos_only(smoke)
+            build["include"] = macos_only(build["include"])
+            smoke["include"] = macos_only(smoke["include"])
         emit(
             {
                 "build": json.dumps(build, separators=(",", ":")),
@@ -657,7 +701,7 @@ def main(argv: list[str] | None = None) -> int:
         args.pr_labels = queue_labels(env)
     tier = resolve_tier(
         args.event_name,
-        args.dispatch_tier,
+        parse_dispatch_tier(args.dispatch_tier),
         args.pr_labels,
         args.candidate_sha,
         args.event_sha,
