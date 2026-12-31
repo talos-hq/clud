@@ -253,7 +253,7 @@ fn setup_openrouter_yes_without_a_key_fails_with_guidance() {
 // Hermes OpenRouter import: only `clud setup` may read Hermes config or env.
 // ---------------------------------------------------------------------------
 
-const HERMES_CONFIG: &str = "model:\n  default: deepseek/deepseek-v4.1-flash-1017\n  provider: openrouter\n  base_url: ''\nmodel_overrides:\n  openrouter:\n    deepseek/deepseek-v4.1-flash-1017:\n      context_window: 1048576\n    z-ai/glm-5.3-flash:\n      context_window: 200000\n";
+const HERMES_CONFIG: &str = "model:\n  default: deepseek/deepseek-v4.1-flash-1214\n  provider: openrouter\n  base_url: ''\nmodel_overrides:\n  openrouter:\n    deepseek/deepseek-v4.1-flash-1214:\n      context_window: 1048576\n    z-ai/glm-5.3-flash:\n      context_window: 200000\n";
 
 /// Not YAML at all: any parser that touches it fails loudly.
 const INVALID_YAML: &str = "model: [unclosed\n  provider: openrouter\n\t- : : :\n";
@@ -365,7 +365,7 @@ fn setup_dry_run_shows_hermes_openrouter_settings_and_imports_nothing() {
         "{output}"
     );
     assert!(
-        output.contains("deepseek/deepseek-v4.1-flash-1017"),
+        output.contains("deepseek/deepseek-v4.1-flash-1214"),
         "{output}"
     );
     assert!(output.contains("z-ai/glm-5.3-flash"), "{output}");
@@ -429,7 +429,7 @@ fn setup_import_hermes_stores_key_and_prints_metered_warning() {
         .map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned())
         .collect();
     assert!(
-        settings.contains("deepseek/deepseek-v4.1-flash-1017"),
+        settings.contains("deepseek/deepseek-v4.1-flash-1214"),
         "model not imported:\n{settings}"
     );
 }

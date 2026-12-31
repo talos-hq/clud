@@ -698,7 +698,7 @@ mod tests {
     }
 
     /// #2749: a non-interactive OpenRouter setup saves the same default the
-    /// menu would select (DeepSeek V4.1 Flash, 1017 checkpoint).
+    /// menu would select (DeepSeek V4.1 Flash, 1214 checkpoint).
     #[test]
     fn non_interactive_openrouter_setup_saves_the_default_model() {
         let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
@@ -706,11 +706,11 @@ mod tests {
         assert_eq!(default_openrouter_model(root.path(), false, &mut out), 0);
         assert_eq!(
             saved_openrouter_model(root.path()).as_deref(),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         let text = String::from_utf8(out).unwrap();
         assert!(
-            text.contains("model: OpenRouter default set to deepseek/deepseek-v4.1-flash-1017"),
+            text.contains("model: OpenRouter default set to deepseek/deepseek-v4.1-flash-1214"),
             "{text}"
         );
     }
@@ -752,7 +752,7 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(
             text.contains(
-                "model: would set the OpenRouter default to deepseek/deepseek-v4.1-flash-1017"
+                "model: would set the OpenRouter default to deepseek/deepseek-v4.1-flash-1214"
             ),
             "{text}"
         );

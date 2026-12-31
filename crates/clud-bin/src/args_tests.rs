@@ -1833,7 +1833,7 @@ fn with_no_model_flag_the_boundary_is_the_previous_model_selection() {
     // #3252: bare --openrouter defaults to DeepSeek.
     assert_eq!(
         args.model_allowlist(),
-        vec!["deepseek/deepseek-v4.1-flash-1017".to_string()]
+        vec!["deepseek/deepseek-v4.1-flash-1214".to_string()]
     );
     assert!(args.model_pin_is_from_previous_selection());
     // A selection with no wire id falls back to its CLI id.
@@ -1983,7 +1983,7 @@ fn the_equals_form_of_an_inline_key_matches_the_space_form() {
 #[test]
 fn flags_glued_to_values_by_unicode_spaces_parse_like_real_spaces() {
     let key = "sk-or-v1-0123456789abcdef0123456789abcdef";
-    let model = "deepseek/deepseek-v4.1-flash-1017";
+    let model = "deepseek/deepseek-v4.1-flash-1214";
     for space in ["\u{a0}", "\u{202f}", "\u{2009}"] {
         let provider = format!("--openrouter{space}{key}");
         let model_flag = format!("--model{space}{model}");

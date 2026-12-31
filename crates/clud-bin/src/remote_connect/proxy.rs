@@ -572,7 +572,7 @@ mod tests {
         let deepseek = SessionProxy::new(
             "https://clud.bot",
             BEARER,
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
         )
         .unwrap();
         let env: BTreeMap<_, _> = deepseek
@@ -645,7 +645,7 @@ mod tests {
         let padded = SessionProxy::new(
             "https://clud.bot",
             BEARER,
-            "  deepseek/deepseek-v4.1-flash-1017  ",
+            "  deepseek/deepseek-v4.1-flash-1214  ",
         )
         .unwrap();
         let padded_env: BTreeMap<_, _> = padded
@@ -654,7 +654,7 @@ mod tests {
             .collect();
         assert_eq!(
             padded_env.get("ANTHROPIC_MODEL").map(String::as_str),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         assert_eq!(
             padded_env
@@ -698,7 +698,7 @@ mod tests {
         let deepseek = SessionProxy::new(
             "https://clud.bot",
             BEARER,
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
         )
         .unwrap();
         let env: BTreeMap<_, _> = deepseek
@@ -780,7 +780,7 @@ mod tests {
             SessionProxy::new(
                 "https://clud.bot",
                 BEARER,
-                "deepseek/deepseek-v4.1-flash-1017",
+                "deepseek/deepseek-v4.1-flash-1214",
             )
             .unwrap()
         };
@@ -834,14 +834,14 @@ mod tests {
         let mut exact = Args::parse_from([
             "clud",
             "--model",
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "-p",
             "hi",
         ]);
         configure_for(&mut exact, proxy()).unwrap();
         assert_eq!(
             exact.model.as_deref(),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
 
         // #3150: OpenRouter routing modifier suffixes resolve the base window.
@@ -849,7 +849,7 @@ mod tests {
         let nitro = SessionProxy::new(
             "https://clud.bot",
             BEARER,
-            "deepseek/deepseek-v4.1-flash-1017:nitro",
+            "deepseek/deepseek-v4.1-flash-1214:nitro",
         )
         .unwrap();
         let nitro_env: BTreeMap<_, _> = nitro
@@ -898,7 +898,7 @@ mod tests {
             SessionProxy::new(
                 "https://clud.bot",
                 BEARER,
-                "deepseek/deepseek-v4.1-flash-1017",
+                "deepseek/deepseek-v4.1-flash-1214",
             )
             .unwrap()
         };
@@ -910,7 +910,7 @@ mod tests {
         assert_eq!(cli.provider, Some(ModelProvider::Claude));
         assert_eq!(
             cli.model.as_deref(),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         assert!(
             !cli.passthrough
@@ -986,6 +986,6 @@ mod tests {
             "https://clud.bot/api/proxy/v1"
         );
         assert_eq!(parsed.provider.clud.options.api_key, BEARER);
-        assert_eq!(parsed.model, "clud/deepseek/deepseek-v4.1-flash-1017");
+        assert_eq!(parsed.model, "clud/deepseek/deepseek-v4.1-flash-1214");
     }
 }

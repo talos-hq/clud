@@ -2,7 +2,7 @@
 
 Verifies:
 1. Inside a simulated `clud remote` `SessionProxy` environment with a DeepSeek
-   proxy model (`deepseek/deepseek-v4.1-flash-1017`), `CLUD_CLAUDE_JS_FALLBACK=1`
+   proxy model (`deepseek/deepseek-v4.1-flash-1214`), `CLUD_CLAUDE_JS_FALLBACK=1`
    launches the pinned pure-JS fallback wrapper (bypassing a native `claude` on
    PATH), passes `--setting-sources user`, scrubs ambient credentials, and
    delivers a real proxied Messages API response + tool cycle.
@@ -50,7 +50,7 @@ pytestmark = pytest.mark.integration
 
 _TIMEOUT = 60
 _BEARER = "ct_remote_fallback_test_bearer_1234567890"
-_MODEL = "deepseek/deepseek-v4.1-flash-1017"
+_MODEL = "deepseek/deepseek-v4.1-flash-1214"
 
 
 def _sse_block(block: dict, stop_reason: str, model: str) -> bytes:

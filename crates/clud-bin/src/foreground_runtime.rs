@@ -2266,14 +2266,14 @@ pub(crate) mod tests {
             "--append-system-prompt".into(),
             prompt.clone(),
             "--model".into(),
-            "deepseek/deepseek-v4.1-flash-1017".into(),
+            "deepseek/deepseek-v4.1-flash-1214".into(),
         ];
         spill_system_prompt_for_batch_wrapper(&mut command, || Some(fixture.path().to_owned()));
         assert_eq!(command[1], "--append-system-prompt-file");
         assert_eq!(std::fs::read_to_string(&command[2]).unwrap(), prompt);
         assert_eq!(
             &command[3..],
-            ["--model", "deepseek/deepseek-v4.1-flash-1017"]
+            ["--model", "deepseek/deepseek-v4.1-flash-1214"]
         );
     }
 
@@ -3896,27 +3896,27 @@ pub(crate) mod tests {
         assert_eq!(lookup(&child, "OPENROUTER_API_KEY"), None);
         assert_eq!(
             lookup(&child, "ANTHROPIC_MODEL"),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         assert_eq!(
             lookup(&child, "ANTHROPIC_DEFAULT_OPUS_MODEL"),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         assert_eq!(
             lookup(&child, "ANTHROPIC_DEFAULT_SONNET_MODEL"),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         assert_eq!(
             lookup(&child, "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         assert_eq!(
             lookup(&child, "CLAUDE_CODE_SUBAGENT_MODEL"),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         assert_eq!(
             lookup(&child, "ANTHROPIC_DEFAULT_FABLE_MODEL"),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         assert_eq!(
             lookup(&child, "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"),
@@ -4009,7 +4009,7 @@ pub(crate) mod tests {
             ),
             (
                 "CLUD_REMOTE_PROXY_MODEL".to_string(),
-                "  deepseek/deepseek-v4.1-flash-1017  ".to_string(),
+                "  deepseek/deepseek-v4.1-flash-1214  ".to_string(),
             ),
         ];
         // Pure helper ignores process env and classifies native Claude as Native.
@@ -4019,7 +4019,7 @@ pub(crate) mod tests {
         assert_eq!(proxy_facts.route, Route::Direct);
         assert_eq!(
             proxy_facts.wire_model.as_deref(),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         let preview = proxy_facts.preview(&proxy_ambient);
         assert_eq!(preview.max_context_tokens.value, Some(1_048_576));

@@ -898,7 +898,7 @@ def test_openrouter_grind_dry_run_is_one_credential_free_claude_session() -> Non
     assert data["provider_source"] == "cli"
     selection = data["model_selection"]
     assert selection["provider"] == "openrouter"
-    assert selection["wire_model"] == "deepseek/deepseek-v4.1-flash-1017"
+    assert selection["wire_model"] == "deepseek/deepseek-v4.1-flash-1214"
     assert selection["model_source"]
     assert selection["wire_model"] in data["allowed_models"]
     assert data["command"][-1] == f"/grind {url}"
@@ -939,7 +939,7 @@ def test_a_fresh_openrouter_grind_launch_is_pinned_to_its_resolved_model() -> No
     assert fresh.returncode == 0, fresh.stderr
     data = json.loads(fresh.stdout)
     assert data["model_selection"]["model_source"] == "server_default"
-    assert data["allowed_models"] == ["deepseek/deepseek-v4.1-flash-1017"]
+    assert data["allowed_models"] == ["deepseek/deepseek-v4.1-flash-1214"]
     assert data["pinned_from_previous_selection"] is True
     pinned = _run(
         "--dry-run", "--openrouter", "--model", "~anthropic/claude-haiku-latest", "grind", url
@@ -1057,7 +1057,7 @@ def test_dry_run_exposes_the_resolved_route() -> None:
     route = _dry_run_route("--openrouter")["route"]
     assert route["backend"] == "direct"
     assert route["provider"] == "openrouter"
-    assert route["slots"]["main"]["wire_id"] == "deepseek/deepseek-v4.1-flash-1017"
+    assert route["slots"]["main"]["wire_id"] == "deepseek/deepseek-v4.1-flash-1214"
     # The served datasheet window for the default DeepSeek OpenRouter model (#3252).
     assert route["context"]["max_tokens"] == 1048576
     assert "per_turn_capability" in route["effort"]
@@ -1351,7 +1351,7 @@ def test_dry_run_openrouter_is_keyless_and_uses_stable_provider_identity() -> No
     assert data["effective_harness"] == "claude"
     assert data["model_selection"]["provider"] == "openrouter"
     assert data["model_selection"]["model"] == "openrouter-deepseek-flash"
-    assert data["model_selection"]["wire_model"] == "deepseek/deepseek-v4.1-flash-1017"
+    assert data["model_selection"]["wire_model"] == "deepseek/deepseek-v4.1-flash-1214"
     assert "sk-or-" not in result.stdout
     assert "sk-or-" not in result.stderr
 

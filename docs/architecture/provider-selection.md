@@ -264,7 +264,7 @@ flag because Claude settings do not accept it.
   selections replace only their corresponding child-profile values.
 - Direct OpenRouter uses the Claude harness with
   `openrouter-deepseek-flash` as its reviewed clud profile and
-  `deepseek/deepseek-v4.1-flash-1017` as the default wire ID (configurable via
+  `deepseek/deepseek-v4.1-flash-1214` as the default wire ID (configurable via
   the `openrouter` section in `server-settings.json`, #3252). All unconstrained
   Claude Code slots (`opus`, `sonnet`, `haiku`, `subagent`, `fable`) default to
   the resolved OpenRouter model rather than Anthropic Opus/Sonnet aliases.
@@ -319,7 +319,7 @@ remains the frontend and receives the resolved main-model wire ID through its
 `--model` argument. Selection has three supported entry points:
 
 1. `clud --openrouter` resolves the served/reviewed DeepSeek default
-   (`deepseek/deepseek-v4.1-flash-1017`, `openrouter-deepseek-flash`) across
+   (`deepseek/deepseek-v4.1-flash-1214`, `openrouter-deepseek-flash`) across
    the main and subagent/role slots (#3252).
 2. `clud --openrouter --model <wire-id>` pins any explicit OpenRouter alias or
    catalog slug before launch. Unknown full IDs pass through losslessly because

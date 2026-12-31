@@ -88,7 +88,7 @@ registry whenever extending `clud`; omitting one causes silent misbehavior
   `--dry-run` (DD-005, [`launch-plan.md`](launch-plan.md)).
 - **Unknown flag passthrough:** unrelated flags forward unchanged; near misses fail
   with clap suggestions; `--` escapes explicitly.
-- **OpenRouter:** defaults to DeepSeek (`deepseek/deepseek-v4.1-flash-1017`, DD-249);
+- **OpenRouter:** defaults to DeepSeek (`deepseek/deepseek-v4.1-flash-1214`, DD-249);
   live gateway discovery adds rows to Claude Code's `/model` picker (DD-054,
   [`provider-selection.md`](provider-selection.md)).
 

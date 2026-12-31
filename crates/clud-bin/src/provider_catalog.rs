@@ -332,7 +332,7 @@ pub const MODELS: &[CatalogModel] = &[
     CatalogModel {
         cli_id: "openrouter-deepseek-flash",
         provider: ModelProvider::OpenRouter,
-        wire_id: "deepseek/deepseek-v4.1-flash-1017",
+        wire_id: "deepseek/deepseek-v4.1-flash-1214",
         // Default reviewed OpenRouter row (#3252): routes bare `--openrouter`
         // to DeepSeek rather than expensive Anthropic Opus/Sonnet aliases.
         // Context window comes from server-settings `model_contexts` (1M).
@@ -2270,7 +2270,7 @@ mod tests {
         );
         assert_eq!(
             selection.wire_model.as_deref(),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         assert_eq!(ModelProvider::OpenRouter.wire_prefixes(), &[] as &[&str]);
         assert_eq!(
@@ -2279,7 +2279,7 @@ mod tests {
             "an Anthropic-owned wire alias must not imply the OpenRouter gateway"
         );
         assert_eq!(
-            infer_provider("deepseek/deepseek-v4.1-flash-1017"),
+            infer_provider("deepseek/deepseek-v4.1-flash-1214"),
             None,
             "an OpenRouter DeepSeek wire slug must not imply the OpenRouter gateway without --openrouter"
         );

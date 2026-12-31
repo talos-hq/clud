@@ -1,7 +1,7 @@
 use super::*;
 use std::path::Path;
 
-const REAL_SHAPE: &str = "model:\n  default: deepseek/deepseek-v4.1-flash-1017\n  provider: openrouter\n  base_url: ''\nmodel_overrides:\n  openrouter:\n    deepseek/deepseek-v4.1-flash:\n      context_window: 1048576\n    deepseek/deepseek-v4.1-flash-1017:\n      context_window: 1048576\n";
+const REAL_SHAPE: &str = "model:\n  default: deepseek/deepseek-v4.1-flash-1214\n  provider: openrouter\n  base_url: ''\nmodel_overrides:\n  openrouter:\n    deepseek/deepseek-v4.1-flash:\n      context_window: 1048576\n    deepseek/deepseek-v4.1-flash-1214:\n      context_window: 1048576\n";
 
 fn fake_key() -> String {
     format!("{}{}", "sk-or-v1-", "0123456789abcdef".repeat(4))
@@ -29,7 +29,7 @@ fn empty_base_url_means_the_openrouter_default() {
     assert_eq!(
         found.models,
         [
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "deepseek/deepseek-v4.1-flash"
         ]
     );
@@ -128,7 +128,7 @@ fn sample(with_key: bool) -> Found {
     Found {
         path: Path::new("/h/.hermes/config.yaml").into(),
         base_url: OPENROUTER_DEFAULT_BASE_URL.into(),
-        models: vec!["deepseek/deepseek-v4.1-flash-1017".into()],
+        models: vec!["deepseek/deepseek-v4.1-flash-1214".into()],
         key: with_key.then(|| ("OPENROUTER_API_KEY (environment)".into(), fake_key())),
     }
 }

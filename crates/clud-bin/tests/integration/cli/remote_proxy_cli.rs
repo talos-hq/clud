@@ -76,7 +76,7 @@ fn remote_proxy_launch_uses_session_bearer_without_local_provider_credentials() 
 
 /// #3141: `--dry-run` and real child launches inside a remote proxy session
 /// must report and propagate the served context window for the proxy model
-/// (`deepseek/deepseek-v4.1-flash-1017`), matching `clud --openrouter`.
+/// (`deepseek/deepseek-v4.1-flash-1214`), matching `clud --openrouter`.
 #[test]
 fn remote_proxy_dry_run_reports_deepseek_context_window() {
     let root = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
@@ -243,7 +243,7 @@ fn deepseek_proxy_env(
         ),
         (
             "CLUD_REMOTE_PROXY_MODEL",
-            "deepseek/deepseek-v4.1-flash-1017".into(),
+            "deepseek/deepseek-v4.1-flash-1214".into(),
         ),
         (
             "CLAUDE_CONFIG_DIR",
