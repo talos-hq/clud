@@ -21,6 +21,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict, cast
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -84,6 +85,38 @@ def is_zero_step_provisioning_cancellation(
     return _matches_provisioning_annotations(annotations)
 
 
+_MAC_PROBE = "Public released native install on macos-15"
+_AGGREGATE = "Installer acceptance aggregate"
+_COVERAGE = "Reject missing, skipped, or failed coverage"
+_FAILED = "failure"
+
+
+class _Step(TypedDict, total=False):
+    name: str
+    conclusion: str | None
+
+
+class _Job(_Step, total=False):
+    steps: list[_Step]
+
+
+def _dependent_coverage(job: _Job, provisioning: list[str]) -> bool:
+    """The coverage step checks the Mac result before examining evidence.
+
+    A missing Mac necessarily fails this step. A second attempt must still
+    pass the whole matrix and aggregate. Setup and download failures stand.
+    """
+    parent, _, leaf = str(job.get("name") or "").rpartition(" / ")
+    if not parent or leaf != _AGGREGATE or job.get("conclusion") != _FAILED:
+        return False
+    if f"{parent} / {_MAC_PROBE}" not in provisioning:
+        return False
+    failures = [
+        step.get("name") for step in job.get("steps") or [] if step.get("conclusion") == _FAILED
+    ]
+    return failures == [_COVERAGE]
+
+
 def classify_jobs(
     jobs: list[dict],
     *,
@@ -92,7 +125,7 @@ def classify_jobs(
 ) -> ProvisioningDiagnosis:
     """Partition non-passing jobs into zero-step provisioning cancellations vs real failures."""
     provisioning: list[str] = []
-    real: list[str] = []
+    failed: list[_Job] = []
     ann_map = annotations_by_job_id or {}
     for job in jobs:
         name = str(job.get("name") or "")
@@ -106,7 +139,13 @@ def classify_jobs(
         if is_zero_step_provisioning_cancellation(job, annotations):
             provisioning.append(name)
         else:
-            real.append(f"{name} ({conclusion})")
+            failed.append(cast(_Job, job))
+    # The API may return the aggregate before the unassigned host.
+    real = [
+        f"{job.get('name') or ''} ({job.get('conclusion')})"
+        for job in failed
+        if not _dependent_coverage(job, provisioning)
+    ]
     return ProvisioningDiagnosis(
         provisioning_cancellations=tuple(provisioning),
         real_failures=tuple(real),

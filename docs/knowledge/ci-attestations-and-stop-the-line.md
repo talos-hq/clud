@@ -62,6 +62,13 @@ testing the packages we distribute.
   `uv run --isolated --no-project --python 3.11 --with pytest==9.0.3 --with running-process==4.10.1 --with PyYAML==6.0.3 python -m pytest -q`.
   After public asset verification, use [immutable recovery](../architecture/ci.md)
   for acceptance-only fixes. Keep the tag, original run and artifact identities.
+- [2.8.96 recovery](https://github.com/talos-hq/clud/actions/runs/52966812366/job/164030456263)
+  reported a zero-step Mac cancellation and then failed the aggregate on
+  `PUBLIC_HOST_MACOS=abandoned`. Counting both as independent errors prevented
+  the bounded retry and rolled GitHub and Pages back after PyPI publication.
+  Pair the dependent coverage step with its own missing Mac before deciding.
+  A retry still has to pass every host and the aggregate. Recheck the saved
+  prerelease IDs and all PyPI digests before resuming after a rollback.
 - Checking only the job that failed first left later packaging gates untested.
   A second blind spot was checking DWARF alone. The macOS ARM wheel still
   held 209,072 local symbols alongside its separate dSYM.
