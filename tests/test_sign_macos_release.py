@@ -418,7 +418,8 @@ def test_release_packages_and_gates_the_stapled_macos_installer() -> None:
     # The offline gate step itself receives no Apple secrets in env.
     gate_step = attest.split(
         "- name: Stapled disk image and app pass Gatekeeper offline and install clud\n", 1
-    )[1].split("\n      - uses:", 1)[0]
+    )[1].split("\n      - name:", 1)[0]
+    assert attest.index("ci.macos_package gate") < attest.index("ci.sign_macos_release smoke")
     assert "secrets." not in gate_step
     for name in (*sign.CERT_SECRETS, *sign.NOTARY_SECRETS):
         assert f"{name}: ${{{{ secrets.{name} }}}}" in attest

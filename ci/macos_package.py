@@ -28,9 +28,10 @@ Release's ``macos-release-attest`` job after wheel notarization:
 
 ``gate --dir macos-installer --version X`` runs on the same hosted Mac
 with Apple's ticket service blocked (``/etc/hosts``) and the files
-quarantined as a browser would. A negative control proves the block works:
-the bare universal binary, which carries no ticket, must *not* assess as
-notarized. The stapled image and app must, the helper must be the exact
+quarantined as a browser would. Before stapling, test the newly notarized
+bare helper offline. During installation, use an independent pinned binary
+whose ticket the packaging Mac has never handled. It must be rejected
+offline and accepted online. The stapled image and app must, the helper must be the exact
 universal binary, and the helper must install
 with ``--installer --install-current --yes`` and resolve by name in a fresh
 login shell.
@@ -40,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import plistlib
@@ -54,6 +56,7 @@ from pathlib import Path
 
 from ci import process
 from ci.ci_types import EnvDict, StrBytesMap
+from ci.public_release import public_bytes
 from ci.sign_macos_release import (
     NOTARIZED_SOURCE,
     NotaryConfig,
@@ -294,6 +297,9 @@ def notarize_app(app: Path, notary: NotaryConfig, scratch: Path) -> None:
     upload = scratch / "install-clud-app.zip"
     _require(ditto_command(app, upload), "ditto")
     submit_for_notarization(upload, notary, APP_NAME, _quiet_notary)
+    # The app ticket covers the nested helper too. After stapling, this
+    # Mac can know its ticket even when the network block is effective.
+    check_before_stapling(app / "Contents" / "Helpers" / "clud")
     staple(app)
 
 
@@ -322,13 +328,18 @@ def build_dmg(app: Path, output: Path, version: str, scratch: Path) -> None:
     )
 
 
-def assess(target: Path, *args: str) -> str:
-    spctl_res = _quiet(
+def assessment(target: Path, *args: str) -> QuietOutput:
+    result = _quiet(
         ["spctl", "--assess", "--ignore-cache", "--no-cache", *args, "-vv", str(target)],
         timeout=300,
     )
-    code, verdict = spctl_res.returncode, spctl_res.output
-    print(f"spctl {target.name}: {verdict.strip()}")
+    print(f"spctl {target.name} (exit {result.returncode}): {result.output.strip()}")
+    return result
+
+
+def assess(target: Path, *args: str) -> str:
+    result = assessment(target, *args)
+    code, verdict = result.returncode, result.output
     return verdict if code == 0 else ""
 
 
@@ -378,10 +389,7 @@ def hosts_lines() -> str:
 TICKET_DAEMONS = ("syspolicyd", "cloudd")
 
 
-@contextlib.contextmanager
-def ticket_service_blocked():
-    """Make Gatekeeper's ticket lookup unreachable, and prove it is."""
-    _require(["sudo", "tee", "-a", "/etc/hosts"], "block hosts", input=hosts_lines())
+def refresh_ticket_lookup() -> None:
     _quiet(["sudo", "dscacheutil", "-flushcache"])
     _quiet(["sudo", "killall", "-HUP", "mDNSResponder"])
     # The ticket lookup goes through CloudKit daemons whose connections,
@@ -390,6 +398,13 @@ def ticket_service_blocked():
     # this the negative control saw a notarized verdict on an arm64 runner.
     for daemon in TICKET_DAEMONS:
         _quiet(["sudo", "killall", "-9", daemon])
+
+
+@contextlib.contextmanager
+def ticket_service_blocked():
+    """Make Gatekeeper's ticket lookup unreachable, and prove it is."""
+    _require(["sudo", "tee", "-a", "/etc/hosts"], "block hosts", input=hosts_lines())
+    refresh_ticket_lookup()
     try:
         for host in TICKET_HOSTS:
             addresses = {info[4][0] for info in socket.getaddrinfo(host, 443)}
@@ -398,7 +413,7 @@ def ticket_service_blocked():
         yield
     finally:
         _quiet(["sudo", "sed", "-i", "", f"/{HOSTS_MARKER}/d", "/etc/hosts"])
-        _quiet(["sudo", "dscacheutil", "-flushcache"])
+        refresh_ticket_lookup()
 
 
 def installer_env(home: Path) -> EnvDict:
@@ -459,6 +474,48 @@ def install_from_app(clud: Path, version: str, home: Path) -> None:
     print(f"installed from {APP_NAME} and resolved by name: {lookup.split()[-1]}")
 
 
+def require_rejection(control: Path) -> None:
+    result = assessment(control, "--type", "install")
+    if (
+        result.returncode != 3
+        or "rejected" not in result.output
+        or NOTARIZED_SOURCE in result.output
+    ):
+        raise SigningError(
+            f"offline simulation ineffective: expected policy rejection for {control.name}"
+        )
+
+
+def require_online_control(control: Path) -> None:
+    if NOTARIZED_SOURCE not in assess(control, "--type", "install"):
+        raise SigningError(f"control {control.name} failed online after restoring ticket lookup")
+
+
+def check_before_stapling(helper: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="clud-cold-") as scratch:
+        control = Path(scratch) / "bare-candidate"
+        shutil.copy2(helper, control)
+        quarantine(control)
+        with ticket_service_blocked():
+            require_rejection(control)
+
+
+def independent_control(directory: Path) -> Path:
+    # Use a different release from both the candidate and the rehearsal
+    # fixture. Never execute this file or include it in the published assets.
+    path = directory / universal_name("2.8.78")
+    data = public_bytes(f"https://github.com/talos-hq/clud/releases/download/2.8.78/{path.name}")
+    if (
+        hashlib.sha256(data).hexdigest()
+        != "1de3e504243f47504a8d2dc713fe0ffa56bdc31838c67ea4369b937b642ef4ce"
+    ):
+        raise SigningError("unexpected independent Gatekeeper control digest")
+    path.write_bytes(data)
+    path.chmod(0o755)
+    quarantine(path)
+    return path
+
+
 def gate(directory: Path, version: str) -> None:
     with tempfile.TemporaryDirectory(prefix="clud-macgate-") as scratch_dir:
         scratch = Path(scratch_dir)
@@ -470,14 +527,9 @@ def gate(directory: Path, version: str) -> None:
             quarantine(path)
         if lipo_archs(bare) != set(UNIVERSAL_ARCHS):
             raise SigningError(f"{bare.name} is not universal")
+        control = independent_control(scratch)
         with ticket_service_blocked():
-            # Negative control (and the RED of #2863): a bare binary carries
-            # no ticket, so offline it must not assess as notarized.
-            if NOTARIZED_SOURCE in assess(bare, "--type", "install"):
-                raise SigningError(
-                    "offline simulation ineffective: the bare binary still "
-                    "assessed as notarized (cached ticket or online lookup)"
-                )
+            require_rejection(control)
             if NOTARIZED_SOURCE not in assess(
                 dmg, "--type", "open", "--context", "context:primary-signature"
             ):
@@ -501,6 +553,7 @@ def gate(directory: Path, version: str) -> None:
                 gate_mounted(mount, version, bare)
             finally:
                 _quiet(["hdiutil", "detach", "-force", str(mount)])
+        require_online_control(control)
     if NOTARIZED_SOURCE not in assess(
         directory / dmg_name(version), "--type", "open", "--context", "context:primary-signature"
     ):

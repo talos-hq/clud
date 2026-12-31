@@ -57,6 +57,8 @@ run. Never use one as a diagnostic probe.
 - **Offline Gatekeeper** — For changes to the macOS installer gate, check
   the hosted macOS unit job's rehearsal of the pinned reference DMG before
   merging. It must reject the bare control and install the stapled helper.
+  Check both the pre-stapling control and the independent offline/online
+  control. A clean Mac alone cannot simulate packaging on a warm Mac.
   Never run the ticket service block on a workstation.
 - **External gate** — Record the exact job URL and missing evidence. If an
   external prerequisite blocks verification, report it and stop before

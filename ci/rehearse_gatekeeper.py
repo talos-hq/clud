@@ -30,6 +30,12 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="gatekeeper-reference-") as scratch:
         directory = Path(scratch)
         fetch_reference(directory)
+        candidate = directory / macos_package.universal_name(VERSION)
+        candidate.chmod(0o755)
+        macos_package.check_before_stapling(candidate)
+        # Reproduce the known-ticket state on the packaging Mac. A second
+        # offline check must still have an independent negative control.
+        macos_package.require_online_control(candidate)
         macos_package.gate(directory, VERSION)
 
 
