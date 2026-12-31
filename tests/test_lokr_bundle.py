@@ -55,6 +55,6 @@ def test_cargo_lock_unifies_lokr_and_clud_on_single_kernal_api_with_paste_suppor
         f"kernal-api >= 0.1.50 required for gfx-egui clipboard paste, found {kernal_versions[0]}"
     )
     assert len(lokr_versions) == 1, f"expected single lokr in Cargo.lock, found {lokr_versions}"
-    assert _semver(lokr_versions[0]) >= _Semver(0, 1, 6), (
-        f"lokr >= 0.1.6 required for clipboard paste support, found {lokr_versions[0]}"
+    assert _semver(lokr_versions[0]) >= _Semver(0, 1, 7), (
+        f"lokr >= 0.1.7 required for prompt input fixes (#3599), found {lokr_versions[0]}"
     )

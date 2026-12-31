@@ -12,9 +12,28 @@ pub(super) const PROMPT_TIMEOUT_ENV: &str = "CLUD_SECRET_PROMPT_TIMEOUT_SECS";
 
 /// The prompt deadline, honoring a positive [`PROMPT_TIMEOUT_ENV`].
 pub(super) fn prompt_timeout() -> Duration {
-    std::env::var(PROMPT_TIMEOUT_ENV)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
+    prompt_timeout_from_str(
+        crate::env::EnvKey::CludSecretPromptTimeoutSecs
+            .var()
+            .ok()
+            .as_deref(),
+    )
+}
+
+pub(super) fn prompt_timeout_for(env: Option<&[(String, String)]>) -> Duration {
+    match env {
+        Some(entries) => prompt_timeout_from_str(
+            entries
+                .iter()
+                .rfind(|(k, _)| crate::env::env_key_eq(k, PROMPT_TIMEOUT_ENV))
+                .map(|(_, v)| v.as_str()),
+        ),
+        None => prompt_timeout(),
+    }
+}
+
+fn prompt_timeout_from_str(raw: Option<&str>) -> Duration {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|secs| *secs > 0)
         .map_or(PROMPT_TIMEOUT, Duration::from_secs)
 }
@@ -153,8 +172,22 @@ pub fn run_embedded(args: &[String]) -> i32 {
 /// Resolve the prompt engine: a test fixture under `CLUD_TEST_LOKR_BINARY`,
 /// or `clud` itself via the linked `lokr` library (#3103).
 pub(super) fn locate() -> Result<(PathBuf, Source), Failure> {
+    locate_for(None)
+}
+
+pub(super) fn locate_for(env: Option<&[(String, String)]>) -> Result<(PathBuf, Source), Failure> {
     if super::test_mode() {
-        return std::env::var_os("CLUD_TEST_LOKR_BINARY")
+        let fixture = match env {
+            Some(entries) => entries
+                .iter()
+                .rfind(|(k, _)| {
+                    crate::env::env_key_eq(k, crate::env::EnvKey::CludTestLokrBinary.name())
+                })
+                .map(|(_, v)| std::ffi::OsString::from(v)),
+            None => crate::env::EnvKey::CludTestLokrBinary.get_os(),
+        };
+        return fixture
+            .filter(|v| !v.is_empty())
             .map(|path| (PathBuf::from(path), Source::Fixture))
             .ok_or(Failure::Unavailable);
     }
@@ -167,7 +200,11 @@ pub(super) fn locate() -> Result<(PathBuf, Source), Failure> {
 
 /// Command prefix that runs the linked `lokr` (or test fixture) with subcommand arguments.
 pub(super) fn command_prefix() -> Result<Vec<String>, Failure> {
-    let (binary, source) = locate()?;
+    command_prefix_for(None)
+}
+
+pub(super) fn command_prefix_for(env: Option<&[(String, String)]>) -> Result<Vec<String>, Failure> {
+    let (binary, source) = locate_for(env)?;
     let mut prefix = vec![binary.to_string_lossy().into_owned()];
     if source == Source::Embedded {
         prefix.push("secrets-lokr".into());
@@ -345,6 +382,9 @@ pub(super) fn request_within(options: &Options, timeout: Duration) -> Result<(),
         address_space_limit_bytes: None,
     });
     process.start().map_err(|_| Failure::Unavailable)?;
+    if let Some(pid) = process.pid() {
+        crate::platform::lokr_session::allow_foreground(pid);
+    }
     // lokr reads the controlling terminal, never the agent's stdin.
     process.write_stdin(b"").map_err(|_| Failure::Sink)?;
     let started = Instant::now();
@@ -423,11 +463,11 @@ mod tests {
             3,
             "expected linked lokr semver X.Y.Z, got {version:?}"
         );
-        // #3328: lokr 0.1.6+ brings kernal-api 0.1.50 clipboard paste support
-        // (Ctrl/Cmd+V, Shift+Insert, and right-click Paste context menu).
+        // #3599: lokr 0.1.7+ brings cross-platform focus/input fixes and
+        // static-musl Wayland 4-level XKB fallback (forge-ci/kernal-api#799).
         assert!(
-            (parts[0], parts[1], parts[2]) >= (0, 1, 6),
-            "expected linked lokr >= 0.1.6 for clipboard paste support, got {version:?}"
+            (parts[0], parts[1], parts[2]) >= (0, 1, 7),
+            "expected linked lokr >= 0.1.7 for cross-platform prompt input fixes, got {version:?}"
         );
         assert!(elevation_supported());
         assert!(preview().contains(&version));

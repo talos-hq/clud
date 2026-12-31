@@ -206,6 +206,14 @@ fn command_for_suspended_spawn(argv: &[String]) -> std::io::Result<Command> {
     }
 }
 
+/// Build an argv `Command` configuration handed to `running_process::spawn*`.
+pub(super) fn build_argv_command(program: &str, args: &[String], extra_args: &[&str]) -> Command {
+    // running-process: command-builder
+    let mut command = Command::new(program);
+    command.args(args).args(extra_args);
+    command
+}
+
 /// The `cmd.exe` shell command that launches `argv`, when `argv[0]` is a
 /// `.cmd` / `.bat` wrapper (issue #59); `None` for a native executable.
 pub fn batch_shell_command(argv: &[String]) -> Option<String> {

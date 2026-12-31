@@ -118,7 +118,10 @@ So `clud sudo` is the parent of every sudo it runs.
    Fallback order (section 5.4): when lokr reports no window and no terminal
    is possible, or cannot be started, Linux uses the executable named by
    `SUDO_ASKPASS`, reading one line from its stdout into memory (`Just this
-   once` only); otherwise clud exits 5 naming what is missing.
+   once` only); otherwise clud exits 5 naming what is missing. Setting
+   `CLUD_SUDO_PROMPT=askpass` bypasses `lokr` and invokes `SUDO_ASKPASS`
+   directly on Linux (failing closed with exit 5 if `SUDO_ASKPASS` does not
+   point to an existing absolute executable file).
 4. clud runs `sudo -n <command>`, inheriting stdin and relaying output line
    by line. If sudo keeps no ticket (`timestamp_timeout=0`), clud runs
    `sudo -S -p '' <command>` with the password as the only stdin line instead,
