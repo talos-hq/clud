@@ -9433,6 +9433,8 @@ release, and it only changes when the `mcp` pin does.
 
 **Status:** Accepted (#3252). Extends [DD-054](#dd-054-the-model-picker-belongs-to-the-harness-and-discovery-only-adds-rows) and [DD-072](#dd-072-server-side-settings-are-one-baked-in-json-document-with-per-section-last-known-good).
 
+**Update (2026-12-31):** the default checkpoint is now `deepseek/deepseek-v4.1-flash-1214`; the `-1017` IDs below are the original choice.
+
 **Context:** `clud setup` and `clud.bot` already default OpenRouter to DeepSeek (`deepseek/deepseek-v4.1-flash-1017`), but bare `clud --openrouter` fell back to `openrouter-claude-sonnet` (`~anthropic/claude-sonnet-latest`) in `provider_catalog.rs` and kept an Anthropic `role_models` table (`~anthropic/claude-opus-latest`, `~anthropic/claude-sonnet-latest`, `~anthropic/claude-haiku-latest`, `~anthropic/claude-fable-latest`) in `provider_registry.rs`. As a result, bare `--openrouter` launches and Claude Code subagent/opus slots silently routed to expensive flagship Anthropic Opus models. Separately, fresh Claude Code installs lacking `"hasCompletedOnboarding": true` in `~/.claude.json` prompted users to log into an Anthropic account even when launching through `--openrouter` or another non-Claude provider.
 
 **Decision:**

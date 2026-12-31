@@ -12,7 +12,7 @@ import pytest
 from ci.ci_types import StrMap
 from tests.harness.harness import Harness
 
-MODEL = "deepseek/deepseek-v4.1-flash-1017"
+MODEL = "deepseek/deepseek-v4.1-flash-1214"
 PROMPT = "Return the fixed inventory audit completion marker."
 LEGACY = {
     "grind-gate": (

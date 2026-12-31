@@ -680,7 +680,7 @@ mod tests {
             cmd_path.to_string_lossy().into_owned(),
             "--mcp-config={\"mcpServers\":{}}".into(),
             "--model".into(),
-            "deepseek/deepseek-v4.1-flash-1017".into(),
+            "deepseek/deepseek-v4.1-flash-1214".into(),
         ];
         let prepared = super::prepare_batch_pty_command_with(
             argv,
@@ -694,7 +694,7 @@ mod tests {
             [
                 "--mcp-config={\"mcpServers\":{}}",
                 "--model",
-                "deepseek/deepseek-v4.1-flash-1017"
+                "deepseek/deepseek-v4.1-flash-1214"
             ]
         );
     }

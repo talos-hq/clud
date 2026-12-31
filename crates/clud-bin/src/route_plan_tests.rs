@@ -943,7 +943,7 @@ fn the_overlay_applies_the_scrub_and_never_mutates_its_parent() {
             .iter()
             .find(|(key, _)| key == "CLAUDE_CODE_SUBAGENT_MODEL")
             .map(|(_, value)| value.as_str()),
-        Some("deepseek/deepseek-v4.1-flash-1017")
+        Some("deepseek/deepseek-v4.1-flash-1214")
     );
 }
 
@@ -1134,7 +1134,7 @@ fn the_deepseek_native_route_names_its_environment_credential() {
     );
     assert_eq!(
         render.wire_model.as_deref(),
-        Some("deepseek/deepseek-v4.1-flash-1017")
+        Some("deepseek/deepseek-v4.1-flash-1214")
     );
     assert!(render
         .key_env
@@ -1148,7 +1148,7 @@ fn the_deepseek_native_route_names_its_environment_credential() {
 }
 
 /// #3252: bare `clud --openrouter` defaults every Claude Code slot (main,
-/// opus, sonnet, haiku, subagent, fable) to DeepSeek (`deepseek/deepseek-v4.1-flash-1017`)
+/// opus, sonnet, haiku, subagent, fable) to DeepSeek (`deepseek/deepseek-v4.1-flash-1214`)
 /// with a 1M context window rather than Anthropic Opus/Sonnet aliases, while
 /// explicit `--model anthropic/claude-opus-5.5` still pins Opus 5.5.
 #[test]
@@ -1157,7 +1157,7 @@ fn openrouter_bare_launch_defaults_every_slot_to_deepseek_and_preserves_explicit
         &plan(ModelProvider::OpenRouter, Backend::Claude),
         &Ambient::default(),
     );
-    let expected = "deepseek/deepseek-v4.1-flash-1017";
+    let expected = "deepseek/deepseek-v4.1-flash-1214";
     assert_eq!(
         bare.slots.main.as_ref().map(|s| s.wire_id.as_str()),
         Some(expected)
@@ -1245,7 +1245,7 @@ fn ambient_and_native_route_resolve_remote_proxy_context_for_claude_only() {
     // Without CLUD_REMOTE_PROXY_ORIGIN, CLUD_REMOTE_PROXY_MODEL is ignored.
     let without_origin = Ambient::from_child_env(&env(&[(
         "CLUD_REMOTE_PROXY_MODEL",
-        "deepseek/deepseek-v4.1-flash-1017",
+        "deepseek/deepseek-v4.1-flash-1214",
     )]));
     assert_eq!(without_origin.remote_proxy_model, None);
 
@@ -1255,12 +1255,12 @@ fn ambient_and_native_route_resolve_remote_proxy_context_for_claude_only() {
         ("CLUD_REMOTE_PROXY_MODEL", "vendor/stale-model"),
         (
             "CLUD_REMOTE_PROXY_MODEL",
-            "  deepseek/deepseek-v4.1-flash-1017  ",
+            "  deepseek/deepseek-v4.1-flash-1214  ",
         ),
     ]));
     assert_eq!(
         with_origin.remote_proxy_model.as_deref(),
-        Some("deepseek/deepseek-v4.1-flash-1017")
+        Some("deepseek/deepseek-v4.1-flash-1214")
     );
 
     // Claude native plan picks up the remote proxy model's built-in window.

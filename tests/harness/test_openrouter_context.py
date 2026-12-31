@@ -26,7 +26,7 @@ TURNS = 8
 OUTPUT_BYTES = 4096
 INSTRUCTION = "CONTEXT_AUDIT_PROJECT_INSTRUCTION_ONCE"
 UNRELATED = "CONTEXT_AUDIT_UNRELATED_FILE_MUST_NOT_LEAK"
-MODEL = "deepseek/deepseek-v4.1-flash-1017"
+MODEL = "deepseek/deepseek-v4.1-flash-1214"
 INITIAL_PROMPT = "Run the scripted read-only context audit and stop at its completion marker."
 RESUME_PROMPT = "Continue the read-only audit and return the resume completion marker."
 

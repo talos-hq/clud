@@ -47,7 +47,7 @@ clud setup --check
   `Set up clud now? [y/n]` on the terminal right after installing, then runs
   the installed binary's `clud setup` by full path (`--no-setup` skips the
   offer; without a terminal it is never asked). The OpenRouter model menu
-  lists `deepseek/deepseek-v4.1-flash-1017` first, as the default.
+  lists `deepseek/deepseek-v4.1-flash-1214` first, as the default.
 
 Exit 0 on success, 2 for a refused request, 1 when a step fails.
 

@@ -129,7 +129,7 @@ pub const ANTHROPIC_COMPAT_PROVIDERS: &[AnthropicCompatProvider] = &[
         // Default all unconstrained slots to DeepSeek (#3252), matching
         // DeepSeek and Kimi, so bare `clud --openrouter` never silently
         // escalates subagents or Opus/Fable slots to Anthropic flagship models.
-        subagent_wire_id: "deepseek/deepseek-v4.1-flash-1017",
+        subagent_wire_id: "deepseek/deepseek-v4.1-flash-1214",
         role_models: None,
         explicitly_empty_anthropic_api_key: true,
         enable_gateway_model_discovery: true,

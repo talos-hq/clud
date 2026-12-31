@@ -605,11 +605,11 @@ mod tests {
         );
         assert_eq!(
             provider_default_model(ModelProvider::OpenRouter),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         assert_eq!(
             provider_subagent_model(ModelProvider::OpenRouter),
-            Some("deepseek/deepseek-v4.1-flash-1017")
+            Some("deepseek/deepseek-v4.1-flash-1214")
         );
         let built_in_codex = built_in::<CodexSettings>();
         assert_eq!(
@@ -644,7 +644,7 @@ mod tests {
     #[test]
     fn openrouter_section_validates_slugs_and_rejects_urls_or_control_chars() {
         for valid in [
-            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4.1-flash-1214",
             "deepseek/deepseek-v5-flash:nitro",
             "~anthropic/claude-sonnet-latest",
             "openrouter/auto",
@@ -665,11 +665,11 @@ mod tests {
             too_long.as_str(),
         ] {
             assert!(
-                openrouter_section(invalid, "deepseek/deepseek-v4.1-flash-1017").is_err(),
+                openrouter_section(invalid, "deepseek/deepseek-v4.1-flash-1214").is_err(),
                 "default {invalid:?}"
             );
             assert!(
-                openrouter_section("deepseek/deepseek-v4.1-flash-1017", invalid).is_err(),
+                openrouter_section("deepseek/deepseek-v4.1-flash-1214", invalid).is_err(),
                 "subagent {invalid:?}"
             );
         }
@@ -833,11 +833,11 @@ mod tests {
         );
         let embedded = built_in::<ModelContexts>()
             .windows
-            .get("deepseek/deepseek-v4.1-flash-1017")
+            .get("deepseek/deepseek-v4.1-flash-1214")
             .copied()
             .expect("embedded seed covers default remote proxy model");
         assert_eq!(
-            built_in_effective_context_window_with_source("deepseek/deepseek-v4.1-flash-1017"),
+            built_in_effective_context_window_with_source("deepseek/deepseek-v4.1-flash-1214"),
             Some((embedded, ContextWindowSource::Served))
         );
         assert_eq!(
@@ -851,7 +851,7 @@ mod tests {
     /// while `:free` and `:extended` never fall back to the base model.
     #[test]
     fn effective_context_window_strips_openrouter_routing_modifiers_only() {
-        let base = "deepseek/deepseek-v4.1-flash-1017";
+        let base = "deepseek/deepseek-v4.1-flash-1214";
         let expected = built_in::<ModelContexts>()
             .windows
             .get(base)

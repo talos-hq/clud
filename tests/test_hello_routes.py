@@ -634,7 +634,7 @@ def test_dry_run_openrouter_default_is_pinned_and_inherited() -> None:
     result = _run("--dry-run", "--openrouter", "-p", "hello")
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
-    assert data["allowed_models"] == ["deepseek/deepseek-v4.1-flash-1017"]
+    assert data["allowed_models"] == ["deepseek/deepseek-v4.1-flash-1214"]
     assert data["pinned_from_previous_selection"] is True
 
 
@@ -1149,7 +1149,7 @@ def test_openrouter_dry_run_never_probes_codex_models(tmp_path: Path) -> None:
         "--dry-run",
         "--openrouter",
         "--model",
-        "deepseek/deepseek-v4.1-flash-1017",
+        "deepseek/deepseek-v4.1-flash-1214",
         "-p",
         "hello",
         env_overrides={"PATH": f"{bin_dir}{os.pathsep}{_env.snapshot()['PATH']}"},
