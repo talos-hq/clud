@@ -2384,10 +2384,87 @@ fn concurrent_installs_publish_complete_assets() {
     }
 }
 
+/// Issue #3709 (policy: #3657): Hermes always means the official product. Slim
+/// guidance lives only in a final section gated on the user naming it.
+#[test]
+fn hermes_install_skill_never_offers_slim_for_a_plain_hermes_request() {
+    let skill = BUNDLED_SKILLS
+        .iter()
+        .find(|skill| skill.name == "clud-hermes-install")
+        .expect("clud-hermes-install must be bundled")
+        .skill_md;
+    let (official, slim) = skill
+        .split_once("\n## Hermes Slim: Only When the User Names It\n")
+        .expect("Slim guidance needs its own explicit-request section");
+    assert!(
+        !slim.contains("\n## "),
+        "the Slim section must be the last one, so nothing official follows it"
+    );
+    for route in [
+        "talos-hq/hermes-slim",
+        "hermes-slim/main",
+        "hermes-slim/wheels",
+        "clud install hermes-slim",
+        "clud setup hermes-slim",
+        "Hermes-Slim.pkg",
+        "win7-candidate",
+        "darwin-x64",
+        "rankenstein",
+    ] {
+        assert!(
+            !official.contains(route),
+            "official Hermes guidance must not route to Slim: {route:?}"
+        );
+        assert!(slim.contains(route), "Slim section lost {route:?}");
+    }
+    // The hard rule comes first, and apart from it (and its one-line summary in
+    // the description) official guidance knows Slim only as state to preserve.
+    let rule_heading =
+        "\n## Hard Rule: Never Install Hermes Slim Unless the User Explicitly Asks for It by Name\n";
+    let (front, body) = official
+        .split_once(rule_heading)
+        .expect("the no-Slim hard rule needs its own section");
+    assert!(!front.contains("\n## "), "the hard rule must come first");
+    let (_, rest) = body.split_once("\n## ").expect("official guidance");
+    let front = front.replace(
+        "Never installs Hermes Slim unless the user explicitly asks for it by name.",
+        "",
+    );
+    for text in [front.as_str(), rest] {
+        let mut text = text.to_ascii_lowercase();
+        for data_dir in ["~/.", "%localappdata%\\"] {
+            text = text.replace(&format!("{data_dir}hermes-slim"), "");
+        }
+        assert!(
+            !text.contains("slim"),
+            "Slim appears outside its section: {:?}",
+            text.lines().find(|line| line.contains("slim"))
+        );
+    }
+    let flat = official.split_whitespace().collect::<Vec<_>>().join(" ");
+    for rule in [
+        "\"Hermes\", \"Hermes Agent\" and \"Hermes Desktop\" always mean the official Nous Research Hermes Agent",
+        "NEVER install, offer, suggest or fall back to Hermes Slim unless the user explicitly asked for \"Hermes Slim\" by name",
+        "If the request is ambiguous, install the official product",
+        "\"Fast\", \"prebuilt\", \"lightweight\", \"small\", an unsupported system, a failed official install",
+        "Before installing, tell the user the product and its source",
+        "In the final report, name the product and its source again",
+        "say that official Hermes does not support this system and stop",
+        "`clud install hermes` installs official Hermes Agent",
+    ] {
+        assert!(flat.contains(rule), "missing product rule: {rule:?}");
+    }
+    assert!(
+        crate::remote_connect::proxy::REMOTE_SESSION_DIRECTIVE
+            .contains("never install Hermes Slim unless the user explicitly asks for it by name"),
+        "the remote directive must carry the product rule even before the skill loads"
+    );
+}
+
 /// Issue #3623: `clud-hermes-install` must route Windows installs across
 /// Windows 11 22H2+ (Microsoft Store / signed MSIX), Windows 10 & Win11 < 22621
-/// (native PowerShell CLI installer), and Windows 7 SP1 (`hermes-slim` candidate
-/// + legacy dependency swaps with upgrade guardrails).
+/// (native PowerShell CLI installer). Windows 7 SP1 is unsupported by official
+/// Hermes; its `hermes-slim` candidate stays documented for explicit requests.
 #[test]
 fn hermes_install_skill_covers_windows_os_tiered_guidance() {
     let skill = BUNDLED_SKILLS
@@ -2420,7 +2497,7 @@ fn hermes_install_skill_covers_windows_os_tiered_guidance() {
         "UV_SYSTEM_CERTS=1",
         "WSL2",
         "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
-        // Tier 3: Windows 7 SP1 (hermes-slim candidate + dependency swap)
+        // Explicit Slim requests only: Windows 7 SP1 candidate + dependency swap
         "talos-hq/hermes-slim",
         "win32-x64-win7-candidate",
         "Hermes-Setup.exe",
@@ -2458,9 +2535,9 @@ fn hermes_install_skill_covers_windows_os_tiered_guidance() {
 }
 
 /// Issue #3624: `clud-hermes-install` must document Rosetta-safe macOS detection,
-/// Tier 1 Apple Silicon bundled DMG / `hermes-slim`, Tier 2 Intel `darwin-x64`
-/// bundles, and Tier 3 legacy Mac OS X "Frankenstein" mix-and-match installs
-/// with prominent upgrade warnings and scrubbed-env verification.
+/// the official Apple Silicon DMG and source installer, and, for explicit Slim
+/// requests only, `darwin-x64` bundles and legacy Mac OS X "Frankenstein"
+/// installs with prominent upgrade warnings and scrubbed-env verification.
 #[test]
 fn hermes_install_skill_covers_macos_bundles_and_legacy_frankenstein_guardrails() {
     let body = BUNDLED_SKILLS

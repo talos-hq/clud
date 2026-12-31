@@ -1,8 +1,8 @@
 ---
 name: clud-hermes-install
-description: Install, configure, launch, and troubleshoot Hermes Agent (Nous Research) or Hermes Slim from clud remote sessions while strictly preserving user settings and credentials. Routes Windows 11 (Microsoft Store / MSIX), Windows 10 (CLI installer), Windows 7 (Hermes Slim candidate + dependency swaps), modern macOS (all-in-one bundled DMG / Hermes Slim package), legacy Mac OS X (Frankenstein mix-and-match with upgrade guardrails), and Linux. Never delete, wipe, reset, or overwrite existing user settings, credentials, or Hermes installations without an explicit user request.
+description: Install, configure, launch, and troubleshoot official Nous Research Hermes Agent from clud remote sessions while strictly preserving user settings and credentials. "Hermes", "Hermes Agent" and "Hermes Desktop" always mean the official product. Never installs Hermes Slim unless the user explicitly asks for it by name. Routes Windows 11 (Microsoft Store / MSIX), Windows 10 (CLI installer), macOS (official DMG or source installer) and Linux, and reports unsupported systems instead of switching products. Never delete, wipe, reset, or overwrite existing user settings, credentials, or Hermes installations without an explicit user request.
 triggers:
-  - When asked to install Hermes Agent, Hermes Slim, or Hermes Desktop
+  - When asked to install Hermes, Hermes Agent, or Hermes Desktop
   - When asked to launch or assist with `hermes setup`, `hermes model`, `hermes doctor`, or `hermes desktop`
   - When troubleshooting Hermes provider, credential, Telegram/gateway, or config issues (especially inside `clud remote`)
   - When running `clud install hermes` or `clud setup hermes`
@@ -10,6 +10,20 @@ triggers:
 <!-- managed-by: clud -->
 
 # Installing & Configuring Hermes
+
+## Hard Rule: Never Install Hermes Slim Unless the User Explicitly Asks for It by Name
+
+**NEVER install, offer, suggest or fall back to Hermes Slim unless the user explicitly asked for "Hermes Slim" by name.** If the request is ambiguous, install the official product.
+
+- "Hermes", "Hermes Agent" and "Hermes Desktop" always mean the official Nous Research Hermes Agent, from `https://hermes-agent.nousresearch.com/`, the Microsoft Store listing by Nous Research, or `NousResearch/hermes-agent`. Do not ask which Hermes the user wants.
+- Hermes Slim is a separate product. "Fast", "prebuilt", "lightweight", "small", an unsupported system, a failed official install or an existing `~/.hermes-slim` does not count as asking for it. Only when the user names Slim themselves, use the last section of this skill.
+- **Before installing, tell the user the product and its source**, for example: "Installing official Nous Research Hermes Agent from https://hermes-agent.nousresearch.com/install.sh".
+- **In the final report, name the product and its source again**, with the installed version and directory. "Hermes installed" alone is not enough.
+- When no official channel supports the machine, say that official Hermes does not support this system and stop. If an official installer fails, report the failure and its cause.
+- `clud install hermes` installs official Hermes Agent on Linux and macOS (`clud setup hermes` is the same command). Check the plan first with `--dry-run`: the `bootstrap` line must name `hermes-agent.nousresearch.com`. A clud older than this rule prints another source there; then use the official installer command below directly.
+  - `--yes` installs without prompts and leaves out the setup wizard; `--no-configure` also leaves out clud's configure step. Run `hermes setup` afterwards.
+  - It takes no `--version` or `--ref`. Pass the official installer's own flags after `--`, such as `-- --channel main` or `-- --commit SHA`.
+  - On Windows it names the official installer and exits; use the Windows steps below.
 
 ## Hard Directive: Never Delete or Overwrite User Settings Without Explicit Request
 
@@ -100,7 +114,7 @@ New-Object PSObject -Property @{
     Build   = $build
     Tier    = if ($major -eq 10 -and $build -ge 22621) { "Tier 1: Windows 11 22H2+ (Store / MSIX)" }
               elseif ($major -eq 10)                  { "Tier 2: Windows 10 / Win11 < 22H2 (CLI install.ps1)" }
-              elseif ($major -eq 6 -and $minor -eq 1) { "Tier 3: Windows 7 SP1 (hermes-slim win7 candidate)" }
+              elseif ($major -eq 6 -and $minor -eq 1) { "Unsupported: Windows 7 SP1" }
               else                                    { "Unsupported Windows version" }
 }
 ```
@@ -133,25 +147,9 @@ New-Object PSObject -Property @{
   curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash
   ```
 
-#### 4. Tier 3 — Windows 7 SP1 (`Major == 6 && Minor == 1`)
+#### 4. Windows 7, 8 & 8.1 — Unsupported (`Major == 6`)
 
-- **Why upstream Hermes fails on Windows 7**: Stock Python 3.14, `uv`, Node 26, PortableGit/MSYS2, stock Rust PyO3 wheels, and ConPTY import Windows 8+/10+ APIs (`GetSystemTimePreciseAsFileTime`, `CreateFile2`, `WaitOnAddress`, `CreatePseudoConsole`, and missing `api-ms-win-core-path-l1-1-0.dll` exports).
-- **Primary path (`talos-hq/hermes-slim` Windows 7 SP1 x64 candidate)**:
-  - Install from the `win32-x64-win7-candidate` `.zip` release asset using the signed `Hermes-Setup.exe` bootstrapper or `slim/install.ps1`.
-  - `slim/install.ps1` detects `Major == 6 && Minor == 1`, enables TLS 1.2, selects `win32-x64-win7-candidate`, and extracts the `.zip` via `.NET` `[IO.Compression.ZipFile]::ExtractToDirectory` because Windows 7 lacks inbox `tar.exe`:
-    ```powershell
-    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    Remove-Item Env:OPENAI_API_KEY, Env:OPENAI_BASE_URL, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_MODEL, Env:ANTHROPIC_DEFAULT_OPUS_MODEL, Env:ANTHROPIC_DEFAULT_SONNET_MODEL, Env:ANTHROPIC_DEFAULT_HAIKU_MODEL, Env:CLAUDE_CODE_SUBAGENT_MODEL, Env:CLAUDE_CODE_MAX_CONTEXT_TOKENS, Env:CLAUDE_CODE_AUTO_COMPACT_WINDOW, Env:CLAUDE_CONFIG_DIR, Env:ANTHROPIC_CONFIG_DIR, Env:CODEX_HOME, Env:CLUD_REMOTE_PROXY_ORIGIN, Env:CLUD_REMOTE_PROXY_TOKEN, Env:CLUD_REMOTE_PROXY_MODEL, Env:CLUD_REMOTE_PROXY_BRIDGE -ErrorAction SilentlyContinue
-    powershell -ExecutionPolicy Bypass -File .\slim\install.ps1
-    ```
-- **Dependency-swap path for older Windows 7 systems**: If retrofitting an existing Hermes install on Windows 7 (back up the existing install and `$HERMES_HOME` first), swap in the Win7-built components from `talos-hq/hermes-slim`:
-  - `PythonVista`-patched CPython `3.14.9` runtime (`python.exe` / `python314.dll`) plus the `api-ms-win-core-path-l1-1-0.dll` shim alongside `python314.dll`. <!-- python-name-lint: allow -->
-  - All 9 `x86_64-win7-windows-msvc` rebuilt Rust PyO3 wheels: `pydantic-core`, `jiter`, `rpds-py`, `watchfiles`, `resvg-py`, `primp`, `nemo-relay`, `cryptography`, and `firecrawl-anydoc`.
-  - Invoke `python/python.exe` via `.cmd` wrappers (`bin\hermes.cmd`) instead of `python\Scripts\*.exe` launchers.
-  - For optional JS/tooling features, place Win7-compatible legacy `uv`, Node, `npm`, and system `git` substitutes on `PATH`.
-- **Windows 7 boundaries & upgrade warning**:
-  - **Unsupported on Win7**: No ConPTY / `pywinpty` (interactive PTY falls back to subprocess pipes), no Node 26 (browser/MCP JS helpers unavailable without a legacy Node substitute), and no `cua-driver` (desktop Computer Use requires Windows 10+). Bundled MSYS2 PortableGit, `rg.exe`, `py-spy`, and `just` also require Win8+/10+ (Hermes falls back to system `git` and Python file search).
-  - **Do not run blind upgrades**: Running `hermes update` or `pip install --upgrade` can overwrite Win7-patched binaries and wheels with Win10+ upstream builds. Always back up first, pin versions, and update only via vetted `win32-x64-win7-candidate` releases.
+Official Hermes Agent supports Windows 10 and 11. On anything older, say that official Hermes does not support this system and stop. The options to give the user are a newer Windows, or connecting to a Hermes backend on another machine.
 
 #### 5. Verify Installation (All Windows Tiers)
 
@@ -195,22 +193,96 @@ printf 'macOS=%s uname=%s real_arch=%s\n' "$OS_VER" "$UNAME_ARCH" "$REAL_ARCH"
   ditto "$MOUNT_DIR/Hermes Agent.app" "/Applications/Hermes Agent.app"
   hdiutil detach "$MOUNT_DIR"
   ```
-- **Fast CLI / headless all-in-one alternative (`talos-hq/hermes-slim`):** pre-bundled `darwin-arm64.tar.zst` carrying Python 3.14.9, pre-installed `site-packages`, Node, npm, ripgrep, and `cua-driver` (zero compilation or client-side package resolution). If your shell is running under Rosetta 2 (`uname -m` = `x86_64` while `REAL_ARCH=arm64`), prefix with `arch -arm64` so `install.sh` picks `darwin-arm64`:
+- **CLI only, or no desktop app wanted:** use the source installer in the next tier.
+
+#### 3. Tier 2 — Intel Macs, and macOS 11–12 (Official Source Installer)
+
+Nous Research no longer builds an Intel desktop `.dmg` (`#148622`), and the bundled app needs macOS 13. Its documented route for these Macs is the source installer, with the remote-proxy variables scrubbed as shown above:
+
+```bash
+curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash
+```
+
+It installs a checkout in `~/.hermes/hermes-agent` and the `hermes` command in `~/.local/bin`. Tell the user before starting that an Intel Mac can be slow: PyPI has no `x86_64` macOS wheel for `cryptography==50.0.2`, so it may compile Rust and OpenSSL and need a toolchain. If that build fails, report the cause and stop.
+
+#### 4. Legacy Mac OS X (`10.x`) — Unsupported
+
+The official prebuilt runtimes target macOS 11 (`minos=11.0`). On `10.x`, say that official Hermes does not support this system and stop. The options to give the user are a newer macOS, or connecting to a Hermes backend on another machine.
+
+#### 5. Verify Under a Scrubbed Environment
+
+Run verification with `clud remote` proxy variables unset so nothing leaks into Hermes diagnostics or config:
+
+```bash
+env -u OPENAI_API_KEY -u OPENAI_BASE_URL \
+  -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL \
+  -u ANTHROPIC_MODEL -u ANTHROPIC_DEFAULT_OPUS_MODEL -u ANTHROPIC_DEFAULT_SONNET_MODEL -u ANTHROPIC_DEFAULT_HAIKU_MODEL \
+  -u CLAUDE_CODE_SUBAGENT_MODEL -u CLAUDE_CODE_MAX_CONTEXT_TOKENS -u CLAUDE_CODE_AUTO_COMPACT_WINDOW \
+  -u CLAUDE_CONFIG_DIR -u ANTHROPIC_CONFIG_DIR -u CODEX_HOME \
+  -u CLUD_REMOTE_PROXY_ORIGIN -u CLUD_REMOTE_PROXY_TOKEN \
+  -u CLUD_REMOTE_PROXY_MODEL -u CLUD_REMOTE_PROXY_BRIDGE \
+  hermes --version && \
+env -u OPENAI_API_KEY -u OPENAI_BASE_URL \
+  -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL \
+  -u ANTHROPIC_MODEL -u ANTHROPIC_DEFAULT_OPUS_MODEL -u ANTHROPIC_DEFAULT_SONNET_MODEL -u ANTHROPIC_DEFAULT_HAIKU_MODEL \
+  -u CLAUDE_CODE_SUBAGENT_MODEL -u CLAUDE_CODE_MAX_CONTEXT_TOKENS -u CLAUDE_CODE_AUTO_COMPACT_WINDOW \
+  -u CLAUDE_CONFIG_DIR -u ANTHROPIC_CONFIG_DIR -u CODEX_HOME \
+  -u CLUD_REMOTE_PROXY_ORIGIN -u CLUD_REMOTE_PROXY_TOKEN \
+  -u CLUD_REMOTE_PROXY_MODEL -u CLUD_REMOTE_PROXY_BRIDGE \
+  hermes doctor
+```
+
+### Linux
+
+- **Official Nous Research Hermes Agent**:
+  - `clud install hermes` (`--dry-run` to preview, `--configure-only` to reconfigure without reinstalling), which runs the official installer with the remote-proxy variables removed.
+  - Or the official CLI installer directly: `curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash` (scrub remote-proxy env vars first; inspect before executing when appropriate). Both install a checkout in `~/.hermes/hermes-agent` and keep existing settings.
+  - When the installer refuses a directory that is not a Hermes checkout, leave that directory alone and pass another one with `--dir`.
+  - Bundled desktop AppImage: `HermesBundled-*-linux-x86_64.AppImage` (x64, glibc 2.35+) or `HermesBundled-*-linux-arm64.AppImage` (arm64, glibc 2.39+).
+
+## Interactive Setup, Configuration & Desktop Launch
+
+1. **Interactive setup (`hermes setup`)**:
+   - Open `hermes setup` (or `hermes setup model` / `hermes setup --portal`) in a clean-env desktop terminal so the user enters their own API keys, OAuth login, and messaging tokens directly.
+   - Never type, read, print, or delete the user's secrets.
+   - Once the user completes `hermes setup`, **do not "clean up" or revert what they configured**.
+2. **Configuration edits (only when explicitly requested)**:
+   - Prefer `hermes config set KEY VAL` over hand-editing `config.yaml` so formatting and comments stay intact.
+   - Only change the exact setting the user asked to change.
+3. **Launching & troubleshooting `hermes desktop`**:
+   - Launch with the scrubbed child environment above.
+   - On Linux, if the Electron window paints a frozen splash/first frame, relaunching with `HERMES_DESKTOP_DISABLE_GPU=1` fixes GPU compositing without touching any user config.
+   - On Windows, Hermes refuses to run interactive TUI/desktop sessions from an elevated (Administrator) shell; launch non-elevated. If a corporate TLS proxy breaks `uv` downloads, use `UV_NATIVE_TLS=1` / `UV_SYSTEM_CERTS=1` rather than resetting Hermes state.
+
+## Code Changes
+
+If implementing a change to Hermes install scripts, skills, or `clud` remote session wiring, preserve focused RED -> GREEN regression evidence covering non-destructive config handling and clean environment propagation.
+
+## Hermes Slim: Only When the User Names It
+
+Use this section only when the user asked for Hermes Slim by name. It is a separate product (`talos-hq/hermes-slim`), not a variant or fallback of Hermes Agent. The settings, scrubbing and reporting rules above still apply: name "Hermes Slim" and `talos-hq/hermes-slim` before installing and in the final report, and leave an existing official install in `~/.hermes/hermes-agent` alone. Both products use `~/.hermes` for settings and provide a `hermes` command, so warn the user first when official Hermes is already installed.
+
+### Slim on Linux
+
+- `clud install hermes-slim` (`clud setup hermes-slim` is the same command; `--dry-run` to preview, `--no-configure` to leave out its setup), or `curl -fsSL https://raw.githubusercontent.com/talos-hq/hermes-slim/main/slim/install.sh | bash`. Supports `linux-x64`, `linux-arm64`, and `linux-x64-musl` for Alpine.
+
+### Slim on Apple Silicon macOS (macOS 13+, `arm64`)
+
+- **CLI / headless all-in-one bundle (`talos-hq/hermes-slim`):** pre-bundled `darwin-arm64.tar.zst` carrying Python 3.14.9, pre-installed `site-packages`, Node, npm, ripgrep, and `cua-driver` (zero compilation or client-side package resolution). If your shell is running under Rosetta 2 (`uname -m` = `x86_64` while `REAL_ARCH=arm64`), prefix with `arch -arm64` so `install.sh` picks `darwin-arm64`:
   ```bash
   arch -arm64 bash -c 'curl -fsSL https://raw.githubusercontent.com/talos-hq/hermes-slim/main/slim/install.sh | bash'
   ```
   Or install the universal signed & notarized **`Hermes-Slim.pkg`** from `talos-hq/hermes-slim` releases (its `postinstall` checks `sysctl -n hw.optional.arm64` to select `darwin-arm64` automatically, then finishes with `hermes-slim-setup`).
 
-#### 3. Tier 2 — Intel macOS (`x86_64`, macOS 11 Big Sur / 12 Monterey / 13+ Ventura–Sequoia) — All-in-One Prebuilt Bundle
+### Slim on Intel macOS (`x86_64`, macOS 11+)
 
-- **Why upstream fails or stalls on Intel Macs:** Nous Research dropped Intel desktop `.dmg` builds (`#148622`), `HermesBundled-*-mac-arm64.dmg` is `arm64`-only, and PyPI lacks an `x86_64` macOS wheel for `cryptography==50.0.2` (forcing a slow Rust + OpenSSL source build that fails on machines without a toolchain).
 - **Primary all-in-one fast install (`talos-hq/hermes-slim` `darwin-x64`):**
   ```bash
   curl -fsSL https://raw.githubusercontent.com/talos-hq/hermes-slim/main/slim/install.sh | bash
   ```
   This downloads `hermes-slim-*-darwin-x64.tar.zst` (or use the universal **`Hermes-Slim.pkg`**, which auto-selects `darwin-x64` on Intel Macs). Both bundle Python 3.14.9, the prebuilt `hermes-slim/wheels` Intel `cryptography` wheel (`macosx_11_0_x86_64`, statically linked against OpenSSL 3.5 LTS), Node, npm, ripgrep, and `cua-driver`.
 
-#### 4. Tier 3 — Legacy Mac OS X (`10.x`, e.g., Catalina 10.15, or Unsupported Older macOS) — "Frankenstein" Mix-and-Match Install
+### Slim on legacy Mac OS X (`10.x`, e.g., Catalina 10.15): "Frankenstein" mix-and-match install
 
 Upstream `NousResearch/hermes-agent` does not support Mac OS X (`10.x`) or macOS <= 12 desktop bundles, while `talos-hq/hermes-slim` ships prebuilt Intel (`darwin-x64`) runtimes and wheels. On legacy Macs, intentionally **mix and match** upstream `NousResearch/hermes-agent` app code with our `hermes-slim` prebuilt packages (swapping only binaries that hit the `minos=11.0` dyld floor) to get the user across the line without compiling Rust/OpenSSL from source.
 
@@ -266,50 +338,22 @@ Upstream `NousResearch/hermes-agent` does not support Mac OS X (`10.x`) or macOS
 > - **Snapshot before any manual update:** copy `~/.hermes-slim`, `~/.hermes-slim/frankenstein-app`, and `~/.hermes` to timestamped backups before touching any package or ref.
 > - **Recovery / re-pin procedure:** if an upgrade overwrites dependencies, stop the gateway (`hermes gateway stop`), restore the pre-upgrade `~/.hermes-slim` snapshot (or re-stage the pinned `hermes-slim` bundle, re-apply `--no-deps --find-links` wheels and Node `20.19.0` per `~/.hermes/.frankenstein-manifest.json`), and leave `~/.hermes/.env`, `config.yaml`, `auth.json`, and `state.db` untouched.
 
-#### 5. Verify Under a Scrubbed Environment
+### Slim on Windows 7 SP1 (`Major == 6 && Minor == 1`)
 
-Run verification with `clud remote` proxy variables unset so nothing leaks into Hermes diagnostics or config:
-
-```bash
-env -u OPENAI_API_KEY -u OPENAI_BASE_URL \
-  -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL \
-  -u ANTHROPIC_MODEL -u ANTHROPIC_DEFAULT_OPUS_MODEL -u ANTHROPIC_DEFAULT_SONNET_MODEL -u ANTHROPIC_DEFAULT_HAIKU_MODEL \
-  -u CLAUDE_CODE_SUBAGENT_MODEL -u CLAUDE_CODE_MAX_CONTEXT_TOKENS -u CLAUDE_CODE_AUTO_COMPACT_WINDOW \
-  -u CLAUDE_CONFIG_DIR -u ANTHROPIC_CONFIG_DIR -u CODEX_HOME \
-  -u CLUD_REMOTE_PROXY_ORIGIN -u CLUD_REMOTE_PROXY_TOKEN \
-  -u CLUD_REMOTE_PROXY_MODEL -u CLUD_REMOTE_PROXY_BRIDGE \
-  hermes --version && \
-env -u OPENAI_API_KEY -u OPENAI_BASE_URL \
-  -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL \
-  -u ANTHROPIC_MODEL -u ANTHROPIC_DEFAULT_OPUS_MODEL -u ANTHROPIC_DEFAULT_SONNET_MODEL -u ANTHROPIC_DEFAULT_HAIKU_MODEL \
-  -u CLAUDE_CODE_SUBAGENT_MODEL -u CLAUDE_CODE_MAX_CONTEXT_TOKENS -u CLAUDE_CODE_AUTO_COMPACT_WINDOW \
-  -u CLAUDE_CONFIG_DIR -u ANTHROPIC_CONFIG_DIR -u CODEX_HOME \
-  -u CLUD_REMOTE_PROXY_ORIGIN -u CLUD_REMOTE_PROXY_TOKEN \
-  -u CLUD_REMOTE_PROXY_MODEL -u CLUD_REMOTE_PROXY_BRIDGE \
-  hermes doctor
-```
-
-### Linux
-
-- **Nous Research Hermes Agent**:
-  - Official CLI installer: `curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash` (scrub remote-proxy env vars first; inspect before executing when appropriate).
-  - Bundled desktop AppImage: `HermesBundled-*-linux-x86_64.AppImage` (x64, glibc 2.35+) or `HermesBundled-*-linux-arm64.AppImage` (arm64, glibc 2.39+).
-- **Hermes Slim (fast prebuilt all-in-one bundle)**: `curl -fsSL https://raw.githubusercontent.com/talos-hq/hermes-slim/main/slim/install.sh | bash` (supports `linux-x64`, `linux-arm64`, and `linux-x64-musl` for Alpine), or `clud install hermes` (`--dry-run` to preview, `--configure-only` to reconfigure without reinstalling).
-
-## Interactive Setup, Configuration & Desktop Launch
-
-1. **Interactive setup (`hermes setup`)**:
-   - Open `hermes setup` (or `hermes setup model` / `hermes setup --portal`) in a clean-env desktop terminal so the user enters their own API keys, OAuth login, and messaging tokens directly.
-   - Never type, read, print, or delete the user's secrets.
-   - Once the user completes `hermes setup`, **do not "clean up" or revert what they configured**.
-2. **Configuration edits (only when explicitly requested)**:
-   - Prefer `hermes config set KEY VAL` over hand-editing `config.yaml` so formatting and comments stay intact.
-   - Only change the exact setting the user asked to change.
-3. **Launching & troubleshooting `hermes desktop`**:
-   - Launch with the scrubbed child environment above.
-   - On Linux, if the Electron window paints a frozen splash/first frame, relaunching with `HERMES_DESKTOP_DISABLE_GPU=1` fixes GPU compositing without touching any user config.
-   - On Windows, Hermes refuses to run interactive TUI/desktop sessions from an elevated (Administrator) shell; launch non-elevated. If a corporate TLS proxy breaks `uv` downloads, use `UV_NATIVE_TLS=1` / `UV_SYSTEM_CERTS=1` rather than resetting Hermes state.
-
-## Code Changes
-
-If implementing a change to Hermes install scripts, skills, or `clud` remote session wiring, preserve focused RED -> GREEN regression evidence covering non-destructive config handling and clean environment propagation.
+- **Why upstream Hermes fails on Windows 7**: Stock Python 3.14, `uv`, Node 26, PortableGit/MSYS2, stock Rust PyO3 wheels, and ConPTY import Windows 8+/10+ APIs (`GetSystemTimePreciseAsFileTime`, `CreateFile2`, `WaitOnAddress`, `CreatePseudoConsole`, and missing `api-ms-win-core-path-l1-1-0.dll` exports).
+- **Primary path (`talos-hq/hermes-slim` Windows 7 SP1 x64 candidate)**:
+  - Install from the `win32-x64-win7-candidate` `.zip` release asset using the signed `Hermes-Setup.exe` bootstrapper or `slim/install.ps1`.
+  - `slim/install.ps1` detects `Major == 6 && Minor == 1`, enables TLS 1.2, selects `win32-x64-win7-candidate`, and extracts the `.zip` via `.NET` `[IO.Compression.ZipFile]::ExtractToDirectory` because Windows 7 lacks inbox `tar.exe`:
+    ```powershell
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    Remove-Item Env:OPENAI_API_KEY, Env:OPENAI_BASE_URL, Env:ANTHROPIC_AUTH_TOKEN, Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_MODEL, Env:ANTHROPIC_DEFAULT_OPUS_MODEL, Env:ANTHROPIC_DEFAULT_SONNET_MODEL, Env:ANTHROPIC_DEFAULT_HAIKU_MODEL, Env:CLAUDE_CODE_SUBAGENT_MODEL, Env:CLAUDE_CODE_MAX_CONTEXT_TOKENS, Env:CLAUDE_CODE_AUTO_COMPACT_WINDOW, Env:CLAUDE_CONFIG_DIR, Env:ANTHROPIC_CONFIG_DIR, Env:CODEX_HOME, Env:CLUD_REMOTE_PROXY_ORIGIN, Env:CLUD_REMOTE_PROXY_TOKEN, Env:CLUD_REMOTE_PROXY_MODEL, Env:CLUD_REMOTE_PROXY_BRIDGE -ErrorAction SilentlyContinue
+    powershell -ExecutionPolicy Bypass -File .\slim\install.ps1
+    ```
+- **Dependency-swap path for older Windows 7 systems**: If retrofitting an existing Hermes install on Windows 7 (back up the existing install and `$HERMES_HOME` first), swap in the Win7-built components from `talos-hq/hermes-slim`:
+  - `PythonVista`-patched CPython `3.14.9` runtime (`python.exe` / `python314.dll`) plus the `api-ms-win-core-path-l1-1-0.dll` shim alongside `python314.dll`. <!-- python-name-lint: allow -->
+  - All 9 `x86_64-win7-windows-msvc` rebuilt Rust PyO3 wheels: `pydantic-core`, `jiter`, `rpds-py`, `watchfiles`, `resvg-py`, `primp`, `nemo-relay`, `cryptography`, and `firecrawl-anydoc`.
+  - Invoke `python/python.exe` via `.cmd` wrappers (`bin\hermes.cmd`) instead of `python\Scripts\*.exe` launchers.
+  - For optional JS/tooling features, place Win7-compatible legacy `uv`, Node, `npm`, and system `git` substitutes on `PATH`.
+- **Windows 7 boundaries & upgrade warning**:
+  - **Unsupported on Win7**: No ConPTY / `pywinpty` (interactive PTY falls back to subprocess pipes), no Node 26 (browser/MCP JS helpers unavailable without a legacy Node substitute), and no `cua-driver` (desktop Computer Use requires Windows 10+). Bundled MSYS2 PortableGit, `rg.exe`, `py-spy`, and `just` also require Win8+/10+ (Hermes falls back to system `git` and Python file search).
+  - **Do not run blind upgrades**: Running `hermes update` or `pip install --upgrade` can overwrite Win7-patched binaries and wheels with Win10+ upstream builds. Always back up first, pin versions, and update only via vetted `win32-x64-win7-candidate` releases.

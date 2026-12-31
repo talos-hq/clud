@@ -129,12 +129,13 @@ fn seed_config(fx: &Fixture) {
 }
 
 #[test]
-fn install_help_names_both_products_and_the_configure_flags() {
+fn install_help_names_every_product_and_the_configure_flags() {
     let fx = fixture();
     let (exit, output) = run(&fx, &[], &["install", "--help"]);
     assert_eq!(exit, 0, "{output}");
     for needle in [
-        "hermes",
+        "official Nous Research Hermes Agent",
+        "hermes-slim",
         "talos",
         "--dry-run",
         "--configure-only",
@@ -153,9 +154,83 @@ fn setup_with_a_product_is_the_same_command_as_install() {
     assert_eq!(install_exit, 0, "{install}");
     assert_eq!((install_exit, install), (setup_exit, setup.clone()));
     assert!(
+        setup.contains("https://hermes-agent.nousresearch.com/install."),
+        "{setup}"
+    );
+    assert!(!setup.to_ascii_lowercase().contains("slim"), "{setup}");
+}
+
+/// #3709: Slim still installs from its own source, through both spellings.
+#[test]
+fn slim_needs_its_own_name() {
+    let fx = fixture();
+    let (install_exit, install) = run(&fx, &[], &["install", "hermes-slim", "--dry-run"]);
+    let (setup_exit, setup) = run(&fx, &[], &["setup", "hermes-slim", "--dry-run"]);
+    assert_eq!(install_exit, 0, "{install}");
+    assert_eq!((install_exit, install), (setup_exit, setup.clone()));
+    assert!(
         setup.contains("talos-hq/hermes-slim@main/slim/install.sh"),
         "{setup}"
     );
+    assert!(!setup.contains("nousresearch.com"), "{setup}");
+}
+
+/// Existing Hermes and Slim state is neither changed nor a reason to pick Slim.
+#[test]
+fn a_hermes_dry_run_ignores_and_preserves_existing_installs() {
+    let fx = fixture();
+    seed_config(&fx);
+    let before = fs::read(config_path(&fx)).expect("read");
+    let slim = fx.home.join(".hermes-slim");
+    fs::create_dir_all(&slim).expect("slim");
+    fs::write(slim.join("marker"), "keep").expect("marker");
+    let (exit, output) = run(&fx, &[], &["install", "hermes", "--dry-run"]);
+    assert_eq!(exit, 0, "{output}");
+    assert!(!output.to_ascii_lowercase().contains("slim"), "{output}");
+    assert_eq!(fs::read(config_path(&fx)).expect("read"), before);
+    assert_eq!(
+        fs::read_to_string(slim.join("marker")).expect("marker"),
+        "keep"
+    );
+}
+
+/// The official installer puts its checkout under `HERMES_HOME`.
+#[test]
+fn official_hermes_installs_under_the_hermes_home() {
+    let fx = fixture();
+    let relocated = fx.home.join("relocated");
+    for (extra, expected) in [
+        (vec![], fx.home.join(".hermes")),
+        (
+            vec![("HERMES_HOME", relocated.to_str().unwrap())],
+            relocated.clone(),
+        ),
+    ] {
+        let (exit, output) = run(&fx, &extra, &["install", "hermes", "--dry-run"]);
+        assert_eq!(exit, 0, "{output}");
+        assert!(
+            output.contains(&format!(
+                "directory {} (via HERMES_INSTALL_DIR)",
+                expected.join("hermes-agent").display()
+            )),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn official_hermes_explains_why_a_version_is_refused() {
+    let fx = fixture();
+    for flag in ["--version", "--ref"] {
+        let (exit, output) = run(
+            &fx,
+            &[],
+            &["install", "hermes", "--dry-run", flag, "v1.2.3"],
+        );
+        assert_eq!(exit, 2, "{output}");
+        assert!(output.contains(flag), "{output}");
+        assert!(output.contains("--commit"), "{output}");
+    }
 }
 
 #[test]
@@ -163,7 +238,7 @@ fn an_unknown_product_is_refused_with_the_known_ones() {
     let fx = fixture();
     let (exit, output) = run(&fx, &[], &["install", "codex"]);
     assert_eq!(exit, 2, "{output}");
-    assert!(output.contains("hermes, talos"), "{output}");
+    assert!(output.contains("hermes, hermes-slim, talos"), "{output}");
     assert!(!fx.home.join(".clud").exists(), "{output}");
 }
 

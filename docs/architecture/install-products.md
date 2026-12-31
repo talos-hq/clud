@@ -1,6 +1,7 @@
 # `clud install <product>` — installing other agent products
 
-`clud install hermes` and `clud install talos` install a *product*: a separate
+`clud install hermes`, `clud install hermes-slim` and `clud install talos`
+install a *product*: a separate
 agent application that clud does not own but must hand a working
 configuration to. `clud setup` (#2219,
 [setup-command.md](setup-command.md)) sets up **clud**; `clud install` puts a
@@ -23,15 +24,36 @@ runner.
 
 | Target | Product | Bootstrap | Default dir | Config the configure step writes |
 | --- | --- | --- | --- | --- |
-| `hermes` | hermes-slim (`talos-hq/hermes-slim`) | `slim/install.sh` — downloads one prebuilt bundle and checks its `.sha256` | `~/.hermes-slim` | `$HERMES_HOME/config.yaml` |
+| `hermes` | official Nous Research Hermes Agent | `https://hermes-agent.nousresearch.com/install.sh` — clone plus bootstrap | `$HERMES_HOME/hermes-agent` (`~/.hermes/hermes-agent`) | `$HERMES_HOME/config.yaml` |
+| `hermes-slim` | Hermes Slim (`talos-hq/hermes-slim`) | `slim/install.sh` — downloads one prebuilt bundle and checks its `.sha256` | `~/.hermes-slim` | `$HERMES_HOME/config.yaml` |
 | `talos` | talos (`talos-hq/talos`) | `scripts/install.sh` — clone plus bootstrap | `~/.hermes` | `$HERMES_HOME/config.yaml` |
 
-Both bootstraps are shell scripts fetched from the product's repository at a
-pinned ref and cached under `~/.clud/cache/install/<product>/`. The fetch is
+**Hermes means official Hermes Agent** (#3657, #3709). `hermes` never resolves
+to Slim, never offers it and never falls back to it; Slim needs its own name.
+
+> **Changed meaning.** Up to clud 2.8.96, `clud install hermes` and
+> `clud setup hermes` installed Hermes Slim. A script that relied on that must
+> now say `hermes-slim`. Nothing is migrated or removed: an existing
+> `~/.hermes-slim` stays where it is, and existing settings in `~/.hermes` are
+> kept. Both products provide a `hermes` command, so check
+> `command -v hermes` after installing one beside the other.
+
+On Windows, `clud install hermes` names the official installer and exits `2`:
+clud runs shell bootstraps only, and choosing between the Store, the MSIX and
+`install.ps1` is #3657. `--dry-run` and `--configure-only` still work there.
+
+The `hermes-slim` and `talos` bootstraps are fetched from the product's
+repository at a ref, the `hermes` one from its vendor URL. All are shell scripts
+cached under `~/.clud/cache/install/<product>/`. The fetch is
 capped, and the script's sha256 is printed so an operator can compare it with
 the repository's own copy. `--ref` chooses another ref; the default is the
 product's default branch. There is no compiled-in version of the product:
 `--version` is passed straight through to the product's own installer.
+
+`hermes` refuses `--ref` and `--version` with exit `2` before fetching: its
+installer is one published script without a version flag. It installs the latest
+stable release by default; `-- --channel main` and `-- --commit SHA` hand the
+installer its own selectors.
 
 ## Grammar
 
@@ -59,9 +81,13 @@ failed. Every step reports what it found, so a rerun is safe.
   `--dir` always selects the bootstrap installation directory, not the config
   home. It remains mutually exclusive with `--target`; normal installation
   config still uses `HERMES_HOME` or `~/.hermes`. Dry runs print both paths.
-- `--no-configure` installs and stops.
+- `--no-configure` installs and stops. It also skips the product's own setup
+  where its installer has a flag for that: `--non-interactive` for `hermes`,
+  `--no-setup` for `hermes-slim`. `talos` is unchanged.
 - `--yes` runs without prompts; it never migrates credentials unless
-  `--migrate-credentials` or `--migrate-provider ID` is also given.
+  `--migrate-credentials` or `--migrate-provider ID` is also given. For `hermes`
+  it also passes `--non-interactive`, because the official wizard reads
+  `/dev/tty` even when stdin is not a terminal; run `hermes setup` afterwards.
 - Without a terminal and without `--yes`, the command exits `2` at once naming
   `--yes`. It never waits for input it cannot get.
 
@@ -80,10 +106,13 @@ failed. Every step reports what it found, so a rerun is safe.
    `--` is hermes-slim's "hand the rest to setup" but an error for talos. The
    child's exit status is the step's verdict; its output is the caller's
    terminal, so clud reports the status and does not re-read it. The child runs
-   through `running-process`, like every other spawn in clud.
+   through `running-process`, like every other spawn in clud. Inside a
+   `clud remote` session the session's proxy and harness variables are removed
+   from its environment, so a product's setup cannot save a session token.
 4. **Configure.** This is clud's own work, below.
-5. **Report.** Print the product's launch command and
-   `<product> setup clud` for a later reconfigure.
+5. **Report.** Print the command for a later reconfigure:
+   `clud install hermes --configure-only`, since official Hermes has no `clud`
+   setup section, or `<product> setup clud` for the other two.
 
 ## Configure: migrating clud's provider credentials
 
@@ -138,7 +167,7 @@ none, the step is skipped and says so.
 
 ## The product side: `hermes setup clud`, `talos setup clud`
 
-Each product gains a `clud` section in its own `setup`, next to
+This applies to hermes-slim and talos. Each gains a `clud` section in its own `setup`, next to
 `model|tts|terminal|gateway|tools|telemetry|agent`:
 
 ```
@@ -174,14 +203,16 @@ registry), [`install/command.rs`](../../crates/clud-bin/src/install/command.rs)
 Unit tests live with the code and run in the `clud` lib target:
 
 - `install::products` — every target resolves to itself, lookup ignores case,
-  targets are unique and lowercase, the bootstrap URL joins repo/branch/path,
-  the reconfigure hint names the product's binary.
+  targets are unique and lowercase, `hermes` resolves to the vendor URL on every
+  host family and `hermes-slim` to its repository at a ref.
 - `install::command` — unknown target refused with the known ones, `--dry-run`
   reporting the plan and writing nothing, a terminal-less install refused before
   any fetch, `--dir` and `--target` mutually exclusive, `--configure-only`
   installing nothing, the bootstrap executing through its own shebang with the
-  directory variable and the extra arguments set, and a failing bootstrap
-  reporting its last lines.
+  directory variable and the extra arguments set, a failing bootstrap reporting
+  its exit status, `--no-configure` and `--yes` reaching the product's setup,
+  official Hermes refusing `--version` and `--ref`, and the remote session's
+  proxy variables staying out of the bootstrap.
 - `install::configure` — the OpenAI-compatible URL derived from the registry's
   Anthropic one, an empty document gaining a `providers:` block, a new provider
   joining an existing mapping with comments intact, an existing provider's
@@ -195,7 +226,7 @@ Unit tests live with the code and run in the `clud` lib target:
   and explicit Hermes home precedence without changing a live gateway.
 
 - `tests/integration/cli/install_products_cli.rs` drives the command as a
-  process: `--help` naming both products and the configure flags, `clud setup
+  process: `--help` naming every product and the configure flags, `clud setup
   hermes --dry-run` producing byte-identical output to `clud install hermes
   --dry-run`, an unknown product refused with exit 2, a dry run writing nothing,
   a configure-only run leaving the config alone when clud holds no credentials,

@@ -604,6 +604,7 @@ fn assert_hermes_install_skill_covers_os_tiers(body: &str) {
     let lower = body.to_ascii_lowercase();
     for exact in [
         "managed-by: clud",
+        "## Hard Rule: Never Install Hermes Slim Unless the User Explicitly Asks for It by Name",
         "OPENROUTER_API_KEY",
         "TELEGRAM_BOT_TOKEN",
         "CLUD_REMOTE_PROXY_ORIGIN",

@@ -12,12 +12,33 @@
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-use super::products::{self, Product};
+use super::products::{self, Bootstrap, DefaultDir, Product};
 
 /// Exit status for a refused or impossible request (usage-level failure).
 pub const EXIT_USAGE: i32 = 2;
 /// Largest bootstrap clud will accept from a product repository.
 const MAX_BOOTSTRAP_BYTES: usize = 512 * 1024;
+/// Session-scoped harness and proxy variables a product must never see or
+/// persist (the same list as the `clud-hermes-install` skill). Any other
+/// `CLUD_REMOTE_PROXY_*` name is matched by prefix. The user's own provider
+/// keys, such as `OPENROUTER_API_KEY`, are not session state.
+const REMOTE_PROXY_VARS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "CLAUDE_CONFIG_DIR",
+    "ANTHROPIC_CONFIG_DIR",
+    "CODEX_HOME",
+];
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -97,59 +118,46 @@ fn run_at(home: &Path, options: &Options, interactive: bool, out: &mut dyn Write
             return EXIT_USAGE;
         }
     }
-    let branch = options
-        .reference
-        .clone()
-        .unwrap_or_else(|| product.branch.to_string());
-    let dir = options
-        .dir
-        .clone()
-        .or_else(|| options.product_dir.clone())
-        .unwrap_or_else(|| home.join(product.default_dir));
-    let _ = writeln!(
-        out,
-        "install: product {} ({})",
-        product.target, product.display
-    );
-    let _ = writeln!(
-        out,
-        "install: bootstrap {}",
-        product.bootstrap_label(&branch)
-    );
-    let _ = writeln!(
-        out,
-        "install: directory {} (via {})",
-        dir.display(),
-        product.dir_env
-    );
-
+    if let Some(refusal) = unsupported_selection(product, options) {
+        eprintln!("clud install: {refusal}");
+        return EXIT_USAGE;
+    }
+    let reference = options.reference.as_deref();
     let config_home = configuration_home(
         home,
         product,
         options,
         std::env::var_os(product.home_env).map(PathBuf::from),
     );
-    let _ = writeln!(
-        out,
-        "install: config {}",
-        super::configure::config_path(&config_home, product).display()
-    );
+    let dir = options
+        .dir
+        .clone()
+        .or_else(|| options.product_dir.clone())
+        .unwrap_or_else(|| match product.default_dir {
+            DefaultDir::UserHome(path) => home.join(path),
+            DefaultDir::ConfigHome(path) => config_home.join(path),
+        });
+    report_plan(product, reference, &dir, &config_home, out);
 
     if options.dry_run {
         let _ = writeln!(
             out,
             "install: dry run; nothing fetched, run or written; reconfigure later with {}",
-            product.setup_hint()
+            product.setup_hint
         );
         return 0;
     }
 
     if !options.configure_only {
+        if let Some(refusal) = unsupported_host(product, crate::platform::host::WINDOWS) {
+            eprintln!("clud install: {refusal}");
+            return EXIT_USAGE;
+        }
         if !options.yes && !interactive {
             eprintln!("clud install: a terminal or --yes is required before installing");
             return EXIT_USAGE;
         }
-        let script = match fetch_bootstrap(home, product, &branch) {
+        let script = match fetch_bootstrap(home, product, reference) {
             Ok(script) => script,
             Err(error) => {
                 eprintln!("clud install: {error}");
@@ -176,11 +184,82 @@ fn run_at(home: &Path, options: &Options, interactive: bool, out: &mut dyn Write
         let _ = writeln!(
             out,
             "install: done; reconfigure later with {}",
-            product.setup_hint()
+            product.setup_hint
         );
         return 0;
     }
     configure(&config_home, product, options, out)
+}
+
+/// The resolved product, source and paths, printed before anything runs.
+fn report_plan(
+    product: &Product,
+    reference: Option<&str>,
+    dir: &Path,
+    config_home: &Path,
+    out: &mut dyn Write,
+) {
+    let _ = writeln!(
+        out,
+        "install: product {} ({})",
+        product.target, product.display
+    );
+    let _ = writeln!(
+        out,
+        "install: bootstrap {}",
+        product
+            .bootstrap
+            .label(reference, crate::platform::host::WINDOWS)
+    );
+    let _ = writeln!(
+        out,
+        "install: directory {} (via {})",
+        dir.display(),
+        product.dir_env
+    );
+    let _ = writeln!(
+        out,
+        "install: config {}",
+        super::configure::config_path(config_home, product).display()
+    );
+}
+
+/// A vendor installer is one published script: there is no ref to fetch it at,
+/// and no version flag to forward (#3709).
+fn unsupported_selection(product: &Product, options: &Options) -> Option<String> {
+    if options.configure_only || !matches!(product.bootstrap, Bootstrap::Vendor { .. }) {
+        return None;
+    }
+    let flag = if options.version.is_some() {
+        "--version"
+    } else if options.reference.is_some() {
+        "--ref"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{flag} is not supported for {}: its installer has no version flag. Without {flag} it \
+         installs the latest stable release; use `clud install {} -- --channel main` for \
+         the newest commit, or `-- --commit SHA` to pin one",
+        product.display, product.target
+    ))
+}
+
+/// clud runs shell bootstraps only, so a vendor's Windows installer is named
+/// for the user instead of being replaced by another product.
+fn unsupported_host(product: &Product, windows: bool) -> Option<String> {
+    let Bootstrap::Vendor { windows: url, .. } = product.bootstrap else {
+        return None;
+    };
+    windows.then(|| {
+        format!(
+            "cannot install {} on Windows from here. On Windows 11 22H2 or later install Hermes \
+             Agent from the Microsoft Store; on Windows 10 run `iex (irm {url})` in a \
+             non-elevated PowerShell. Then run \
+             `{} --target \"$env:LOCALAPPDATA\\hermes\"`",
+            product.display, product.setup_hint
+        )
+    })
 }
 
 /// An explicit configure-only target is the Hermes home, independent of the
@@ -220,7 +299,7 @@ fn configure(
         out,
     );
     if code == 0 {
-        if product.target == "hermes" {
+        if product.mcp_skill {
             match crate::skills::install_hermes_mcp_skill(product_home) {
                 Ok(report) if !report.installed.is_empty() || !report.refreshed.is_empty() => {
                     let _ = writeln!(
@@ -238,7 +317,7 @@ fn configure(
         let _ = writeln!(
             out,
             "install: reconfigure later with {}",
-            product.setup_hint()
+            product.setup_hint
         );
     }
     code
@@ -250,8 +329,14 @@ struct Failure {
 }
 
 /// Download the product's bootstrap into `~/.clud/cache/install/<target>/`.
-fn fetch_bootstrap(home: &Path, product: &Product, branch: &str) -> Result<PathBuf, String> {
-    let url = product.bootstrap_url(branch);
+fn fetch_bootstrap(
+    home: &Path,
+    product: &Product,
+    reference: Option<&str>,
+) -> Result<PathBuf, String> {
+    let url = product
+        .bootstrap
+        .url(reference, crate::platform::host::WINDOWS);
     let agent = crate::http_client::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout_read(std::time::Duration::from_secs(30))
@@ -290,6 +375,32 @@ fn fetch_bootstrap(home: &Path, product: &Product, branch: &str) -> Result<PathB
     Ok(path)
 }
 
+/// The bootstrap's environment: the caller's, minus the session proxy inside a
+/// `clud remote` shell, plus the product's directory variable.
+fn bootstrap_env(
+    parent: impl Iterator<Item = (String, String)>,
+    product: &Product,
+    dir: &Path,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = parent.filter(|(key, _)| key != product.dir_env).collect();
+    if env
+        .iter()
+        .any(|(key, _)| key == crate::remote_connect::proxy::ORIGIN)
+    {
+        env.retain(|(key, _)| {
+            !key.to_ascii_uppercase().starts_with("CLUD_REMOTE_PROXY_")
+                && !REMOTE_PROXY_VARS
+                    .iter()
+                    .any(|name| key.eq_ignore_ascii_case(name))
+        });
+    }
+    env.push((
+        product.dir_env.to_string(),
+        dir.to_string_lossy().into_owned(),
+    ));
+    env
+}
+
 /// Run the bootstrap with the caller's terminal inherited, so the product's own
 /// wizard works, and with its directory variable set.
 ///
@@ -313,16 +424,15 @@ fn run_bootstrap(
         argv.push("--version".to_string());
         argv.push(version.clone());
     }
+    if !options.configure || (options.yes && product.yes_skips_setup) {
+        argv.extend(product.skip_setup_flag.map(str::to_string));
+    }
     // Appended as-is, not behind a `--`: hermes-slim's bootstrap treats a bare
     // `--` as "hand the rest to hermes-slim-setup", while talos' rejects any
     // argument it does not know, so a separator is one product's syntax.
     argv.extend(options.passthrough.iter().cloned());
 
-    let dir_value = dir.to_string_lossy().into_owned();
-    let mut env: Vec<(String, String)> = std::env::vars()
-        .filter(|(key, _)| key != product.dir_env)
-        .collect();
-    env.push((product.dir_env.to_string(), dir_value));
+    let env = bootstrap_env(std::env::vars(), product, dir);
 
     let process = NativeProcess::new(ProcessConfig {
         command: CommandSpec::Argv(argv),
@@ -448,15 +558,182 @@ mod tests {
         assert_eq!(code, 0);
         let text = String::from_utf8(out).expect("utf8");
         assert!(
+            text.contains("bootstrap https://hermes-agent.nousresearch.com/install."),
+            "{text}"
+        );
+        assert!(text.contains("Nous Research"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("slim"), "{text}");
+        assert_eq!(std::fs::read_dir(&home).expect("home").count(), 0);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// #3709: Slim is a separate product, reached only by its own name.
+    #[test]
+    fn slim_keeps_its_plan_behind_its_own_target() {
+        let home = tempdir();
+        let mut out = Vec::new();
+        let mut opts = options("hermes-slim");
+        opts.dry_run = true;
+        assert_eq!(run_at(&home, &opts, false, &mut out), 0);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(
             text.contains("talos-hq/hermes-slim@main/slim/install.sh"),
             "{text}"
         );
         assert!(
-            text.contains(home.join(".hermes-slim").to_str().expect("utf8")),
+            text.contains(&format!(
+                "directory {} (via HERMES_SLIM_DIR)",
+                home.join(".hermes-slim").display()
+            )),
             "{text}"
         );
-        assert!(!home.join(".clud/cache/install/hermes").exists());
+        assert_eq!(std::fs::read_dir(&home).expect("home").count(), 0);
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    /// The official script has no version flag and is served from one URL, so
+    /// forwarding either would fail midway or install something else.
+    #[test]
+    fn official_hermes_refuses_version_and_ref_before_doing_anything() {
+        for (version, reference) in [(Some("v1.2.3"), None), (None, Some("v1.2.3"))] {
+            let home = tempdir();
+            let mut opts = options("hermes");
+            opts.yes = true;
+            opts.dry_run = true;
+            opts.version = version.map(str::to_string);
+            opts.reference = reference.map(str::to_string);
+            let mut out = Vec::new();
+            assert_eq!(run_at(&home, &opts, false, &mut out), EXIT_USAGE);
+            assert_eq!(std::fs::read_dir(&home).expect("home").count(), 0);
+            let _ = std::fs::remove_dir_all(home);
+        }
+    }
+
+    /// Run a stand-in bootstrap and return the arguments it received.
+    fn bootstrap_arguments(target: &str, options: &Options) -> Vec<String> {
+        let home = tempdir();
+        let product = products::find(target).expect("product");
+        let script = home.join("bootstrap.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > \"${}/seen\"\n",
+                product.dir_env
+            ),
+        )
+        .expect("seed");
+        run_bootstrap(&script, product, &home, options).expect("runs");
+        let seen = std::fs::read_to_string(home.join("seen")).expect("read");
+        let _ = std::fs::remove_dir_all(home);
+        seen.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn no_configure_also_stops_the_products_own_setup() {
+        let options = Options {
+            configure: false,
+            passthrough: vec!["--extra".to_string()],
+            ..Options::default()
+        };
+        assert_eq!(
+            bootstrap_arguments("hermes", &options),
+            ["--non-interactive", "--extra"]
+        );
+        assert_eq!(
+            bootstrap_arguments("hermes-slim", &options),
+            ["--no-setup", "--extra"]
+        );
+        assert_eq!(bootstrap_arguments("talos", &options), ["--extra"]);
+    }
+
+    /// `--yes` promises no prompts, and the official wizard reads `/dev/tty`
+    /// even when stdin is not a terminal. Slim and talos keep their behavior.
+    #[test]
+    fn yes_keeps_the_official_installer_from_prompting() {
+        let options = Options {
+            yes: true,
+            ..Options::default()
+        };
+        assert_eq!(
+            bootstrap_arguments("hermes", &options),
+            ["--non-interactive"]
+        );
+        assert!(bootstrap_arguments("hermes-slim", &options).is_empty());
+        assert!(bootstrap_arguments("talos", &options).is_empty());
+        assert!(bootstrap_arguments("hermes", &Options::default()).is_empty());
+    }
+
+    #[test]
+    fn a_remote_session_proxy_never_reaches_the_bootstrap() {
+        let product = products::find("hermes").expect("hermes");
+        let keys = |remote: bool| -> Vec<String> {
+            let mut parent = vec![
+                ("PATH", "/bin"),
+                ("OPENROUTER_API_KEY", "user-owned"),
+                ("OPENAI_API_KEY", "ct_session"),
+                ("ANTHROPIC_BASE_URL", "http://127.0.0.1:1"),
+            ];
+            if remote {
+                parent.push((
+                    crate::remote_connect::proxy::ORIGIN,
+                    "https://example.invalid",
+                ));
+                parent.push(("CLUD_REMOTE_PROXY_TOKEN", "ct_session"));
+            }
+            bootstrap_env(
+                parent
+                    .into_iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string())),
+                product,
+                Path::new("dir"),
+            )
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+        };
+        assert_eq!(
+            keys(true),
+            ["PATH", "OPENROUTER_API_KEY", "HERMES_INSTALL_DIR"]
+        );
+        assert_eq!(
+            keys(false).len(),
+            5,
+            "a local install keeps its environment"
+        );
+    }
+
+    #[test]
+    fn windows_names_the_official_installer_instead_of_running_another_product() {
+        let hermes = products::find("hermes").expect("hermes");
+        let refusal = unsupported_host(hermes, true).expect("refused");
+        assert!(refusal.contains("Microsoft Store"), "{refusal}");
+        assert!(
+            refusal.contains("nousresearch.com/install.ps1"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("--configure-only --target \"$env:LOCALAPPDATA\\hermes\""),
+            "{refusal}"
+        );
+        assert!(!refusal.to_ascii_lowercase().contains("slim"), "{refusal}");
+        assert!(unsupported_host(hermes, false).is_none());
+        for other in ["hermes-slim", "talos"] {
+            assert!(unsupported_host(products::find(other).unwrap(), true).is_none());
+        }
+    }
+
+    #[test]
+    fn slim_and_talos_still_receive_the_requested_version() {
+        let options = Options {
+            version: Some("v0.9.1".to_string()),
+            ..Options::default()
+        };
+        for target in ["hermes-slim", "talos"] {
+            assert_eq!(
+                bootstrap_arguments(target, &options),
+                ["--version", "v0.9.1"]
+            );
+        }
     }
 
     #[test]
@@ -478,7 +755,7 @@ mod tests {
             "#!/bin/sh\nprintf '%s|%s' \"$HERMES_SLIM_DIR\" \"$1\" > \"$2\"\n",
         )
         .expect("seed");
-        let product = products::find("hermes").expect("hermes");
+        let product = products::find("hermes-slim").expect("hermes-slim");
         let dir = home.join("install-here");
         let seen = home.join("seen.txt");
         let options = Options {
@@ -527,7 +804,10 @@ mod tests {
         let code = run_at(&home, &opts, false, &mut out);
         assert_eq!(code, 0);
         let text = String::from_utf8(out).expect("utf8");
-        assert!(text.contains("hermes setup clud"), "{text}");
+        assert!(
+            text.contains("clud install hermes --configure-only"),
+            "{text}"
+        );
         assert!(!home.join(".clud").exists());
         let _ = std::fs::remove_dir_all(home);
     }
