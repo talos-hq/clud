@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from ci import macos_package as pkg
-from ci.sign_macos_release import SigningError
+from ci.sign_macos_release import NotaryConfig, SigningError
 
 ARM = b"\xcf\xfa\xed\xfe" + b"\x0c\x00\x00\x01" + b"arm-slice"
 X86 = b"\xcf\xfa\xed\xfe" + b"\x07\x00\x00\x01" + b"x86-slice"
@@ -202,7 +202,7 @@ def test_check_candidate_between_notarization_and_stapling(tmp_path, monkeypatch
     calls = []
     for name in ("_require", "submit_for_notarization", "check_before_stapling", "staple"):
         monkeypatch.setattr(pkg, name, lambda *a, action=name, **kw: calls.append(action))
-    pkg.notarize_app(tmp_path / pkg.APP_NAME, None, tmp_path)
+    pkg.notarize_app(tmp_path / pkg.APP_NAME, NotaryConfig("", "", "", ""), tmp_path)
     assert calls == ["_require", "submit_for_notarization", "check_before_stapling", "staple"]
 
 
