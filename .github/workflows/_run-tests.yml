@@ -104,7 +104,7 @@ jobs:
       - name: Rehearse offline Gatekeeper on published macOS assets
         if: ${{ fromJSON(steps.plan.outputs.plan).rehearse_gatekeeper }}
         shell: bash
-        run: bash ci/rehearse_gatekeeper.sh
+        run: '"$VENV_PY" -m ci.rehearse_gatekeeper'
 
       - name: Download release wheel
         if: ${{ fromJSON(steps.plan.outputs.plan).is_wheel_smoke }}

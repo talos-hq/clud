@@ -172,3 +172,11 @@ def test_gatekeeper_rehearsal_only_on_hosted_macos_unit():
         {"TEST_TARGET": "x86_64-unknown-linux-gnu"},
     ):
         assert not plan_from_env({**env, **change}).rehearse_gatekeeper
+
+
+def test_rehearsal_rejects_modified_reference_before_gate(monkeypatch):
+    from ci import rehearse_gatekeeper
+
+    monkeypatch.setattr(rehearse_gatekeeper, "public_bytes", lambda url: b"tampered")
+    with pytest.raises(ValueError, match="reference digest mismatch"):
+        rehearse_gatekeeper.main()
