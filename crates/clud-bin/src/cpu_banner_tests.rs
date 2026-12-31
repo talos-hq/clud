@@ -787,6 +787,30 @@ fn the_state_machine_drives_show_then_close_for_a_short_episode() {
 /// process behind for the session's lifetime.
 #[test]
 fn sampler_keeps_a_bounded_number_of_procfs_handles() {
+    // The fd table belongs to the process. Another test's process walk (any
+    // PTY teardown) can hold one handle per host process while this counts.
+    let output = crate::subprocess::capture_separate(
+        vec![
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            "--ignored".into(),
+            "--exact".into(),
+            "cpu_banner::tests::procfs_handles_child".into(),
+        ],
+        Duration::from_secs(90),
+    )
+    .expect("run isolated banner sampler test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.exit, 0, "{stdout}\n{stderr}\n{:?}", output.error);
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+}
+
+#[test]
+#[ignore = "run in a fresh test process by sampler_keeps_a_bounded_number_of_procfs_handles"]
+fn procfs_handles_child() {
     let mut sampler = Sampler::new();
     let _ = sampler.tick(std::process::id());
     // Only Linux exposes per-process procfs handles to count.
@@ -797,7 +821,7 @@ fn sampler_keeps_a_bounded_number_of_procfs_handles() {
         .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
         .filter(|target| target.starts_with("/proc"))
         .count();
-    // Slack covers handles parallel tests hold briefly.
+    // Slack covers handles the runtime itself holds.
     assert!(
         procfs_fds <= SYSINFO_OPEN_FILES_LIMIT + 36,
         "{procfs_fds} procfs handles open after a full walk"
