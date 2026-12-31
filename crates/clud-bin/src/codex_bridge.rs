@@ -2575,9 +2575,9 @@ fn serve_images_stream(
     let mut writer = ChunkedImagesBody::new(stream, idle_timeout);
     let outcome = {
         let mut sink = |chunk: &[u8]| {
-            writer
-                .write_chunk(chunk)
-                .map_err(|_| UpstreamError::Transport("client went away"))
+            writer.write_chunk(chunk).map_err(|_| {
+                UpstreamError::Transport(crate::codex_upstream::TransportFailure::ClientWentAway)
+            })
         };
         client.images_stream(body, connection.shutdown, &mut sink)
     };
@@ -4807,7 +4807,12 @@ fn log_continuation_invariant(
         "downstream_status": 400,
         "conversation_scope": conversation_key.scope(),
         "input_count": failure.input_count,
-        "input_kinds": failure.input_kinds,
+        // Sorted by label, the order this log line has always had.
+        "input_kinds": failure
+            .input_kinds
+            .iter()
+            .map(|(kind, count)| (kind.label(), count))
+            .collect::<std::collections::BTreeMap<_, _>>(),
         "function_call_count": failure.function_call_count,
         "function_call_output_count": failure.function_call_output_count,
         "unmatched_call_count": failure.unmatched_call_count,
@@ -5311,7 +5316,7 @@ fn record_retry(
 
 fn record_compact_recovery_failed(
     trace: &RequestTrace,
-    conversation_scope: &'static str,
+    conversation_scope: crate::codex_history::ConversationScope,
     error: &PipelineError,
 ) {
     let Some(log) = &trace.log else {
@@ -5338,7 +5343,7 @@ fn record_compact_recovery_failed(
 
 fn record_context_recovery(
     trace: &RequestTrace,
-    conversation_scope: &'static str,
+    conversation_scope: crate::codex_history::ConversationScope,
     report: crate::codex_pipeline::ContextRecoveryReport,
 ) {
     let Some(log) = &trace.log else {

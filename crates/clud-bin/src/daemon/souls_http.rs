@@ -276,12 +276,10 @@ fn handle_content(request: Request, method: &Method, tail: &str) {
                 ("X-Content-Type-Options", "nosniff"),
             ],
         ),
-        Err(
-            reason @ ("invalid cache key" | "invalid relative path" | "path escapes cache root"),
-        ) => {
-            error(request, 400, "invalid_request", reason);
+        Err(reason) if reason.is_invalid_request() => {
+            error(request, 400, "invalid_request", &reason.to_string());
         }
-        Err(reason) => error(request, 404, "not_found", reason),
+        Err(reason) => error(request, 404, "not_found", &reason.to_string()),
     }
 }
 

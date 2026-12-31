@@ -162,6 +162,7 @@ mod tests {
         gh_broker_reply: crate::gh_broker::ReplyOutcome,
         crash_role: crate::crash_report::CrashRole,
         record_kind: crate::session_history::transcript::RecordKind,
+        route_provider: crate::session_history::index::RouteProvider,
         message_role: crate::codex_translate::MessageRole,
         system_block_kind: crate::codex_translate::SystemBlockKind,
         location_kind: crate::codex_translate::LocationKind,

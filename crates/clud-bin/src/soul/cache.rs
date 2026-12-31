@@ -262,41 +262,87 @@ pub fn needs_auto_org_probe(home: &Path, source: &str) -> bool {
     !has_valid_rev && !is_negatively_cached(home, source)
 }
 
+/// Why a cached soul file is not served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ContentError {
+    #[error("invalid cache key")]
+    InvalidCacheKey,
+    #[error("invalid relative path")]
+    InvalidRelativePath,
+    #[error("path escapes cache root")]
+    PathEscapesCacheRoot,
+    #[error("soul not cached")]
+    SoulNotCached,
+    #[error("soul not found")]
+    SoulNotFound,
+    #[error("path not in soul manifest allowlist")]
+    PathNotAllowed,
+    #[error("cache root missing")]
+    CacheRootMissing,
+    #[error("file not found")]
+    FileNotFound,
+    #[error("not a regular file")]
+    NotRegularFile,
+    #[error("file exceeds size limit")]
+    FileTooLarge,
+    #[error("read failed")]
+    ReadFailed,
+}
+
+impl ContentError {
+    /// Whether the request itself is malformed, rather than naming something
+    /// that is not served.
+    #[must_use]
+    pub const fn is_invalid_request(self) -> bool {
+        match self {
+            Self::InvalidCacheKey | Self::InvalidRelativePath | Self::PathEscapesCacheRoot => true,
+            Self::SoulNotCached
+            | Self::SoulNotFound
+            | Self::PathNotAllowed
+            | Self::CacheRootMissing
+            | Self::FileNotFound
+            | Self::NotRegularFile
+            | Self::FileTooLarge
+            | Self::ReadFailed => false,
+        }
+    }
+}
+
 /// Serve a single allowlisted markdown/skill file from a cached revision,
 /// enforcing hex key validation, single percent-decoding, allowlist check,
 /// canonical root jailing, `!is_symlink()`, and 1 MiB size cap.
-pub fn read_cached_content(home: &Path, key: &str, relpath: &str) -> Result<Vec<u8>, &'static str> {
+pub fn read_cached_content(home: &Path, key: &str, relpath: &str) -> Result<Vec<u8>, ContentError> {
     if !is_valid_cache_key(key) {
-        return Err("invalid cache key");
+        return Err(ContentError::InvalidCacheKey);
     }
-    let clean_rel = validate_relpath(relpath).ok_or("invalid relative path")?;
-    let meta = load_meta(home, key).ok_or("soul not cached")?;
+    let clean_rel = validate_relpath(relpath).ok_or(ContentError::InvalidRelativePath)?;
+    let meta = load_meta(home, key).ok_or(ContentError::SoulNotCached)?;
     if meta.not_found_at_unix > 0 || meta.current_rev.is_empty() {
-        return Err("soul not found");
+        return Err(ContentError::SoulNotFound);
     }
     if !meta.allowed_relpaths.iter().any(|p| p == &clean_rel) {
-        return Err("path not in soul manifest allowlist");
+        return Err(ContentError::PathNotAllowed);
     }
     let content_root = entry_dir(home, key)
         .join("revs")
         .join(&meta.current_rev)
         .join("content");
-    let canonical_root =
-        crate::path_norm::canonicalize_plain(&content_root).map_err(|_| "cache root missing")?;
+    let canonical_root = crate::path_norm::canonicalize_plain(&content_root)
+        .map_err(|_| ContentError::CacheRootMissing)?;
     let candidate = content_root.join(&clean_rel);
-    let sym_meta = fs::symlink_metadata(&candidate).map_err(|_| "file not found")?;
+    let sym_meta = fs::symlink_metadata(&candidate).map_err(|_| ContentError::FileNotFound)?;
     if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
-        return Err("not a regular file");
+        return Err(ContentError::NotRegularFile);
     }
     if sym_meta.len() > MAX_SOUL_FILE_BYTES {
-        return Err("file exceeds size limit");
+        return Err(ContentError::FileTooLarge);
     }
     let canonical_target =
-        crate::path_norm::canonicalize_plain(&candidate).map_err(|_| "file not found")?;
+        crate::path_norm::canonicalize_plain(&candidate).map_err(|_| ContentError::FileNotFound)?;
     if !canonical_target.starts_with(&canonical_root) {
-        return Err("path escapes cache root");
+        return Err(ContentError::PathEscapesCacheRoot);
     }
-    fs::read(&canonical_target).map_err(|_| "read failed")
+    fs::read(&canonical_target).map_err(|_| ContentError::ReadFailed)
 }
 
 fn validate_relpath(raw: &str) -> Option<String> {

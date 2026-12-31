@@ -2,7 +2,7 @@
 //! so correlate by a fresh bridge ID, never by prompt, session or URL.
 use super::{new_message_id, SharedBridgeLog, UpstreamError};
 use crate::codex_sse::ProviderKind;
-use crate::codex_upstream::{CredentialFailure, STREAM_ENDED_BEFORE_TERMINAL};
+use crate::codex_upstream::{CredentialFailure, TransportFailure};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -44,11 +44,19 @@ pub(super) fn reason(error: &UpstreamError) -> Option<Reason> {
         Credentials(CredentialFailure::RefreshRejected) => Reason::RefreshRejected,
         Credentials(CredentialFailure::RefreshTemporary) => Reason::RefreshTemporary,
         Credentials(CredentialFailure::RefreshMalformed) => Reason::RefreshMalformed,
-        Transport("connection failed") => Reason::Connect,
-        Transport("read failed") => Reason::Read,
-        Transport("read timed out") => Reason::ReadTimeout,
-        Transport(STREAM_ENDED_BEFORE_TERMINAL) => Reason::PrematureEof,
-        Credentials(_) | Transport(_) => Reason::Unknown,
+        Transport(failure) => match failure {
+            TransportFailure::ConnectionFailed => Reason::Connect,
+            TransportFailure::ReadFailed => Reason::Read,
+            TransportFailure::ReadTimedOut => Reason::ReadTimeout,
+            TransportFailure::StreamEndedBeforeTerminal => Reason::PrematureEof,
+            TransportFailure::ImagesUnreadable
+            | TransportFailure::ImagesStreamUnreadable
+            | TransportFailure::CompactUnreadable
+            | TransportFailure::SearchUnreadable
+            | TransportFailure::ClientWentAway
+            | TransportFailure::RedactionRequestInvalid => Reason::Unknown,
+        },
+        Credentials(_) => Reason::Unknown,
         _ => return None,
     })
 }

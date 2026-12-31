@@ -58,10 +58,10 @@ pub fn codex_alias_replacement(subcommand: &CodexAuthSubcommand) -> String {
             command
         }
         CodexAuthSubcommand::Status { json } => {
-            replacement_with_json("status", &ProviderName::Codex, *json)
+            replacement_with_json(AuthAction::Status, &ProviderName::Codex, *json)
         }
         CodexAuthSubcommand::Logout { json } => {
-            replacement_with_json("logout", &ProviderName::Codex, *json)
+            replacement_with_json(AuthAction::Logout, &ProviderName::Codex, *json)
         }
     }
 }
@@ -73,15 +73,34 @@ pub fn deepseek_alias_replacement(subcommand: &DeepseekAuthSubcommand) -> String
     match subcommand {
         DeepseekAuthSubcommand::Login => descriptor.login_command.to_string(),
         DeepseekAuthSubcommand::Status { json } => {
-            replacement_with_json("status", &ProviderName::DeepSeek, *json)
+            replacement_with_json(AuthAction::Status, &ProviderName::DeepSeek, *json)
         }
         DeepseekAuthSubcommand::Logout { json } => {
-            replacement_with_json("logout", &ProviderName::DeepSeek, *json)
+            replacement_with_json(AuthAction::Logout, &ProviderName::DeepSeek, *json)
         }
     }
 }
 
-fn replacement_with_json(action: &str, provider: &ProviderName, json: bool) -> String {
+/// A `clud auth` subcommand, as messages name it.
+#[derive(Clone, Copy)]
+enum AuthAction {
+    Login,
+    Status,
+    Logout,
+}
+
+impl AuthAction {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::Status => "status",
+            Self::Logout => "logout",
+        }
+    }
+}
+
+fn replacement_with_json(action: AuthAction, provider: &ProviderName, json: bool) -> String {
+    let action = action.label();
     format!(
         "clud auth {action} {provider}{}",
         if json { " --json" } else { "" }
@@ -149,7 +168,7 @@ fn login(
                 &DeepseekAuthSubcommand::Login,
             )
         }
-        AuthProvider::Claude => externally_managed("login"),
+        AuthProvider::Claude => externally_managed(AuthAction::Login),
     }
 }
 
@@ -166,11 +185,12 @@ fn logout(provider: AuthProvider, json: bool) -> i32 {
                 &DeepseekAuthSubcommand::Logout { json },
             )
         }
-        AuthProvider::Claude => externally_managed("logout"),
+        AuthProvider::Claude => externally_managed(AuthAction::Logout),
     }
 }
 
-fn externally_managed(action: &str) -> i32 {
+fn externally_managed(action: AuthAction) -> i32 {
+    let action = action.label();
     eprintln!(
         "Claude authentication is managed by Claude Code; clud cannot {action} Claude credentials"
     );
@@ -266,7 +286,7 @@ mod tests {
 
     #[test]
     fn claude_credential_mutation_is_rejected() {
-        assert_eq!(externally_managed("login"), 2);
+        assert_eq!(externally_managed(AuthAction::Login), 2);
     }
 
     #[test]

@@ -83,11 +83,6 @@ const ERROR_BODY_PREFIX_LIMIT: usize = 8 * 1024;
 /// start on a token that dies mid-flight.
 const TOKEN_EXPIRY_SKEW: Duration = Duration::from_secs(60);
 
-/// Transport reason when an HTTP 200 SSE stream closes before emitting a
-/// terminal response event (`response.completed`, `response.incomplete`, or an
-/// in-band failure).
-pub const STREAM_ENDED_BEFORE_TERMINAL: &str = "stream ended before a terminal response event";
-
 /// Per-attempt streaming lifecycle hooks for [`UpstreamClient::stream_with_commit`].
 ///
 /// Separating attempt start, chunk delivery, and EOF validation lets the
@@ -555,6 +550,32 @@ pub enum CredentialFailure {
     Other(&'static str),
 }
 
+/// How the connection to an upstream failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TransportFailure {
+    #[error("connection failed")]
+    ConnectionFailed,
+    #[error("read failed")]
+    ReadFailed,
+    #[error("read timed out")]
+    ReadTimedOut,
+    #[error("stream ended before a terminal response event")]
+    StreamEndedBeforeTerminal,
+    #[error("images response could not be read")]
+    ImagesUnreadable,
+    #[error("images stream could not be read")]
+    ImagesStreamUnreadable,
+    #[error("compact response could not be read")]
+    CompactUnreadable,
+    #[error("search response could not be read")]
+    SearchUnreadable,
+    /// The harness closed its side while clud was relaying the response.
+    #[error("client went away")]
+    ClientWentAway,
+    #[error("invalid request for secret redaction")]
+    RedactionRequestInvalid,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UpstreamError {
     /// No usable credentials. Deliberately never names the variable's value.
@@ -568,7 +589,7 @@ pub enum UpstreamError {
     /// Classified transport failure. A fixed string, never the library's
     /// message, which embeds the URL.
     #[error("upstream transport failure: {0}")]
-    Transport(&'static str),
+    Transport(TransportFailure),
     /// The compact endpoint returned a JSON body that does not match its typed contract.
     #[error("upstream compact response was malformed")]
     CompactMalformed,
@@ -1077,7 +1098,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
         );
         session
             .redact_body(body)
-            .map_err(|_| UpstreamError::Transport("invalid request for secret redaction"))
+            .map_err(|_| UpstreamError::Transport(TransportFailure::RedactionRequestInvalid))
     }
 
     pub fn session_id(&self) -> &str {
@@ -1161,7 +1182,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                     let err = if is_timeout_transport(&error) {
                         UpstreamError::Timeout
                     } else {
-                        UpstreamError::Transport("connection failed")
+                        UpstreamError::Transport(TransportFailure::ConnectionFailed)
                     };
                     attempt = self.finish_compact_failure(
                         err,
@@ -1222,7 +1243,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             .into_reader()
             .take(self.config.max_response_bytes.saturating_add(1) as u64);
         if reader.read_to_end(&mut raw).is_err() {
-            let err = UpstreamError::Transport("read failed");
+            let err = UpstreamError::Transport(TransportFailure::ReadFailed);
             self.notify_attempt(UpstreamEndpoint::ResponsesCompact, &err, attempt, 1, None);
             return Err(err);
         }
@@ -1507,7 +1528,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                         if error.kind() == std::io::ErrorKind::TimedOut {
                             UpstreamError::Timeout
                         } else {
-                            UpstreamError::Transport("images response could not be read")
+                            UpstreamError::Transport(TransportFailure::ImagesUnreadable)
                         }
                     })?;
                 Ok(ImagesReply {
@@ -1528,7 +1549,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             Err(ureq::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
                 UpstreamError::Timeout
             } else {
-                UpstreamError::Transport("connection failed")
+                UpstreamError::Transport(TransportFailure::ConnectionFailed)
             }),
         }
     }
@@ -1574,7 +1595,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                         if error.kind() == std::io::ErrorKind::TimedOut {
                             UpstreamError::Timeout
                         } else {
-                            UpstreamError::Transport("compact response could not be read")
+                            UpstreamError::Transport(TransportFailure::CompactUnreadable)
                         }
                     })?;
                 Ok(CompactDoorReply {
@@ -1595,7 +1616,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             Err(ureq::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
                 UpstreamError::Timeout
             } else {
-                UpstreamError::Transport("connection failed")
+                UpstreamError::Transport(TransportFailure::ConnectionFailed)
             }),
         }
     }
@@ -1637,7 +1658,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                     if error.kind() == std::io::ErrorKind::TimedOut {
                         UpstreamError::Timeout
                     } else {
-                        UpstreamError::Transport("search response could not be read")
+                        UpstreamError::Transport(TransportFailure::SearchUnreadable)
                     }
                 })?;
             Ok(SearchReply {
@@ -1659,7 +1680,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             Err(ureq::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
                 UpstreamError::Timeout
             } else {
-                UpstreamError::Transport("connection failed")
+                UpstreamError::Transport(TransportFailure::ConnectionFailed)
             }),
         }
     }
@@ -1704,7 +1725,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                         if error.kind() == std::io::ErrorKind::TimedOut {
                             UpstreamError::Timeout
                         } else {
-                            UpstreamError::Transport("images response could not be read")
+                            UpstreamError::Transport(TransportFailure::ImagesUnreadable)
                         }
                     })?;
                 Ok(ImagesReply {
@@ -1726,7 +1747,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                 return Err(if is_timeout_transport(&error) {
                     UpstreamError::Timeout
                 } else {
-                    UpstreamError::Transport("connection failed")
+                    UpstreamError::Transport(TransportFailure::ConnectionFailed)
                 });
             }
         };
@@ -1744,7 +1765,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                     return Err(if error.kind() == std::io::ErrorKind::TimedOut {
                         UpstreamError::Timeout
                     } else {
-                        UpstreamError::Transport("images stream could not be read")
+                        UpstreamError::Transport(TransportFailure::ImagesStreamUnreadable)
                     });
                 }
             };
@@ -1815,7 +1836,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                     if Instant::now() >= send_deadline && is_timeout_transport(&error) {
                         UpstreamError::Timeout
                     } else {
-                        UpstreamError::Transport("connection failed")
+                        UpstreamError::Transport(TransportFailure::ConnectionFailed)
                     },
                 );
             }
@@ -1853,11 +1874,11 @@ impl<C: CredentialSource> UpstreamClient<C> {
                         return Err(UpstreamError::Timeout);
                     }
                     if idle_since.elapsed() >= self.config.read_timeout {
-                        return Err(UpstreamError::Transport("read timed out"));
+                        return Err(UpstreamError::Transport(TransportFailure::ReadTimedOut));
                     }
                     continue;
                 }
-                Err(_) => return Err(UpstreamError::Transport("read failed")),
+                Err(_) => return Err(UpstreamError::Transport(TransportFailure::ReadFailed)),
             };
             total += count;
             if total > self.config.max_response_bytes {
@@ -2538,10 +2559,11 @@ mod tests {
         assert!(!format!("{client:?}").contains("sk-secret-abc"));
 
         // Errors carry a classification, not the library's message.
-        assert!(
-            !format!("{}", UpstreamError::Transport("connection failed"))
-                .contains("secret.example")
-        );
+        assert!(!format!(
+            "{}",
+            UpstreamError::Transport(TransportFailure::ConnectionFailed)
+        )
+        .contains("secret.example"));
     }
 
     #[test]
@@ -2662,7 +2684,7 @@ mod tests {
         let mut seen = Vec::new();
         let mut last_error = None;
         // A loaded shared macOS runner can refuse a fresh loopback SYN
-        // (`Transport("connection failed")`, #994) — the property under test
+        // (`Transport(TransportFailure::ConnectionFailed)`, #994) — the property under test
         // is the healthy-frame success path, not first-SYN luck, so retry
         // the connection a bounded number of times.
         for attempt in 0..5 {
@@ -2857,7 +2879,9 @@ mod tests {
                 if self.buffered == b"complete" {
                     Ok(())
                 } else {
-                    Err(UpstreamError::Transport(STREAM_ENDED_BEFORE_TERMINAL))
+                    Err(UpstreamError::Transport(
+                        TransportFailure::StreamEndedBeforeTerminal,
+                    ))
                 }
             }
         }
@@ -2907,7 +2931,7 @@ mod tests {
             .expect_err("post-commit premature EOF must not retry");
         assert_eq!(
             error,
-            UpstreamError::Transport(STREAM_ENDED_BEFORE_TERMINAL)
+            UpstreamError::Transport(TransportFailure::StreamEndedBeforeTerminal)
         );
         assert_eq!(sink.starts, 1);
         assert_eq!(server.hits(), 1);
@@ -3254,7 +3278,7 @@ mod tests {
             assert_eq!(failure.class(), FailureClass::Permanent, "{status}");
             assert!(!UpstreamError::Status(failure).is_retryable(), "{status}");
         }
-        assert!(UpstreamError::Transport("connection failed").is_retryable());
+        assert!(UpstreamError::Transport(TransportFailure::ConnectionFailed).is_retryable());
         for error in [
             UpstreamError::Credentials(CredentialFailure::Other("x")),
             UpstreamError::TooLarge,
@@ -3775,7 +3799,10 @@ mod tests {
         let error = client
             .stream(b"{}", &AtomicBool::new(false), &mut |_| Ok(()))
             .unwrap_err();
-        assert_eq!(error, UpstreamError::Transport("connection failed"));
+        assert_eq!(
+            error,
+            UpstreamError::Transport(TransportFailure::ConnectionFailed)
+        );
     }
 
     #[test]

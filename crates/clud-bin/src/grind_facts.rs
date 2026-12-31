@@ -291,6 +291,15 @@ const USAGE: &str = "usage: clud grind-facts <path|clear|task|stack|owner|direct
          print, as JSON, every run whose facts record feature PR <pr> and how
          long each has been silent (the /grind router's no-overlap check)";
 
+/// The actions that work on this session's own facts file.
+#[derive(Clone, Copy)]
+enum FactsAction {
+    Path,
+    Clear,
+    Task,
+    Stack,
+}
+
 /// `clud grind-facts <action>`. Returns the exit code.
 pub fn run_cli(args: &[String]) -> i32 {
     let env = std::env::var(SESSION_ENV).ok();
@@ -311,9 +320,10 @@ fn run_cli_in(
     err: &mut dyn std::io::Write,
 ) -> i32 {
     let action = match args {
-        [action] if matches!(action.as_str(), "path" | "clear") => action.as_str(),
-        [action, ..] if action == "task" => "task",
-        [action, ..] if action == "stack" => "stack",
+        [action] if action == "path" => FactsAction::Path,
+        [action] if action == "clear" => FactsAction::Clear,
+        [action, ..] if action == "task" => FactsAction::Task,
+        [action, ..] if action == "stack" => FactsAction::Stack,
         [action, pr] if action == "owner" => {
             let _ = writeln!(out, "{}", owner_report(dir, pr, session_id));
             return 0;
@@ -338,10 +348,10 @@ fn run_cli_in(
         return 2;
     };
     match action {
-        "task" => task_cli(&args[1..], &path, out, err),
-        "stack" => stack_cli(&args[1..], &path, out, err),
-        "path" => path_cli(dir, &path, out, err),
-        _ => clear_cli(dir, &path, out, err),
+        FactsAction::Task => task_cli(&args[1..], &path, out, err),
+        FactsAction::Stack => stack_cli(&args[1..], &path, out, err),
+        FactsAction::Path => path_cli(dir, &path, out, err),
+        FactsAction::Clear => clear_cli(dir, &path, out, err),
     }
 }
 

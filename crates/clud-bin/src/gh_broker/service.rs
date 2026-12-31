@@ -107,6 +107,8 @@ pub enum ReadError {
     Deferred,
     TimedOut,
     Synchronization(WaitError),
+    /// The collection cannot be merged; the caller falls back to `gh`.
+    Unmergeable,
     Failed(String),
 }
 
@@ -115,9 +117,10 @@ impl ReadError {
         match self {
             ReadError::Passthrough(_) => Outcome::Passthrough,
             ReadError::Deferred => Outcome::Deferred,
-            ReadError::TimedOut | ReadError::Synchronization(_) | ReadError::Failed(_) => {
-                Outcome::Error
-            }
+            ReadError::TimedOut
+            | ReadError::Synchronization(_)
+            | ReadError::Unmergeable
+            | ReadError::Failed(_) => Outcome::Error,
         }
     }
 }
@@ -749,6 +752,7 @@ impl GhBroker {
             ),
             (Err(ReadError::TimedOut), _) => (504, error_json("gh broker flight timed out")),
             (Err(ReadError::Synchronization(error)), _) => (503, error_json(&error.to_string())),
+            (Err(ReadError::Unmergeable), _) => (502, error_json("collection cannot be merged")),
             (Err(ReadError::Failed(error)), _) => (502, error_json(&error)),
         }
     }

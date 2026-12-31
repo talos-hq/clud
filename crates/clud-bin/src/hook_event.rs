@@ -1,5 +1,22 @@
 //! The harness lifecycle event a hook invocation serves.
 
+/// A `PreToolUse` verdict (`permissionDecision`), in every harness's spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecision {
+    Deny,
+    Ask,
+    Allow,
+}
+
+impl PermissionDecision {
+    /// The verdict in a hook's JSON; `None` when it is absent or unknown.
+    #[must_use]
+    pub fn read(value: Option<&serde_json::Value>) -> Option<Self> {
+        serde::Deserialize::deserialize(value?).ok()
+    }
+}
+
 crate::wire_enum::wire_enum! {
     /// A hook event, as `clud-cmd-scan --event` and `hookEventName` spell it.
     ///

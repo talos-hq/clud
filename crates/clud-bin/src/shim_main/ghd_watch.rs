@@ -182,9 +182,17 @@ pub(super) fn run(session: &GhSession, args: &[OsString]) -> Option<i32> {
     }
 }
 
+crate::wire_enum::wire_enum! {
+    /// gh's summary of one check. Any other bucket is settled and not failed.
+    enum CheckBucket {
+        Fail = "fail",
+        Pending = "pending",
+    }
+}
+
 #[derive(Deserialize)]
 struct Check {
-    bucket: String,
+    bucket: CheckBucket,
     name: String,
     link: String,
 }
@@ -226,10 +234,12 @@ fn pr_result(
         return continue_pr_checks(gh, words, deadline);
     }
     let checks: Vec<Check> = serde_json::from_slice(&snapshot.stdout).ok()?;
-    let failed = checks.iter().any(|check| check.bucket == "fail");
+    let failed = checks.iter().any(|check| check.bucket == CheckBucket::Fail);
     if checks.is_empty()
         || ((!request.exit_status || !failed)
-            && checks.iter().any(|check| check.bucket == "pending"))
+            && checks
+                .iter()
+                .any(|check| check.bucket == CheckBucket::Pending))
     {
         return continue_pr_checks(gh, words, deadline);
     }
@@ -288,6 +298,7 @@ mod tests {
     #[test]
     fn run_state_keeps_unknown_text() {
         crate::wire_enum::assert_wire_round_trip(RunState::known());
+        crate::wire_enum::assert_wire_round_trip(CheckBucket::known());
     }
 
     #[test]

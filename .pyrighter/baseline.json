@@ -2652,8 +2652,8 @@
             {
                 "code": "reportArgparseNamespace",
                 "range": {
-                    "startColumn": 46,
-                    "endColumn": 50,
+                    "startColumn": 52,
+                    "endColumn": 56,
                     "lineCount": 1
                 }
             },

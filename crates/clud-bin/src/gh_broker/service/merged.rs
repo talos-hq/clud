@@ -25,8 +25,6 @@ use crate::gh_broker::upstream::{Response, UpstreamRequest};
 pub const UNMERGEABLE_RETRY_MS: u64 = 30 * 60 * 1000;
 /// A merged state larger than this is not kept.
 const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
-/// The flight result that sends waiters to the exact-URL path too.
-const UNMERGEABLE: &str = "collection cannot be merged";
 /// Passes per refresh: the first, and one more if a change landed during it.
 const MAX_PASSES: usize = 2;
 
@@ -154,7 +152,7 @@ impl GhBroker {
         };
         let served = match &merged {
             Merged::Served(served) => served.clone(),
-            Merged::Fallback(_) => Served::failed(ReadError::Failed(UNMERGEABLE.into()), 0, None),
+            Merged::Fallback(_) => Served::failed(ReadError::Unmergeable, 0, None),
         };
         let completed = landing.finish(served);
         match merged {
@@ -178,7 +176,7 @@ impl GhBroker {
                 }
                 _ => Merged::Fallback(0),
             },
-            Err(ReadError::Failed(message)) if message == UNMERGEABLE => Merged::Fallback(0),
+            Err(ReadError::Unmergeable) => Merged::Fallback(0),
             Err(_) => Merged::Served(served.joined()),
         }
     }

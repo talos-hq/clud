@@ -539,6 +539,14 @@ pub(super) fn walk_text(
     }
 }
 
+/// A directory builtin, whatever the dialect calls it.
+#[derive(Clone, Copy)]
+enum DirectoryBuiltin {
+    Change,
+    Push,
+    Pop,
+}
+
 /// Apply the shell-state effects of a builtin (`cd`, `pushd`, `popd`).
 /// Shared because PowerShell and cmd spell the same operations; a name only
 /// counts in the dialect that has it (`sl` is just a program to bash).
@@ -548,41 +556,34 @@ pub(super) fn apply_directory_builtin(
     args: &[Value],
     env: &mut Env,
 ) -> bool {
-    let program = match (dialect, program) {
-        (_, "cd" | "pushd" | "popd") => program,
-        (Dialect::PowerShell, "chdir" | "set-location" | "sl") => "cd",
-        (Dialect::PowerShell, "push-location") => "pushd",
-        (Dialect::PowerShell, "pop-location") => "popd",
-        (Dialect::Cmd, "chdir") => "cd",
+    let builtin = match (dialect, program) {
+        (_, "cd") => DirectoryBuiltin::Change,
+        (_, "pushd") => DirectoryBuiltin::Push,
+        (_, "popd") => DirectoryBuiltin::Pop,
+        (Dialect::PowerShell, "chdir" | "set-location" | "sl") => DirectoryBuiltin::Change,
+        (Dialect::PowerShell, "push-location") => DirectoryBuiltin::Push,
+        (Dialect::PowerShell, "pop-location") => DirectoryBuiltin::Pop,
+        (Dialect::Cmd, "chdir") => DirectoryBuiltin::Change,
         _ => return false,
     };
     let positional = args.iter().find(|word| !is_option(word));
-    match program {
-        "cd" => {
-            match positional {
-                Some(target) if target.as_literal() == Some("-") => {
-                    env.cwd = Value::unknown("$OLDPWD", UnknownReason::RuntimeValue);
-                }
-                Some(target) => env.change_dir(target),
-                None => {
-                    if let Some(home) = env.home() {
-                        env.change_dir(&Value::literal(home));
-                    }
+    match builtin {
+        DirectoryBuiltin::Change => match positional {
+            Some(target) if target.as_literal() == Some("-") => {
+                env.cwd = Value::unknown("$OLDPWD", UnknownReason::RuntimeValue);
+            }
+            Some(target) => env.change_dir(target),
+            None => {
+                if let Some(home) = env.home() {
+                    env.change_dir(&Value::literal(home));
                 }
             }
-            true
-        }
-        "pushd" => {
-            match positional {
-                Some(target) => env.push_dir(target),
-                None => env.push_dir(&env.cwd.clone()),
-            }
-            true
-        }
-        "popd" => {
-            env.pop_dir();
-            true
-        }
-        _ => false,
+        },
+        DirectoryBuiltin::Push => match positional {
+            Some(target) => env.push_dir(target),
+            None => env.push_dir(&env.cwd.clone()),
+        },
+        DirectoryBuiltin::Pop => env.pop_dir(),
     }
+    true
 }

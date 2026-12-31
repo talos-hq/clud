@@ -187,15 +187,6 @@ _C_FAMILY = frozenset({SourceLang.C, SourceLang.CPP})
 _JS_FAMILY = frozenset({SourceLang.JAVASCRIPT, SourceLang.TYPESCRIPT, SourceLang.TSX})
 
 
-def parse_source_lang(raw: SourceLang | str) -> SourceLang:
-    if isinstance(raw, SourceLang):
-        return raw
-    for member in SourceLang:
-        if member.value == raw:
-            return member
-    return SourceLang.CPP
-
-
 def parse_ts_node_kind(raw: str) -> TsNodeKind:
     for member in TsNodeKind:
         if member is not TsNodeKind.OTHER and member.value == raw:
@@ -288,10 +279,9 @@ SUFFIXES: dict[str, SourceLang] = {
 }
 
 
-def language(name: SourceLang | str) -> Language:
+def language(lang: SourceLang) -> Language:
     from tree_sitter import Language
 
-    lang = parse_source_lang(name)
     if lang is SourceLang.RUST:
         import tree_sitter_rust as mod
 

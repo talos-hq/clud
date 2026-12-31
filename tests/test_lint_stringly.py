@@ -239,6 +239,20 @@ class Choice(NamedTuple):
     ]
 
 
+def test_str002_rejects_enum_or_str_parameters(lint_stringly: ModuleType) -> None:
+    src = """
+class Lang(Enum):
+    C = "c"
+
+def language(name: Lang | str) -> None: ...
+def optional(name: str | None | Lang) -> None: ...
+def parse_lang(raw: Lang | str) -> Lang: ...
+def typed(lang: Lang | None, path: str | Path) -> None: ...
+"""
+    hits = lint_stringly.scan_text(src)
+    assert [(h.line, h.rule) for h in hits] == [(5, "STR002"), (6, "STR002")]
+
+
 def test_dict002_detects_dict_like_wrappers(lint_stringly: ModuleType) -> None:
     src = """
 class Bag:

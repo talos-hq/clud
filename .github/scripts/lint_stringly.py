@@ -22,6 +22,7 @@ Rules (AST-only):
           more quoted alternatives. The same names on ``str`` function
           parameters count too. A ``TypedDict`` describes wire text, so its
           fields stay ``str``. ``NewType("...Kind", str)`` is the same string.
+          So is any parameter typed ``SomeEnum | str``.
   STR003  ``Enum.MEMBER.value`` / ``.name`` read on an enum class defined in the
           repo. Read ``.value`` only inside edge functions.
   STR004  ``Literal["a", "b", ...]`` with two or more string members.
@@ -231,6 +232,12 @@ def _is_struct(node: ast.ClassDef) -> bool:
 _STR_ANNOTATIONS = frozenset({"str", "str|None", "None|str"})
 
 
+def _union_names(ann: ast.expr) -> set[str | None]:
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        return _union_names(ann.left) | _union_names(ann.right)
+    return {_name(ann)}
+
+
 def _is_str_annotation(ann: ast.expr) -> bool:
     if isinstance(ann, ast.Name):
         return ann.id in _STR_ANNOTATIONS
@@ -397,12 +404,16 @@ class _Scanner(ast.NodeVisitor):
 
     def _parameters(self, args: ast.arguments) -> None:
         for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
-            if (
-                arg.annotation is not None
-                and FIELD_RE.search(arg.arg)
-                and _is_str_annotation(arg.annotation)
-            ):
+            if arg.annotation is None:
+                continue
+            closed = FIELD_RE.search(arg.arg) and _is_str_annotation(arg.annotation)
+            if closed or self._is_enum_or_str(arg.annotation):
                 self._add(arg, "STR002")
+
+    def _is_enum_or_str(self, ann: ast.expr) -> bool:
+        """``Kind | str``: the caller has the enum, so the text is not needed."""
+        names = _union_names(ann)
+        return _STR in names and bool(names & self.known_enums)
 
     def visit_MatchValue(self, node: ast.MatchValue) -> None:
         if self._edge_depth == 0 and is_tag(node.value):

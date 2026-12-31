@@ -274,6 +274,65 @@ fn purge_deletes_and_dry_run_changes_nothing() {
     assert!(w.entries().is_empty(), "purge never trashes");
 }
 
+/// The exit code scripts rely on, with the text each outcome prints and audits.
+#[test]
+fn each_outcome_has_its_exit_code_and_text() {
+    let cases: [(Action, i32, &str, &[&str]); 7] = [
+        (Action::Refused, 1, "refused", &["missing"]),
+        (Action::Failed, 1, "failed", &["f"]),
+        (Action::Skipped, 0, "skipped", &["-r", "d", "d/e"]),
+        (Action::Trashed, 0, "trashed", &["f"]),
+        (Action::Purged, 0, "purged", &["--purge", "f"]),
+        (Action::WouldTrash, 0, "would-trash", &["--dry-run", "f"]),
+        (
+            Action::WouldPurge,
+            0,
+            "would-purge",
+            &["--dry-run", "--purge", "f"],
+        ),
+    ];
+    for (action, exit, text, argv) in cases {
+        let w = world();
+        std::fs::write(w.root.join("f"), b"f").unwrap();
+        std::fs::create_dir_all(w.root.join("d/e")).unwrap();
+        if action == Action::Failed {
+            // A file where the trash directory belongs: the move cannot work.
+            std::fs::write(&w.trash, b"").unwrap();
+        }
+        let (code, out, err) = w.run(Kind::File, argv);
+        assert_eq!(code, exit, "{text}: {out}{err}");
+        let records = w.audit_records();
+        assert_eq!(records.len(), 1, "{text}");
+        assert_eq!(records[0]["exit"], exit, "{text}");
+        let paths = records[0]["paths"].as_array().unwrap();
+        assert!(
+            paths.iter().any(|path| path["action"] == text),
+            "{text}: {paths:?}"
+        );
+        assert_eq!(action.label(), text);
+        let printed = match action {
+            Action::Refused | Action::Failed => &err,
+            Action::Skipped | Action::Trashed => {
+                assert_eq!((out.as_str(), err.as_str()), ("", ""), "{text}");
+                continue;
+            }
+            Action::Purged | Action::WouldTrash | Action::WouldPurge => &out,
+        };
+        assert!(printed.contains(&format!("{text} ")), "{text}: {printed}");
+    }
+    for (argv, exit, text) in [
+        (&["--purge"][..], 1, "missing operand"),
+        (
+            &["--bogus", "f"][..],
+            2,
+            "unknown option \"--bogus\"; put `--` before a path that starts with `-`",
+        ),
+    ] {
+        let error = parse_args(&args(argv)).unwrap_err();
+        assert_eq!((error.exit_code(), error.to_string()), (exit, text.into()));
+    }
+}
+
 #[test]
 fn wrong_kind_gets_a_hint_and_batches_keep_going() {
     let w = world();

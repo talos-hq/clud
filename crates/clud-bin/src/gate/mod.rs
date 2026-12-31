@@ -40,6 +40,31 @@ enum ElementKind {
     Test,
 }
 
+/// How an element, or the whole run, came out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum GateStatus {
+    Pass,
+    Fail,
+}
+
+impl GateStatus {
+    const fn new(failed: bool) -> Self {
+        if failed {
+            Self::Fail
+        } else {
+            Self::Pass
+        }
+    }
+}
+
+/// One gate run: the JSON line it prints and the status its exit code follows.
+#[derive(Debug)]
+struct Report {
+    status: GateStatus,
+    payload: Value,
+}
+
 #[derive(Debug)]
 struct Element {
     id: &'static str,
@@ -225,7 +250,7 @@ fn evaluate(
     log_dir: &Path,
     run_id: &str,
     selected: &[Element],
-) -> io::Result<Value> {
+) -> io::Result<Report> {
     fs::create_dir_all(log_dir)?;
     let started = Instant::now();
     let fast_fail = matches!(lane, Lane::Both) && !no_fast_fail;
@@ -241,7 +266,7 @@ fn evaluate(
         let log_path = log_dir.join(format!("{}.log", item.id));
         let begin = Instant::now();
         let (code, output) = execute(item, repo, &log_path)?;
-        let mut record = json!({"id": item.id, "kind": item.kind, "status": if code == 0 { "pass" } else { "fail" }, "ms": begin.elapsed().as_millis(), "log_path": log_path});
+        let mut record = json!({"id": item.id, "kind": item.kind, "status": GateStatus::new(code != 0), "ms": begin.elapsed().as_millis(), "log_path": log_path});
         if code == 0 {
             passed.push(item.id);
         } else {
@@ -255,9 +280,11 @@ fn evaluate(
     if !failed {
         elements.clear();
     }
-    Ok(
-        json!({"lane": lane.name(), "fast_fail": fast_fail, "run_id": run_id, "status": if failed { "fail" } else { "pass" }, "duration_ms": started.elapsed().as_millis(), "elements": elements, "passed_elements": passed, "skipped": skipped}),
-    )
+    let status = GateStatus::new(failed);
+    Ok(Report {
+        status,
+        payload: json!({"lane": lane.name(), "fast_fail": fast_fail, "run_id": run_id, "status": status, "duration_ms": started.elapsed().as_millis(), "elements": elements, "passed_elements": passed, "skipped": skipped}),
+    })
 }
 
 pub fn run(lane: Lane, repo: &Path, no_fast_fail: bool) -> i32 {
@@ -280,9 +307,9 @@ pub fn run(lane: Lane, repo: &Path, no_fast_fail: bool) -> i32 {
         )
     })();
     match result {
-        Ok(payload) => {
-            println!("{payload}");
-            i32::from(payload["status"] == "fail")
+        Ok(report) => {
+            println!("{}", report.payload);
+            i32::from(report.status == GateStatus::Fail)
         }
         Err(error) => {
             eprintln!("clud gate: {error}");

@@ -967,58 +967,68 @@ fn check_flatpak_kill(args: &[String], protected: &ProtectedSet) -> Option<Viola
     None
 }
 
+/// What a `taskkill` target flag names.
+#[derive(Clone, Copy)]
+enum TaskkillTarget {
+    Pid,
+    Image,
+}
+
 fn check_taskkill(args: &[String], protected: &ProtectedSet) -> Option<Violation> {
     let mut index = 0;
     while index < args.len() {
         let raw = args[index].as_str();
         let lower = raw.to_ascii_lowercase();
         index += 1;
-        let (kind, value) = if let Some(val) = lower
+        let (target, value) = if let Some(val) = lower
             .strip_prefix("/pid:")
             .or_else(|| lower.strip_prefix("-pid:"))
         {
-            ("pid", Some(val.to_string()))
+            (TaskkillTarget::Pid, Some(val.to_string()))
         } else if matches!(lower.as_str(), "/pid" | "-pid") {
             let val = args.get(index).cloned();
             index += 1;
-            ("pid", val)
+            (TaskkillTarget::Pid, val)
         } else if let Some(val) = lower
             .strip_prefix("/im:")
             .or_else(|| lower.strip_prefix("-im:"))
         {
-            ("im", Some(val.to_string()))
+            (TaskkillTarget::Image, Some(val.to_string()))
         } else if matches!(lower.as_str(), "/im" | "-im") {
             let val = args.get(index).cloned();
             index += 1;
-            ("im", val)
+            (TaskkillTarget::Image, val)
         } else {
             continue;
         };
         let Some(val) = value else {
             continue;
         };
-        if kind == "pid" {
-            if let Ok(pid) = val.trim().parse::<u32>() {
-                if let Some(name) = protected.pids.get(&pid) {
-                    return Some(Violation {
+        match target {
+            TaskkillTarget::Pid => {
+                if let Ok(pid) = val.trim().parse::<u32>() {
+                    if let Some(name) = protected.pids.get(&pid) {
+                        return Some(Violation {
                         program: "taskkill".into(),
                         detail: format!(
                             "target PID {pid} (`{name}`) is an ancestor/hosting process of this session"
                         ),
                         target_pid: Some(pid),
                     });
+                    }
                 }
             }
-        } else {
-            let norm = normalize_proc_name(&val);
-            if protected.names.contains(&norm) {
-                return Some(Violation {
-                    program: "taskkill".into(),
-                    detail: format!(
-                        "image `{val}` matches protected session/terminal process `{norm}`"
-                    ),
-                    target_pid: None,
-                });
+            TaskkillTarget::Image => {
+                let norm = normalize_proc_name(&val);
+                if protected.names.contains(&norm) {
+                    return Some(Violation {
+                        program: "taskkill".into(),
+                        detail: format!(
+                            "image `{val}` matches protected session/terminal process `{norm}`"
+                        ),
+                        target_pid: None,
+                    });
+                }
             }
         }
     }

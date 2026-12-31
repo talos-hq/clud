@@ -39,6 +39,19 @@ pub enum Finding {
     },
 }
 
+/// A [`Finding`]'s name in `clud doctor --json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FindingKind {
+    Stale,
+    Retired,
+    Missing,
+    ForeignScanner,
+    ScriptScanner,
+    SessionMismatch,
+    DaemonVersionMismatch,
+}
+
 impl Finding {
     /// The file the finding is about.
     pub fn path(&self) -> &Path {
@@ -51,15 +64,15 @@ impl Finding {
         }
     }
 
-    fn kind(&self) -> &'static str {
+    fn kind(&self) -> FindingKind {
         match self {
-            Self::Stale { .. } => "stale",
-            Self::Retired { .. } => "retired",
-            Self::Missing { .. } => "missing",
-            Self::ForeignScanner { .. } => "foreign_scanner",
-            Self::ScriptScanner { .. } => "script_scanner",
-            Self::SessionMismatch { .. } => "session_mismatch",
-            Self::DaemonVersionMismatch { .. } => "daemon_version_mismatch",
+            Self::Stale { .. } => FindingKind::Stale,
+            Self::Retired { .. } => FindingKind::Retired,
+            Self::Missing { .. } => FindingKind::Missing,
+            Self::ForeignScanner { .. } => FindingKind::ForeignScanner,
+            Self::ScriptScanner { .. } => FindingKind::ScriptScanner,
+            Self::SessionMismatch { .. } => FindingKind::SessionMismatch,
+            Self::DaemonVersionMismatch { .. } => FindingKind::DaemonVersionMismatch,
         }
     }
 }

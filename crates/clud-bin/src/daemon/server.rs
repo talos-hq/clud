@@ -710,7 +710,7 @@ fn dispatch_daemon_request_with_id(
         DaemonRequest::AdoptKill { pids, reason } => {
             daemon_events::log_event(
                 state_dir,
-                "adopt_kill_accepted",
+                daemon_events::AdoptKillEvent::Accepted.op(),
                 [
                     ("request_id", json!(request_id)),
                     ("pids", json!(pids)),
@@ -1558,7 +1558,7 @@ fn run_orphan_sweep(
     write_orphan_sweep_sentinel(state_dir, outcome.found, outcome.reaped);
     daemon_events::log_event(
         state_dir,
-        "orphan_sweep_finished",
+        daemon_events::ORPHAN_SWEEP_FINISHED,
         [
             ("trigger", json!(trigger)),
             ("request_id", json!(request_id)),
@@ -1587,7 +1587,7 @@ fn spawn_adopt_kill_worker(state_dir: std::path::PathBuf, pids: Vec<u32>, reason
         .spawn(move || {
             daemon_events::log_event(
                 &state_dir,
-                "adopt_kill_started",
+                daemon_events::AdoptKillEvent::Started.op(),
                 [("pids", json!(pids)), ("reason", json!(reason))],
             );
             let started = Instant::now();
@@ -1603,7 +1603,7 @@ fn spawn_adopt_kill_worker(state_dir: std::path::PathBuf, pids: Vec<u32>, reason
             }
             daemon_events::log_event(
                 &state_dir,
-                "adopt_kill_finished",
+                daemon_events::AdoptKillEvent::Finished.op(),
                 [
                     ("pids", json!(pids)),
                     ("killed", json!(killed)),

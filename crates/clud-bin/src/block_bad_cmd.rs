@@ -5,7 +5,7 @@
 //! fires do not launch Python or uv.
 
 use crate::backend::HarnessName;
-use crate::hook_event::HookEvent;
+use crate::hook_event::{HookEvent, PermissionDecision};
 use crate::loop_plan_mode::PermissionMode;
 use crate::repo_clud_config::{
     compile_match_pattern, ArgumentMatcher, BadCommandRule, BadPipelineRule, CommandMatcher,
@@ -653,22 +653,19 @@ fn sanitize_codex_pretool_stdout_checked(mut value: Value) -> (Option<Value>, bo
     else {
         return (Some(value), false);
     };
-    let decision = specific
-        .get("permissionDecision")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let decision = PermissionDecision::read(specific.get("permissionDecision"));
     let has_updated_input = specific.get("updatedInput").is_some();
     let mut escalated_deny = false;
-    match decision.as_deref() {
-        Some("allow") if !has_updated_input => {
+    match decision {
+        Some(PermissionDecision::Allow) if !has_updated_input => {
             specific.remove("permissionDecision");
             specific.remove("permissionDecisionReason");
         }
-        Some("ask") => {
+        Some(PermissionDecision::Ask) => {
             // Codex rejects `permissionDecision: "ask"` (with or without
             // `updatedInput`). Fail closed as `deny` rather than stripping to
             // a silent allow.
-            specific.insert("permissionDecision".into(), Value::String("deny".into()));
+            specific.insert("permissionDecision".into(), json!(PermissionDecision::Deny));
             specific.remove("updatedInput");
             if !specific.contains_key("permissionDecisionReason") {
                 specific.insert(
@@ -681,7 +678,7 @@ fn sanitize_codex_pretool_stdout_checked(mut value: Value) -> (Option<Value>, bo
             }
             escalated_deny = true;
         }
-        _ => {}
+        Some(PermissionDecision::Allow | PermissionDecision::Deny) | None => {}
     }
     let has_useful_field = specific.keys().any(|key| key != "hookEventName");
     if has_useful_field {
@@ -2718,7 +2715,7 @@ pub fn deny_json(reason: &str) -> Value {
     json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
+            "permissionDecision": PermissionDecision::Deny,
             "permissionDecisionReason": reason,
         }
     })
@@ -2729,7 +2726,7 @@ pub fn allow_json(reason: &str) -> Value {
     json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
+            "permissionDecision": PermissionDecision::Allow,
             "permissionDecisionReason": reason,
         }
     })
@@ -2739,7 +2736,7 @@ pub fn allow_with_updated_input_json(updated_input: Value) -> Value {
     json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
+            "permissionDecision": PermissionDecision::Allow,
             "updatedInput": updated_input,
         }
     })
@@ -2753,7 +2750,7 @@ pub fn ask_with_updated_input_json(updated_input: Value) -> Value {
     json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "ask",
+            "permissionDecision": PermissionDecision::Ask,
             "updatedInput": updated_input,
         }
     })

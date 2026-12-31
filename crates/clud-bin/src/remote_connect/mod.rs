@@ -209,14 +209,32 @@ fn run_with_alias_for_download(
     }
 }
 
-/// A failed write on the session socket. Callers compare against it to tell a
-/// lost connection (reconnect) from a failed session (exit).
-const CONNECTION_LOST: &str = "remote connection lost";
+/// Why a session phase failed: a lost connection is resumed, anything else
+/// ends the session with its message.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum SessionError {
+    #[error("remote connection lost")]
+    ConnectionLost,
+    #[error("{0}")]
+    Failed(String),
+}
 
-fn send(socket: &mut transport::Socket, event: Value) -> Result<(), String> {
+impl From<String> for SessionError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for SessionError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.into())
+    }
+}
+
+fn send(socket: &mut transport::Socket, event: Value) -> Result<(), SessionError> {
     socket
         .send(Message::Text(event.to_string().into()))
-        .map_err(|_| CONNECTION_LOST.into())
+        .map_err(|_| SessionError::ConnectionLost)
 }
 
 fn stdin_lines() -> mpsc::Receiver<String> {
@@ -311,7 +329,7 @@ fn run_session_tracking_stdin(
     // Hand the stdin receiver back so a standalone Windows console pause never
     // deadlocks trying to lock stdin behind `stdin_lines()`.
     *stdin_slot = Some(link.input);
-    result
+    result.map_err(|error| error.to_string())
 }
 
 /// How a connected phase ended.
@@ -337,7 +355,7 @@ impl Link {
     }
 
     /// Alternate connected and reconnecting phases until the session ends.
-    fn run(&self, state: &mut State, mut socket: transport::Socket) -> Result<i32, String> {
+    fn run(&self, state: &mut State, mut socket: transport::Socket) -> Result<i32, SessionError> {
         loop {
             let outcome = self.online(state, &mut socket);
             let restart = match outcome {
@@ -353,7 +371,7 @@ impl Link {
             };
             // A server without resume support ended the session with the socket.
             if !state.resumes {
-                return Err(CONNECTION_LOST.into());
+                return Err(SessionError::ConnectionLost);
             }
             match self.offline(state, restart)? {
                 Ok(next) => socket = next,
@@ -366,7 +384,11 @@ impl Link {
     /// The socket never blocks: a pass that finds nothing to do sleeps briefly
     /// ([`transport::Idle`]), and a congested link is waited out here, with
     /// the shell paced to it, until the heartbeat says the link is gone.
-    fn online(&self, state: &mut State, socket: &mut transport::Socket) -> Result<Online, String> {
+    fn online(
+        &self,
+        state: &mut State,
+        socket: &mut transport::Socket,
+    ) -> Result<Online, SessionError> {
         let lost = Ok(Online::Lost { restart: false });
         let mut ping = Instant::now();
         let mut heard = Instant::now();
@@ -392,7 +414,7 @@ impl Link {
             if !state.resuming {
                 match bridge::flush(state.bridge.as_ref(), socket) {
                     Ok(flushed) => active |= flushed,
-                    Err(error) if error == CONNECTION_LOST => return lost,
+                    Err(SessionError::ConnectionLost) => return lost,
                     Err(error) => return Err(error),
                 }
             }
@@ -430,7 +452,7 @@ impl Link {
         &self,
         state: &mut State,
         socket: &mut transport::Socket,
-    ) -> Result<Option<bool>, String> {
+    ) -> Result<Option<bool>, SessionError> {
         let local = state.read_consent(&self.input);
         state.drain_stale_input(&self.input);
         let resized = state.local_resize();
@@ -458,7 +480,7 @@ impl Link {
         &self,
         state: &mut State,
         restart: bool,
-    ) -> Result<Result<transport::Socket, i32>, String> {
+    ) -> Result<Result<transport::Socket, i32>, SessionError> {
         state.disconnected();
         let mut reconnector = resume::Reconnector::new(&self.base, &self.session, restart);
         loop {
@@ -491,7 +513,7 @@ impl Link {
                 resume::Poll::GaveUp => return Err(resume::GAVE_UP.into()),
                 resume::Poll::Insecure(message) => {
                     state.revoke();
-                    return Err(message);
+                    return Err(message.into());
                 }
                 resume::Poll::Waiting if busy => {}
                 resume::Poll::Waiting => std::thread::sleep(Duration::from_millis(5)),
@@ -501,10 +523,10 @@ impl Link {
 }
 
 /// `Ok(true)` when `result` is the lost-connection error; other errors stay errors.
-fn lost_on(result: Result<(), String>) -> Result<bool, String> {
+fn lost_on(result: Result<(), SessionError>) -> Result<bool, SessionError> {
     match result {
         Ok(()) => Ok(false),
-        Err(error) if error == CONNECTION_LOST => Ok(true),
+        Err(SessionError::ConnectionLost) => Ok(true),
         Err(error) => Err(error),
     }
 }
@@ -859,7 +881,11 @@ impl State {
 
     /// Tell the server where sudo stands: a restarted server has forgotten,
     /// and a state reached while disconnected never reached it.
-    fn sync_sudo(&mut self, record: &Value, socket: &mut transport::Socket) -> Result<(), String> {
+    fn sync_sudo(
+        &mut self,
+        record: &Value,
+        socket: &mut transport::Socket,
+    ) -> Result<(), SessionError> {
         let held = self.sudo_held.take();
         let report = self.sudo.report().or(held).or_else(|| {
             // Nothing is running here, but the server still shows sudo on.
@@ -878,7 +904,7 @@ impl State {
         &mut self,
         record: &Value,
         socket: &mut transport::Socket,
-    ) -> Result<(), String> {
+    ) -> Result<(), SessionError> {
         let held = self.desktop_held.take();
         let report = self.desktop.report().or(held).or_else(|| {
             matches!(record["state"].as_str(), Some("prompting" | "active")).then(|| {
@@ -897,7 +923,7 @@ impl State {
         &mut self,
         event: &Value,
         socket: &mut transport::Socket,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, SessionError> {
         let reply = match event["type"].as_str() {
             Some("desktop_request") => {
                 if !self.desktop.is_active() && self.is_asking() {
@@ -963,7 +989,11 @@ impl State {
     /// `pty_open` / `pty_resize` / `pty_kill`; `false` for any other event.
     /// While the local terminal sets the size ([`size::SessionSize`]), the
     /// operator's size is replaced by it and the actual size is announced.
-    fn pty_event(&mut self, event: &Value, socket: &mut transport::Socket) -> Result<bool, String> {
+    fn pty_event(
+        &mut self,
+        event: &Value,
+        socket: &mut transport::Socket,
+    ) -> Result<bool, SessionError> {
         match event["type"].as_str() {
             Some("pty_open") if self.granted => {
                 let event = self.size.applied(event);
@@ -991,7 +1021,7 @@ impl State {
     }
 
     /// Tell a server that follows the client's size what the PTY's size is.
-    fn announce_size(&self, socket: &mut transport::Socket) -> Result<(), String> {
+    fn announce_size(&self, socket: &mut transport::Socket) -> Result<(), SessionError> {
         match self.size.governing().and(self.terminal.size_event()) {
             Some(event) => send(socket, event),
             None => Ok(()),
@@ -1013,7 +1043,7 @@ impl State {
         &mut self,
         event: &Value,
         socket: &mut transport::Socket,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, SessionError> {
         let reply = match event["type"].as_str() {
             Some("sudo_request") => {
                 if !self.sudo.is_active() && self.is_asking() {
@@ -1045,7 +1075,7 @@ impl State {
     /// backed up the shell is not read, so it waits at the link's pace and the
     /// queue in front of a heartbeat stays short. `Some(active)`, or `None`
     /// when the connection is lost (the frame that failed is held).
-    fn forward(&mut self, socket: &mut transport::Socket) -> Result<Option<bool>, String> {
+    fn forward(&mut self, socket: &mut transport::Socket) -> Result<Option<bool>, SessionError> {
         // Reconnected but not reconciled: nothing of the shell's leaves until
         // the server's `hello` confirms this client still holds the grant.
         if self.resuming {
@@ -1102,7 +1132,7 @@ impl State {
         &mut self,
         message: Message,
         socket: &mut transport::Socket,
-    ) -> Result<Option<Online>, String> {
+    ) -> Result<Option<Online>, SessionError> {
         let lost = Some(Online::Lost { restart: false });
         match message {
             Message::Text(text) => {
@@ -1114,7 +1144,7 @@ impl State {
                 match self.event(&event, socket) {
                     Ok(true) => Ok(Some(Online::Exit(0))),
                     Ok(false) => Ok(None),
-                    Err(error) if error == CONNECTION_LOST => Ok(lost),
+                    Err(SessionError::ConnectionLost) => Ok(lost),
                     Err(error) => Err(error),
                 }
             }
@@ -1162,7 +1192,7 @@ impl State {
     /// While disconnected: keep reading the shell, so it never blocks on a full
     /// PTY, mirror it locally and hold it (bounded) for the operator.
     /// `true` while output keeps coming, so the caller does not sleep.
-    fn hold_output(&mut self) -> Result<bool, String> {
+    fn hold_output(&mut self) -> Result<bool, SessionError> {
         for _ in 0..terminal::OUTPUT_DRAIN {
             let Some(output) = self.terminal.output()? else {
                 return Ok(false);
@@ -1179,7 +1209,11 @@ impl State {
     /// Local consent stays authoritative: control continues only if this
     /// client still holds the very grant the server records, and is never
     /// gained without the user's own yes.
-    fn resume(&mut self, hello: &Value, socket: &mut transport::Socket) -> Result<(), String> {
+    fn resume(
+        &mut self,
+        hello: &Value,
+        socket: &mut transport::Socket,
+    ) -> Result<(), SessionError> {
         let record = &hello["resume"];
         let control = record["control"].as_str().unwrap_or("none");
         let grant = record["grant_id"].as_str().filter(|_| control == "granted");
@@ -1270,7 +1304,7 @@ impl State {
         &mut self,
         request: Option<&str>,
         socket: &mut transport::Socket,
-    ) -> Result<(), String> {
+    ) -> Result<(), SessionError> {
         let Some(id) = request else {
             self.approved = None;
             self.answer = None;
@@ -1294,14 +1328,14 @@ impl State {
     }
 
     /// Send output held while disconnected, after a gap notice if some was dropped.
-    fn flush_outage(&mut self, socket: &mut transport::Socket) -> Result<(), String> {
+    fn flush_outage(&mut self, socket: &mut transport::Socket) -> Result<(), SessionError> {
         if !self.granted {
             self.outage.discard();
             return Ok(());
         }
         match self.drain_outage(socket) {
             Some(_) => Ok(()),
-            None => Err(CONNECTION_LOST.into()),
+            None => Err(SessionError::ConnectionLost),
         }
     }
 
@@ -1319,7 +1353,7 @@ impl State {
         &mut self,
         event: &Value,
         socket: &mut transport::Socket,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, SessionError> {
         self.size.hello(event);
         self.note_operator(
             event["operator"]
@@ -1386,7 +1420,11 @@ impl State {
         }
     }
 
-    fn event(&mut self, event: &Value, socket: &mut transport::Socket) -> Result<bool, String> {
+    fn event(
+        &mut self,
+        event: &Value,
+        socket: &mut transport::Socket,
+    ) -> Result<bool, SessionError> {
         if self.sudo_event(event, socket)?
             || self.desktop_event(event, socket)?
             || self.pty_event(event, socket)?

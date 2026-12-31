@@ -1,6 +1,7 @@
 //! Status usage snapshots, cache-health notices, and bridge toast emission.
 
 use super::*;
+use crate::codex_history::ConversationScope;
 
 /// Launch-wide terminal usage is deliberately separate from the per-agent
 /// cache-health windows. Compaction and sibling conversations reset their
@@ -11,7 +12,7 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CacheHealthAlert {
     pub(super) level: CacheHealth,
-    pub(super) scope: &'static str,
+    pub(super) scope: ConversationScope,
     pub(super) input_tokens: u64,
     pub(super) cached_input_tokens: u64,
     pub(super) low_cache_turns: u8,
@@ -439,10 +440,7 @@ pub(super) fn sync_cache_boundary(
         .map(|mut health| health.sync_boundary_epoch(conversation_id, boundary_epoch))
         .unwrap_or(false);
     if advanced {
-        if !matches!(
-            crate::codex_history::scope_for_key(conversation_id),
-            "agent" | "side"
-        ) {
+        if !crate::codex_history::scope_for_key(conversation_id).is_auxiliary() {
             if let Ok(mut status) = lock_state(status_usage) {
                 if status.main_cache_health.is_some() {
                     status.main_cache_health = Some(CacheHealth::Cold);
@@ -530,13 +528,12 @@ pub(super) fn alert_rank(level: CacheHealth) -> u8 {
     }
 }
 
-pub(super) fn scope_priority(scope: &'static str) -> u8 {
+pub(super) fn scope_priority(scope: ConversationScope) -> u8 {
     match scope {
-        "main" => 3,
-        "fallback" => 2,
-        "agent" => 1,
-        "side" => 0,
-        _ => 0,
+        ConversationScope::Main => 3,
+        ConversationScope::Fallback => 2,
+        ConversationScope::Agent => 1,
+        ConversationScope::Side => 0,
     }
 }
 
@@ -558,7 +555,7 @@ pub(super) fn highest_auxiliary_cache_alert(
 ) -> Option<CacheHealth> {
     alerts
         .values()
-        .filter(|alert| matches!(alert.scope, "agent" | "side"))
+        .filter(|alert| alert.scope.is_auxiliary())
         .map(|alert| alert.level)
         .max_by_key(|level| alert_rank(*level))
 }

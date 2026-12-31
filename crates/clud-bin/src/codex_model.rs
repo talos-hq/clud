@@ -28,10 +28,8 @@ pub fn model_by_id(id: &str) -> Option<CatalogModel> {
         .find(|model| model.wire_id == id)
         .or_else(|| {
             codex_models().find(|model| {
-                matches!(
-                    model.cli_id,
-                    "codex-astra" | "codex-sol" | "codex-luna" | "codex-terra"
-                ) && crate::codex_runtime::wire_id(model.cli_id, model.wire_id) == id
+                crate::codex_runtime::CodexFamily::from_cli_id(model.cli_id).is_some()
+                    && crate::codex_runtime::wire_id(model.cli_id, model.wire_id) == id
             })
         })
         .or_else(|| {

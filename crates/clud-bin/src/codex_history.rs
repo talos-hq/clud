@@ -105,39 +105,72 @@ impl ConversationKey {
 
     /// Unlike the diagnostic scope, the HUD needs to distinguish auxiliary
     /// requests even when the client omitted its session header.
-    pub(crate) fn auxiliary_role(&self) -> Option<&'static str> {
-        if self.id.contains("-side-") {
-            Some("side")
-        } else if self.id.contains("-agent-") {
-            Some("agent")
-        } else {
-            None
-        }
+    pub(crate) fn auxiliary_role(&self) -> Option<ConversationScope> {
+        let scope = self.scope();
+        scope.is_auxiliary().then_some(scope)
     }
 
     /// Fixed, non-sensitive scope label for forensic diagnostics (#3397).
-    pub fn scope(&self) -> &'static str {
+    pub fn scope(&self) -> ConversationScope {
         scope_for_key(&self.id)
     }
 }
 
-/// Fixed, non-sensitive scope label derived from a hashed conversation key
-/// (`"side"`, `"agent"`, `"fallback"`, or `"main"`), safe for forensic logs
-/// without exposing raw session identifiers (#3396).
-pub fn scope_for_key(key: &str) -> &'static str {
+/// Which conversation of a session a hashed key names. The label is fixed and
+/// non-sensitive, safe for forensic logs without exposing raw session
+/// identifiers (#3396).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationScope {
+    Main,
+    Fallback,
+    Agent,
+    Side,
+}
+
+impl ConversationScope {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Fallback => "fallback",
+            Self::Agent => "agent",
+            Self::Side => "side",
+        }
+    }
+
+    /// A subagent or side request, whose usage must not replace the main
+    /// conversation's status.
+    #[must_use]
+    pub const fn is_auxiliary(self) -> bool {
+        match self {
+            Self::Agent | Self::Side => true,
+            Self::Main | Self::Fallback => false,
+        }
+    }
+}
+
+impl std::fmt::Display for ConversationScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(self.label())
+    }
+}
+
+/// The scope of a hashed conversation key.
+pub fn scope_for_key(key: &str) -> ConversationScope {
     if key.contains("-side-") {
-        "side"
+        ConversationScope::Side
     } else if key.contains("-agent-") {
-        "agent"
+        ConversationScope::Agent
     } else if key == BRIDGE_SESSION_CONVERSATION || key.starts_with("bridge-") {
-        "fallback"
+        ConversationScope::Fallback
     } else {
-        "main"
+        ConversationScope::Main
     }
 }
 
 fn is_auxiliary_key(key: &str) -> bool {
-    key.contains("-side-") || key.contains("-agent-")
+    scope_for_key(key).is_auxiliary()
 }
 
 fn digest(value: &str) -> String {
@@ -919,12 +952,12 @@ mod tests {
         assert_ne!(main.id, child.id);
         assert_ne!(child.id, sibling.id);
         assert_ne!(child.id, other_session.id);
-        assert_eq!(main.scope(), "main");
-        assert_eq!(child.scope(), "agent");
-        assert_eq!(sibling.scope(), "agent");
+        assert_eq!(main.scope(), ConversationScope::Main);
+        assert_eq!(child.scope(), ConversationScope::Agent);
+        assert_eq!(sibling.scope(), ConversationScope::Agent);
         assert_eq!(
             ConversationKey::from_headers(None, None).scope(),
-            "fallback"
+            ConversationScope::Fallback
         );
         for raw in ["session-raw-123456", "agent-raw-abcdef", "agent-raw-123456"] {
             assert!(!child.id.contains(raw));
@@ -942,8 +975,16 @@ mod tests {
             id: "bridge-12345678-main-side-abcdef01".to_string(),
             session_prefix: "bridge-12345678-".to_string(),
         };
-        assert_eq!(session_side.scope(), "side");
-        assert_eq!(fallback_side.scope(), "side");
+        assert_eq!(session_side.scope(), ConversationScope::Side);
+        assert_eq!(fallback_side.scope(), ConversationScope::Side);
+        for scope in [
+            ConversationScope::Main,
+            ConversationScope::Fallback,
+            ConversationScope::Agent,
+            ConversationScope::Side,
+        ] {
+            assert_eq!(serde_json::json!(scope), scope.label());
+        }
     }
 
     #[test]

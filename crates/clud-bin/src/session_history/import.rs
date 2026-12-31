@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::index::{self, canonical_cwd, Route, SessionEntry};
+use super::index::{self, canonical_cwd, Route, RouteProvider, SessionEntry};
 use super::transcript::Transcript;
 
 /// Claude's config root: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
@@ -46,12 +46,12 @@ pub fn infer_route(model: Option<&str>) -> Route {
         return Route::Claude;
     };
     if model.contains("deepseek") {
-        Route::ViaClaude("DeepSeek".into())
+        Route::ViaClaude(RouteProvider::DeepSeek)
     } else if model.contains("gpt") || model.contains("codex") || model.starts_with("clud-claude-")
     {
-        Route::ViaClaude("Codex".into())
+        Route::ViaClaude(RouteProvider::Codex)
     } else if model.contains("kimi") || model.contains("moonshot") {
-        Route::ViaClaude("Kimi".into())
+        Route::ViaClaude(RouteProvider::Kimi)
     } else {
         Route::Claude
     }
@@ -157,15 +157,15 @@ mod tests {
         assert_eq!(infer_route(Some("claude-sonnet-4-5")), Route::Claude);
         assert_eq!(
             infer_route(Some("gpt-5.6-terra")),
-            Route::ViaClaude("Codex".into())
+            Route::ViaClaude(RouteProvider::Codex)
         );
         assert_eq!(
             infer_route(Some("clud-claude-codex-sol")),
-            Route::ViaClaude("Codex".into())
+            Route::ViaClaude(RouteProvider::Codex)
         );
         assert_eq!(
             infer_route(Some("deepseek-v4-pro")),
-            Route::ViaClaude("DeepSeek".into())
+            Route::ViaClaude(RouteProvider::DeepSeek)
         );
         assert_eq!(infer_route(None), Route::Claude);
     }

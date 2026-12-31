@@ -187,13 +187,19 @@ def _require_channels(
         raise ValueError("canonical catalog exposes a candidate channel")
 
 
-def resolve(mode: ReleaseEvidenceMode | str, tag: str, os_name: str, arch: str) -> PublicAssetDict:
-    """Resolve one asset; installer-check.yml passes its raw `MODE` text here."""
-    if isinstance(mode, str):
-        parsed = parse_evidence_mode(mode)
-        if parsed is None:
-            raise ValueError("invalid public installer mode")
-        mode = parsed
+# stringly: edge - installer-check.yml passes its `MODE` environment text here
+def resolve(mode: str, tag: str, os_name: str, arch: str) -> PublicAssetDict:
+    """Parse the workflow's mode, then resolve one asset."""
+    parsed = parse_evidence_mode(mode)
+    if parsed is None:
+        raise ValueError("invalid public installer mode")
+    return resolve_asset(parsed, tag, os_name, arch)
+
+
+def resolve_asset(
+    mode: ReleaseEvidenceMode, tag: str, os_name: str, arch: str
+) -> PublicAssetDict:
+    """Resolve one native asset from the published catalog."""
     url = catalog_url(mode, tag)
     request = Request(url, headers={"User-Agent": "clud-public-installer-gate"})
     with urlopen(request, timeout=120) as response:

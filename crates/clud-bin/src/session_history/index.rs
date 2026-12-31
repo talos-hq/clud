@@ -22,6 +22,17 @@ use serde::{Deserialize, Serialize};
 
 pub const INDEX_VERSION: u32 = 1;
 
+crate::wire_enum::wire_enum! {
+    /// The provider behind a Claude-harness session, by its recorded name.
+    pub enum RouteProvider {
+        Codex = "Codex",
+        DeepSeek = "DeepSeek",
+        Kimi = "Kimi",
+        OpenRouter = "OpenRouter",
+        UnifiedGateway = "Unified gateway",
+    }
+}
+
 /// Which clud route produced a session. Recorded from the launch's resolved
 /// `LaunchPlan`; inferred from the model name only for legacy imports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +42,7 @@ pub enum Route {
     Claude,
     /// Another provider driving the Claude harness (Codex, DeepSeek, Kimi,
     /// OpenRouter, unified gateway, ...), by provider name.
-    ViaClaude(String),
+    ViaClaude(RouteProvider),
     /// Google's native Antigravity CLI (`agy`).
     Antigravity,
 }

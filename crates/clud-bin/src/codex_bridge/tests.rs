@@ -3322,14 +3322,26 @@ fn hardening_non_http_reasons() {
             Credentials(CredentialFailure::Other("canary")),
             Reason::Unknown,
         ),
-        (Transport("connection failed"), Reason::Connect),
-        (Transport("read failed"), Reason::Read),
-        (Transport("read timed out"), Reason::ReadTimeout),
         (
-            Transport(crate::codex_upstream::STREAM_ENDED_BEFORE_TERMINAL),
+            Transport(crate::codex_upstream::TransportFailure::ConnectionFailed),
+            Reason::Connect,
+        ),
+        (
+            Transport(crate::codex_upstream::TransportFailure::ReadFailed),
+            Reason::Read,
+        ),
+        (
+            Transport(crate::codex_upstream::TransportFailure::ReadTimedOut),
+            Reason::ReadTimeout,
+        ),
+        (
+            Transport(crate::codex_upstream::TransportFailure::StreamEndedBeforeTerminal),
             Reason::PrematureEof,
         ),
-        (Transport("canary"), Reason::Unknown),
+        (
+            Transport(crate::codex_upstream::TransportFailure::ClientWentAway),
+            Reason::Unknown,
+        ),
     ];
     for (error, _) in &cases {
         log_pipeline_error(

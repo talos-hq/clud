@@ -98,14 +98,25 @@ fn daemon_spawn_allowed() -> bool {
     std::env::var_os(ENV_ALLOW_DAEMON_SPAWN).is_some_and(|value| value == "1")
 }
 
-fn require_daemon_spawn_permission(action: &str) -> io::Result<()> {
+/// What a client wants to do that starts a daemon process.
+#[derive(Clone, Copy)]
+enum DaemonStart {
+    Spawn,
+    Replacement,
+}
+
+fn require_daemon_spawn_permission(start: DaemonStart) -> io::Result<()> {
     if daemon_spawn_allowed() {
         Ok(())
     } else {
+        let start = match start {
+            DaemonStart::Spawn => "spawn",
+            DaemonStart::Replacement => "replacement",
+        };
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "daemon {action} is not allowed from this clud mode; only a normal clud launch may set {ENV_ALLOW_DAEMON_SPAWN}=1"
+                "daemon {start} is not allowed from this clud mode; only a normal clud launch may set {ENV_ALLOW_DAEMON_SPAWN}=1"
             ),
         ))
     }
@@ -237,7 +248,7 @@ pub fn ensure_daemon(state_dir: &Path) -> io::Result<()> {
             }
             DaemonVersionDisposition::ReplaceOlder => {}
         }
-        require_daemon_spawn_permission("replacement")?;
+        require_daemon_spawn_permission(DaemonStart::Replacement)?;
         // Issue #192: stale daemon from a prior clud version. Kill it
         // under the bringup lock so a fresh `__daemon` (with the current
         // binary's dashboard + registry-merge code) takes over.
@@ -268,7 +279,7 @@ pub fn ensure_daemon(state_dir: &Path) -> io::Result<()> {
             }
         }
     }
-    require_daemon_spawn_permission("spawn")?;
+    require_daemon_spawn_permission(DaemonStart::Spawn)?;
     spawn_and_await_daemon(state_dir)
 }
 
@@ -500,7 +511,7 @@ fn daemon_version_matches(info: &DaemonInfo) -> bool {
 /// gone. Held by the caller under `acquire_bringup_lock` so only one
 /// upgrade attempt runs at a time.
 fn replace_stale_daemon(state_dir: &Path, info: &DaemonInfo) -> io::Result<()> {
-    require_daemon_spawn_permission("replacement")?;
+    require_daemon_spawn_permission(DaemonStart::Replacement)?;
     if daemon_version_disposition(info) != DaemonVersionDisposition::ReplaceOlder {
         return Err(incompatible_daemon_error(info));
     }

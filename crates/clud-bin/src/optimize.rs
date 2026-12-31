@@ -472,10 +472,9 @@ fn install_soldr_from_url(
 }
 
 fn extract_archive(archive: &Path, temp_dir: &Path, asset: &SoldrAsset) -> Result<(), String> {
-    let status = if asset.extension == "zip" {
-        expand_zip(archive, temp_dir)?
-    } else {
-        run_status_string(
+    let status = match asset.extension {
+        crate::target_triple::ArchiveExt::Zip => expand_zip(archive, temp_dir)?,
+        crate::target_triple::ArchiveExt::TarGz => run_status_string(
             vec![
                 "tar".to_string(),
                 "-xzf".to_string(),
@@ -484,7 +483,7 @@ fn extract_archive(archive: &Path, temp_dir: &Path, asset: &SoldrAsset) -> Resul
                 temp_dir.to_string_lossy().to_string(),
             ],
             None,
-        )?
+        )?,
     };
     if status == 0 {
         Ok(())
@@ -638,7 +637,7 @@ pub(crate) fn global_bin_dir(home: &Path) -> PathBuf {
 struct SoldrAsset {
     version: String,
     file_name: String,
-    extension: &'static str,
+    extension: crate::target_triple::ArchiveExt,
     binary_name: &'static str,
 }
 

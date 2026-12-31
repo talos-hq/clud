@@ -497,29 +497,64 @@ pub struct Choice {
     pub default_source: Source,
 }
 
+/// The four Codex rows whose wire ID follows the account's current release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexFamily {
+    Astra,
+    Sol,
+    Luna,
+    Terra,
+}
+
+impl CodexFamily {
+    /// The catalog's stable `cli_id` for this family.
+    #[must_use]
+    pub const fn cli_id(self) -> &'static str {
+        match self {
+            Self::Astra => "codex-astra",
+            Self::Sol => "codex-sol",
+            Self::Luna => "codex-luna",
+            Self::Terra => "codex-terra",
+        }
+    }
+
+    #[must_use]
+    pub fn from_cli_id(cli_id: &str) -> Option<Self> {
+        [Self::Astra, Self::Sol, Self::Luna, Self::Terra]
+            .into_iter()
+            .find(|family| family.cli_id() == cli_id)
+    }
+}
+
 impl Choice {
     pub fn source_for(&self, cli_id: &str) -> Option<Source> {
-        match cli_id {
-            "codex-astra" => Some(self.astra_source),
-            "codex-sol" => Some(self.sol_source),
-            "codex-luna" => Some(self.luna_source),
-            "codex-terra" => Some(self.terra_source),
-            _ => None,
+        Some(match CodexFamily::from_cli_id(cli_id)? {
+            CodexFamily::Astra => self.astra_source,
+            CodexFamily::Sol => self.sol_source,
+            CodexFamily::Luna => self.luna_source,
+            CodexFamily::Terra => self.terra_source,
+        })
+    }
+
+    fn wire_for(&self, family: CodexFamily) -> &str {
+        match family {
+            CodexFamily::Astra => &self.astra,
+            CodexFamily::Sol => &self.sol,
+            CodexFamily::Luna => &self.luna,
+            CodexFamily::Terra => &self.terra,
         }
     }
 
     pub fn cli_id_for_wire_id(&self, wire_id: &str) -> Option<&'static str> {
-        if wire_id == self.astra {
-            Some("codex-astra")
-        } else if wire_id == self.sol {
-            Some("codex-sol")
-        } else if wire_id == self.luna {
-            Some("codex-luna")
-        } else if wire_id == self.terra {
-            Some("codex-terra")
-        } else {
-            None
-        }
+        [
+            CodexFamily::Astra,
+            CodexFamily::Sol,
+            CodexFamily::Luna,
+            CodexFamily::Terra,
+        ]
+        .into_iter()
+        .find(|family| self.wire_for(*family) == wire_id)
+        .map(CodexFamily::cli_id)
     }
 
     pub fn knows_wire_id(&self, wire_id: &str) -> bool {
@@ -999,10 +1034,7 @@ fn resolve_daemon_choice(
 
 /// Resolve a stable catalog row to its current account-checked wire ID.
 pub fn wire_id(cli_id: &str, built_in: &str) -> String {
-    if matches!(
-        cli_id,
-        "codex-astra" | "codex-sol" | "codex-luna" | "codex-terra"
-    ) {
+    if CodexFamily::from_cli_id(cli_id).is_some() {
         wire_id_for_choice(cli_id, built_in, active_choice())
     } else {
         built_in.to_string()
@@ -1033,13 +1065,9 @@ pub(crate) fn discovery_label(wire: &str) -> String {
 }
 
 pub(crate) fn wire_id_for_choice(cli_id: &str, built_in: &str, choice: &Choice) -> String {
-    match cli_id {
-        "codex-astra" => choice.astra.clone(),
-        "codex-sol" => choice.sol.clone(),
-        "codex-luna" => choice.luna.clone(),
-        "codex-terra" => choice.terra.clone(),
-        _ => built_in.to_string(),
-    }
+    CodexFamily::from_cli_id(cli_id)
+        .map_or(built_in, |family| choice.wire_for(family))
+        .to_string()
 }
 
 fn manifest_or_cached(

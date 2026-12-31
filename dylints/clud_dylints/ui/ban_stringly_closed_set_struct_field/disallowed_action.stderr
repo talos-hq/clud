@@ -1,0 +1,22 @@
+error: struct field `action` names the closed set `action` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_action.rs:2:5
+   |
+LL |     action: &'static str,
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_stringly_closed_set_struct_field)]` on by default
+
+error: enum variant field `last_action` names the closed set `action` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_action.rs:6:15
+   |
+LL |     Removed { last_action: String },
+   |               ^^^^^^^^^^^^^^^^^^^
+
+error: function parameter `action` names the closed set `action` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_action.rs:9:11
+   |
+LL | fn report(action: &str) -> usize {
+   |           ^^^^^^^^^^^^
+
+error: aborting due to 3 previous errors
+

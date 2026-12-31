@@ -794,18 +794,28 @@ impl AnthropicStopReason {
         }
     }
 
-    fn to_openai_finish_reason(self) -> &'static str {
+    fn to_openai_finish_reason(self) -> FinishReason {
         match self {
-            Self::ToolUse => "tool_calls",
-            Self::MaxTokens | Self::ModelContextWindowExceeded => "length",
-            Self::Refusal | Self::Sensitive => "content_filter",
-            Self::None | Self::EndTurn | Self::StopSequence | Self::Other => "stop",
+            Self::ToolUse => FinishReason::ToolCalls,
+            Self::MaxTokens | Self::ModelContextWindowExceeded => FinishReason::Length,
+            Self::Refusal | Self::Sensitive => FinishReason::ContentFilter,
+            Self::None | Self::EndTurn | Self::StopSequence | Self::Other => FinishReason::Stop,
         }
     }
 }
 
+/// OpenAI's `finish_reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+}
+
 /// Anthropic `stop_reason` → OpenAI `finish_reason`, upstream's table.
-pub fn finish_reason(stop_reason: &str) -> &'static str {
+pub fn finish_reason(stop_reason: &str) -> FinishReason {
     AnthropicStopReason::parse(stop_reason).to_openai_finish_reason()
 }
 
@@ -893,8 +903,8 @@ pub fn translate_chat_response(
     }
     append_reasoning_details(&mut message, content);
     let mapped = finish_reason(stop_reason);
-    let finish = if !tool_calls.is_empty() && mapped != "length" {
-        "tool_calls"
+    let finish = if !tool_calls.is_empty() && mapped != FinishReason::Length {
+        FinishReason::ToolCalls
     } else {
         mapped
     };
@@ -1203,7 +1213,7 @@ impl ChatStreamTranslator {
         })]
     }
 
-    fn chunk(&self, delta: Value, finish_reason: Option<&str>) -> Value {
+    fn chunk(&self, delta: Value, finish_reason: Option<FinishReason>) -> Value {
         json!({
             "id": self.id,
             "object": "chat.completion.chunk",
@@ -1905,14 +1915,17 @@ mod tests {
 
     #[test]
     fn stop_reason_table_matches_upstream() {
-        assert_eq!(finish_reason("end_turn"), "stop");
-        assert_eq!(finish_reason("stop_sequence"), "stop");
-        assert_eq!(finish_reason("tool_use"), "tool_calls");
-        assert_eq!(finish_reason("max_tokens"), "length");
-        assert_eq!(finish_reason("model_context_window_exceeded"), "length");
-        assert_eq!(finish_reason("refusal"), "content_filter");
-        assert_eq!(finish_reason("sensitive"), "content_filter");
-        assert_eq!(finish_reason("something_new"), "stop");
+        assert_eq!(json!(finish_reason("end_turn")), "stop");
+        assert_eq!(json!(finish_reason("stop_sequence")), "stop");
+        assert_eq!(json!(finish_reason("tool_use")), "tool_calls");
+        assert_eq!(json!(finish_reason("max_tokens")), "length");
+        assert_eq!(
+            json!(finish_reason("model_context_window_exceeded")),
+            "length"
+        );
+        assert_eq!(json!(finish_reason("refusal")), "content_filter");
+        assert_eq!(json!(finish_reason("sensitive")), "content_filter");
+        assert_eq!(json!(finish_reason("something_new")), "stop");
     }
 
     fn stream(events: &[Value]) -> Vec<Value> {

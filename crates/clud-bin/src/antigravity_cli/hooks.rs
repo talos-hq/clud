@@ -10,7 +10,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::clud_hooks_compile::DISPATCHER_BINARY;
-use crate::hook_event::HookEvent;
+use crate::hook_event::{HookEvent, PermissionDecision};
 
 /// Top-level hook name emitted into session-scoped `.agents/hooks.json`.
 pub const ANTIGRAVITY_HOOK_NAME: &str = "clud-cmd-scan";
@@ -125,9 +125,8 @@ pub fn translate_hook_output(
 
 fn translate_pre_tool_use(claude_output: Option<&Value>, exit_code: i32) -> Value {
     let specific = claude_output.and_then(|out| out.get("hookSpecificOutput"));
-    let permission = specific
-        .and_then(|spec| spec.get("permissionDecision"))
-        .and_then(Value::as_str);
+    let permission =
+        PermissionDecision::read(specific.and_then(|spec| spec.get("permissionDecision")));
     let reason = specific
         .and_then(|spec| {
             spec.get("permissionDecisionReason")
@@ -140,19 +139,17 @@ fn translate_pre_tool_use(claude_output: Option<&Value>, exit_code: i32) -> Valu
         .and_then(Value::as_object)
         .cloned();
 
-    let decision = match permission {
-        Some("deny") => "deny",
-        Some("ask") => "ask",
-        Some("allow") => "allow",
-        _ if exit_code != 0 => "deny",
-        _ => "allow",
-    };
+    let decision = permission.unwrap_or(if exit_code != 0 {
+        PermissionDecision::Deny
+    } else {
+        PermissionDecision::Allow
+    });
 
     let mut out = Map::new();
-    out.insert("decision".to_string(), Value::String(decision.to_string()));
+    out.insert("decision".to_string(), json!(decision));
     if let Some(reason) = reason {
         out.insert("reason".to_string(), Value::String(reason.to_string()));
-    } else if decision == "deny" {
+    } else if decision == PermissionDecision::Deny {
         out.insert(
             "reason".to_string(),
             Value::String("blocked by clud safety hook".to_string()),

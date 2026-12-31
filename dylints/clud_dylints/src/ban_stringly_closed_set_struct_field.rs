@@ -1,7 +1,7 @@
 use rustc_errors::DiagDecorator;
 use rustc_hir::{
-    FnSig, GenericArg, ImplItem, ImplItemImplKind, ImplItemKind, Item, ItemKind, OwnerId, QPath,
-    TraitItem, TraitItemKind, Ty, TyKind, VariantData,
+    FnRetTy, FnSig, GenericArg, ImplItem, ImplItemImplKind, ImplItemKind, Item, ItemKind,
+    LifetimeKind, OwnerId, PathSegment, QPath, TraitItem, TraitItemKind, Ty, TyKind, VariantData,
 };
 use rustc_lint::{LateContext, LateLintPass, LintContext};
 
@@ -16,11 +16,13 @@ dylint_linting::declare_late_lint! {
     /// whose names are, or end in `_` plus, a
     /// closed-set domain word (`mode`, `kind`, `state`, `status`, `outcome`,
     /// `format`, `backend`, `tier`, `verdict`, `triple`, `provider`, `harness`,
-    /// `channel`, `role`, `phase`, `policy`) in production `crates/*/src/**`
-    /// code (#3553).
+    /// `channel`, `role`, `phase`, `policy`, `action`) in production
+    /// `crates/*/src/**` code (#3553). Functions and methods with such a name
+    /// may not return `&'static str` or `Option<&'static str>` either: that is
+    /// clud naming a member of the set in text for a caller to compare.
     ///
     /// Text has to be decoded somewhere, so functions named `parse_*` or
-    /// `from_*` may take it. Methods of a trait impl are skipped because the
+    /// `from_*` may take it as a parameter. Methods of a trait impl are skipped because the
     /// trait owns their signature, and closures because their caller does.
     ///
     /// ### Why is this bad?
@@ -37,12 +39,12 @@ dylint_linting::declare_late_lint! {
     /// Other(String)` variant that keeps its text.
     pub BAN_STRINGLY_CLOSED_SET_STRUCT_FIELD,
     Deny,
-    "use a domain enum or TargetTriple instead of a stringly closed-set field or parameter"
+    "use a domain enum or TargetTriple instead of a stringly closed-set field, parameter or return value"
 }
 
 const CLOSED_SET_WORDS: &[&str] = &[
     "mode", "kind", "state", "status", "outcome", "format", "backend", "tier", "verdict", "triple",
-    "provider", "harness", "channel", "role", "phase", "policy",
+    "provider", "harness", "channel", "role", "phase", "policy", "action",
 ];
 
 impl<'tcx> LateLintPass<'tcx> for BanStringlyClosedSetStructField {
@@ -58,7 +60,7 @@ impl<'tcx> LateLintPass<'tcx> for BanStringlyClosedSetStructField {
                 }
             }
             ItemKind::Fn { ident, sig, .. } => {
-                check_params(cx, ident.name.as_str(), &sig, item.owner_id)
+                check_signature(cx, ident.name.as_str(), &sig, item.owner_id)
             }
             _ => {}
         }
@@ -68,23 +70,27 @@ impl<'tcx> LateLintPass<'tcx> for BanStringlyClosedSetStructField {
         if let (ImplItemKind::Fn(sig, _), ImplItemImplKind::Inherent { .. }) =
             (&item.kind, &item.impl_kind)
         {
-            check_params(cx, item.ident.name.as_str(), sig, item.owner_id);
+            check_signature(cx, item.ident.name.as_str(), sig, item.owner_id);
         }
     }
 
     fn check_trait_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx TraitItem<'tcx>) {
         if let TraitItemKind::Fn(sig, _) = &item.kind {
-            check_params(cx, item.ident.name.as_str(), sig, item.owner_id);
+            check_signature(cx, item.ident.name.as_str(), sig, item.owner_id);
         }
     }
 }
 
-fn check_params(cx: &LateContext<'_>, function: &str, sig: &FnSig<'_>, owner: OwnerId) {
-    let decodes_text = function.starts_with("parse_") || function.starts_with("from_");
-    if decodes_text
-        || cx.sess().is_test_crate()
-        || !is_ui_or_production_src(&normalized_filename(cx, sig.span))
-    {
+fn check_signature(cx: &LateContext<'_>, function: &str, sig: &FnSig<'_>, owner: OwnerId) {
+    if cx.sess().is_test_crate() || !is_ui_or_production_src(&normalized_filename(cx, sig.span)) {
+        return;
+    }
+    if let (Some(word), FnRetTy::Return(ty)) = (closed_set_word(function), sig.decl.output) {
+        if is_static_str(ty) {
+            emit(cx, ty.span, "return value of", function, word);
+        }
+    }
+    if function.starts_with("parse_") || function.starts_with("from_") {
         return;
     }
     let names = cx.tcx.fn_arg_idents(owner.def_id);
@@ -126,6 +132,22 @@ fn closed_set_word(name: &str) -> Option<&'static str> {
     CLOSED_SET_WORDS.iter().copied().find(|word| *word == last)
 }
 
+/// `&'static str`, bare or in an `Option`.
+fn is_static_str(ty: &Ty<'_>) -> bool {
+    match ty.kind {
+        TyKind::Ref(lifetime, inner, _) => {
+            lifetime.kind == LifetimeKind::Static && is_str_ty(inner)
+        }
+        TyKind::Path(QPath::Resolved(_, path)) => path
+            .segments
+            .last()
+            .filter(|last| last.ident.name.as_str() == "Option")
+            .and_then(first_type_arg)
+            .is_some_and(is_static_str),
+        _ => false,
+    }
+}
+
 fn is_stringly_type(ty: &Ty<'_>) -> bool {
     match ty.kind {
         TyKind::Ref(_, inner, _) => is_str_ty(inner),
@@ -135,29 +157,20 @@ fn is_stringly_type(ty: &Ty<'_>) -> bool {
             };
             match last.ident.name.as_str() {
                 "String" => true,
-                "Cow" => last
-                    .args
-                    .and_then(|args| {
-                        args.args.iter().find_map(|arg| match arg {
-                            GenericArg::Type(inner) => Some(inner.as_unambig_ty()),
-                            _ => None,
-                        })
-                    })
-                    .is_some_and(is_str_ty),
-                "Option" => last
-                    .args
-                    .and_then(|args| {
-                        args.args.iter().find_map(|arg| match arg {
-                            GenericArg::Type(inner) => Some(inner.as_unambig_ty()),
-                            _ => None,
-                        })
-                    })
-                    .is_some_and(is_stringly_type),
+                "Cow" => first_type_arg(last).is_some_and(is_str_ty),
+                "Option" => first_type_arg(last).is_some_and(is_stringly_type),
                 _ => false,
             }
         }
         _ => false,
     }
+}
+
+fn first_type_arg<'hir>(segment: &PathSegment<'hir>) -> Option<&'hir Ty<'hir>> {
+    segment.args?.args.iter().find_map(|arg| match arg {
+        GenericArg::Type(inner) => Some(inner.as_unambig_ty()),
+        _ => None,
+    })
 }
 
 fn is_str_ty(ty: &Ty<'_>) -> bool {

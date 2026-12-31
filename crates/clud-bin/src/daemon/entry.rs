@@ -291,7 +291,9 @@ fn latest_orphan_sweep(lines: impl Iterator<Item = String>) -> Option<OrphanSwee
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
-        if value.get("op").and_then(|op| op.as_str()) != Some("orphan_sweep_finished") {
+        if value.get("op").and_then(|op| op.as_str())
+            != Some(super::daemon_events::ORPHAN_SWEEP_FINISHED)
+        {
             continue;
         }
         let status = OrphanSweepStatus {

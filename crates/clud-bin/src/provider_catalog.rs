@@ -118,8 +118,35 @@ const SOL_6_1_EFFORTS: &[EffortLevel] = &[
 /// are not part of K3's contract and must be rejected before an upstream
 /// request. See https://platform.kimi.ai/docs/guide/kimi-k3-quickstart.
 const KIMI_EFFORTS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High, EffortLevel::Max];
-const AUTO_CONTEXT: &[&str] = &["auto"];
-const AUTO_OR_1M_CONTEXT: &[&str] = &["auto", "1m"];
+
+/// A context-window choice, as `--context-window` and the settings file spell it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextWindow {
+    Auto,
+    OneMillion,
+}
+
+impl ContextWindow {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::OneMillion => "1m",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "auto" => Some(Self::Auto),
+            "1m" => Some(Self::OneMillion),
+            _ => None,
+        }
+    }
+}
+
+const AUTO_CONTEXT: &[ContextWindow] = &[ContextWindow::Auto];
+const AUTO_OR_1M_CONTEXT: &[ContextWindow] = &[ContextWindow::Auto, ContextWindow::OneMillion];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogModel {
@@ -130,9 +157,9 @@ pub struct CatalogModel {
     pub display_name: &'static str,
     pub legacy_aliases: &'static [&'static str],
     pub supported_efforts: &'static [EffortLevel],
-    pub supported_context_windows: &'static [&'static str],
+    pub supported_context_windows: &'static [ContextWindow],
     pub default_effort: Option<EffortLevel>,
-    pub default_context_window: Option<&'static str>,
+    pub default_context_window: Option<ContextWindow>,
     /// Reviewed direct-launch default for this provider. Claude intentionally
     /// has no row marked: its harness-owned default remains authoritative.
     pub provider_default: bool,
@@ -275,7 +302,7 @@ pub const MODELS: &[CatalogModel] = &[
         supported_efforts: ANTHROPIC_EFFORTS,
         supported_context_windows: AUTO_OR_1M_CONTEXT,
         default_effort: Some(EffortLevel::Low),
-        default_context_window: Some("1m"),
+        default_context_window: Some(ContextWindow::OneMillion),
         // Still served, but no longer the default: DeepSeek's documented
         // Claude Code profile moved to V4.1 Flash (#1192).
         provider_default: false,
@@ -304,7 +331,7 @@ pub const MODELS: &[CatalogModel] = &[
         supported_efforts: ANTHROPIC_EFFORTS,
         supported_context_windows: AUTO_OR_1M_CONTEXT,
         default_effort: Some(EffortLevel::Low),
-        default_context_window: Some("1m"),
+        default_context_window: Some(ContextWindow::OneMillion),
         // The compiled-in default. A direct launch normally takes the served
         // name from `server_settings` first, which the guard test there keeps
         // equal to this row.
@@ -323,7 +350,7 @@ pub const MODELS: &[CatalogModel] = &[
         supported_efforts: KIMI_EFFORTS,
         supported_context_windows: AUTO_OR_1M_CONTEXT,
         default_effort: Some(EffortLevel::Low),
-        default_context_window: Some("1m"),
+        default_context_window: Some(ContextWindow::OneMillion),
         provider_default: true,
         claude_max_context_tokens: None,
         claude_compact_window: Some(1_048_576),
@@ -631,7 +658,7 @@ pub fn supported_efforts(provider: ModelProvider) -> &'static [EffortLevel] {
     provider_efforts(provider)
 }
 
-pub fn supported_context_windows(provider: ModelProvider) -> &'static [&'static str] {
+pub fn supported_context_windows(provider: ModelProvider) -> &'static [ContextWindow] {
     provider_context_windows(provider)
 }
 
@@ -689,9 +716,10 @@ pub(crate) fn interpret_effort_suffix(value: &str) -> Result<Option<EffortLevel>
     Err(value.to_string())
 }
 
-fn split_context_suffix(raw: &str) -> (&str, Option<&str>) {
-    raw.strip_suffix("[1m]")
-        .map_or((raw, None), |model| (model, Some("1m")))
+fn split_context_suffix(raw: &str) -> (&str, Option<ContextWindow>) {
+    raw.strip_suffix("[1m]").map_or((raw, None), |model| {
+        (model, Some(ContextWindow::OneMillion))
+    })
 }
 
 pub(crate) fn inferred_provider_from_wire(value: &str) -> Option<ModelProvider> {
@@ -716,7 +744,7 @@ fn provider_efforts(provider: ModelProvider) -> &'static [EffortLevel] {
     }
 }
 
-fn provider_context_windows(provider: ModelProvider) -> &'static [&'static str] {
+fn provider_context_windows(provider: ModelProvider) -> &'static [ContextWindow] {
     match provider {
         ModelProvider::Claude | ModelProvider::Codex | ModelProvider::OpenRouter => AUTO_CONTEXT,
         ModelProvider::DeepSeek | ModelProvider::Kimi => AUTO_OR_1M_CONTEXT,
@@ -726,9 +754,9 @@ fn provider_context_windows(provider: ModelProvider) -> &'static [&'static str] 
 fn validate_capabilities(
     label: &str,
     efforts: &[EffortLevel],
-    contexts: &[&str],
+    contexts: &[ContextWindow],
     effort: Option<EffortLevel>,
-    context: Option<&str>,
+    context: Option<ContextWindow>,
 ) -> Result<(), SelectionError> {
     if let Some(value) = effort {
         if !efforts.contains(&value) {
@@ -742,7 +770,7 @@ fn validate_capabilities(
         if !contexts.contains(&value) {
             return Err(SelectionError::UnsupportedContextWindow {
                 model: label.to_string(),
-                context_window: value.to_string(),
+                context_window: value.label().to_string(),
             });
         }
     }
@@ -793,9 +821,8 @@ pub fn resolve(
         .transpose()?;
     let explicit_context = context_window
         .map(|value| value.trim().to_ascii_lowercase())
-        .map(|value| match value.as_str() {
-            "auto" | "1m" => Ok(value),
-            _ => Err(SelectionError::InvalidContextWindow(value)),
+        .map(|value| {
+            ContextWindow::parse(&value).ok_or(SelectionError::InvalidContextWindow(value))
         })
         .transpose()?;
 
@@ -811,7 +838,7 @@ pub fn resolve(
             provider_efforts(provider),
             provider_context_windows(provider),
             explicit_effort,
-            explicit_context.as_deref(),
+            explicit_context,
         )?;
         // "This provider has a 1m-tier model" rather than `provider ==
         // ModelProvider::DeepSeek`: a model-less --context-window auto only
@@ -819,13 +846,16 @@ pub fn resolve(
         // provider has more than one context tier to choose from. Kimi's
         // future row (#937 Phase 3) has a 1m tier too and picks this up with
         // zero edits here.
-        if explicit_context.as_deref() == Some("auto")
-            && models_for_provider(provider)
-                .any(|entry| entry.supported_context_windows.contains(&"1m"))
+        if explicit_context == Some(ContextWindow::Auto)
+            && models_for_provider(provider).any(|entry| {
+                entry
+                    .supported_context_windows
+                    .contains(&ContextWindow::OneMillion)
+            })
         {
             return Err(SelectionError::ContextRequiresModel {
                 provider,
-                context_window: "auto".to_string(),
+                context_window: ContextWindow::Auto.label().to_string(),
             });
         }
         return Ok(Some(ResolvedModelSelection {
@@ -833,7 +863,7 @@ pub fn resolve(
             model: None,
             wire_model: None,
             effort: explicit_effort,
-            context_window: explicit_context,
+            context_window: explicit_context.map(|window| window.label().to_string()),
             model_source: None,
             effort_source: explicit_effort.map(|_| SelectionSource::Cli),
             context_window_source: context_window.map(|_| SelectionSource::Cli),
@@ -846,8 +876,7 @@ pub fn resolve(
         .transpose()
         .map_err(SelectionError::InvalidEffort)?
         .flatten();
-    let (base_model, legacy_context_raw) = split_context_suffix(without_effort);
-    let legacy_context = legacy_context_raw.map(str::to_string);
+    let (base_model, legacy_context) = split_context_suffix(without_effort);
 
     let catalog = catalog_match(base_model)
         .or_else(|| catalog_match(without_effort))
@@ -889,12 +918,11 @@ pub fn resolve(
             });
         }
     }
-    if let (Some(legacy), Some(explicit)) = (legacy_context.as_deref(), explicit_context.as_deref())
-    {
+    if let (Some(legacy), Some(explicit)) = (legacy_context, explicit_context) {
         if legacy != explicit {
             return Err(SelectionError::ConflictingContextWindow {
-                legacy: legacy.to_string(),
-                explicit: explicit.to_string(),
+                legacy: legacy.label().to_string(),
+                explicit: explicit.label().to_string(),
             });
         }
     }
@@ -922,7 +950,7 @@ pub fn resolve(
         efforts,
         contexts,
         effective_effort,
-        effective_context.as_deref(),
+        effective_context,
     )?;
 
     let mut wire_model = catalog.map_or_else(
@@ -947,7 +975,7 @@ pub fn resolve(
                 entry.supported_efforts,
                 entry.supported_context_windows,
                 effective_effort,
-                effective_context.as_deref(),
+                effective_context,
             )?;
         }
     }
@@ -956,16 +984,18 @@ pub fn resolve(
     // (or, for an uncataloged wire ID, the provider's fallback) supported
     // context-window slice, so this is behavior-identical for DeepSeek/Codex
     // and picks up Kimi's future 1m row (#937 Phase 3) unchanged.
-    if contexts.contains(&"1m") {
-        match effective_context.as_deref() {
-            Some("auto") => {
+    if contexts.contains(&ContextWindow::OneMillion) {
+        match effective_context {
+            Some(ContextWindow::Auto) => {
                 wire_model = wire_model
                     .strip_suffix("[1m]")
                     .unwrap_or(&wire_model)
                     .to_string();
             }
-            Some("1m") if !wire_model.ends_with("[1m]") => wire_model.push_str("[1m]"),
-            _ => {}
+            Some(ContextWindow::OneMillion) if !wire_model.ends_with("[1m]") => {
+                wire_model.push_str("[1m]");
+            }
+            Some(ContextWindow::OneMillion) | None => {}
         }
     }
 
@@ -976,14 +1006,14 @@ pub fn resolve(
         ),
         wire_model: Some(wire_model),
         effort: effective_effort,
-        context_window: effective_context,
+        context_window: effective_context.map(|window| window.label().to_string()),
         model_source: Some(SelectionSource::Cli),
         effort_source: explicit_effort
             .map(|_| SelectionSource::Cli)
             .or_else(|| legacy_effort.map(|_| SelectionSource::LegacyModelSuffix)),
         context_window_source: context_window
             .map(|_| SelectionSource::Cli)
-            .or_else(|| legacy_context_raw.map(|_| SelectionSource::LegacyModelSuffix)),
+            .or_else(|| legacy_context.map(|_| SelectionSource::LegacyModelSuffix)),
     }))
 }
 
@@ -1120,7 +1150,7 @@ pub fn resolve_for_launch_with_server_defaults(
         }
         if selection.context_window.is_none() {
             if let Some(context) = selected_catalog.and_then(|entry| entry.default_context_window) {
-                selection.context_window = Some(context.to_string());
+                selection.context_window = Some(context.label().to_string());
                 selection.context_window_source = Some(SelectionSource::CatalogDefault);
             }
         }

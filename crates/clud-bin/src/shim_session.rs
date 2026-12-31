@@ -149,7 +149,11 @@ pub fn activate_rm(env: &mut Vec<(String, String)>) {
                 set_env(env, GH_SHIM_TARGET_KEY, &target.to_string_lossy());
                 set_env(env, GH_SHIM_ACTIVE_KEY, "1");
                 set_ghd_real_gh(env, &target);
-                set_env(env, shim_registry::GH_BACKEND_KEY, launch_gh_backend());
+                set_env(
+                    env,
+                    shim_registry::GH_BACKEND_KEY,
+                    gh_backend_value(launch_gh_backend()),
+                );
             } else {
                 set_env(env, GH_SHIM_ACTIVE_KEY, "0");
             }
@@ -194,13 +198,12 @@ fn launch_soldr_porcelain() -> bool {
 }
 
 /// #2368: `gh.backend` for the launch directory, as `CLUD_GH_BACKEND`.
-fn launch_gh_backend() -> &'static str {
-    let backend = std::env::current_dir()
+fn launch_gh_backend() -> crate::repo_clud_config::GhBackend {
+    std::env::current_dir()
         .ok()
         .and_then(|cwd| crate::repo_clud_config::discover_effective_clud_config(&cwd))
         .map(|config| config.gh.backend)
-        .unwrap_or_default();
-    gh_backend_value(backend)
+        .unwrap_or_default()
 }
 
 fn gh_backend_value(backend: crate::repo_clud_config::GhBackend) -> &'static str {

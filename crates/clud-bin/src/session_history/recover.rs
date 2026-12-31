@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::index::{Lineage, Route};
+use super::index::{Lineage, Route, RouteProvider};
 use super::transcript::{content_text, estimate_tokens, Record, RecordKind, Transcript};
 
 /// The first line of every portable recovery context.
@@ -71,7 +71,10 @@ pub fn budget_for_window(window: Option<u32>) -> u64 {
 /// (the Codex bridge keeps canonical Responses history in process). Such a
 /// session cannot be resumed natively after that process is gone.
 pub fn needs_bridge_private_state(route: &Route) -> bool {
-    matches!(route, Route::ViaClaude(p) if p == "Codex" || p == "Unified gateway")
+    matches!(
+        route,
+        Route::ViaClaude(RouteProvider::Codex | RouteProvider::UnifiedGateway)
+    )
 }
 
 pub fn decide(decision: &Decision) -> Result<ResumePlan, String> {

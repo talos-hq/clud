@@ -337,11 +337,40 @@ pub const DEFAULT_MAX_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 /// The audit `rule` string for a cap-triggered clean.
 pub const CAP_RULE: &str = "uv-cache size>cache.max_bytes: uv cache clean";
 
-/// Why the cap spares a cache while a `uv` is still preparing.
-pub const PREPARING_UV: &str = "a uv process is preparing";
-
-/// Why the cap spares a cache that a live process runs from or names.
-pub const CACHE_IN_USE: &str = "a process uses the cache";
+/// Why the cap leaves the cache alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SpareReason {
+    #[error("cap disabled")]
+    CapDisabled,
+    #[error("under cap")]
+    UnderCap,
+    /// A `uv` is still preparing.
+    #[error("a uv process is preparing")]
+    PreparingUv,
+    /// A live process runs from the cache or names it.
+    #[error("a process uses the cache")]
+    CacheInUse,
+    #[error("UV_LINK_MODE=symlink")]
+    SymlinkLinkMode,
+    #[error("root has no parent")]
+    RootWithoutParent,
+    #[error("root missing")]
+    RootMissing,
+    #[error("root is a symlink")]
+    RootIsSymlink,
+    #[error("root is not a directory")]
+    RootNotDirectory,
+    #[error("root is not named uv")]
+    RootNotNamedUv,
+    #[error("cache parent is a symlink or missing")]
+    ParentIsSymlinkOrMissing,
+    #[error("root not canonicalizable")]
+    RootNotCanonicalizable,
+    #[error("parent not canonicalizable")]
+    ParentNotCanonicalizable,
+    #[error("root escapes the cache parent")]
+    RootEscapesParent,
+}
 
 /// Everything [`decide_cap`] needs, gathered by the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,7 +380,7 @@ pub struct CapFacts {
     /// `cache.max_bytes`; `0` disables the cap.
     pub max_bytes: u64,
     /// `Err(reason)` when the root failed [`check_cap_root`].
-    pub root_check: Result<(), &'static str>,
+    pub root_check: Result<(), SpareReason>,
     /// A `uv` on the host is still preparing.
     pub uv_preparing: bool,
     /// A live process runs from, or names, something in the cache.
@@ -363,29 +392,29 @@ pub struct CapFacts {
 /// What [`decide_cap`] chose. `Spare` always carries the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapDecision {
-    Spare(&'static str),
+    Spare(SpareReason),
     Clean,
 }
 
 /// Pure cap decision. Spare on any doubt.
 pub fn decide_cap(facts: &CapFacts) -> CapDecision {
     if facts.max_bytes == 0 {
-        return CapDecision::Spare("cap disabled");
+        return CapDecision::Spare(SpareReason::CapDisabled);
     }
     if let Err(reason) = facts.root_check {
         return CapDecision::Spare(reason);
     }
     if facts.total_bytes <= facts.max_bytes {
-        return CapDecision::Spare("under cap");
+        return CapDecision::Spare(SpareReason::UnderCap);
     }
     if facts.uv_preparing {
-        return CapDecision::Spare(PREPARING_UV);
+        return CapDecision::Spare(SpareReason::PreparingUv);
     }
     if facts.cache_in_use {
-        return CapDecision::Spare(CACHE_IN_USE);
+        return CapDecision::Spare(SpareReason::CacheInUse);
     }
     if facts.symlink_link_mode {
-        return CapDecision::Spare("UV_LINK_MODE=symlink");
+        return CapDecision::Spare(SpareReason::SymlinkLinkMode);
     }
     CapDecision::Clean
 }
@@ -399,14 +428,14 @@ const CLEAN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub fn enforce_cap(max_bytes: u64) -> CapOutcome {
     let root = clud_uv_cache_dir();
     let Some(parent) = root.parent().map(Path::to_path_buf) else {
-        return CapOutcome::Spared("root has no parent");
+        return CapOutcome::Spared(SpareReason::RootWithoutParent);
     };
     let symlink = std::env::var("UV_LINK_MODE")
         .map(|v| v.eq_ignore_ascii_case("symlink"))
         .unwrap_or(false);
     // Size first: skip the host process scan entirely when under the cap.
     if max_bytes == 0 {
-        return CapOutcome::Spared("cap disabled");
+        return CapOutcome::Spared(SpareReason::CapDisabled);
     }
     let processes = process_use::scan();
     enforce_cap_at(
@@ -423,7 +452,7 @@ pub fn enforce_cap(max_bytes: u64) -> CapOutcome {
 /// Outcome of [`enforce_cap_at`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapOutcome {
-    Spared(&'static str),
+    Spared(SpareReason),
     Cleaned { before_bytes: u64 },
     Failed(String),
 }
@@ -487,28 +516,29 @@ fn run_uv_cache_clean(root: &Path, uv_program: &Path) -> Result<(), String> {
 
 /// Refuse a root that is not exactly `<cache_parent>/uv` as a real
 /// directory (not a symlink, canonical parent matches).
-pub fn check_cap_root(root: &Path, cache_parent: &Path) -> Result<(), &'static str> {
-    let meta = fs::symlink_metadata(root).map_err(|_| "root missing")?;
+pub fn check_cap_root(root: &Path, cache_parent: &Path) -> Result<(), SpareReason> {
+    let meta = fs::symlink_metadata(root).map_err(|_| SpareReason::RootMissing)?;
     if meta.file_type().is_symlink() {
-        return Err("root is a symlink");
+        return Err(SpareReason::RootIsSymlink);
     }
     if !meta.is_dir() {
-        return Err("root is not a directory");
+        return Err(SpareReason::RootNotDirectory);
     }
     if root.file_name().and_then(|n| n.to_str()) != Some("uv") {
-        return Err("root is not named uv");
+        return Err(SpareReason::RootNotNamedUv);
     }
     // A symlinked `~/.clud/cache` could alias the user's own `~/.cache`.
     if fs::symlink_metadata(cache_parent)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(true)
     {
-        return Err("cache parent is a symlink or missing");
+        return Err(SpareReason::ParentIsSymlinkOrMissing);
     }
-    let canon_root = fs::canonicalize(root).map_err(|_| "root not canonicalizable")?;
-    let canon_parent = fs::canonicalize(cache_parent).map_err(|_| "parent not canonicalizable")?;
+    let canon_root = fs::canonicalize(root).map_err(|_| SpareReason::RootNotCanonicalizable)?;
+    let canon_parent =
+        fs::canonicalize(cache_parent).map_err(|_| SpareReason::ParentNotCanonicalizable)?;
     if canon_root.parent() != Some(canon_parent.as_path()) {
-        return Err("root escapes the cache parent");
+        return Err(SpareReason::RootEscapesParent);
     }
     Ok(())
 }
@@ -594,48 +624,48 @@ mod tests {
 
     #[test]
     fn cap_spare_table() {
-        let cases: Vec<(CapFacts, &str)> = vec![
+        let cases: Vec<(CapFacts, SpareReason)> = vec![
             (
                 CapFacts {
                     max_bytes: 0,
                     ..facts()
                 },
-                "cap disabled",
+                SpareReason::CapDisabled,
             ),
             (
                 CapFacts {
                     total_bytes: 50,
                     ..facts()
                 },
-                "under cap",
+                SpareReason::UnderCap,
             ),
             (
                 CapFacts {
-                    root_check: Err("root is a symlink"),
+                    root_check: Err(SpareReason::RootIsSymlink),
                     ..facts()
                 },
-                "root is a symlink",
+                SpareReason::RootIsSymlink,
             ),
             (
                 CapFacts {
                     uv_preparing: true,
                     ..facts()
                 },
-                PREPARING_UV,
+                SpareReason::PreparingUv,
             ),
             (
                 CapFacts {
                     cache_in_use: true,
                     ..facts()
                 },
-                CACHE_IN_USE,
+                SpareReason::CacheInUse,
             ),
             (
                 CapFacts {
                     symlink_link_mode: true,
                     ..facts()
                 },
-                "UV_LINK_MODE=symlink",
+                SpareReason::SymlinkLinkMode,
             ),
             // Disabled wins over every other fact.
             (
@@ -644,7 +674,7 @@ mod tests {
                     uv_preparing: true,
                     ..facts()
                 },
-                "cap disabled",
+                SpareReason::CapDisabled,
             ),
         ];
         for (f, reason) in cases {
@@ -681,7 +711,7 @@ mod tests {
         crate::platform::gc_test_fs::symlink(&target, parent.join("uv")).unwrap();
         assert_eq!(
             check_cap_root(&parent.join("uv"), &parent),
-            Err("root is a symlink")
+            Err(SpareReason::RootIsSymlink)
         );
     }
 
@@ -733,9 +763,9 @@ mod tests {
         let root = parent.join("uv");
         let env = make_env(&root, "a");
         let outcome = enforce_cap_at(&root, &parent, 1, true, false, false, &uv);
-        assert_eq!(outcome, CapOutcome::Spared(PREPARING_UV));
+        assert_eq!(outcome, CapOutcome::Spared(SpareReason::PreparingUv));
         let outcome = enforce_cap_at(&root, &parent, 1, false, true, false, &uv);
-        assert_eq!(outcome, CapOutcome::Spared(CACHE_IN_USE));
+        assert_eq!(outcome, CapOutcome::Spared(SpareReason::CacheInUse));
         assert!(!bin.join("argv.txt").exists());
         assert!(env.exists());
     }

@@ -13,7 +13,7 @@ from ci.installer_public_catalog import (
     PublicAssetDict,
     ReleaseEvidenceMode,
     parse_evidence_mode,
-    resolve,
+    resolve_asset,
 )
 
 
@@ -244,7 +244,7 @@ def main() -> None:
     files = sorted(args.directory.glob("*.json"))
     rows = [parse_host_evidence_file(path) for path in files]
     expected = {
-        target: _expected_asset(resolve(mode, args.tag, os_name, arch))
+        target: _expected_asset(resolve_asset(mode, args.tag, os_name, arch))
         for target, (os_name, arch, _kind, _suffix) in TARGETS.items()
     }
     require_evidence(rows, expected, mode, args.tag)

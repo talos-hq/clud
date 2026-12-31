@@ -30,6 +30,9 @@ const STATE_LOCK_BUDGET: Duration = Duration::from_millis(250);
 const STATE_HOLD_LIMIT: Duration = Duration::from_millis(500);
 const REPLAY_LOCK_BUDGET: Duration = Duration::from_secs(2);
 const LOG_LOCK_BUDGET: Duration = Duration::from_secs(1);
+/// The refusal a second client gets. `daemon/attach.rs` retries on this exact
+/// text, and workers of other clud versions send it too, so it never changes.
+pub(super) const ALREADY_ATTACHED: &str = "session already has an attached client";
 const TRANSCRIPT_DRAIN_BUDGET: Duration = Duration::from_secs(2);
 
 #[track_caller]
@@ -341,7 +344,7 @@ impl WorkerShared {
         if client.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "session already has an attached client",
+                ALREADY_ATTACHED,
             ));
         }
         // Finish preparing replay before registering the connection. A timeout

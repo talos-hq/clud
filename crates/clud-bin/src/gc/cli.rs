@@ -323,11 +323,30 @@ fn run_with_daemon(action: GcAction, state_dir: &Path) -> i32 {
     }
 }
 
+/// The two subcommands that delete registered rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackedAction {
+    Prune,
+    Purge,
+}
+
+impl std::fmt::Display for TrackedAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Prune => "prune",
+            Self::Purge => "purge",
+        })
+    }
+}
+
 /// Issue #506: every gc error hint must be a full copy-pasteable command,
 /// including `--yes` for destructive ops. A purge invocation missing both
 /// the kind and `--yes` learns both requirements from this one message.
-fn missing_kind_error(action: &str) -> String {
-    let yes = if action == "purge" { " --yes" } else { "" };
+fn missing_kind_error(action: TrackedAction) -> String {
+    let yes = match action {
+        TrackedAction::Prune => "",
+        TrackedAction::Purge => " --yes",
+    };
     format!(
         "error: {action} requires a KIND; e.g. `clud gc {action} worktree{yes}` or `clud gc {action} all{yes}` (kinds: {}, all)",
         managed_kind_names()
@@ -360,11 +379,11 @@ fn validate_pre_daemon(action: &GcAction) -> Option<i32> {
             Some(2)
         }
         GcAction::Prune { kind: None, .. } => {
-            eprintln!("{}", missing_kind_error("prune"));
+            eprintln!("{}", missing_kind_error(TrackedAction::Prune));
             Some(2)
         }
         GcAction::Purge { kind: None, .. } => {
-            eprintln!("{}", missing_kind_error("purge"));
+            eprintln!("{}", missing_kind_error(TrackedAction::Purge));
             Some(2)
         }
         GcAction::Prune { kind: Some(k), .. } | GcAction::Purge { kind: Some(k), .. }
@@ -837,7 +856,7 @@ fn cmd_prune_tracked(
     run_tracked_gc(
         state_dir,
         spec,
-        "prune",
+        TrackedAction::Prune,
         duration,
         dry_run,
         include_recoverable,
@@ -858,7 +877,14 @@ fn cmd_purge_tracked(
     }
     maybe_reconcile_current_repo(state_dir);
     // Purge removes everything by default; `--older-than` restricts to a window.
-    run_tracked_gc(state_dir, spec, "purge", older_than, dry_run, true)
+    run_tracked_gc(
+        state_dir,
+        spec,
+        TrackedAction::Purge,
+        older_than,
+        dry_run,
+        true,
+    )
 }
 
 fn cmd_all(
@@ -905,15 +931,20 @@ fn run_all_kinds(
                 run_tracked_gc(
                     state_dir,
                     spec,
-                    "prune",
+                    TrackedAction::Prune,
                     duration,
                     dry_run,
                     include_recoverable,
                 )
             }
-            (GcKindBackend::Tracked, true) => {
-                run_tracked_gc(state_dir, spec, "purge", older_than, dry_run, true)
-            }
+            (GcKindBackend::Tracked, true) => run_tracked_gc(
+                state_dir,
+                spec,
+                TrackedAction::Purge,
+                older_than,
+                dry_run,
+                true,
+            ),
         };
         if code != 0 {
             status = 1;
@@ -925,7 +956,7 @@ fn run_all_kinds(
 fn run_tracked_gc(
     state_dir: &Path,
     spec: &GcKindSpec,
-    action: &str,
+    action: TrackedAction,
     duration: Option<&str>,
     dry_run: bool,
     include_recoverable: bool,
@@ -971,7 +1002,7 @@ fn recoverable_note(confirmed: Option<usize>) -> &'static str {
 
 fn print_tracked_gc_outcome(
     kind: &GcKind,
-    action: &str,
+    action: TrackedAction,
     dry_run: bool,
     outcome: crate::daemon::GcPurgeOutcome,
 ) {
@@ -1425,11 +1456,11 @@ mod tests {
     #[test]
     fn error_hints_are_copy_pasteable_commands() {
         // Missing kind on purge surfaces both the kind and --yes at once.
-        let msg = missing_kind_error("purge");
+        let msg = missing_kind_error(TrackedAction::Purge);
         assert!(msg.contains("`clud gc purge all --yes`"), "{msg}");
         assert!(msg.contains("`clud gc purge worktree --yes`"), "{msg}");
         // Prune hint omits --yes (non-destructive).
-        let msg = missing_kind_error("prune");
+        let msg = missing_kind_error(TrackedAction::Prune);
         assert!(msg.contains("`clud gc prune all`"), "{msg}");
         assert!(!msg.contains("--yes"), "{msg}");
         // Missing --yes prints the exact command to re-run.

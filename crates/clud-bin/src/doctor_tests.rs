@@ -319,7 +319,7 @@ fn daemon_version_mismatch_reports_newer_and_older_live_daemons_without_repairin
 
     // Newer running daemon than this CLI (#2981) -> finding with upgrade guidance, never auto-restarted.
     let finding = daemon_version_mismatch(tmp.path(), "2.8.65").expect("newer daemon mismatch");
-    assert_eq!(finding.kind(), "daemon_version_mismatch");
+    assert_eq!(finding.kind(), FindingKind::DaemonVersionMismatch);
     let text = finding.to_string();
     assert!(text.contains("2.8.71"), "{text}");
     assert!(text.contains("2.8.65"), "{text}");

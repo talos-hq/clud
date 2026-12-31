@@ -15,7 +15,7 @@ use tungstenite::Message;
 use crate::selector::{self, Key, Note, Row, Selector, Step, View};
 use crate::subprocess::ManagedSubprocess;
 
-use super::{bridge, proxy, resume, transport};
+use super::{bridge, proxy, resume, transport, SessionError};
 
 const MODEL_RESERVED: &str = "clud connect: --model is reserved for future use and is disabled; \
                               the server chooses the proxied model";
@@ -325,12 +325,12 @@ struct ProxySession {
 }
 
 impl ProxySession {
-    fn send(&mut self, event: Value) -> Result<(), String> {
+    fn send(&mut self, event: Value) -> Result<(), SessionError> {
         super::send(&mut self.socket, event)
     }
 
     /// Returns the exit code once the session is over before an agent started.
-    fn handle(&mut self, event: &Value) -> Result<Option<i32>, String> {
+    fn handle(&mut self, event: &Value) -> Result<Option<i32>, SessionError> {
         if let Some(name) = event["operator"]
             .as_str()
             .and_then(super::sanitize_operator_name)
@@ -365,13 +365,13 @@ impl ProxySession {
 
     /// Write out what is queued, then read one message, or wait briefly when
     /// there is none. `Some` is the exit code of a session that is over.
-    fn pump(&mut self) -> Result<Option<i32>, String> {
+    fn pump(&mut self) -> Result<Option<i32>, SessionError> {
         if self.heard.elapsed() >= resume::HEARTBEAT_TIMEOUT {
-            return Err(super::CONNECTION_LOST.into());
+            return Err(SessionError::ConnectionLost);
         }
         self.socket
             .pump()
-            .map_err(|_| super::CONNECTION_LOST.to_owned())?;
+            .map_err(|_| SessionError::ConnectionLost)?;
         let message = self.socket.read();
         if message.is_ok() {
             self.heard = Instant::now();
@@ -386,7 +386,7 @@ impl ProxySession {
                     self.awaiting_hello = false;
                 }
                 if event["type"] == "server_restart" {
-                    return Err(super::CONNECTION_LOST.into());
+                    return Err(SessionError::ConnectionLost);
                 }
                 self.handle(&event)
             }
@@ -397,7 +397,7 @@ impl ProxySession {
                 Ok(None)
             }
             Ok(Message::Close(frame)) => match resume::close_meaning(frame.as_ref()) {
-                resume::Close::Lost => Err(super::CONNECTION_LOST.into()),
+                resume::Close::Lost => Err(SessionError::ConnectionLost),
                 resume::Close::Final(message) => Err(message.into()),
             },
             Err(tungstenite::Error::Io(error))
@@ -406,7 +406,7 @@ impl ProxySession {
                 std::thread::sleep(self.idle.next());
                 Ok(None)
             }
-            Err(_) => Err(super::CONNECTION_LOST.into()),
+            Err(_) => Err(SessionError::ConnectionLost),
             _ => Ok(None),
         }
     }
@@ -415,8 +415,8 @@ impl ProxySession {
     /// (model requests on the socket bridge fail with 502 meanwhile and the
     /// agent retries them; the HTTPS route keeps working); otherwise
     /// the old contract: wait for the agent, or end.
-    fn lost(&mut self, error: String) -> Result<Option<i32>, String> {
-        if !self.resumes || error != super::CONNECTION_LOST {
+    fn lost(&mut self, error: SessionError) -> Result<Option<i32>, SessionError> {
+        if !self.resumes || error != SessionError::ConnectionLost {
             // No socket will come back: fail the agent's model requests now
             // (connection refused) instead of after the bridge's reply timeout.
             self.bridge = None;
@@ -433,7 +433,7 @@ impl ProxySession {
     }
 
     /// One step of reconnecting; `Some` is the exit code of a session that is over.
-    fn reconnecting(&mut self) -> Result<Option<i32>, String> {
+    fn reconnecting(&mut self) -> Result<Option<i32>, SessionError> {
         let Some(reconnector) = self.reconnect.as_mut() else {
             return Ok(None);
         };
@@ -469,7 +469,7 @@ impl ProxySession {
             }
             resume::Poll::Insecure(message) => {
                 self.reconnect = None;
-                finish_without_socket(self, message).map(Some)
+                finish_without_socket(self, message.into()).map(Some)
             }
         }
     }
@@ -547,11 +547,13 @@ fn run_proxy_session(host: &str) -> Result<i32, String> {
         idle: transport::Idle::new(),
         operator_name: None,
     };
-    state.send(proxy_caps())?;
-    drive(&mut state, &stop)
+    state
+        .send(proxy_caps())
+        .and_then(|()| drive(&mut state, &stop))
+        .map_err(|error| error.to_string())
 }
 
-fn drive(state: &mut ProxySession, stop: &AtomicBool) -> Result<i32, String> {
+fn drive(state: &mut ProxySession, stop: &AtomicBool) -> Result<i32, SessionError> {
     let mut heartbeat = Instant::now();
     loop {
         match &state.agent {
@@ -605,7 +607,7 @@ fn drive(state: &mut ProxySession, stop: &AtomicBool) -> Result<i32, String> {
     }
 }
 
-fn finish_without_socket(state: &ProxySession, error: String) -> Result<i32, String> {
+fn finish_without_socket(state: &ProxySession, error: SessionError) -> Result<i32, SessionError> {
     match &state.agent {
         Some(agent) => Ok(wait_for_agent(agent)),
         None => Err(error),
