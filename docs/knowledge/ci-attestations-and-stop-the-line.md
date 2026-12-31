@@ -29,6 +29,11 @@ testing the packages we distribute.
   incorrectly predicted PyPI rejection. The main executable already had
   separate debug information. Optimizing the GNU x64 release for size reduced
   a local 2.8.92 build to 17.6 MiB without increasing the cap.
+- [2.8.92](https://github.com/talos-hq/clud/actions/runs/52862533011/job/163667349017)
+  uploaded a 17.6 MiB Linux wheel before seven jobs on two hosts lost contact
+  with GitHub. Several jobs had no failed step. Check runner annotations and
+  artifact inventory before changing code. Confirm fleet recovery through a
+  successful build on the affected pool before scheduling another release.
 - Checking only the job that failed first left later packaging gates untested.
   A second blind spot was checking DWARF alone. The macOS ARM wheel still
   held 209,072 local symbols alongside its separate dSYM.
