@@ -274,9 +274,21 @@ fn clud_doctor_reports_antigravity_and_antigravity_doctor_keeps_working() {
     let fx = fixture(true);
 
     // Top-level `clud doctor --json` includes the `antigravity` report.
+    // Doctor exits 1 for a stale alias beside the binary, or an orphaned or
+    // unregistered process anywhere on the host, so on a shared machine only
+    // the rule can be asserted.
     let (exit, out) = run(&fx, &["doctor", "--json"], None);
-    assert_eq!(exit, 0, "{out}");
     let json: Value = serde_json::from_str(&out).expect("doctor JSON");
+    let listed = |value: &Value| {
+        value.as_array().is_some_and(|items| !items.is_empty())
+            || value.as_object().is_some_and(|items| !items.is_empty())
+    };
+    let census = &json["session_census"];
+    let found = listed(&json["findings"])
+        || listed(&census["orphans_by_session"])
+        || listed(&census["stale_sessions"])
+        || listed(&census["unregistered_children"]);
+    assert_eq!(exit, i32::from(found), "{out}");
     assert_eq!(json["antigravity"]["installed"], true, "{json}");
     assert!(
         json["antigravity"]["executable"]
