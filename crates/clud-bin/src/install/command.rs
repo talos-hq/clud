@@ -388,8 +388,10 @@ fn bootstrap_env(
         .any(|(key, _)| key == crate::remote_connect::proxy::ORIGIN)
     {
         env.retain(|(key, _)| {
-            let key = key.to_ascii_uppercase();
-            !key.starts_with("CLUD_REMOTE_PROXY_") && !REMOTE_PROXY_VARS.contains(&key.as_str())
+            !key.to_ascii_uppercase().starts_with("CLUD_REMOTE_PROXY_")
+                && !REMOTE_PROXY_VARS
+                    .iter()
+                    .any(|name| key.eq_ignore_ascii_case(name))
         });
     }
     env.push((
