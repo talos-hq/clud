@@ -1,6 +1,9 @@
 ---
 name: clud-release-preflight
 description: Test a talos-hq/clud release candidate locally before a version PR lands, or diagnose failed Auto Release gates without spending another hosted matrix run.
+triggers:
+  - Before landing a clud version bump or preparing release packages
+  - On a failed Auto Release, oversized wheel, or debug-symbol leak
 ---
 <!-- managed-by: clud -->
 
@@ -30,7 +33,7 @@ immutable-tag recovery belong to `clud-tag-release`.
    Reuse passing evidence for unchanged inputs. This simulation covers
    neither native execution nor signing, notarization or registry acceptance.
 4. If a required check fails, reproduce it locally before another release.
-   Keep limits and verification intact. Add a regression case, fix the cause,
+   Keep limits and verification intact. Use RED -> GREEN. Add a failing regression case, fix the cause,
    rerun the affected checks, then rehearse the corrected candidate. If the
    fix changes another platform, inspect the matching wheel and sidecar too.
 
