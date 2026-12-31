@@ -429,6 +429,16 @@ impl WorkerShared {
     }
 
     pub(super) fn push_output(&self, chunk: Vec<u8>) {
+        self.push_output_with_sink(chunk, |bytes| {
+            report_worker_state(self.append_log(bytes));
+            self.transcript_tees.write(self.transcript_stream, bytes);
+        });
+    }
+
+    fn push_output_with_sink(&self, chunk: Vec<u8>, persist: impl FnOnce(&[u8])) {
+        // Match attach_client's lock order. Choose the live recipient and
+        // update both replay sources atomically with respect to attachment.
+        let client = report_worker_state(lock_state(&self.client, REPLAY_LOCK_BUDGET));
         if let Some(mut backlog) =
             report_worker_state(lock_state(&self.backlog, REPLAY_LOCK_BUDGET))
         {
@@ -453,14 +463,19 @@ impl WorkerShared {
                 capture.feed(&chunk);
             }
         }
-        // pm2-style persistent log: every byte that the session produces gets
-        // appended to `<state_dir>/logs/<session_id>.log`, so `clud logs` can
-        // show output that scrolled off the 256 KiB in-memory backlog.
-        report_worker_state(self.append_log(&chunk));
-        self.transcript_tees.write(self.transcript_stream, &chunk);
-        report_worker_state(self.send_to_client(WorkerServerMessage::Output {
-            data_b64: base64::engine::general_purpose::STANDARD.encode(chunk),
-        }));
+        let sender = client
+            .as_deref()
+            .and_then(Option::as_ref)
+            .map(|c| c.sender.clone());
+        // Keep disk and transcript I/O outside the attachment lock. The
+        // persistent log includes bytes that scroll off the replay buffer.
+        drop(client);
+        persist(&chunk);
+        if let Some(sender) = sender {
+            let _ = sender.send(WorkerServerMessage::Output {
+                data_b64: base64::engine::general_purpose::STANDARD.encode(chunk),
+            });
+        }
     }
 
     pub(super) fn broadcast_exit(&self, exit_code: i32) -> io::Result<()> {
@@ -808,6 +823,33 @@ mod tests {
             cell.contents(),
             "E",
             "'E' of EDGE should land at col 99 after resize"
+        );
+    }
+
+    #[test]
+    fn attach_during_log_write_receives_each_chunk_once() {
+        let tmp = TemporaryDirectory::new().expect("tempdir");
+        let shared = test_shared(tmp.path(), SessionKind::Subprocess);
+        let (_client, server) = loopback_pair();
+        let mut attached = None;
+        // Force the Windows ARM interleaving without relying on disk latency.
+        shared.push_output_with_sink(b"first".to_vec(), |_| {
+            attached = Some(
+                shared
+                    .attach_client(server)
+                    .expect("attach during persistence"),
+            );
+        });
+        let (_, rx, _, replay) = attached.expect("sink ran");
+        assert_eq!(replay, vec![b"first".to_vec()]);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        shared.push_output(b"next".to_vec());
+        let WorkerServerMessage::Output { data_b64 } = rx.try_recv().expect("live output") else {
+            panic!("expected output");
+        };
+        assert_eq!(
+            data_b64,
+            base64::engine::general_purpose::STANDARD.encode(b"next")
         );
     }
 

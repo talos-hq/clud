@@ -34,6 +34,12 @@ testing the packages we distribute.
   with GitHub. Several jobs had no failed step. Check runner annotations and
   artifact inventory before changing code. Confirm fleet recovery through a
   successful build on the affected pool before scheduling another release.
+- [2.8.93](https://github.com/talos-hq/clud/actions/runs/52903479292/job/163789646608)
+  failed on Windows ARM with a second JSON record. A client attaching while
+  the worker wrote its log could see both replay and live delivery of the
+  same bytes. The host regression `attach_during_log_write_receives_each_chunk_once`
+  forces that interleaving without timing assumptions. Keep the single-record
+  assertion in the native integration test.
 - Checking only the job that failed first left later packaging gates untested.
   A second blind spot was checking DWARF alone. The macOS ARM wheel still
   held 209,072 local symbols alongside its separate dSYM.
