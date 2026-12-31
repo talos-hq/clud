@@ -21,6 +21,7 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypedDict, cast
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -90,7 +91,16 @@ _COVERAGE = "Reject missing, skipped, or failed coverage"
 _FAILED = "failure"
 
 
-def _dependent_coverage(job: dict, provisioning: list[str]) -> bool:
+class _Step(TypedDict, total=False):
+    name: str
+    conclusion: str | None
+
+
+class _Job(_Step, total=False):
+    steps: list[_Step]
+
+
+def _dependent_coverage(job: _Job, provisioning: list[str]) -> bool:
     """The coverage step checks the Mac result before examining evidence.
 
     A missing Mac necessarily fails this step. A second attempt must still
@@ -115,7 +125,7 @@ def classify_jobs(
 ) -> ProvisioningDiagnosis:
     """Partition non-passing jobs into zero-step provisioning cancellations vs real failures."""
     provisioning: list[str] = []
-    failed: list[dict] = []
+    failed: list[_Job] = []
     ann_map = annotations_by_job_id or {}
     for job in jobs:
         name = str(job.get("name") or "")
@@ -129,7 +139,7 @@ def classify_jobs(
         if is_zero_step_provisioning_cancellation(job, annotations):
             provisioning.append(name)
         else:
-            failed.append(job)
+            failed.append(cast(_Job, job))
     # The API may return the aggregate before the unassigned host.
     real = [
         f"{job.get('name') or ''} ({job.get('conclusion')})"
