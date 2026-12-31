@@ -834,7 +834,9 @@ pub(super) const CLAUDE_HEADLESS_UNUSED_TOOLS: &[&str] = &["Workflow", "Schedule
 /// `Artifact`-free parents still paid 83,800 B per subagent request before
 /// #2660. `--agents` replaces the built-in definition, so clud declares its own
 /// `general-purpose` here: Read, Bash, Edit, Write, Skill, plus `ToolSearch` so
-/// the deferred WebFetch/WebSearch tools stay reachable. An explicit `tools`
+/// the deferred WebFetch/WebSearch/TaskStop tools stay reachable. `TaskStop` is
+/// how a subagent stops a task it started with `Bash`'s `run_in_background`
+/// (#3704). An explicit `tools`
 /// list also bounds what `ToolSearch` can find, so MCP tools are reachable only
 /// when named here. The agent board tools (`mcp__clud__board_*`) are, so a
 /// subagent can claim its worktree and talk to its parent (#3123). Measured through clud 2.1.319: 27,930 B -> 17,082 B
@@ -849,7 +851,7 @@ pub(super) const CLAUDE_WORKER_AGENT: &str = concat!(
     r#"path, prefer editing an existing file over creating one, do not create documentation "#,
     r#"unless asked. Report a concise result to the caller: what was done, the file:line "#,
     r#"evidence, and what remains.","tools":["Read","Bash","Edit","Write","Skill","ToolSearch","#,
-    r#""WebFetch","WebSearch","mcp__clud__board_whoami","mcp__clud__board_status","#,
+    r#""WebFetch","WebSearch","TaskStop","mcp__clud__board_whoami","mcp__clud__board_status","#,
     r#""mcp__clud__board_read","mcp__clud__board_post","mcp__clud__board_repos","#,
     r#""mcp__clud__board_agents"]}}"#,
 );

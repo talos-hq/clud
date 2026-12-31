@@ -312,7 +312,7 @@ pub struct Args {
 
     /// Keep Claude Code's own `general-purpose` subagent definition. clud
     /// replaces it by default with a worker definition (Read, Bash, Edit,
-    /// Write, Skill, ToolSearch); the built-in one is 27,930 B per subagent
+    /// Write, Skill, ToolSearch, TaskStop); the built-in one is 27,930 B per subagent
     /// request, including the `Agent` tool (8,763 B) that 702 subagent
     /// sidechains reached for 19 times in 7 days, and `ListAgents` (2,081 B)
     /// naming peers that a subagent cannot message. Pass this flag when a
