@@ -499,12 +499,6 @@ jobs:
           APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: python -m ci.sign_macos_release notarize --dist-dir dist
-      - name: Require notarized Developer ID signatures and execute clud
-        env:
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-        run: python -m ci.sign_macos_release smoke --dist-dir dist --version '${{ fromJSON(needs.pre-smoke-gate.outputs.plan).version }}'
-      - name: Install-smoke signed macOS release wheel
-        run: python -m ci.wheel_smoke --wheel-dir dist-arm
       - name: Build, sign, notarize and staple the universal installer
         env:
           MACOS_SIGNING_CERT: ${{ secrets.MACOS_SIGNING_CERT }}
@@ -516,6 +510,12 @@ jobs:
         run: python -m ci.macos_package build --dist-dir dist --out-dir macos-installer --version '${{ fromJSON(needs.pre-smoke-gate.outputs.plan).version }}'
       - name: Stapled disk image and app pass Gatekeeper offline and install clud
         run: python -m ci.macos_package gate --dir macos-installer --version '${{ fromJSON(needs.pre-smoke-gate.outputs.plan).version }}'
+      - name: Require notarized Developer ID signatures and execute clud
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: python -m ci.sign_macos_release smoke --dist-dir dist --version '${{ fromJSON(needs.pre-smoke-gate.outputs.plan).version }}'
+      - name: Install-smoke signed macOS release wheel
+        run: python -m ci.wheel_smoke --wheel-dir dist-arm
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-installer

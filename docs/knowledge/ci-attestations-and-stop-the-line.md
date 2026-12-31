@@ -46,6 +46,13 @@ testing the packages we distribute.
   ticket from a network lookup. Run the negative control first, disable
   assessment caching, then test the stapled image and app offline before
   checking online. Rehearse on a hosted Mac using pinned 2.8.86 assets.
+- [2.8.95](https://github.com/talos-hq/clud/actions/runs/52929059773/job/163892004194)
+  showed that deferring the DMG assessment alone was insufficient. A fresh
+  Mac rejected the reference binary. A Mac that had just stapled the app
+  accepted its bare helper offline. Test the helper after notarization but
+  before stapling. For the install gate require an unrelated, hash-pinned
+  binary to be rejected offline and accepted online. The hosted rehearsal
+  deliberately primes the candidate ticket between those checks.
 - Checking only the job that failed first left later packaging gates untested.
   A second blind spot was checking DWARF alone. The macOS ARM wheel still
   held 209,072 local symbols alongside its separate dSYM.

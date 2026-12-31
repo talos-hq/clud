@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from ci import macos_package as pkg
-from ci.sign_macos_release import SigningError
+from ci.sign_macos_release import NotaryConfig, SigningError
 
 ARM = b"\xcf\xfa\xed\xfe" + b"\x0c\x00\x00\x01" + b"arm-slice"
 X86 = b"\xcf\xfa\xed\xfe" + b"\x07\x00\x00\x01" + b"x86-slice"
@@ -149,9 +149,9 @@ def test_offline_gate_is_first_assessment_and_rejects_warm_control(tmp_path, mon
 
     monkeypatch.setattr(pkg, "_quiet", warm)
     with pytest.raises(SigningError, match="offline simulation ineffective"):
-        pkg.gate(tmp_path, "1")
+        pkg.check_before_stapling(tmp_path / pkg.universal_name("1"))
     assert len(commands) == 1
-    assert Path(commands[0][-1]).name == pkg.universal_name("1")
+    assert Path(commands[0][-1]).name == "bare-candidate"
     assert {"--ignore-cache", "--no-cache"} <= set(commands[0])
 
 
@@ -180,3 +180,34 @@ def test_rehearsal_rejects_modified_reference_before_gate(monkeypatch):
     monkeypatch.setattr(rehearse_gatekeeper, "public_bytes", lambda url: b"tampered")
     with pytest.raises(ValueError, match="reference digest mismatch"):
         rehearse_gatekeeper.main()
+
+
+def test_unrelated_control_must_reject_offline_and_pass_online(tmp_path, monkeypatch):
+    control = tmp_path / "unrelated"
+    for code, output in [(0, pkg.NOTARIZED_SOURCE), (1, "invalid option"), (3, "rejected")]:
+        monkeypatch.setattr(
+            pkg, "_quiet", lambda *a, code=code, output=output, **kw: pkg.QuietOutput(code, output)
+        )
+        if code == 3:
+            pkg.require_rejection(control)
+        else:
+            with pytest.raises(SigningError):
+                pkg.require_rejection(control)
+        if code != 0:
+            with pytest.raises(SigningError):
+                pkg.require_online_control(control)
+
+
+def test_check_candidate_between_notarization_and_stapling(tmp_path, monkeypatch):
+    calls = []
+    for name in ("_require", "submit_for_notarization", "check_before_stapling", "staple"):
+        monkeypatch.setattr(pkg, name, lambda *a, action=name, **kw: calls.append(action))
+    pkg.notarize_app(tmp_path / pkg.APP_NAME, NotaryConfig("", "", "", ""), tmp_path)
+    assert calls == ["_require", "submit_for_notarization", "check_before_stapling", "staple"]
+
+
+def test_independent_control_requires_matching_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(pkg, "public_bytes", lambda url: b"wrong release")
+    with pytest.raises(SigningError, match="control digest"):
+        pkg.independent_control(tmp_path)
+    assert not list(tmp_path.iterdir())
