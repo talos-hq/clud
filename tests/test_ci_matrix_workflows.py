@@ -355,6 +355,8 @@ def test_queue_cache_python_avoids_download_when_available(tmp_path: Path, avail
         "GITHUB_OUTPUT": str(output),
         "GITHUB_ENV": str(env_file),
         "SYNC_PYTHON": "false",
+        "FORGE_TARGET": "x86_64-unknown-linux-gnu",
+        "GITHUB_WORKSPACE": str(tmp_path),
         "LOG": str(log),
     }
     process.run([bash, "-ec", detect["run"]], check=True, env=_env.child_env(env))
