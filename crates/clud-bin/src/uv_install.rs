@@ -25,6 +25,37 @@ const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 const FAILED_MARKER: &str = ".install-failed";
 
+/// Why the managed `uv` could not be installed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+enum UvInstallError {
+    #[error("cannot download {url}: {reason}")]
+    Download { url: String, reason: String },
+    #[error("SHA-256 mismatch for {url}: expected {expected}, got {actual}")]
+    Digest {
+        url: String,
+        expected: &'static str,
+        actual: String,
+    },
+    #[error("unusable uv archive: {0}")]
+    Archive(String),
+    #[error("cannot {action}: {reason}")]
+    File { action: String, reason: String },
+    #[error("the downloaded uv does not run on this host: {0}")]
+    DoesNotRun(String),
+}
+
+/// A `map_err` for a failed file operation described by `action`.
+fn file_error<E: std::fmt::Display>(action: String) -> impl FnOnce(E) -> UvInstallError {
+    move |reason| UvInstallError::File {
+        action,
+        reason: reason.to_string(),
+    }
+}
+
+fn archive_error(reason: impl std::fmt::Display) -> UvInstallError {
+    UvInstallError::Archive(reason.to_string())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UvArchive {
     target: &'static str,
@@ -105,13 +136,13 @@ pub(crate) fn ensure(state_root: &Path) -> Option<PathBuf> {
 fn install(
     state_root: &Path,
     archive: UvArchive,
-    fetch: impl FnOnce(&str) -> Result<Vec<u8>, String>,
-    verify: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<Option<PathBuf>, String> {
+    fetch: impl FnOnce(&str) -> Result<Vec<u8>, UvInstallError>,
+    verify: impl FnOnce(&Path) -> Result<(), UvInstallError>,
+) -> Result<Option<PathBuf>, UvInstallError> {
     let uv = shim_uv::managed_uv_path(state_root);
-    let dir = uv.parent().ok_or("managed uv path has no parent")?;
+    let dir = uv.parent().unwrap_or(state_root);
     let _lock = shim_uv::acquire_install_lock(dir)
-        .map_err(|error| format!("lock {}: {error}", dir.display()))?;
+        .map_err(file_error(format!("lock {}", dir.display())))?;
     if uv.is_file() {
         return Ok(Some(uv)); // another launch installed it while we waited
     }
@@ -125,7 +156,7 @@ fn install(
             Ok(Some(uv))
         }
         Err(error) => {
-            let _ = crate::fs_private::write_private_atomic(&marker, error.as_bytes());
+            let _ = crate::fs_private::write_private_atomic(&marker, error.to_string().as_bytes());
             Err(error)
         }
     }
@@ -143,21 +174,22 @@ fn fetch_and_publish(
     uv: &Path,
     dir: &Path,
     archive: UvArchive,
-    fetch: impl FnOnce(&str) -> Result<Vec<u8>, String>,
-    verify: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(), String> {
+    fetch: impl FnOnce(&str) -> Result<Vec<u8>, UvInstallError>,
+    verify: impl FnOnce(&Path) -> Result<(), UvInstallError>,
+) -> Result<(), UvInstallError> {
     let url = archive.url();
     let bytes = fetch(&url)?;
     let mut hasher = Sha256Hasher::new();
     hasher.update(&bytes);
     let actual = format!("{:x}", hasher.finalize());
     if actual != archive.sha256 {
-        return Err(format!(
-            "SHA-256 mismatch for {url}: expected {}, got {actual}",
-            archive.sha256
-        ));
+        return Err(UvInstallError::Digest {
+            url,
+            expected: archive.sha256,
+            actual,
+        });
     }
-    let name = uv.file_name().ok_or("managed uv path has no file name")?;
+    let name = uv.file_name().unwrap_or_default();
     let binary = if archive.is_zip() {
         uv_from_zip(&bytes, name)?
     } else {
@@ -166,56 +198,54 @@ fn fetch_and_publish(
     // Staged beside the destination: `discover_uv` in another process only
     // ever sees a complete, executable file.
     let stage = kernal_api::platform::fs::TemporaryDirectory::in_directory(dir, ".uv-")
-        .map_err(|error| format!("create staging dir: {error}"))?;
+        .map_err(file_error("create a staging directory".into()))?;
     let staged = stage.path().join(name);
-    std::fs::write(&staged, binary)
-        .map_err(|error| format!("write {}: {error}", staged.display()))?;
-    crate::platform::self_install::make_executable(&staged)?;
+    std::fs::write(&staged, binary).map_err(file_error(format!("write {}", staged.display())))?;
+    crate::platform::self_install::make_executable(&staged)
+        .map_err(file_error("make uv executable".into()))?;
     verify(&staged)?;
-    std::fs::rename(&staged, uv).map_err(|error| format!("publish {}: {error}", uv.display()))
+    std::fs::rename(&staged, uv).map_err(file_error(format!("publish {}", uv.display())))
 }
 
-fn uv_from_tar_gz(bytes: &[u8], name: &std::ffi::OsStr) -> Result<Vec<u8>, String> {
+fn uv_from_tar_gz(bytes: &[u8], name: &std::ffi::OsStr) -> Result<Vec<u8>, UvInstallError> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
-    let entries = archive
-        .entries()
-        .map_err(|error| format!("read uv archive: {error}"))?;
+    let entries = archive.entries().map_err(archive_error)?;
     for entry in entries {
-        let mut entry = entry.map_err(|error| format!("read uv archive: {error}"))?;
+        let mut entry = entry.map_err(archive_error)?;
         let found = entry.header().entry_type().is_file()
             && entry
                 .path()
                 .is_ok_and(|path| path.file_name() == Some(name));
         if found {
             let mut out = Vec::new();
-            entry
-                .read_to_end(&mut out)
-                .map_err(|error| format!("unpack uv: {error}"))?;
+            entry.read_to_end(&mut out).map_err(archive_error)?;
             return Ok(out);
         }
     }
-    Err("the uv archive holds no uv executable".into())
+    Err(archive_error("no uv executable in it"))
 }
 
-fn uv_from_zip(bytes: &[u8], name: &std::ffi::OsStr) -> Result<Vec<u8>, String> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
-        .map_err(|error| format!("read uv archive: {error}"))?;
+fn uv_from_zip(bytes: &[u8], name: &std::ffi::OsStr) -> Result<Vec<u8>, UvInstallError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(archive_error)?;
     let name = name.to_string_lossy();
     let mut file = archive
         .by_name(&name)
-        .map_err(|error| format!("the uv archive holds no {name}: {error}"))?;
+        .map_err(|error| archive_error(format!("no {name} in it: {error}")))?;
     let mut out = Vec::new();
-    file.read_to_end(&mut out)
-        .map_err(|error| format!("unpack uv: {error}"))?;
+    file.read_to_end(&mut out).map_err(archive_error)?;
     Ok(out)
 }
 
-fn download(url: &str) -> Result<Vec<u8>, String> {
+fn download(url: &str) -> Result<Vec<u8>, UvInstallError> {
     eprintln!("[clud] installing uv {PINNED_UV_VERSION} for the clud MCP bridge (one time)...");
+    let failed = |reason: String| UvInstallError::Download {
+        url: url.to_string(),
+        reason,
+    };
     let response = crate::install_stall::agent(5)
         .get(url)
         .call()
-        .map_err(|error| format!("cannot download {url}: {error}"))?;
+        .map_err(|error| failed(error.to_string()))?;
     let total = response
         .header("Content-Length")
         .and_then(|value| value.parse().ok());
@@ -224,16 +254,18 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
         .show_progress("uv download", total)
         .take(MAX_ARCHIVE_BYTES)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("error reading {url}: {error}"))?;
+        .map_err(|error| failed(error.to_string()))?;
     Ok(bytes)
 }
 
 /// The executable starts on this host (e.g. the macOS release is new enough).
-fn runs(uv: &Path) -> Result<(), String> {
+fn runs(uv: &Path) -> Result<(), UvInstallError> {
     let argv = vec![uv.to_string_lossy().into_owned(), "--version".into()];
-    match crate::loop_spec::run_capture(argv, uv.parent())? {
+    match crate::loop_spec::run_capture(argv, uv.parent()).map_err(UvInstallError::DoesNotRun)? {
         (0, _) => Ok(()),
-        (code, output) => Err(format!("`uv --version` exited with {code}: {output}")),
+        (code, output) => Err(UvInstallError::DoesNotRun(format!(
+            "`uv --version` exited with {code}: {output}"
+        ))),
     }
 }
 
@@ -308,7 +340,7 @@ mod tests {
             |_| panic!("an unverified binary must never run"),
         )
         .unwrap_err();
-        assert!(error.contains("SHA-256 mismatch"), "{error}");
+        assert!(matches!(error, UvInstallError::Digest { .. }), "{error}");
         assert_eq!(shim_uv::discover_uv("", state.path()), None);
     }
 
@@ -316,8 +348,14 @@ mod tests {
     fn a_uv_that_does_not_run_here_is_not_published() {
         let state = TemporaryDirectory::new().unwrap();
         let (archive, bytes) = tar_fixture();
-        let result = install(state.path(), archive, |_| Ok(bytes), |_| Err("no".into()));
-        assert_eq!(result, Err("no".into()));
+        let broken = UvInstallError::DoesNotRun("too old".into());
+        let result = install(
+            state.path(),
+            archive,
+            |_| Ok(bytes),
+            |_| Err(broken.clone()),
+        );
+        assert_eq!(result, Err(broken));
         assert_eq!(shim_uv::discover_uv("", state.path()), None);
     }
 
@@ -325,8 +363,12 @@ mod tests {
     fn a_recent_failure_is_not_retried() {
         let state = TemporaryDirectory::new().unwrap();
         let (archive, _) = tar_fixture();
-        let offline = install(state.path(), archive, |_| Err("offline".into()), |_| Ok(()));
-        assert_eq!(offline, Err("offline".into()));
+        let offline = UvInstallError::Download {
+            url: archive.url(),
+            reason: "offline".into(),
+        };
+        let first = install(state.path(), archive, |_| Err(offline.clone()), |_| Ok(()));
+        assert_eq!(first, Err(offline));
         let again = install(
             state.path(),
             archive,
