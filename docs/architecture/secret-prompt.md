@@ -56,7 +56,7 @@ The prompt and catalog belong to [forge-ci/lokr](https://github.com/forge-ci/lok
 `clud-bin` links `lokr` directly as a Rust library dependency (`crates/clud-bin/Cargo.toml`,
 #3103) and dispatches internal `clud secrets-lokr ...` invocations in-process rather than
 extracting or downloading a separate companion executable. Both `clud` and `lokr` unify on
-a single `kernal-api` release (`=0.1.50`+, #3328) so `gfx-egui` dialogs support clipboard
+a single `kernal-api` revision (`0.1.50`+, #3328) so `gfx-egui` dialogs support clipboard
 paste (`Ctrl/Cmd+V`, `Shift+Insert`, and right-click -> Paste) across Linux (X11/Wayland),
 macOS, and Windows while keeping `kernal_api::json::Value` identical across the crate
 boundary. `--dry-run` reports the linked `lokr` version without opening any prompt,
@@ -69,7 +69,21 @@ map directly to `lokr request`; `--label`/`--message` map to `--message`.
 The hidden writer reads bounded, zeroized stdin and stores under clud's existing
 provider service/account identifiers. Secret bytes never enter argv or logs.
 lokr owns private file delivery, command stdin delivery and request cataloging.
-clud discards lokr output and maps exit 0/3/other to stored/cancelled/failed.
+clud maps lokr's exit status and never relays its output:
+
+| lokr exit | clud prints | Reported cause |
+|---|---|---|
+| 0 | `stored` | none |
+| 3 | `cancelled` | none |
+| 1 | `failed` | the sink (delivery, registration or three format mismatches) |
+| 5 | `failed` | no prompt could be opened |
+| anything else | `failed` | the prompt crashed |
+
+For the last two rows clud repeats at most one line of lokr's stderr: why the
+window did not open, or the source location of a panic. Any other text,
+including a panic's message, could quote typed input and is dropped (#3708).
+`clud sudo` likewise reports a session that hangs up without a verdict as a
+crashed prompt.
 
 Caller-checked askpass also acquires through lokr, using a temporary private
 file removed after reading for its required stdout protocol.

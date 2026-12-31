@@ -24,7 +24,9 @@ exclude = [
 # refactored function's suppression is deleted in the same change.
 [workspace.dependencies]
 # Shared facade (forge-ci/kernal-api). Crates opt into the features they use.
-kernal-api = { version = "=0.1.50", default-features = false }
+# Pinned past 0.1.50 for the Windows prompt abort fix (kernal-api#821, #3708).
+# Must match the revision lokr pins, so one kernal-api resolves.
+kernal-api = { git = "https://github.com/forge-ci/kernal-api.git", rev = "a9e3a8d94648315bd73cf7d51c6db81dab3d51b0", default-features = false }
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values("clud_dylints"))'] }

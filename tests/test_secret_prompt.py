@@ -473,10 +473,22 @@ def test_secret_delegates_to_fake_lokr(tmp_path: Path) -> None:
         "pathlib.Path(os.environ['LOKR_ARGV']).write_text(json.dumps(sys.argv[1:]))\n"
         "pathlib.Path(os.environ['LOKR_STDIN']).write_text(sys.stdin.read())\n"
         "print('NEVER_RELAY_CHILD_OUTPUT')\n"
+        "print('NEVER_RELAY_CHILD_ERROR', file=sys.stderr)\n"
         "sys.exit(int(os.environ['LOKR_EXIT']))\n"
     )
     fake.chmod(0o700)
-    for code, status in [(0, "stored"), (3, "cancelled"), (1, "failed"), (7, "failed")]:
+    causes = {
+        1: "Could not deliver the credential",
+        5: "could not open a prompt window",
+        7: "The prompt crashed",
+    }
+    for code, status in [
+        (0, "stored"),
+        (3, "cancelled"),
+        (1, "failed"),
+        (5, "failed"),
+        (7, "failed"),
+    ]:
         result = _run(
             "secret",
             "--title",
@@ -503,6 +515,8 @@ def test_secret_delegates_to_fake_lokr(tmp_path: Path) -> None:
         )
         assert result.returncode == (code if code in (0, 3) else 1), result.stderr
         assert result.stdout.strip() == status
+        for cause_code, cause in causes.items():
+            assert (cause in result.stderr) == (cause_code == code), result.stderr
         assert "NEVER_RELAY" not in result.stdout + result.stderr
         args = json.loads(record.read_text())
         assert args[:5] == [

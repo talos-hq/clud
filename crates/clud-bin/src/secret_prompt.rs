@@ -86,6 +86,8 @@ pub(super) enum Failure {
     Invalid,
     Sink,
     Pattern,
+    /// The prompt process died or hung up without reporting a result (#3708).
+    PromptCrashed,
     /// Nobody answered the prompt before its deadline (#3109).
     TimedOut,
     /// sudo or PAM stopped answering; the password was not the problem.
@@ -215,6 +217,8 @@ fn report(result: Result<(), Failure>) -> i32 {
                 match error {
                     Failure::Unavailable =>
                         "lokr is unavailable or could not open a prompt window in this environment. Tests require a fake lokr or fixture.",
+                    Failure::PromptCrashed =>
+                        "The prompt crashed before it reported a result, so the credential was not confirmed as stored. This is a prompt failure, not a problem with the requested sink. Run `clud doctor --prompt` to test the prompt window.",
                     Failure::Pattern => "The credential does not match the expected format. Request a new prompt explicitly.",
                     Failure::Invalid =>
                         "The credential is empty, too large or invalid for this input mode.",

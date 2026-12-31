@@ -245,7 +245,7 @@ impl<S: Read + Write> Session<S> {
 
     pub(crate) fn send(&mut self, reply: &Reply) -> Result<(), Failure> {
         let payload = serde_json::to_vec(reply).map_err(|_| Failure::Sink)?;
-        write_frame(&mut self.stream, KIND_JSON, &payload).map_err(|_| Failure::Sink)
+        write_frame(&mut self.stream, KIND_JSON, &payload).map_err(|_| Failure::PromptCrashed)
     }
 
     fn status(&mut self, status: &Status) {
@@ -263,7 +263,8 @@ impl<S: Read + Write> Session<S> {
                 Ok(Frame::Json(value)) => value,
                 Ok(Frame::Secret(_)) => return Err(Failure::Sink),
                 Err(error) if is_timeout(&error) => return Err(Failure::TimedOut),
-                Err(_) => return Err(Failure::Sink),
+                // lokr hung up without a verdict: its process died.
+                Err(_) => return Err(Failure::PromptCrashed),
             };
             match parse_event(&value) {
                 Event::Status(status) => self.status(&status),
@@ -273,7 +274,8 @@ impl<S: Read + Write> Session<S> {
                             duration_id,
                             secret,
                         }),
-                        _ => Err(Failure::Sink),
+                        Ok(Frame::Json(_)) => Err(Failure::Sink),
+                        Err(_) => Err(Failure::PromptCrashed),
                     };
                 }
                 Event::Cancelled => return Err(Failure::Cancelled),
@@ -628,7 +630,7 @@ mod tests {
         };
         let mut session = Session::begin(channel, elevation(), None).ok().unwrap();
         lokr.join().unwrap();
-        assert_eq!(session.answer().err(), Some(Failure::Sink));
+        assert_eq!(session.answer().err(), Some(Failure::PromptCrashed));
     }
 
     #[test]

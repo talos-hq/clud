@@ -114,6 +114,10 @@ fn verdict(result: Result<(), Failure>, backends: &Backends) -> (bool, String) {
             false,
             "nobody answered within the time limit; the window may have opened behind other windows or not at all".into(),
         ),
+        Err(Failure::PromptCrashed) => (
+            false,
+            "the prompt crashed before it was answered".into(),
+        ),
         Err(_) => {
             let mut reason = String::from("lokr started but could not show a window");
             if backends.wayland.is_some() && backends.x11.is_some() {
@@ -370,5 +374,7 @@ mod tests {
         let (passed, reason) = verdict(Err(Failure::Sink), &both);
         assert!(!passed && reason.contains("WAYLAND_DISPLAY"), "{reason}");
         assert!(!verdict(Err(Failure::Unavailable), &none).0);
+        let (passed, reason) = verdict(Err(Failure::PromptCrashed), &none);
+        assert!(!passed && reason.contains("crashed"), "{reason}");
     }
 }
