@@ -25,8 +25,8 @@ pub use super::unix::{
     provider_auth, remote_proxy, repo_worktree_reclaim_exec, runner, runner_execution,
     runtime_cache, safe_mktemp, script_exec, secret_prompt, self_install_activation, session,
     session_registry, session_tmp_continuation, session_tmp_live, shim_fs, shim_main,
-    start_terminal, stdio, subprocess, sudo_broker, trampoline, usage_ledger, video,
-    wedge_watchdog, worker_shared,
+    start_terminal, stdio, subprocess, sudo_broker, terminal_probe, trampoline, usage_ledger,
+    video, wedge_watchdog, worker_shared,
 };
 #[cfg(test)]
 pub use super::unix::{gc_test_fs, large_file_guard};

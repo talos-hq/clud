@@ -49,6 +49,9 @@ The persistence contract is documented in
 
 `stdio::output_is_utf8` supplies native console capability to [foreground print output](../../../../docs/architecture/prompt-output.md).
 
+`terminal_probe` asks the controlling terminal questions with echo off until
+the last answer arrives (#3701); Windows asks nothing.
+
 `app_dialog` is `Install clud.app`'s native surface (#2863): `osascript`
 dialogs with the text passed as argv and the Terminal hand-off through
 `open -a Terminal`. Windows has a stub; the bundle exists only on macOS.

@@ -192,6 +192,7 @@ pub mod stream_json;
 pub mod subprocess;
 #[cfg(test)]
 pub(crate) mod test_env;
+pub(crate) mod uv_install;
 pub mod version_dir;
 pub mod video;
 

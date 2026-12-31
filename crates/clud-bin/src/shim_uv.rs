@@ -1,16 +1,9 @@
-//! `uv` discovery + serialized install scaffold. Slice 3 of #406 / #411.
-//!
-//! When the fast path from slice 2 (#410) returns `None`, the daemon
-//! falls back to `uv` for interpreter resolution:
+//! `uv` discovery + the serialized-install lock. Slice 3 of #406 / #411.
 //!
 //! 1. **discover** — look for a usable `uv` binary on PATH or under
 //!    `~/.clud/state/uv/<version>/uv`.
-//! 2. **install (deferred)** — if no `uv` exists, fetch the pinned
-//!    release from `astral-sh/uv`. The actual download is scaffolded
-//!    here but stubbed — the slice ships the lock semantics and the
-//!    discovery / resolution path; the wire-up to a real HTTP fetch is
-//!    a follow-up so the contract can land independently of the
-//!    network-flake exposure.
+//! 2. **install** — `uv_install` puts the pinned release there when a caller
+//!    needs `uv` and the host has none (#3701).
 //! 3. **serialize** — `acquire_install_lock` takes an `fs4` exclusive
 //!    advisory lock on `<install_dir>/.install.lock` so concurrent
 //!    shim invocations in the same session don't race the uv install.
@@ -27,16 +20,15 @@ use crate::sync::Deadline;
 
 use crate::shim_resolve::which_python_default;
 
-/// Pinned `uv` release the daemon will fetch when no local `uv` is
-/// available. Surfaced as a constant so the slice-4 (#412) bundling
-/// step can grab the matching prebuilt binary.
-pub const PINNED_UV_VERSION: &str = "0.5.4";
+/// Pinned `uv` release clud installs when the host has none. Its archive
+/// digests are in `uv_install`; change both together.
+pub const PINNED_UV_VERSION: &str = "0.14.0";
 
 /// Discover a usable `uv` binary. Tries (in order):
 ///
 /// 1. PATH lookup for `uv` (Windows: `uv.exe`).
-/// 2. `~/.clud/state/uv/<version>/uv` — the daemon-managed install
-///    from a prior session.
+/// 2. `~/.clud/state/uv/<version>/uv` — clud's own install from a prior
+///    launch.
 ///
 /// Returns `None` if nothing is found.
 pub fn discover_uv(path_env: &str, state_root: &Path) -> Option<PathBuf> {
@@ -50,7 +42,7 @@ pub fn discover_uv(path_env: &str, state_root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Path where the daemon installs its managed `uv`. Used by both the
+/// Path where clud installs its managed `uv`. Used by both the
 /// discovery and the install paths so a single source of truth holds.
 pub fn managed_uv_path(state_root: &Path) -> PathBuf {
     let bin = if crate::platform::host::WINDOWS {

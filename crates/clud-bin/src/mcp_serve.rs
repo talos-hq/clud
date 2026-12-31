@@ -220,7 +220,13 @@ fn resolve_local_bridge(input: &ResolveInput) -> Result<McpServePlan, String> {
             ));
         }
     }
-    if let Some(uv) = crate::shim_uv::discover_uv(&input.path_env, &input.state_root) {
+    let uv = crate::shim_uv::discover_uv(&input.path_env, &input.state_root).or_else(|| {
+        // Someone asked for the bridge by name, so install what it needs.
+        (!input.dry_run && sibling_python.is_none())
+            .then(|| crate::uv_install::ensure(&input.state_root))
+            .flatten()
+    });
+    if let Some(uv) = uv {
         let package_root = if input.dry_run {
             input
                 .state_root

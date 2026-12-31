@@ -6,7 +6,7 @@ use clap::ValueEnum;
 use icy_sixel::{BackgroundMode, EncodeOptions, QuantizeMethod, SixelImage};
 use running_process::{
     CapabilityStatus, EvidenceStrength, GraphicsProtocol, TerminalCapabilities,
-    TerminalGraphicsCapabilities,
+    TerminalCapabilityInput, TerminalGraphicsCapabilities, TerminalProbeEvidence,
 };
 use serde::{Deserialize, Serialize};
 
@@ -72,8 +72,55 @@ pub fn reset_layout_bytes(terminal_rows: u16, clear_screen: bool) -> Vec<u8> {
     }
 }
 
+/// XTSMGRAPHICS, the kitty graphics query, iTerm2 capabilities, then DA1. A
+/// terminal answers in order and every terminal answers DA1, so the DA1 reply
+/// marks the end of all replies.
+const GRAPHICS_QUERIES: &[u8] =
+    b"\x1b[?2;1;0S\x1b_Gi=clud-probe,a=q;\x1b\\\x1b]1337;Capabilities\x07\x1b[c";
+
+/// How long to wait for the DA1 reply. A local terminal answers within
+/// milliseconds; only one that never answers costs the whole wait.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Ask the terminal what it can draw. Its replies are consumed here: one that
+/// arrived after echo came back would be shown as `^[[?1;2c` and typed into
+/// the agent (#3701).
 pub fn detect_current_terminal() -> TerminalCapabilities {
-    running_process::current_terminal_capabilities_with_timeout(Duration::from_millis(150))
+    let is_tty = crate::session::terminals_are_interactive();
+    let dumb = crate::env::EnvKey::Term
+        .var()
+        .is_ok_and(|term| term == "dumb");
+    let reply = (is_tty && !dumb)
+        .then(|| {
+            crate::platform::terminal_probe::ask(GRAPHICS_QUERIES, PROBE_TIMEOUT, has_da1_reply)
+        })
+        .flatten()
+        .unwrap_or_default();
+    running_process::detect_terminal_capabilities(
+        TerminalCapabilityInput::from_env(is_tty).with_probe(probe_evidence(&reply)),
+    )
+}
+
+/// Whether `bytes` holds a whole DA1 reply: `ESC [ ? <digits and ;> c`.
+fn has_da1_reply(bytes: &[u8]) -> bool {
+    bytes.windows(3).enumerate().any(|(at, start)| {
+        start == b"\x1b[?"
+            && bytes[at + 3..]
+                .iter()
+                .find(|byte| !byte.is_ascii_digit() && **byte != b';')
+                == Some(&b'c')
+    })
+}
+
+fn probe_evidence(reply: &[u8]) -> TerminalProbeEvidence {
+    let reply = String::from_utf8_lossy(reply);
+    let holding = |mark: &str| reply.contains(mark).then(|| reply.to_string());
+    TerminalProbeEvidence {
+        sixel_xtsmgraphics: holding("S"),
+        sixel_da1: holding("[?"),
+        kitty_graphics: holding("_G"),
+        iterm2_capabilities: holding("Capabilities="),
+    }
 }
 
 pub fn unknown_terminal() -> TerminalCapabilities {
@@ -327,6 +374,30 @@ mod tests {
                 preferred: Some(GraphicsProtocol::Sixel),
             },
         }
+    }
+
+    #[test]
+    fn only_a_whole_da1_reply_ends_the_probe() {
+        let replies = b"\x1b[?2;0;256S\x1b_Gi=clud-probe;OK\x1b\\\x1b[?62;4;22c";
+        for end in 0..replies.len() {
+            assert!(!has_da1_reply(&replies[..end]), "ended at {end}");
+        }
+        assert!(has_da1_reply(replies));
+        assert!(has_da1_reply(b"typed ahead\x1b[?1;2c"));
+        assert!(!has_da1_reply(b"\x1b[c"), "an echoed query is no reply");
+    }
+
+    #[test]
+    fn the_da1_query_comes_last() {
+        assert!(GRAPHICS_QUERIES.ends_with(b"\x07\x1b[c"));
+    }
+
+    #[test]
+    fn probe_replies_become_capability_evidence() {
+        let evidence = probe_evidence(b"\x1b[?62;4;22c");
+        assert!(evidence.sixel_da1.is_some());
+        assert!(evidence.kitty_graphics.is_none());
+        assert_eq!(probe_evidence(b""), TerminalProbeEvidence::default());
     }
 
     #[test]
