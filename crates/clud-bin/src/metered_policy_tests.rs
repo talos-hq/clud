@@ -10,7 +10,7 @@ fn env(pairs: &[(&str, &str)]) -> EnvSnapshot {
                 snapshot.subscription_provider = Some(SubscriptionProvider::from_env_str(value));
             }
             PROVIDER_ENV => {
-                snapshot.provider = Some((*value).to_string());
+                snapshot.provider = Some(SubscriptionProvider::from_env_str(value));
             }
             ALLOW_METERED_ENV => {
                 snapshot.allow_metered = Some((*value).to_string());

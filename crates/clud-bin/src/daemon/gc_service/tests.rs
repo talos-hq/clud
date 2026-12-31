@@ -159,7 +159,7 @@ fn wait_for_row_count_with_budget(
         match try_call(
             tx,
             GcOp::List {
-                kind: kind.map(String::from),
+                kind: kind.map(GcKind::from),
             },
             budget,
         ) {
@@ -457,7 +457,7 @@ fn round_trip_insert_then_list() {
     let resp = call(
         &tx,
         GcOp::Insert {
-            kind: "worktree".to_string(),
+            kind: "worktree".into(),
             path: "/tmp/test-a".to_string(),
             repo_root: Some("/tmp/repo".to_string()),
             branch: Some("main".to_string()),
@@ -488,7 +488,7 @@ fn purge_with_no_duration_removes_all_non_live() {
         call(
             &tx,
             GcOp::Insert {
-                kind: "cache".to_string(),
+                kind: "cache".into(),
                 path: path.to_string(),
                 repo_root: None,
                 branch: None,
@@ -540,7 +540,7 @@ fn prune_keeps_a_recoverable_safe_rm_entry() {
     call(
         &tx,
         GcOp::Insert {
-            kind: "trash".to_string(),
+            kind: "trash".into(),
             path: entry.to_string_lossy().into_owned(),
             repo_root: None,
             branch: None,
@@ -553,7 +553,7 @@ fn prune_keeps_a_recoverable_safe_rm_entry() {
         &tx,
         GcOp::Purge {
             duration: None,
-            kind: Some("trash".to_string()),
+            kind: Some("trash".into()),
             dry_run: false,
             include_recoverable: false,
         },
@@ -578,7 +578,7 @@ fn purge_dry_run_does_not_modify_db() {
     call(
         &tx,
         GcOp::Insert {
-            kind: "cache".to_string(),
+            kind: "cache".into(),
             path: "/tmp/dry".to_string(),
             repo_root: None,
             branch: None,
@@ -620,7 +620,7 @@ fn purge_skips_entry_equal_to_live_session_cwd() {
         call(
             &tx,
             GcOp::Insert {
-                kind: "cache".to_string(),
+                kind: "cache".into(),
                 path: path.to_string_lossy().to_string(),
                 repo_root: None,
                 branch: None,
@@ -671,7 +671,7 @@ fn purge_skips_entry_that_is_ancestor_of_live_session_cwd() {
     call(
         &tx,
         GcOp::Insert {
-            kind: "cache".to_string(),
+            kind: "cache".into(),
             path: path_a.to_string_lossy().to_string(),
             repo_root: None,
             branch: None,
@@ -725,7 +725,7 @@ fn periodic_tick_spares_unverified_source_when_free_space_low() {
 
     registry
         .insert_if_new(&InsertInput {
-            kind: "worktree".to_string(),
+            kind: "worktree".into(),
             path: old_path.to_string_lossy().to_string(),
             repo_root: Some(dir.path().to_string_lossy().to_string()),
             branch: Some("stale".to_string()),
@@ -735,7 +735,7 @@ fn periodic_tick_spares_unverified_source_when_free_space_low() {
         .unwrap();
     registry
         .insert_if_new(&InsertInput {
-            kind: SIBLING_CLONE_KIND.to_string(),
+            kind: crate::gc::GcKind::SiblingClone,
             path: old_sibling.to_string_lossy().to_string(),
             repo_root: Some(dir.path().to_string_lossy().to_string()),
             branch: Some("old".to_string()),
@@ -788,8 +788,20 @@ fn periodic_tick_spares_unverified_source_when_free_space_low() {
         Duration::from_secs(30),
     );
 
-    assert_eq!(registry.list(Some(WORKTREE_KIND)).unwrap().len(), 1);
-    assert_eq!(registry.list(Some(SIBLING_CLONE_KIND)).unwrap().len(), 1);
+    assert_eq!(
+        registry
+            .list(Some(&crate::gc::GcKind::Worktree))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        registry
+            .list(Some(&crate::gc::GcKind::SiblingClone))
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(
         old_path.exists(),
         "unverified worktree must survive disk pressure"
@@ -810,7 +822,7 @@ fn periodic_tick_keeps_old_worktree_entry_when_free_space_is_healthy() {
 
     registry
         .insert_if_new(&InsertInput {
-            kind: "worktree".to_string(),
+            kind: "worktree".into(),
             path: old_path.to_string_lossy().to_string(),
             repo_root: Some(dir.path().to_string_lossy().to_string()),
             branch: Some("stale".to_string()),
@@ -856,7 +868,13 @@ fn periodic_tick_keeps_old_worktree_entry_when_free_space_is_healthy() {
     );
     assert_eq!(drained, 0);
 
-    assert_eq!(registry.list(Some(WORKTREE_KIND)).unwrap().len(), 1);
+    assert_eq!(
+        registry
+            .list(Some(&crate::gc::GcKind::Worktree))
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(old_path.exists());
 }
 
@@ -869,7 +887,7 @@ fn trash_reaper_deletes_successful_entry_and_row() {
     std::fs::create_dir_all(&trash_dir).unwrap();
     registry
         .insert_if_new(&InsertInput {
-            kind: "trash".to_string(),
+            kind: "trash".into(),
             path: trash_dir.to_string_lossy().to_string(),
             repo_root: None,
             branch: None,
@@ -882,7 +900,10 @@ fn trash_reaper_deletes_successful_entry_and_row() {
 
     assert_eq!((removed, failed), (1, 0));
     assert!(!trash_dir.exists());
-    assert!(registry.list(Some("trash")).unwrap().is_empty());
+    assert!(registry
+        .list(Some(&crate::gc::GcKind::Trash))
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -894,7 +915,7 @@ fn rm_tool_trash_is_kept_for_its_window_then_reaped() {
     std::fs::write(entry.join(crate::rm_tool::TRASH_MANIFEST), b"{}").unwrap();
     registry
         .insert_if_new(&InsertInput {
-            kind: "trash".to_string(),
+            kind: "trash".into(),
             path: entry.to_string_lossy().to_string(),
             repo_root: None,
             branch: None,
@@ -917,7 +938,10 @@ fn rm_tool_trash_is_kept_for_its_window_then_reaped() {
         (1, 0)
     );
     assert!(!entry.exists());
-    assert!(registry.list(Some("trash")).unwrap().is_empty());
+    assert!(registry
+        .list(Some(&crate::gc::GcKind::Trash))
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -948,7 +972,7 @@ fn trash_reaper_keeps_row_when_delete_fails() {
     std::fs::write(&not_a_dir, b"locked").unwrap();
     registry
         .insert_if_new(&InsertInput {
-            kind: "trash".to_string(),
+            kind: "trash".into(),
             path: not_a_dir.to_string_lossy().to_string(),
             repo_root: None,
             branch: None,
@@ -961,7 +985,13 @@ fn trash_reaper_keeps_row_when_delete_fails() {
 
     assert_eq!((removed, failed), (0, 1));
     assert!(not_a_dir.exists());
-    assert_eq!(registry.list(Some("trash")).unwrap().len(), 1);
+    assert_eq!(
+        registry
+            .list(Some(&crate::gc::GcKind::Trash))
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -992,7 +1022,7 @@ fn periodic_tick_removes_stale_extern_repo_entry() {
     let registry = Registry::open_at(&db_path).expect("open registry");
     registry
         .insert_if_new(&InsertInput {
-            kind: EXTERN_REPO_KIND.to_string(),
+            kind: crate::gc::GcKind::ExternRepo,
             path: repo.to_string_lossy().to_string(),
             repo_root: Some(dir.path().to_string_lossy().to_string()),
             branch: None,
@@ -1049,7 +1079,9 @@ fn periodic_tick_removes_stale_extern_repo_entry() {
         Duration::from_secs(30),
     );
 
-    let rows = registry.list(Some(EXTERN_REPO_KIND)).expect("list");
+    let rows = registry
+        .list(Some(&crate::gc::GcKind::ExternRepo))
+        .expect("list");
     assert!(rows.is_empty(), "stale extern-repo row should be deleted");
     assert!(!repo.exists(), "stale extern-repo dir should be deleted");
 }
@@ -1068,7 +1100,7 @@ fn periodic_tick_keeps_fresh_extern_repo_entry() {
     let registry = Registry::open_at(&db_path).expect("open registry");
     registry
         .insert_if_new(&InsertInput {
-            kind: EXTERN_REPO_KIND.to_string(),
+            kind: crate::gc::GcKind::ExternRepo,
             path: repo.to_string_lossy().to_string(),
             repo_root: Some(dir.path().to_string_lossy().to_string()),
             branch: None,
@@ -1097,7 +1129,9 @@ fn periodic_tick_keeps_fresh_extern_repo_entry() {
     );
     assert_eq!(drained, 0, "fresh extern-repo must not be dispatched");
 
-    let rows = registry.list(Some(EXTERN_REPO_KIND)).expect("list");
+    let rows = registry
+        .list(Some(&crate::gc::GcKind::ExternRepo))
+        .expect("list");
     assert_eq!(rows.len(), 1, "fresh extern-repo row should survive");
     assert!(repo.exists(), "fresh extern-repo dir should survive");
 }
@@ -1127,7 +1161,7 @@ fn list_surfaces_the_ticks_reason_from_cache_and_never_probes_itself() {
     let registry = Registry::open_at(&db_path).expect("open registry");
     registry
         .insert_if_new(&InsertInput {
-            kind: EXTERN_REPO_KIND.to_string(),
+            kind: crate::gc::GcKind::ExternRepo,
             path: repo.to_string_lossy().to_string(),
             repo_root: Some(dir.path().to_string_lossy().to_string()),
             branch: None,
@@ -1209,7 +1243,7 @@ fn worker_side_ops_never_compute_an_extern_verdict() {
     let registry = Registry::open_at(&db_path).expect("open registry");
     registry
         .insert_if_new(&InsertInput {
-            kind: EXTERN_REPO_KIND.to_string(),
+            kind: crate::gc::GcKind::ExternRepo,
             path: repo.to_string_lossy().to_string(),
             repo_root: Some(dir.path().to_string_lossy().to_string()),
             branch: None,
@@ -1228,7 +1262,7 @@ fn worker_side_ops_never_compute_an_extern_verdict() {
         &completion_tx,
         GcOp::Purge {
             duration: None,
-            kind: Some(EXTERN_REPO_KIND.to_string()),
+            kind: Some(crate::gc::GcKind::ExternRepo),
             dry_run: true,
             include_recoverable: false,
         },
@@ -1274,7 +1308,7 @@ fn a_stale_reclaimable_verdict_does_not_authorize_a_delete() {
 
     let entry = TrackedEntry {
         id: 1,
-        kind: EXTERN_REPO_KIND.to_string(),
+        kind: crate::gc::GcKind::ExternRepo,
         path: repo.to_string_lossy().to_string(),
         repo_root: None,
         branch: None,
@@ -1321,7 +1355,7 @@ fn the_purge_pool_refuses_a_delete_the_recheck_vetoes() {
 
     let entry = TrackedEntry {
         id: 7,
-        kind: EXTERN_REPO_KIND.to_string(),
+        kind: crate::gc::GcKind::ExternRepo,
         path: path.clone(),
         repo_root: None,
         branch: None,
@@ -1381,7 +1415,7 @@ fn tracked_worktree_reverification_checks_source_references() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let entry = TrackedEntry {
         id: 1,
-        kind: WORKTREE_KIND.to_string(),
+        kind: crate::gc::GcKind::Worktree,
         path: tmp.path().to_string_lossy().into_owned(),
         repo_root: None,
         branch: None,
@@ -1405,7 +1439,7 @@ fn worktree_preview_requires_a_current_source_verdict() {
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let entry = TrackedEntry {
         id: 1,
-        kind: WORKTREE_KIND.to_string(),
+        kind: crate::gc::GcKind::Worktree,
         path: tmp.path().to_string_lossy().into_owned(),
         repo_root: None,
         branch: None,
@@ -1455,7 +1489,7 @@ fn list_marks_a_row_whose_path_is_gone_as_dangling() {
     let registry = Registry::open_at(&db_path).expect("open registry");
     registry
         .insert_if_new(&InsertInput {
-            kind: WORKTREE_KIND.to_string(),
+            kind: crate::gc::GcKind::Worktree,
             path: dir
                 .path()
                 .join("never-existed")
@@ -1510,7 +1544,7 @@ fn list_filter_by_kind() {
     call(
         &tx,
         GcOp::Insert {
-            kind: "worktree".to_string(),
+            kind: "worktree".into(),
             path: "/tmp/wt".to_string(),
             repo_root: None,
             branch: None,
@@ -1521,7 +1555,7 @@ fn list_filter_by_kind() {
     call(
         &tx,
         GcOp::Insert {
-            kind: "cache".to_string(),
+            kind: "cache".into(),
             path: "/tmp/ca".to_string(),
             repo_root: None,
             branch: None,
@@ -1532,7 +1566,7 @@ fn list_filter_by_kind() {
     let resp = call(
         &tx,
         GcOp::List {
-            kind: Some("worktree".to_string()),
+            kind: Some("worktree".into()),
         },
     );
     match resp {
@@ -1599,7 +1633,7 @@ fn repo_worktree_rows_surface_in_gc_list_shape() {
     assert_eq!(rows.len(), 2, "tracked path must not be listed twice");
 
     let landed_row = &rows[0];
-    assert_eq!(landed_row.kind, REPO_WORKTREE_KIND);
+    assert_eq!(landed_row.kind, crate::gc::GcKind::RepoWorktree);
     assert_eq!(landed_row.id, 0, "no redb row backs it");
     assert_eq!(landed_row.state, "reclaimable");
     assert!(landed_row.reclaimable);
@@ -1621,7 +1655,7 @@ fn trash_reaper_drops_row_whose_path_is_gone() {
     let gone = dir.path().join("20260101T000000Z-abcdef");
     registry
         .insert_if_new(&InsertInput {
-            kind: "trash".to_string(),
+            kind: "trash".into(),
             path: gone.to_string_lossy().to_string(),
             repo_root: None,
             branch: None,
@@ -1633,7 +1667,10 @@ fn trash_reaper_drops_row_whose_path_is_gone() {
     let (removed, failed) = reap_trash_entries(&registry).unwrap();
 
     assert_eq!((removed, failed), (1, 0));
-    assert!(registry.list(Some("trash")).unwrap().is_empty());
+    assert!(registry
+        .list(Some(&crate::gc::GcKind::Trash))
+        .unwrap()
+        .is_empty());
 }
 
 /// #1672: a trash entry holding a read-only tree (sealed build output) was
@@ -1653,7 +1690,7 @@ fn trash_reaper_removes_read_only_trees() {
     crate::platform::gc_test_fs::set_mode(&sealed, 0o555).unwrap();
     registry
         .insert_if_new(&InsertInput {
-            kind: "trash".to_string(),
+            kind: "trash".into(),
             path: entry.to_string_lossy().to_string(),
             repo_root: None,
             branch: None,
@@ -1679,14 +1716,14 @@ fn dangling_source_rows_are_forgotten_and_present_ones_kept() {
     std::fs::create_dir_all(&present).unwrap();
     let missing = dir.path().join("repo-wt-gone");
     for (kind, path) in [
-        (WORKTREE_KIND, &missing),
-        (WORKTREE_KIND, &present),
-        (EXTERN_REPO_KIND, &missing),
-        ("trash", &missing),
+        (crate::gc::GcKind::Worktree, &missing),
+        (crate::gc::GcKind::Worktree, &present),
+        (crate::gc::GcKind::ExternRepo, &missing),
+        (crate::gc::GcKind::Trash, &missing),
     ] {
         registry
             .insert_if_new(&InsertInput {
-                kind: kind.to_string(),
+                kind,
                 path: path.to_string_lossy().to_string(),
                 repo_root: None,
                 branch: None,
@@ -1701,12 +1738,21 @@ fn dangling_source_rows_are_forgotten_and_present_ones_kept() {
         2
     );
 
-    let worktrees = registry.list(Some(WORKTREE_KIND)).unwrap();
+    let worktrees = registry.list(Some(&crate::gc::GcKind::Worktree)).unwrap();
     assert_eq!(worktrees.len(), 1);
     assert_eq!(Path::new(&worktrees[0].path), present.as_path());
-    assert!(registry.list(Some(EXTERN_REPO_KIND)).unwrap().is_empty());
+    assert!(registry
+        .list(Some(&crate::gc::GcKind::ExternRepo))
+        .unwrap()
+        .is_empty());
     // Trash rows keep their own reaper.
-    assert_eq!(registry.list(Some("trash")).unwrap().len(), 1);
+    assert_eq!(
+        registry
+            .list(Some(&crate::gc::GcKind::Trash))
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(present.is_dir());
 }
 

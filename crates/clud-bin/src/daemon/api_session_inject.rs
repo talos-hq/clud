@@ -15,11 +15,11 @@ use serde::{Deserialize, Serialize};
 use super::api_http_types::InjectTurnRequest;
 use super::api_session_lifecycle::{ApiSessionLifecycle, LifecycleError, LifecycleReply};
 use super::api_sessions::{
-    ApiSessionRecord, ApiSessionState, ApiSessionStore, ApiSessionStoreError,
+    ApiEventKind, ApiSessionRecord, ApiSessionState, ApiSessionStore, ApiSessionStoreError,
 };
 use super::headless_adapter::ManagedTurnPlan;
 use super::types::unix_millis_now;
-use crate::backend::HarnessSelection;
+use crate::backend::{HarnessName, HarnessSelection};
 
 /// Upper bound on how long the end-of-turn drain waits for the controller
 /// to seal the turn whose process just exited.
@@ -187,7 +187,8 @@ pub fn check_harness(record: &ApiSessionRecord) -> Result<(), InjectError> {
     match record
         .resolved_settings
         .harness
-        .as_deref()
+        .as_ref()
+        .map(HarnessName::wire)
         .map(|raw| (raw, HarnessSelection::from_settings_str(raw)))
     {
         None
@@ -269,7 +270,7 @@ impl ApiSessionStore {
             let _ = self.append_event(
                 session_id,
                 None,
-                "injection_queued".to_string(),
+                ApiEventKind::InjectionQueued,
                 serde_json::json!({"seq": entry.seq, "client_msg_id": entry.client_msg_id,
                     "from": entry.from, "interrupt": entry.interrupt}),
             );
@@ -284,7 +285,7 @@ impl ApiSessionStore {
             let written = self.append_event(
                 session_id,
                 None,
-                "injection_superseded".to_string(),
+                ApiEventKind::InjectionSuperseded,
                 serde_json::json!({"seq": entry.seq, "superseded_by_seq": seq}),
             );
             if let Err(error) = written {
@@ -365,15 +366,15 @@ impl ApiSessionStore {
         })?;
         let kind = match (entry.state, entry.turn_id.is_some()) {
             (InjectionState::Delivered, _) | (InjectionState::Superseded, true) => {
-                "injection_delivered"
+                ApiEventKind::InjectionDelivered
             }
-            (InjectionState::Superseded, false) => "injection_superseded",
-            _ => "injection_failed",
+            (InjectionState::Superseded, false) => ApiEventKind::InjectionSuperseded,
+            _ => ApiEventKind::InjectionFailed,
         };
         let _ = self.append_event(
             session_id,
             entry.turn_id.clone(),
-            kind.to_string(),
+            kind,
             serde_json::json!({"seq": entry.seq, "error": entry.error,
                 "superseded_by_seq": entry.superseded_by_seq}),
         );
@@ -713,7 +714,7 @@ mod tests {
                     model: None,
                     safe: false,
                     model_provider: None,
-                    harness: harness.map(str::to_string),
+                    harness: harness.map(HarnessName::from),
                     routing_mode: None,
                 },
             })

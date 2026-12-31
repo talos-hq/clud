@@ -17,13 +17,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::gc::{
-    reconcile_registered_dir, reconcile_repo_root, InsertInput, Registry, TrackedEntry,
-    EXTERN_REPO_KIND, SIBLING_CLONE_KIND, WORKTREE_KIND,
+    reconcile_registered_dir, reconcile_repo_root, GcKind, InsertInput, Registry, TrackedEntry,
 };
 use crate::worktrees;
 
 use super::activity::DaemonActivity;
-use super::types::{GcOp, GcReply, GcWatchRoot, ListRow};
+use super::types::{GcOp, GcReply, GcRowState, GcWatchRoot, ListRow};
 
 mod act_containers;
 mod extern_repo;
@@ -54,7 +53,7 @@ use filesystem::{
     remove_entry_and_delete_row, remove_entry_filesystem,
 };
 use list_state::{derive_state, EntryState, SpareReasons};
-use repo_worktree_probe::{RepoWorktreeRow, REPO_WORKTREE_KIND};
+use repo_worktree_probe::RepoWorktreeRow;
 use repo_worktree_reclaim::{
     reclaim_mode_from_raw, reclaim_selection, ReclaimMode, ReclaimSelection,
 };
@@ -137,7 +136,7 @@ pub(super) enum RegistryMsg {
 pub(super) struct PurgeCompletion {
     pub(super) id: i64,
     pub(super) path: String,
-    pub(super) kind: String,
+    pub(super) kind: GcKind,
     pub(super) result: Result<(), String>,
     /// Set when the pool re-checked the entry at delete time and decided
     /// against it. The row is kept, not dropped — see `reverify_before_delete`.
@@ -714,7 +713,7 @@ fn reverify_before_delete_with(
     entry: &TrackedEntry,
     source_probe: &dyn Fn(&Path) -> Option<&'static str>,
 ) -> Option<&'static str> {
-    if entry.kind == WORKTREE_KIND {
+    if entry.kind == GcKind::Worktree {
         let path = Path::new(&entry.path);
         if production_worktree_root().is_some_and(|root| {
             path.parent()
@@ -880,14 +879,14 @@ where
         completion_tx,
         GcOp::Purge {
             duration: Some(PERIODIC_GC_WORKTREE_STALE_AFTER.to_string()),
-            kind: Some(WORKTREE_KIND.to_string()),
+            kind: Some(GcKind::Worktree),
             dry_run: false,
             include_recoverable: false,
         },
         live_cwds_provider(),
         spare_reasons,
     );
-    dispatched += log_periodic_purge_reply(WORKTREE_KIND, worktree_reply);
+    dispatched += log_periodic_purge_reply(&GcKind::Worktree, worktree_reply);
 
     let extern_reply = process_op(
         registry,
@@ -895,14 +894,14 @@ where
         completion_tx,
         GcOp::Purge {
             duration: None,
-            kind: Some(EXTERN_REPO_KIND.to_string()),
+            kind: Some(GcKind::ExternRepo),
             dry_run: false,
             include_recoverable: false,
         },
         live_cwds_provider(),
         spare_reasons,
     );
-    dispatched += log_periodic_purge_reply(EXTERN_REPO_KIND, extern_reply);
+    dispatched += log_periodic_purge_reply(&GcKind::ExternRepo, extern_reply);
 
     expire_ledger_and_resurrect_rows(registry);
 
@@ -1442,23 +1441,26 @@ fn repo_worktree_list_rows(
         .map(|r| {
             let live = entry_path_contains_live_cwd_path(&r.path, live_cwds);
             let (state, reason) = if live {
-                ("pinned", "process inside".to_string())
+                (GcRowState::Pinned, "process inside".to_string())
             } else if keep.keeps(&r.path) {
-                ("pinned", crate::gc::keep_list::KEPT_REASON.to_string())
+                (
+                    GcRowState::Pinned,
+                    crate::gc::keep_list::KEPT_REASON.to_string(),
+                )
             } else {
-                (r.verdict.state.as_str(), r.verdict.reason.clone())
+                (r.verdict.state.into(), r.verdict.reason.clone())
             };
             ListRow {
                 id: 0,
-                kind: REPO_WORKTREE_KIND.to_string(),
+                kind: GcKind::RepoWorktree,
                 path: r.path.clone(),
                 repo_root: (!r.reservation).then(|| r.repo_root.clone()),
                 branch: r.branch.clone(),
                 agent_id: None,
                 created_unix: r.mtime_unix,
                 live_locked: live,
-                state: state.to_string(),
-                reclaimable: state == "reclaimable",
+                reclaimable: state == GcRowState::Reclaimable,
+                state,
                 reason: Some(reason),
                 evaluated_unix,
             }
@@ -1731,7 +1733,7 @@ fn process_op(
 ) -> GcReply {
     match op {
         GcOp::Watch { .. } => unreachable!("watch registration is handled before process_op"),
-        GcOp::List { kind } => match registry.list(kind.as_deref()) {
+        GcOp::List { kind } => match registry.list(kind.as_ref()) {
             Ok(rows) => {
                 let live_locks = collect_live_lock_paths();
                 // The other flavour of liveness: an agent cwd inside the
@@ -1749,7 +1751,8 @@ fn process_op(
                 let mut out: Vec<ListRow> = rows
                     .into_iter()
                     .map(|r| {
-                        let live_locked = (r.kind == "worktree" && live_locks.contains(&r.path))
+                        let live_locked = (r.kind == GcKind::Worktree
+                            && live_locks.contains(&r.path))
                             || entry_path_contains_live_cwd_path(&r.path, &live_cwds);
                         let cached = spare_reasons.get(&r.path);
                         let pending = list_state::CachedDecision {
@@ -1776,7 +1779,7 @@ fn process_op(
                             );
                         let mut row = ListRow {
                             live_locked,
-                            state: state.as_str().to_string(),
+                            state: state.into(),
                             reason: reason.map(str::to_string),
                             reclaimable: state == EntryState::Reclaimable,
                             evaluated_unix: cached.map(|c| c.evaluated_unix),
@@ -1788,16 +1791,16 @@ fn process_op(
                             agent_id: r.agent_id,
                             created_unix: r.created_unix,
                         };
-                        if row.kind == WORKTREE_KIND && !row.live_locked {
+                        if row.kind == GcKind::Worktree && !row.live_locked {
                             if let Some(repo_row) = repo_by_path.get(row.path.as_str()) {
                                 row.evaluated_unix = repo_evaluated;
-                                row.state = repo_row.verdict.state.as_str().to_owned();
+                                row.state = repo_row.verdict.state.into();
                                 row.reason = Some(repo_row.verdict.reason.clone());
                                 row.reclaimable = repo_row.verdict.state
                                     == repo_worktree::RepoWorktreeState::Reclaimable;
                             }
                             if keep.keeps(&row.path) {
-                                row.state = "pinned".to_owned();
+                                row.state = GcRowState::Pinned;
                                 row.reason = Some(crate::gc::keep_list::KEPT_REASON.to_owned());
                                 row.reclaimable = false;
                             }
@@ -1807,7 +1810,7 @@ fn process_op(
                     .collect();
                 // Issue #1591: append the cached repo-worktree verdicts. No
                 // git here either — they come from the off-worker snapshot.
-                if kind.as_deref().is_none_or(|k| k == REPO_WORKTREE_KIND) {
+                if kind.as_ref().is_none_or(|k| *k == GcKind::RepoWorktree) {
                     let tracked: HashSet<String> = match kind {
                         None => out.iter().map(|r| r.path.clone()).collect(),
                         Some(_) => HashSet::new(),
@@ -1836,7 +1839,7 @@ fn process_op(
                 Some(d) => match worktrees::parse_duration(d) {
                     Ok(dur) => {
                         let cutoff = now_unix().saturating_sub(duration_secs_i64(dur));
-                        registry.select_older_than(cutoff, kind.as_deref())
+                        registry.select_older_than(cutoff, kind.as_ref())
                     }
                     Err(e) => {
                         return GcReply::Error {
@@ -1844,7 +1847,7 @@ fn process_op(
                         };
                     }
                 },
-                None => registry.list(kind.as_deref()),
+                None => registry.list(kind.as_ref()),
             };
             let candidates: Vec<TrackedEntry> = match candidates_res {
                 Ok(v) => v,
@@ -1948,7 +1951,7 @@ fn process_op(
                 &token,
                 &conversation_id,
                 cwd.as_deref(),
-                harness.as_deref(),
+                harness.as_ref().map(crate::backend::HarnessName::wire),
                 title.as_deref(),
                 stamp,
             ) {

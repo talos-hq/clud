@@ -148,7 +148,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
     // also ensures the SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGABRT /
     // Windows-SEH handler is in place — both panic and native crashes go
     // to `~/.clud/state/crashes/`.
-    crate::crash_report::install_native("daemon");
+    crate::crash_report::install_native(&crate::crash_report::CrashRole::Daemon);
     let runtime_config = DaemonRuntimeConfig::from_env();
     // Settings are startup-only daemon policy: never read the settings file on
     // the listener's idle path.
@@ -2118,7 +2118,7 @@ mod tests {
     fn test_gc_insert(path: &str) -> DaemonRequest {
         DaemonRequest::Gc {
             payload: super::super::types::GcOp::Insert {
-                kind: "worktree".to_string(),
+                kind: "worktree".into(),
                 path: path.to_string(),
                 repo_root: None,
                 branch: None,

@@ -263,7 +263,7 @@ fn log_short_circuit(trace: &RequestTrace) {
         };
         let record = diagnostics::Record {
             ts_ms: unix_ms(),
-            kind: "exhausted_cooldown",
+            kind: diagnostics::RecordKind::ExhaustedCooldown,
             event: diagnostics::Event::PipelineFailure { outcome },
         };
         with_log(log, |log| log.record(serde_json::json!(record)));

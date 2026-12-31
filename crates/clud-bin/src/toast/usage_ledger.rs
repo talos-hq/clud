@@ -389,7 +389,7 @@ fn record_usage(
         .take(96)
         .collect();
     let totals = ledger.usage.get_or_insert_with(|| StatusUsage {
-        provider: provider.to_string(),
+        provider: provider.into(),
         model: model.clone(),
         request_count: 0,
         cached_input_tokens: 0,

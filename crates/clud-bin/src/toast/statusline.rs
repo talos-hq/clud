@@ -107,7 +107,7 @@ pub struct StatusToast {
 /// field absent instead of estimating from prompt text or status callbacks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusUsage {
-    pub provider: String,
+    pub provider: crate::backend::ProviderName,
     pub model: String,
     pub request_count: u64,
     pub cached_input_tokens: u64,
@@ -558,7 +558,7 @@ pub fn usage_details(usage: &StatusUsage) -> String {
         .saturating_add(usage.uncached_input_tokens);
     format!(
         "{} {}\nrequests {} - read {} ({} cached / {} uncached)\nwrite {} - cache {}",
-        safe_label(&usage.provider),
+        safe_label(usage.provider.wire()),
         safe_label(&usage.model),
         usage.request_count,
         compact_tokens(total),

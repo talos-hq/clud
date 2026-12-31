@@ -22,7 +22,7 @@ struct Comment {
 
 #[derive(Deserialize)]
 struct Issue {
-    state: String,
+    state: crate::loop_spec::GhState,
     assignees: Vec<Login>,
     labels: Vec<Label>,
     #[serde(default)]
@@ -81,9 +81,9 @@ fn claim(comment: &Comment) -> bool {
 }
 
 fn evaluate(issue: &Issue, login: &str, labels: &[Label]) -> Result<String, String> {
-    let reason = if issue.state.eq_ignore_ascii_case("closed") {
+    let reason = if issue.state.is_closed() {
         Some("issue is closed (including possible duplicate or not planned)")
-    } else if !issue.state.eq_ignore_ascii_case("open") {
+    } else if !issue.state.is_open() {
         return Err(format!("unrecognized issue state: {}", issue.state));
     } else if issue
         .assignees

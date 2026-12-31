@@ -27,10 +27,6 @@ use super::repo_worktree::{
 };
 use super::repo_worktree_reclaim::{own_git_helpers, process_inside, ProcessCwdSnapshot};
 
-/// `clud gc list` kind for these rows. Not a registry kind: no redb row
-/// backs them, so no purge path can select them.
-pub(crate) const REPO_WORKTREE_KIND: &str = "repo-worktree";
-
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// `gh` talks to the network; give it longer, still bounded.
 const GH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -60,7 +56,7 @@ pub(crate) struct RepoWorktreeRow {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct PrRecord {
     pub(crate) number: u64,
-    pub(crate) state: String,
+    pub(crate) state: crate::loop_spec::GhState,
     #[serde(rename = "headRefName")]
     pub(crate) head_ref_name: String,
     #[serde(rename = "headRefOid")]
@@ -83,20 +79,17 @@ pub(crate) fn pr_fact_for_branch(
         return PrFact::Unavailable;
     };
     let mine: Vec<&PrRecord> = prs.iter().filter(|p| p.head_ref_name == branch).collect();
-    if let Some(open) = mine.iter().find(|p| p.state.eq_ignore_ascii_case("OPEN")) {
+    if let Some(open) = mine.iter().find(|p| p.state.is_open()) {
         return PrFact::Open {
             number: open.number,
         };
     }
-    let mut merged: Vec<&&PrRecord> = mine
-        .iter()
-        .filter(|p| p.state.eq_ignore_ascii_case("MERGED"))
-        .collect();
+    let mut merged: Vec<&&PrRecord> = mine.iter().filter(|p| p.state.is_merged()).collect();
     if merged.is_empty() {
         // #1961: a closed, unmerged PR is named rather than read as "no PR".
         return mine
             .iter()
-            .filter(|p| p.state.eq_ignore_ascii_case("CLOSED"))
+            .filter(|p| p.state.is_closed())
             .map(|p| p.number)
             .max()
             .map_or(PrFact::NoPr, |number| PrFact::Closed { number });
@@ -176,7 +169,7 @@ pub(crate) fn lookup_prs_with_timeout(
     let out = crate::tools::gh::GhClient::in_dir(repo_root)
         .call_with_deadline(
             crate::tools::gh::GhRequest::PrList {
-                state: "all",
+                state: crate::tools::gh::PrStateFilter::All,
                 limit: Some(500),
                 head: None,
                 json_fields: "number,state,headRefName,headRefOid",

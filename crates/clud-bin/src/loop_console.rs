@@ -1650,7 +1650,7 @@ mod tests {
         if std::env::var_os("CLUD_TEST_BROKEN_STDERR_CHILD").is_none() {
             return;
         }
-        crate::crash_report::install("foreground");
+        crate::crash_report::install(&crate::crash_report::CrashRole::Foreground);
 
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().expect("child temp dir");
 

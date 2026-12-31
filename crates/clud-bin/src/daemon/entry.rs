@@ -830,7 +830,7 @@ pub fn handle_special_command(args: &Args, interrupted: &AtomicBool) -> Option<i
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default();
             let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
-            let backend = match options.backend.parse() {
+            let backend = match options.backend.wire().parse() {
                 Ok(backend) => backend,
                 Err(error) => {
                     eprintln!("[clud] {error}");

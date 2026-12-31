@@ -283,7 +283,13 @@ impl World {
             .ledger()
             .unwrap()
             .into_iter()
-            .map(|e| (e.outcome, e.upstream_requests, e.changed))
+            .map(|e| {
+                (
+                    e.outcome.as_str().to_string(),
+                    e.upstream_requests,
+                    e.changed,
+                )
+            })
             .collect()
     }
 

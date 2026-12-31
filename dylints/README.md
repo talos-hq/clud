@@ -34,6 +34,14 @@ so Clippy and Dylint share compiler artifacts
   blocking operations, including socket adapters under the platform
   boundary, and `tokio::time::timeout` for supported async I/O.
   Soldr's production-target and test-file conventions apply.
+- `ban_stringly_closed_set_struct_field` rejects a `String`, `&str` or
+  `Cow<str>` field, bare or in an `Option`, whose name is a closed-set word
+  (`kind`, `mode`, `state`, `status`, `backend`, ...) or ends in `_` plus one
+  (#3553). It covers structs and struct-like enum variants in production
+  `crates/*/src/**`. Use a domain enum; where text from another clud version
+  or an upstream must survive, declare it with `wire_enum!`
+  (`crates/clud-bin/src/wire_enum.rs`), which keeps unknown text in
+  `Other(String)`. Text that really is free gets a name that says so.
 - `enforce_lokr_boundary` denies direct `sudo`/`gsudo`/`doas`/`pkexec`
   spawning or lookups, OS keyring / ad-hoc secret-prompt crate usage
   (`keyring`, `secret_service`, `rpassword`, `rprompt`), and direct `lokr::*`

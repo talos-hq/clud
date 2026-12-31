@@ -18,7 +18,7 @@ fn sample_binding(
 ) -> TerminalSessionBinding {
     TerminalSessionBinding {
         token: token.to_string(),
-        harness: harness.to_string(),
+        harness: harness.into(),
         provider: None,
         model: None,
         effort: None,
@@ -50,7 +50,7 @@ fn issue_3286_same_cwd_two_tokens_survive_crash_and_restore_1_to_1() {
     let mut b1 = sample_binding("tok-pane-1", "antigravity", &cwd_str, None, 1_000);
     b1.model = Some("gemini-4".to_string());
     let mut b2 = sample_binding("tok-pane-2", "claude", &cwd_str, None, 1_001);
-    b2.provider = Some("codex".to_string());
+    b2.provider = Some("codex".into());
     b2.model = Some("gpt-5.4".to_string());
     b2.effort = Some("high".to_string());
     b2.safe = true;
@@ -693,7 +693,7 @@ fn issue_3302_codex_hook_capture_detects_turn_id_and_transcript_without_clobberi
         Some("01a1a5ed-codex-turn-1")
     );
     assert_eq!(updated.harness, "codex");
-    assert_eq!(updated.provider.as_deref(), Some("codex"));
+    assert_eq!(updated.provider.as_ref().map(|k| k.wire()), Some("codex"));
     assert_eq!(updated.model.as_deref(), Some("gpt-5.4"));
     assert_eq!(updated.effort.as_deref(), Some("high"));
     assert!(updated.safe);

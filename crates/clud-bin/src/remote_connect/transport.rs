@@ -315,6 +315,15 @@ fn sealed(channel: &mut e2e::Channel, kind: u8, payload: &[u8]) -> tungstenite::
         .map_err(|error| tungstenite::Error::Io(std::io::Error::other(error)))
 }
 
+crate::wire_enum::wire_enum! {
+    /// The session mode a server echoes. The server deploys on its own
+    /// schedule, so a mode this build does not know must still decode.
+    pub(super) enum SessionMode {
+        Full = "full",
+        Proxy = "proxy",
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub(super) struct Session {
     #[serde(default)]
@@ -326,7 +335,7 @@ pub(super) struct Session {
     pub proxy_model: String,
     /// Echoed by a server that understands session modes.
     #[serde(default)]
-    pub mode: Option<String>,
+    pub mode: Option<SessionMode>,
     /// The end-to-end encryption version the server says it offers.
     #[serde(default)]
     pub e2e: Option<u64>,
@@ -1581,6 +1590,12 @@ pub(super) fn terminal_status(base: &Url, session: &Session) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_mode_keeps_unknown_text() {
+        crate::wire_enum::assert_wire_round_trip(SessionMode::known());
+    }
+
     #[test]
     fn requires_secure_same_origin_transport() {
         let base = base_url("clud.bot").unwrap();

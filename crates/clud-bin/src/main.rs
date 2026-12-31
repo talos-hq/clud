@@ -802,7 +802,7 @@ fn init_foreground_process(args: &args::Args) {
     // It explicitly does NOT attach a SIGINT / CTRL_C_EVENT handler — the
     // existing `ctrlc`-based path (`startup::install_ctrl_c_flag` below /
     // #372 forensic capture) remains the authoritative Ctrl-C handler.
-    crash_report::install_native("foreground");
+    crash_report::install_native(&crash_report::CrashRole::Foreground);
 
     // Issue #1964: no process-wide `UV_CACHE_DIR`. #408's pin belongs to
     // bundled tools only, which `clud tool` sets below; pinning every

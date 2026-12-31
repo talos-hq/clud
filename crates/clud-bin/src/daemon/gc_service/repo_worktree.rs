@@ -93,12 +93,12 @@ pub(crate) enum RepoWorktreeState {
     Dangling,
 }
 
-impl RepoWorktreeState {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Reclaimable => "reclaimable",
-            Self::Pinned => "pinned",
-            Self::Dangling => "dangling",
+impl From<RepoWorktreeState> for crate::daemon::GcRowState {
+    fn from(state: RepoWorktreeState) -> Self {
+        match state {
+            RepoWorktreeState::Reclaimable => Self::Reclaimable,
+            RepoWorktreeState::Pinned => Self::Pinned,
+            RepoWorktreeState::Dangling => Self::Dangling,
         }
     }
 }
@@ -940,8 +940,8 @@ mod tests {
 
     #[test]
     fn state_names_match_gc_list_json() {
-        assert_eq!(Reclaimable.as_str(), "reclaimable");
-        assert_eq!(Pinned.as_str(), "pinned");
-        assert_eq!(Dangling.as_str(), "dangling");
+        assert_eq!(crate::daemon::GcRowState::from(Reclaimable), "reclaimable");
+        assert_eq!(crate::daemon::GcRowState::from(Pinned), "pinned");
+        assert_eq!(crate::daemon::GcRowState::from(Dangling), "dangling");
     }
 }

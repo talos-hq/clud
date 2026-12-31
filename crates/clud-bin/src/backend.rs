@@ -377,6 +377,49 @@ impl std::fmt::Display for Backend {
     }
 }
 
+crate::wire_enum::wire_enum! {
+    /// A harness as named in persisted records, daemon IPC and CLI input.
+    ///
+    /// Records mix [`Backend::executable_name`] and [`Backend::settings_name`]
+    /// spellings, so both stay distinct variants: rewriting one as the other
+    /// would change files an older clud reads.
+    pub enum HarnessName {
+        Claude = "claude",
+        Codex = "codex",
+        DeepSeek = "deepseek",
+        /// DeepSeek's executable name.
+        Dsh = "dsh",
+        OpenCode = "opencode",
+        Antigravity = "antigravity",
+        /// Antigravity's executable name.
+        Agy = "agy",
+    }
+}
+
+crate::wire_enum::wire_enum! {
+    /// A model provider as named in persisted records and status snapshots.
+    /// Unlike [`ModelProvider`], it keeps a name this build does not know.
+    pub enum ProviderName {
+        Claude = "claude",
+        Codex = "codex",
+        DeepSeek = "deepseek",
+        Kimi = "kimi",
+        OpenRouter = "openrouter",
+    }
+}
+
+impl From<ModelProvider> for ProviderName {
+    fn from(provider: ModelProvider) -> Self {
+        match provider {
+            ModelProvider::Claude => Self::Claude,
+            ModelProvider::Codex => Self::Codex,
+            ModelProvider::DeepSeek => Self::DeepSeek,
+            ModelProvider::Kimi => Self::Kimi,
+            ModelProvider::OpenRouter => Self::OpenRouter,
+        }
+    }
+}
+
 /// Supported process launch modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

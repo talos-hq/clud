@@ -30,12 +30,24 @@ pub(crate) enum EvidenceState {
     WriteError,
 }
 
-impl EvidenceState {
-    #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::OutputLimit => "output_limit",
-            Self::WriteError => "write_error",
+/// How a capture ended, or the evidence it lost after ending normally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CaptureState {
+    Complete,
+    Timeout,
+    WaitError,
+    ReadError,
+    ArtifactMetadataError,
+    OutputLimit,
+    WriteError,
+}
+
+impl From<EvidenceState> for CaptureState {
+    fn from(evidence: EvidenceState) -> Self {
+        match evidence {
+            EvidenceState::OutputLimit => Self::OutputLimit,
+            EvidenceState::WriteError => Self::WriteError,
         }
     }
 }
@@ -45,7 +57,7 @@ pub(crate) struct CaptureResult {
     schema_version: u8,
     pub(crate) artifact: PathBuf,
     pub(crate) evidence_state: Option<EvidenceState>,
-    pub(crate) state: &'static str,
+    pub(crate) state: CaptureState,
     pub(crate) exit_code: Option<i32>,
     pub(crate) bytes: Option<u64>,
     pub(crate) pipe_eof: bool,
@@ -93,17 +105,17 @@ pub(crate) fn capture_with_writer<W: Write>(
     let (mut child, (rx, stop, reader_handle)) = spawn_capture(command)?;
     let mut exit_code = None;
     let mut eof = false;
-    let mut state = "complete";
+    let mut state = CaptureState::Complete;
     while exit_code.is_none() || !eof {
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            state = "timeout";
+            state = CaptureState::Timeout;
             break;
         }
         if exit_code.is_none() {
             match child.try_wait() {
                 Ok(status) => exit_code = status,
                 Err(_) => {
-                    state = "wait_error";
+                    state = CaptureState::WaitError;
                     break;
                 }
             }
@@ -116,40 +128,41 @@ pub(crate) fn capture_with_writer<W: Write>(
             Ok(Event::Data(data)) => retained.retain(&data),
             Ok(Event::Eof) => eof = true,
             Ok(Event::Error) => {
-                state = "read_error";
+                state = CaptureState::ReadError;
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) if eof => {}
             Err(RecvTimeoutError::Disconnected) => {
-                state = "read_error";
+                state = CaptureState::ReadError;
                 break;
             }
         }
     }
     // Evidence loss never requests termination. Only an execution failure or
     // explicit deadline uses the existing incomplete-run cleanup path.
-    let termination_requested = if state == "complete" {
+    let termination_requested = if state == CaptureState::Complete {
         None
     } else {
         Some(stop_incomplete(&mut child, &rx, &mut exit_code, &mut eof))
     };
     retained.finish();
     let actual_bytes = artifact.metadata().ok().map(|metadata| metadata.len());
-    if actual_bytes.is_none() && state == "complete" {
-        state = "artifact_metadata_error";
+    if actual_bytes.is_none() && state == CaptureState::Complete {
+        state = CaptureState::ArtifactMetadataError;
     }
     stop.store(true, Ordering::Release);
     drop(rx);
     let reader_deadline = crate::sync::Deadline::after(Duration::from_secs(1));
-    if crate::sync::join(reader_handle, reader_deadline).is_err() && state == "complete" {
-        state = "read_error";
+    if crate::sync::join(reader_handle, reader_deadline).is_err() && state == CaptureState::Complete
+    {
+        state = CaptureState::ReadError;
     }
     Ok(CaptureResult {
         schema_version: 1,
         artifact: path,
-        state: if state == "complete" {
-            retained.reason.map(EvidenceState::as_str).unwrap_or(state)
+        state: if state == CaptureState::Complete {
+            retained.reason.map_or(state, CaptureState::from)
         } else {
             state
         },

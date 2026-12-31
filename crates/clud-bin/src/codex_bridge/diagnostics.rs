@@ -90,10 +90,30 @@ pub(super) struct TraceFields {
     pub attempt: u32,
 }
 
+/// Which error or decision produced a bridge log record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RecordKind {
+    Translate,
+    Compaction,
+    ContinuationInvariant,
+    ProviderInBand,
+    Credentials,
+    Transport,
+    CompactMalformed,
+    Status,
+    Timeout,
+    TooLarge,
+    Cancelled,
+    Downstream,
+    ContextRecovery,
+    ExhaustedCooldown,
+}
+
 #[derive(Serialize)]
 pub(super) struct Record {
     pub ts_ms: u64,
-    pub kind: &'static str,
+    pub kind: RecordKind,
     #[serde(flatten)]
     pub event: Event,
 }

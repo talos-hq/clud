@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime};
 use kernal_api::hash::Sha256Hasher as Sha256;
 use serde::{Deserialize, Serialize};
 
+use crate::backend::{HarnessName, ProviderName};
 use crate::server_settings::ContextWindowSource;
 
 /// Child env var carrying the pending record's random token to the hook.
@@ -181,12 +182,12 @@ pub struct Record {
     /// Unix seconds at launch.
     pub launched_at: u64,
     pub clud_version: String,
-    pub harness: String,
+    pub harness: HarnessName,
     /// Not cheaply known at launch (it would cost a `claude --version`
     /// spawn), so always `None` today.
     pub harness_version: Option<String>,
     pub route: Route,
-    pub provider: String,
+    pub provider: ProviderName,
     pub wire_model: Option<String>,
     pub max_context_tokens: Setting,
     pub auto_compact_window: Setting,
@@ -217,8 +218,8 @@ pub fn env_lookup<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str>
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanFacts {
     pub route: Route,
-    pub harness: String,
-    pub provider: String,
+    pub harness: HarnessName,
+    pub provider: ProviderName,
     pub wire_model: Option<String>,
 }
 

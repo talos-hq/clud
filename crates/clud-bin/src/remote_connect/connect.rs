@@ -494,7 +494,7 @@ fn run_proxy_session(host: &str) -> Result<i32, String> {
         }
     }
     let mut session = transport::create(&base, Some(Mode::Proxy.wire()))?;
-    if session.mode.as_deref() != Some(Mode::Proxy.wire()) {
+    if session.mode != Some(transport::SessionMode::Proxy) {
         return Err("this server cannot ask for proxy consent; nothing was enabled".into());
     }
     let proxy =

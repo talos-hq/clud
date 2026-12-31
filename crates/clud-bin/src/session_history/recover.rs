@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::index::{Lineage, Route};
-use super::transcript::{content_text, estimate_tokens, Record, Transcript};
+use super::transcript::{content_text, estimate_tokens, Record, RecordKind, Transcript};
 
 /// The first line of every portable recovery context.
 pub const RECOVERY_MARKER: &str = "[CLUD RECOVERY CHECKPOINT — INCOMPLETE HISTORY]";
@@ -167,7 +167,7 @@ struct Turn {
 }
 
 fn is_prompt(record: &Record) -> bool {
-    if record.kind != "user" || record.is_meta || record.is_compact_summary {
+    if record.kind != RecordKind::User || record.is_meta || record.is_compact_summary {
         return false;
     }
     // A user record carrying only tool results continues the assistant's turn.
@@ -182,7 +182,7 @@ fn is_prompt(record: &Record) -> bool {
 fn turns(records: &[&Record]) -> Vec<Turn> {
     let mut turns: Vec<Vec<&Record>> = Vec::new();
     for record in records {
-        if record.kind != "user" && record.kind != "assistant" {
+        if record.kind != RecordKind::User && record.kind != RecordKind::Assistant {
             continue;
         }
         if is_prompt(record) || turns.is_empty() {
@@ -201,10 +201,10 @@ fn turns(records: &[&Record]) -> Vec<Turn> {
                 .filter_map(|r| {
                     let body = content_text(&r.content);
                     let body = body.trim();
-                    if body.is_empty() || (r.kind == "user" && !is_prompt(r)) {
+                    if body.is_empty() || (r.kind == RecordKind::User && !is_prompt(r)) {
                         return None;
                     }
-                    let who = if r.kind == "user" {
+                    let who = if r.kind == RecordKind::User {
                         "User"
                     } else {
                         "Assistant"

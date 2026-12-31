@@ -19,7 +19,7 @@ fn fresh_registry(tag: &str) -> Registry {
 
 fn insert(reg: &Registry, kind: &str, path: &str, now: i64) {
     reg.insert_if_new(&InsertInput {
-        kind: kind.to_string(),
+        kind: kind.into(),
         path: path.to_string(),
         repo_root: None,
         branch: None,
@@ -213,7 +213,7 @@ fn insert_if_new_is_noop_on_existing() {
     let before = reg.list(None).unwrap()[0].clone();
     // Second insert with a later timestamp must be a no-op.
     reg.insert_if_new(&InsertInput {
-        kind: "worktree".to_string(),
+        kind: "worktree".into(),
         path: "/tmp/a".to_string(),
         repo_root: Some("/repo".to_string()),
         branch: Some("main".to_string()),
@@ -237,7 +237,7 @@ fn insert_if_new_is_noop_on_existing() {
 fn insert_if_new_returns_true_then_false() {
     let reg = fresh_registry("inserted-flag");
     let input = InsertInput {
-        kind: "worktree".to_string(),
+        kind: "worktree".into(),
         path: "/tmp/flag".to_string(),
         repo_root: None,
         branch: Some("first".to_string()),
@@ -259,7 +259,9 @@ fn purge_respects_kind_filter() {
     insert(&reg, "cache", "/tmp/cache-1", 100);
     let cutoff = 500;
     // Filter to worktrees only.
-    let older = reg.select_older_than(cutoff, Some("worktree")).unwrap();
+    let older = reg
+        .select_older_than(cutoff, Some(&crate::gc::GcKind::Worktree))
+        .unwrap();
     assert_eq!(older.len(), 2);
     assert!(older.iter().all(|r| r.kind == "worktree"));
     // No filter: all 3.
@@ -374,7 +376,7 @@ fn reconcile_extern_repos_dir_inserts_immediate_child_dirs() {
     let rows = reg.list(None).unwrap();
     let repo_root_str = repo_root.to_string_lossy().to_string();
     assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|r| r.kind == EXTERN_REPO_KIND));
+    assert!(rows.iter().all(|r| r.kind == crate::gc::GcKind::ExternRepo));
     assert!(rows.iter().all(|r| r.agent_id.is_none()));
     assert!(rows
         .iter()
@@ -453,7 +455,9 @@ fn reconcile_sibling_clones_dir_inserts_only_matching_siblings() {
     let rows = reg.list(None).unwrap();
     let repo_root_str = repo_root.to_string_lossy().to_string();
     assert_eq!(rows.len(), 6);
-    assert!(rows.iter().all(|r| r.kind == SIBLING_CLONE_KIND));
+    assert!(rows
+        .iter()
+        .all(|r| r.kind == crate::gc::GcKind::SiblingClone));
     assert!(rows.iter().all(|r| r.agent_id.is_none()));
     assert!(rows
         .iter()
@@ -484,9 +488,11 @@ fn reconcile_repo_root_counts_sibling_clones() {
 
     let rows = reg.list(None).unwrap();
     assert_eq!(rows.len(), 3);
-    assert!(rows.iter().any(|r| r.kind == WORKTREE_KIND));
-    assert!(rows.iter().any(|r| r.kind == EXTERN_REPO_KIND));
-    assert!(rows.iter().any(|r| r.kind == SIBLING_CLONE_KIND));
+    assert!(rows.iter().any(|r| r.kind == crate::gc::GcKind::Worktree));
+    assert!(rows.iter().any(|r| r.kind == crate::gc::GcKind::ExternRepo));
+    assert!(rows
+        .iter()
+        .any(|r| r.kind == crate::gc::GcKind::SiblingClone));
 }
 
 #[test]
@@ -626,19 +632,19 @@ fn watch_event_filter_rejects_unrelated_sibling_workspace_churn() {
     let parent = std::path::Path::new("C:/dev");
     let repo = parent.join("clud");
     assert!(watch_event_may_affect_registration(
-        SIBLING_CLONE_KIND,
+        &crate::gc::GcKind::SiblingClone,
         parent,
         Some(&repo),
         &parent.join("clud-issue-545/src/main.rs"),
     ));
     assert!(!watch_event_may_affect_registration(
-        SIBLING_CLONE_KIND,
+        &crate::gc::GcKind::SiblingClone,
         parent,
         Some(&repo),
         &parent.join("unrelated/target/debug/build.log"),
     ));
     assert!(watch_event_may_affect_registration(
-        WORKTREE_KIND,
+        &crate::gc::GcKind::Worktree,
         &repo.join(".claude/worktrees"),
         Some(&repo),
         &repo.join(".claude/worktrees/agent-a/.git"),
@@ -653,8 +659,8 @@ fn two_registries_open_same_db_concurrently_without_exclusive_lock_error() {
     let path = fresh_db_path("two-handles");
     let reg_a = Registry::open_at(&path).expect("open first registry");
     let reg_b = Registry::open_at(&path).expect("open second registry concurrently");
-    insert(&reg_a, WORKTREE_KIND, "/tmp/wt-a", 100);
-    insert(&reg_b, WORKTREE_KIND, "/tmp/wt-b", 200);
+    insert(&reg_a, crate::gc::GcKind::Worktree.wire(), "/tmp/wt-a", 100);
+    insert(&reg_b, crate::gc::GcKind::Worktree.wire(), "/tmp/wt-b", 200);
     assert_eq!(reg_a.count().unwrap(), 2);
     assert_eq!(reg_b.count().unwrap(), 2);
 }
@@ -683,7 +689,12 @@ fn legacy_data_redb_file_is_quarantined_and_lock_cleaned_up() {
         "obsolete .lock file should be removed"
     );
     assert_eq!(registry::schema_version(&reg).unwrap(), 1);
-    insert(&reg, WORKTREE_KIND, "/tmp/wt-quarantined", 300);
+    insert(
+        &reg,
+        crate::gc::GcKind::Worktree.wire(),
+        "/tmp/wt-quarantined",
+        300,
+    );
     assert_eq!(reg.count().unwrap(), 1);
 
     // Case 2: default data.sqlite3 removes sibling obsolete data.redb.lock.

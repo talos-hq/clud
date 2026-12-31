@@ -55,7 +55,7 @@ impl LedgerWriter for DaemonWriter {
 pub struct Request {
     pub cwd: PathBuf,
     pub session_id: Option<String>,
-    pub role: String,
+    pub role: crate::gc::CreatorRole,
     pub now_unix: i64,
 }
 
@@ -114,7 +114,7 @@ pub fn run(args: &[OsString]) -> i32 {
         role: std::env::var(crate::rm_tool::ROLE_ENV)
             .ok()
             .filter(|role| !role.is_empty())
-            .unwrap_or_else(|| "agent".to_string()),
+            .map_or(crate::gc::CreatorRole::Agent, crate::gc::CreatorRole::from),
         now_unix: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)

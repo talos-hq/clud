@@ -369,7 +369,9 @@ pub enum Applicability {
 pub struct LaunchCheck {
     pub name: String,
     pub applicability: Applicability,
-    pub verdict: String,
+    /// A sentence for `--dry-run` readers; `applicability` is the machine value.
+    #[serde(rename = "verdict")]
+    pub verdict_note: String,
 }
 
 /// How one scrubbed key matches a candidate environment key.
@@ -765,7 +767,7 @@ fn request_path_verdict(backend: RouteBackend) -> CheckVerdict {
         check: LaunchCheck {
             name: "request_path_features".to_string(),
             applicability,
-            verdict,
+            verdict_note: verdict,
         },
         refusal: None,
     }
@@ -786,7 +788,7 @@ fn redaction_verdict(route: &ResolvedRoute) -> CheckVerdict {
         check: LaunchCheck {
             name: "secret_redaction".to_string(),
             applicability,
-            verdict: route.redaction.reason.clone(),
+            verdict_note: route.redaction.reason.clone(),
         },
         refusal,
     }
@@ -833,7 +835,7 @@ fn free_cost_verdict(
         check: LaunchCheck {
             name: "openrouter_free_cost".to_string(),
             applicability,
-            verdict,
+            verdict_note: verdict,
         },
         refusal,
     }
@@ -878,7 +880,7 @@ fn provider_only_verdict(route: &ResolvedRoute) -> CheckVerdict {
         check: LaunchCheck {
             name: "provider_only".to_string(),
             applicability,
-            verdict,
+            verdict_note: verdict,
         },
         refusal,
     }

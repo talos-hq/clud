@@ -261,7 +261,7 @@ pub(crate) fn stale_remote_decision(
     local_tip: &str,
     prs: Option<&[BranchPr]>,
 ) -> Result<(), String> {
-    let open = |p: &&BranchPr| p.state.eq_ignore_ascii_case("OPEN");
+    let open = |p: &&BranchPr| p.state.is_open();
     if let Some(pr) = prs
         .into_iter()
         .flatten()

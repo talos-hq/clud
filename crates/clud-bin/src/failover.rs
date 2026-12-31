@@ -84,7 +84,7 @@ pub enum LadderError {
     /// The spec named a provider the gateway cannot route.
     Unroutable {
         spec: String,
-        provider: &'static str,
+        provider: ModelProvider,
     },
     /// The spec was empty or whitespace.
     Empty,

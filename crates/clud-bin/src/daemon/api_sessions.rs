@@ -117,7 +117,7 @@ pub struct ResolvedApiSessionSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_provider: Option<crate::backend::ModelProvider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness: Option<String>,
+    pub harness: Option<crate::backend::HarnessName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_mode: Option<crate::backend::RoutingMode>,
 }
@@ -146,13 +146,31 @@ pub struct ApiTurnRecord {
     pub root_identity: Option<ProcessIdentity>,
 }
 
+crate::wire_enum::wire_enum! {
+    /// An event in a session's durable log. Logs outlive the daemon that wrote
+    /// them, so an event another version added must still load.
+    pub enum ApiEventKind {
+        InterruptRequested = "interrupt_requested",
+        InjectionQueued = "injection_queued",
+        InjectionDelivered = "injection_delivered",
+        InjectionSuperseded = "injection_superseded",
+        InjectionFailed = "injection_failed",
+        BackendDiagnostic = "backend_diagnostic",
+        RawJsonl = "raw_jsonl",
+        BackendEvent = "backend_event",
+        BackendResult = "backend_result",
+        BackendMalformed = "backend_malformed",
+        ProviderIdentity = "provider_identity",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiSessionEvent {
     pub cursor: u64,
     pub at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
-    pub kind: String,
+    pub kind: ApiEventKind,
     pub data: Value,
 }
 
@@ -529,7 +547,7 @@ impl ApiSessionStore {
         &self,
         session_id: &str,
         turn_id: Option<String>,
-        kind: String,
+        kind: ApiEventKind,
         data: Value,
     ) -> Result<ApiSessionEvent, ApiSessionStoreError> {
         let bytes = serde_json::to_vec(&data)
@@ -910,7 +928,7 @@ mod tests {
                 model: Some("test".to_string()),
                 safe: true,
                 model_provider: Some(crate::backend::ModelProvider::Claude),
-                harness: Some("claude".to_string()),
+                harness: Some("claude".into()),
                 routing_mode: Some(crate::backend::RoutingMode::Direct),
             },
         }
@@ -1015,7 +1033,7 @@ mod tests {
                 .append_event(
                     &record.id,
                     None,
-                    "output".to_string(),
+                    "output".into(),
                     Value::String(n.to_string()),
                 )
                 .unwrap();

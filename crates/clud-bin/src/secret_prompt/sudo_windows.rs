@@ -395,7 +395,7 @@ fn consent(
         return Ok((choice, None));
     }
     let open = session::Open {
-        kind: "consent",
+        kind: session::OpenKind::Consent,
         title: Some("Authentication Required".into()),
         command: Some(display_command(command)),
         host: Some(sudo::host_name()),

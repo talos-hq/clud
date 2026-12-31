@@ -11,7 +11,7 @@ pub(in crate::daemon::wire_prost) fn session_to_proto(
     proto::SessionSnapshot {
         id: session.id.clone(),
         kind: session_kind_to_proto(&session.kind),
-        backend: session.backend.clone(),
+        backend: session.backend.as_ref().map(ToString::to_string),
         launch_mode: session.launch_mode.map(|mode| mode.as_str().to_string()),
         repo_root: session.repo_root.clone(),
         command: session.command.clone(),
@@ -43,7 +43,7 @@ pub(in crate::daemon::wire_prost) fn session_from_proto(
     Ok(SessionSnapshot {
         id: session.id,
         kind: session_kind_from_proto(session.kind)?,
-        backend: session.backend,
+        backend: session.backend.map(Into::into),
         launch_mode: session
             .launch_mode
             .map(|raw| {

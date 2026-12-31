@@ -456,13 +456,24 @@ pub struct DaemonStateView {
     pub version: String,
 }
 
+crate::wire_enum::wire_enum! {
+    /// How a dashboard session is run. A launch record contributes its own
+    /// `source` text, so older or newer records may name something else.
+    pub enum SessionViewKind {
+        Subprocess = "subprocess",
+        Pty = "pty",
+        Api = "api",
+        Direct = "direct",
+    }
+}
+
 /// Public-safe projection of `SessionSnapshot` — drops the *_pid fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionView {
     pub id: String,
-    pub kind: String,
+    pub kind: SessionViewKind,
     pub source: String,
-    pub backend: Option<String>,
+    pub backend: Option<crate::backend::HarnessName>,
     pub launch_mode: Option<crate::backend::LaunchMode>,
     pub name: Option<String>,
     pub cwd: Option<String>,
@@ -523,7 +534,7 @@ pub struct PurgeRequest {
     #[serde(default)]
     pub id: Option<i64>,
     #[serde(default)]
-    pub kind: Option<String>,
+    pub kind: Option<crate::gc::GcKind>,
 }
 
 /// Response body of `POST /gc/purge`. The synchronous per-row delete

@@ -15,13 +15,22 @@ use std::path::Path;
 
 use serde_json::Value;
 
+crate::wire_enum::wire_enum! {
+    /// A transcript line's `type`. Claude Code owns the set and extends it.
+    pub enum RecordKind {
+        User = "user",
+        Assistant = "assistant",
+        System = "system",
+        Summary = "summary",
+    }
+}
+
 /// One parsed transcript line. Only the fields recovery needs are kept.
 #[derive(Debug, Clone)]
 pub struct Record {
     pub uuid: Option<String>,
     pub parent_uuid: Option<String>,
-    /// `user`, `assistant`, `system`, `summary`, ...
-    pub kind: String,
+    pub kind: RecordKind,
     pub subtype: Option<String>,
     pub timestamp: Option<String>,
     pub cwd: Option<String>,
@@ -46,7 +55,7 @@ impl Record {
         Some(Self {
             uuid: text("uuid"),
             parent_uuid: text("parentUuid"),
-            kind: text("type").unwrap_or_default(),
+            kind: text("type").map(RecordKind::from).unwrap_or_default(),
             subtype: text("subtype"),
             timestamp: text("timestamp"),
             cwd: text("cwd"),
@@ -68,7 +77,7 @@ impl Record {
     }
 
     fn is_turn(&self) -> bool {
-        matches!(self.kind.as_str(), "user" | "assistant") && !self.is_sidechain
+        matches!(self.kind, RecordKind::User | RecordKind::Assistant) && !self.is_sidechain
     }
 }
 
@@ -172,7 +181,10 @@ impl Transcript {
             .iter()
             .filter_map(|r| r.uuid.as_deref())
             .collect();
-        let mut summaries = self.records.iter().filter(|r| r.kind == "summary");
+        let mut summaries = self
+            .records
+            .iter()
+            .filter(|r| r.kind == RecordKind::Summary);
         summaries
             .clone()
             .rev()
@@ -187,7 +199,7 @@ impl Transcript {
         let prompt = self
             .active_ancestry()
             .into_iter()
-            .filter(|r| r.kind == "user" && !r.is_meta && !r.is_compact_summary)
+            .filter(|r| r.kind == RecordKind::User && !r.is_meta && !r.is_compact_summary)
             .find_map(|r| {
                 let text = content_text(&r.content);
                 let text = text.trim();

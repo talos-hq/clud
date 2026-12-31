@@ -57,8 +57,8 @@ fn fixture() -> (kernal_api::platform::fs::TemporaryDirectory, Vec<Element>) {
         .to_string_lossy()
         .into_owned();
     let items = vec![
-        element("lint", "lint", &[&python, "check.py"]),
-        element("test", "test", &[&python, "check.py"]),
+        element("lint", ElementKind::Lint, &[&python, "check.py"]),
+        element("test", ElementKind::Test, &[&python, "check.py"]),
     ];
     (dir, items)
 }
@@ -125,8 +125,13 @@ fn registry_detects_all_tools_and_orders_lint_first() {
     for id in ["soldr-lint", "ruff", "pytest", "eslint", "vitest", "jest"] {
         assert!(items.iter().any(|item| item.id == id));
     }
-    let first_test = items.iter().position(|item| item.kind == "test").unwrap();
-    assert!(items[first_test..].iter().all(|item| item.kind == "test"));
+    let first_test = items
+        .iter()
+        .position(|item| item.kind == ElementKind::Test)
+        .unwrap();
+    assert!(items[first_test..]
+        .iter()
+        .all(|item| item.kind == ElementKind::Test));
     assert!(items
         .iter()
         .filter(|item| ["soldr-lint", "nextest", "cargo-test"].contains(&item.id))
@@ -140,7 +145,7 @@ fn mixed_repo_lint(manifest: &str) -> Vec<String> {
     fs::write(dir.path().join("pyproject.toml"), "").unwrap();
     detect(dir.path())
         .into_iter()
-        .filter(|item| item.kind == "lint")
+        .filter(|item| item.kind == ElementKind::Lint)
         .map(|item| item.argv.join(" "))
         .collect()
 }

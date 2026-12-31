@@ -2,7 +2,7 @@
 //! involved, of which lokr would run, which display backends exist and whether
 //! a prompt window really opens.
 use super::lokr::{self, Source};
-use super::session::{Open, Reply, Window};
+use super::session::{Open, OpenKind, Reply, Window};
 use super::sudo_grant::{self, Choice, Facts};
 use super::{Failure, Options};
 use clap::Parser;
@@ -138,12 +138,12 @@ fn host_backends() -> Backends {
     )
 }
 
-fn demo_open(kind: &'static str, timeout: Duration) -> Open {
+fn demo_open(kind: OpenKind, timeout: Duration) -> Open {
     let facts = Facts {
         session: true,
         ..Facts::default()
     };
-    let is_consent = kind == "consent";
+    let is_consent = kind == OpenKind::Consent;
     let (reason, footer) = if is_consent {
         (
             "Testing the clud administrator consent dialog (clud doctor --prompt)",
@@ -176,9 +176,9 @@ fn demo_open(kind: &'static str, timeout: Duration) -> Open {
 /// not support `--session`.
 fn open_test_dialog(timeout: Duration) -> Result<(), Failure> {
     let kind = if crate::platform::host::WINDOWS {
-        "consent"
+        OpenKind::Consent
     } else {
-        "elevation"
+        OpenKind::Elevation
     };
     let open = demo_open(kind, timeout);
     let mut window = match Window::open(open, None) {
@@ -194,7 +194,7 @@ fn open_test_dialog(timeout: Duration) -> Result<(), Failure> {
     for attempt in 1..=3 {
         let answer = window.answer()?;
         let chosen = Choice::from_id(answer.duration_id.as_deref());
-        if kind == "elevation" && answer.secret.as_str() == "wrong" {
+        if kind == OpenKind::Elevation && answer.secret.as_str() == "wrong" {
             let attempts_left = 3 - attempt;
             let reply = Reply::Rejected {
                 attempt: if attempts_left == 0 {
@@ -335,7 +335,7 @@ mod tests {
 
     #[test]
     fn demo_open_matches_redesign_contract_for_elevation_and_consent() {
-        let elevation = demo_open("elevation", Duration::from_secs(30));
+        let elevation = demo_open(OpenKind::Elevation, Duration::from_secs(30));
         assert_eq!(elevation.title.as_deref(), Some("Authentication Required"));
         assert_eq!(elevation.account.as_deref(), Some("demo"));
         let ids: Vec<_> = elevation
@@ -347,7 +347,7 @@ mod tests {
             .collect();
         assert_eq!(ids, ["once", "session", "8h", "24h"]);
 
-        let consent = demo_open("consent", Duration::from_secs(30));
+        let consent = demo_open(OpenKind::Consent, Duration::from_secs(30));
         assert_eq!(consent.title.as_deref(), Some("Authentication Required"));
         assert_eq!(consent.account, None);
         assert_eq!(consent.max_attempts, None);

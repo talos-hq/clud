@@ -7,11 +7,25 @@ use crate::tools::{ToolInvocation, ToolManifest};
 
 pub const DEFAULT_GH_DEADLINE: Duration = Duration::from_secs(30);
 
+/// `gh pr list --state` filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrStateFilter {
+    All,
+}
+
+impl PrStateFilter {
+    pub const fn flag(self) -> &'static str {
+        match self {
+            Self::All => "all",
+        }
+    }
+}
+
 /// Typed `gh` operations used across `clud`.
 #[derive(Clone, Copy, Debug)]
 pub enum GhRequest<'a> {
     PrList {
-        state: &'a str,
+        state: PrStateFilter,
         limit: Option<u32>,
         head: Option<&'a str>,
         json_fields: &'a str,
@@ -59,7 +73,7 @@ impl ToolManifest for GhManifest {
                 head,
                 json_fields,
             } => {
-                inv = inv.push_args(["pr", "list", "--state", state]);
+                inv = inv.push_args(["pr", "list", "--state", state.flag()]);
                 if let Some(n) = limit {
                     inv = inv.push_args(["--limit", &n.to_string()]);
                 }
@@ -93,7 +107,7 @@ mod tests {
         let manifest = GhManifest::in_dir(Path::new("/repo"));
 
         let list = manifest.render(GhRequest::PrList {
-            state: "all",
+            state: PrStateFilter::All,
             limit: Some(500),
             head: None,
             json_fields: "number,state",
@@ -114,7 +128,7 @@ mod tests {
         );
 
         let head = manifest.render(GhRequest::PrList {
-            state: "all",
+            state: PrStateFilter::All,
             limit: None,
             head: Some("feat/x"),
             json_fields: "number",

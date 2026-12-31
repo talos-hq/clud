@@ -57,6 +57,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::backend::HarnessName;
 use crate::file_lock::FileExt;
 use serde::{Deserialize, Serialize};
 
@@ -105,7 +106,7 @@ struct SessionRow {
     #[serde(default)]
     process_start: u64,
     started_unix: i64,
-    backend: Option<String>,
+    backend: Option<HarnessName>,
     launch_mode: Option<crate::backend::LaunchMode>,
     cwd: Option<String>,
 }
@@ -187,7 +188,7 @@ pub enum CapDecision {
 pub struct SessionInfo {
     pub pid: u32,
     pub started_unix: i64,
-    pub backend: Option<String>,
+    pub backend: Option<HarnessName>,
     pub launch_mode: Option<crate::backend::LaunchMode>,
     pub cwd: Option<String>,
 }
@@ -200,7 +201,7 @@ pub struct SessionInfo {
 pub struct LiveSession {
     pub pid: u32,
     pub started_unix: i64,
-    pub backend: Option<String>,
+    pub backend: Option<HarnessName>,
     pub launch_mode: Option<crate::backend::LaunchMode>,
     pub cwd: Option<String>,
 }
@@ -209,7 +210,7 @@ impl SessionInfo {
     /// Build a `SessionInfo` for the current process with `now` as
     /// `started_unix`.
     pub fn for_self(
-        backend: Option<String>,
+        backend: Option<HarnessName>,
         launch_mode: Option<crate::backend::LaunchMode>,
     ) -> Self {
         let started_unix = SystemTime::now()

@@ -159,10 +159,21 @@ pub(crate) struct DurationOption {
     pub detail: Option<String>,
 }
 
+/// The dialog lokr draws.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OpenKind {
+    /// A password field.
+    #[default]
+    Elevation,
+    /// Approve or deny, with no password field.
+    Consent,
+}
+
 /// The `open` message. Only `kind` is required by lokr.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Open {
-    pub kind: &'static str,
+    pub kind: OpenKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -311,8 +322,8 @@ impl<S: Read + Write> Session<S> {
 pub(crate) const CONSENT_SINCE: (u64, u64, u64) = (0, 1, 4);
 
 /// Whether lokr `version` can show `kind`.
-pub(crate) fn supports_kind(version: &str, kind: &str) -> bool {
-    if kind != "consent" {
+pub(crate) fn supports_kind(version: &str, kind: OpenKind) -> bool {
+    if kind != OpenKind::Consent {
         return true;
     }
     let mut parts = version
@@ -423,7 +434,7 @@ mod tests {
 
     fn elevation() -> Open {
         Open {
-            kind: "elevation",
+            kind: OpenKind::Elevation,
             command: Some("id".into()),
             account: Some("alice".into()),
             deadline_secs: Some(240),
@@ -433,13 +444,13 @@ mod tests {
 
     #[test]
     fn consent_needs_lokr_0_1_4_and_other_kinds_any_v1_lokr() {
-        assert!(supports_kind("0.1.3", "elevation"));
-        assert!(supports_kind("", "secret"));
-        assert!(!supports_kind("0.1.3", "consent"));
-        assert!(!supports_kind("garbage", "consent"));
-        assert!(supports_kind("0.1.4", "consent"));
-        assert!(supports_kind("0.1.10-rc.1", "consent"));
-        assert!(supports_kind("1.0.0", "consent"));
+        assert!(supports_kind("0.1.3", OpenKind::Elevation));
+        assert!(supports_kind("", OpenKind::Elevation));
+        assert!(!supports_kind("0.1.3", OpenKind::Consent));
+        assert!(!supports_kind("garbage", OpenKind::Consent));
+        assert!(supports_kind("0.1.4", OpenKind::Consent));
+        assert!(supports_kind("0.1.10-rc.1", OpenKind::Consent));
+        assert!(supports_kind("1.0.0", OpenKind::Consent));
     }
 
     #[test]
@@ -448,7 +459,7 @@ mod tests {
             return;
         };
         let consent = Open {
-            kind: "consent",
+            kind: OpenKind::Consent,
             ..Open::default()
         };
         assert!(matches!(

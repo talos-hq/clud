@@ -21,7 +21,7 @@ pub fn key(req: &AgentRequest) -> String {
     let canonical = json!({
         "prompt": req.prompt,
         "label": req.label,
-        "phase": req.phase,
+        "phase": req.phase_title,
         "model": req.model,
         "schema": req.schema,
     });

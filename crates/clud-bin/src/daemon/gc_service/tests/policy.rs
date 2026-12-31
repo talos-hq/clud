@@ -67,7 +67,7 @@ fn watch_registration_acks_before_initial_scan_and_discovers_matching_child() {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     tx.send(RegistryMsg::Op(GcRequestMsg {
         op: GcOp::Watch {
-            kind: WORKTREE_KIND.to_string(),
+            kind: crate::gc::GcKind::Worktree,
             watch_dir: worktrees.to_string_lossy().to_string(),
             repo_root: Some(temp.path().to_string_lossy().to_string()),
         },
@@ -85,7 +85,7 @@ fn watch_registration_acks_before_initial_scan_and_discovers_matching_child() {
         let (list_tx, list_rx) = mpsc::sync_channel(1);
         tx.send(RegistryMsg::Op(GcRequestMsg {
             op: GcOp::List {
-                kind: Some(WORKTREE_KIND.to_string()),
+                kind: Some(crate::gc::GcKind::Worktree),
             },
             reply_tx: list_tx,
         }))

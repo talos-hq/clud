@@ -12,7 +12,7 @@ use std::{cmp::Ordering, fmt};
 use crate::file_lock::FileExt;
 use sysinfo::Signal;
 
-use crate::gc::InsertInput;
+use crate::gc::{GcKind, InsertInput};
 use crate::sync::Deadline;
 
 pub(super) mod tcp_rpc;
@@ -1030,11 +1030,11 @@ fn send_gc(state_dir: &Path, op: GcOp) -> io::Result<GcReply> {
 }
 
 /// `gc.list` — fetch every tracked row.
-pub fn gc_client_list(state_dir: &Path, kind: Option<&str>) -> io::Result<Vec<ListRow>> {
+pub fn gc_client_list(state_dir: &Path, kind: Option<&GcKind>) -> io::Result<Vec<ListRow>> {
     match send_gc(
         state_dir,
         GcOp::List {
-            kind: kind.map(String::from),
+            kind: kind.cloned(),
         },
     )? {
         GcReply::ListOk { rows } => Ok(rows),
@@ -1058,7 +1058,7 @@ pub enum GcPurgeOutcome {
 pub fn gc_client_purge(
     state_dir: &Path,
     duration: Option<&str>,
-    kind: Option<&str>,
+    kind: Option<&GcKind>,
     dry_run: bool,
     include_recoverable: bool,
 ) -> io::Result<(GcPurgeOutcome, Option<usize>)> {
@@ -1066,7 +1066,7 @@ pub fn gc_client_purge(
         state_dir,
         GcOp::Purge {
             duration: duration.map(String::from),
-            kind: kind.map(String::from),
+            kind: kind.cloned(),
             dry_run,
             include_recoverable,
         },
@@ -1303,7 +1303,7 @@ pub fn gc_client_update_terminal_conversation(
             token: token.to_string(),
             conversation_id: conversation_id.to_string(),
             cwd: cwd.map(str::to_string),
-            harness: harness.map(str::to_string),
+            harness: harness.map(crate::backend::HarnessName::from),
             title: title.map(str::to_string),
             now_unix,
         },

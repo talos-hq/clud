@@ -236,7 +236,7 @@ pub(super) fn publish_status_usage(
             (
                 writer,
                 crate::toast::statusline::StatusUsage {
-                    provider: provider.to_string(),
+                    provider: provider.into(),
                     model: model.to_string(),
                     request_count: totals.request_count,
                     cached_input_tokens: totals.cached_input_tokens,
@@ -327,7 +327,7 @@ pub(super) fn apply_codex_status_and_alerts(
         (
             writer,
             crate::toast::statusline::StatusUsage {
-                provider: "codex".to_string(),
+                provider: crate::backend::ProviderName::Codex,
                 model: label,
                 request_count: totals.request_count,
                 cached_input_tokens: totals.cached_input_tokens,

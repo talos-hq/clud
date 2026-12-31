@@ -18,9 +18,9 @@ use crate::worktrees;
 use super::reconcile::{path_matches_repo_root, ScanKind};
 #[cfg(test)]
 use super::registry::now_unix;
+use super::GcKind;
 #[cfg(test)]
 use super::InsertInput;
-use super::{EXTERN_REPO_KIND, SIBLING_CLONE_KIND, WORKTREE_KIND};
 
 /// Injectable effects for the former client scanner's pure discovery seam.
 /// The daemon watcher uses the production reconciliation path; these remain
@@ -66,7 +66,7 @@ pub(in crate::gc) fn scan_once_with(
             continue;
         }
         let input = InsertInput {
-            kind: scan_kind.kind().to_string(),
+            kind: scan_kind.kind(),
             path: path.to_string_lossy().to_string(),
             repo_root: repo_root.map(|root| root.to_string_lossy().to_string()),
             branch: (deps.branch_of)(&path),
@@ -90,7 +90,7 @@ pub(crate) fn watch_roots_for_repo(root: &Path) -> Vec<GcWatchRoot> {
     let repo_root = root.to_string_lossy().to_string();
     let mut roots = vec![
         GcWatchRoot {
-            kind: WORKTREE_KIND.to_string(),
+            kind: GcKind::Worktree,
             watch_dir: root
                 .join(".claude")
                 .join("worktrees")
@@ -99,7 +99,7 @@ pub(crate) fn watch_roots_for_repo(root: &Path) -> Vec<GcWatchRoot> {
             repo_root: Some(repo_root.clone()),
         },
         GcWatchRoot {
-            kind: EXTERN_REPO_KIND.to_string(),
+            kind: GcKind::ExternRepo,
             watch_dir: crate::extern_root::legacy_for(root)
                 .to_string_lossy()
                 .to_string(),
@@ -112,14 +112,14 @@ pub(crate) fn watch_roots_for_repo(root: &Path) -> Vec<GcWatchRoot> {
     // checkout at `<repo>-extern/dep` is a grandchild of it.
     if let Some(sibling) = crate::extern_root::sibling_for(root) {
         roots.push(GcWatchRoot {
-            kind: EXTERN_REPO_KIND.to_string(),
+            kind: GcKind::ExternRepo,
             watch_dir: sibling.to_string_lossy().to_string(),
             repo_root: Some(repo_root.clone()),
         });
     }
     if let Some(parent) = root.parent() {
         roots.push(GcWatchRoot {
-            kind: SIBLING_CLONE_KIND.to_string(),
+            kind: GcKind::SiblingClone,
             watch_dir: parent.to_string_lossy().to_string(),
             repo_root: Some(repo_root),
         });
@@ -136,24 +136,24 @@ mod tests {
         let root = std::path::Path::new("C:/repo");
         let roots = watch_roots_for_repo(root);
         assert_eq!(roots.len(), 4);
-        assert_eq!(roots[0].kind, WORKTREE_KIND);
+        assert_eq!(roots[0].kind, GcKind::Worktree);
         assert_eq!(
             std::path::Path::new(&roots[0].watch_dir),
             root.join(".claude/worktrees")
         );
-        assert_eq!(roots[1].kind, EXTERN_REPO_KIND);
+        assert_eq!(roots[1].kind, GcKind::ExternRepo);
         assert_eq!(
             std::path::Path::new(&roots[1].watch_dir),
             crate::extern_root::legacy_for(root),
             "the in-tree location stays watched while users move checkouts"
         );
-        assert_eq!(roots[2].kind, EXTERN_REPO_KIND);
+        assert_eq!(roots[2].kind, GcKind::ExternRepo);
         assert_eq!(
             std::path::Path::new(&roots[2].watch_dir),
             crate::extern_root::sibling_for(root).expect("derivable"),
             "#986: checkouts beside the repo are tracked too"
         );
-        assert_eq!(roots[3].kind, SIBLING_CLONE_KIND);
+        assert_eq!(roots[3].kind, GcKind::SiblingClone);
         assert_eq!(
             std::path::Path::new(&roots[3].watch_dir),
             root.parent().expect("test repository has a parent")
@@ -166,11 +166,11 @@ mod tests {
         // the worktree and legacy extern roots are still derivable.
         let root = std::path::Path::new("/");
         let roots = watch_roots_for_repo(root);
-        assert!(roots.iter().all(|entry| entry.kind != SIBLING_CLONE_KIND));
+        assert!(roots.iter().all(|entry| entry.kind != GcKind::SiblingClone));
         assert_eq!(
             roots
                 .iter()
-                .filter(|entry| entry.kind == EXTERN_REPO_KIND)
+                .filter(|entry| entry.kind == GcKind::ExternRepo)
                 .count(),
             1,
             "only the in-tree location survives"

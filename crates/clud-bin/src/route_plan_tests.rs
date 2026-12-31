@@ -751,7 +751,13 @@ fn every_check_is_classified_for_every_backend() {
             ]
         );
         for check in &route.checks {
-            assert!(!check.verdict.is_empty(), "{} has no verdict", check.name);
+            let wire = serde_json::to_value(check).unwrap();
+            assert_eq!(wire["verdict"], check.verdict_note.as_str());
+            assert!(
+                !check.verdict_note.is_empty(),
+                "{} has no verdict",
+                check.name
+            );
         }
     }
 
@@ -765,7 +771,11 @@ fn every_check_is_classified_for_every_backend() {
         .find(|check| check.name == "provider_only")
         .expect("the check is classified");
     assert!(matches!(check.applicability, Applicability::Unsupported(_)));
-    assert!(check.verdict.contains("refused"), "{}", check.verdict);
+    assert!(
+        check.verdict_note.contains("refused"),
+        "{}",
+        check.verdict_note
+    );
 }
 
 /// The `:free` verdict is catalog data, and the route says where it ran.
@@ -784,7 +794,11 @@ fn a_free_wire_id_is_classified_from_the_offline_catalog() {
         .find(|check| check.name == "openrouter_free_cost")
         .expect("the check is classified");
     assert_eq!(check.applicability, Applicability::Applies);
-    assert!(check.verdict.starts_with("refused:"), "{}", check.verdict);
+    assert!(
+        check.verdict_note.starts_with("refused:"),
+        "{}",
+        check.verdict_note
+    );
     // The refusal is what the launch fails with, and it names the fix.
     let verdict = evaluate(&route, &catalog())
         .into_iter()

@@ -782,6 +782,9 @@ Platform glue:
   Also hosts `relay_child_and_wait`, the runtime-cache relay that must stay
   raw `std::process` (#333). The daemon detach moved to
   `daemon/client.rs::spawn_detached_daemon` (#1186).
+- `wire_enum.rs` - `wire_enum!`: declares a closed set that crosses a clud
+  version or provider boundary. Known wire strings become variants; unknown
+  text is kept verbatim in `Other(String)` (#3553).
 - `win_creation_flags.rs` - `invisible_helper_creationflags()` returns
   `CREATE_NO_WINDOW` on Windows for daemon-helper spawns; `0` elsewhere so call
   sites stay portable.

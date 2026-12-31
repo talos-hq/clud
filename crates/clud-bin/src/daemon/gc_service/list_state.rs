@@ -214,12 +214,12 @@ pub(super) enum EntryState {
     Dangling,
 }
 
-impl EntryState {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Reclaimable => "reclaimable",
-            Self::Pinned => "pinned",
-            Self::Dangling => "dangling",
+impl From<EntryState> for crate::daemon::GcRowState {
+    fn from(state: EntryState) -> Self {
+        match state {
+            EntryState::Reclaimable => Self::Reclaimable,
+            EntryState::Pinned => Self::Pinned,
+            EntryState::Dangling => Self::Dangling,
         }
     }
 }
@@ -462,8 +462,17 @@ mod tests {
 
     #[test]
     fn state_names_are_the_documented_json_values() {
-        assert_eq!(EntryState::Reclaimable.as_str(), "reclaimable");
-        assert_eq!(EntryState::Pinned.as_str(), "pinned");
-        assert_eq!(EntryState::Dangling.as_str(), "dangling");
+        assert_eq!(
+            crate::daemon::GcRowState::from(EntryState::Reclaimable),
+            "reclaimable"
+        );
+        assert_eq!(
+            crate::daemon::GcRowState::from(EntryState::Pinned),
+            "pinned"
+        );
+        assert_eq!(
+            crate::daemon::GcRowState::from(EntryState::Dangling),
+            "dangling"
+        );
     }
 }

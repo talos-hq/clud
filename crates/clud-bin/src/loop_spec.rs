@@ -276,13 +276,45 @@ pub fn resolve_current_repo() -> Result<(String, String), String> {
     Ok((owner, name))
 }
 
+crate::wire_enum::wire_enum! {
+    /// An issue or PR state as `gh --json state` prints it. The REST API
+    /// spells the same states in lowercase, which stays in `Other`; use the
+    /// predicates, not `==`, to test a state.
+    pub enum GhState {
+        Open = "OPEN",
+        Closed = "CLOSED",
+        Merged = "MERGED",
+    }
+}
+
+impl GhState {
+    fn is(&self, expected: &Self) -> bool {
+        self.wire().eq_ignore_ascii_case(expected.wire())
+    }
+
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.is(&Self::Open)
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.is(&Self::Closed)
+    }
+
+    #[must_use]
+    pub fn is_merged(&self) -> bool {
+        self.is(&Self::Merged)
+    }
+}
+
 /// Fetched issue/PR data, minimal shape needed for prompt assembly.
 #[derive(Debug, Clone)]
 pub struct IssueDoc {
     pub url: String,
     pub title: String,
     pub body: String,
-    pub state: String,
+    pub state: GhState,
     pub author: String,
     pub labels: Vec<String>,
     pub comments: Vec<IssueComment>,
@@ -409,11 +441,7 @@ fn parse_gh_json(stdout: &str) -> Result<IssueDoc, String> {
         .and_then(|s| s.as_str())
         .unwrap_or("")
         .to_string();
-    let state = v
-        .get("state")
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
+    let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("").into();
     let author = v
         .get("author")
         .and_then(|o| o.get("login"))
@@ -483,7 +511,7 @@ pub fn render_cache(doc: &IssueDoc, fetched_at: &str) -> String {
     out.push_str(&format!("updated_at: {}\n", doc.updated_at));
     out.push_str("---\n\n");
     out.push_str(&format!("# {}\n\n", doc.title));
-    if !doc.state.is_empty() {
+    if !doc.state.wire().is_empty() {
         out.push_str(&format!("State: {}\n", doc.state));
     }
     if !doc.author.is_empty() {

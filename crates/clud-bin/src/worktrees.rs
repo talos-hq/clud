@@ -611,7 +611,13 @@ fn print_table(rows: &[Classified], _opts: &CleanOptions) {
             .verdict_row
             .as_ref()
             .filter(|_| !r.is_main)
-            .map(|v| format!(" [{}: {}]", v.verdict.state.as_str(), v.verdict.reason))
+            .map(|v| {
+                format!(
+                    " [{}: {}]",
+                    crate::daemon::GcRowState::from(v.verdict.state),
+                    v.verdict.reason
+                )
+            })
             .unwrap_or_default();
         let notes = if r.is_main {
             "main".to_string()

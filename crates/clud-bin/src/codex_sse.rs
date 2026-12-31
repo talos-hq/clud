@@ -232,10 +232,32 @@ struct SearchSource {
     title: Option<String>,
 }
 
+crate::wire_enum::wire_enum! {
+    /// An `output_text` annotation's `type`.
+    enum AnnotationKind {
+        UrlCitation = "url_citation",
+    }
+}
+
+crate::wire_enum::wire_enum! {
+    /// The output item types the search view reads.
+    enum SearchItemKind {
+        Message = "message",
+        WebSearchCall = "web_search_call",
+    }
+}
+
+crate::wire_enum::wire_enum! {
+    /// A `web_search_call` status. Only `completed` counts as done.
+    enum SearchStatus {
+        Completed = "completed",
+    }
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 struct SearchAnnotation {
     #[serde(rename = "type", default)]
-    kind: String,
+    kind: AnnotationKind,
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
@@ -265,11 +287,11 @@ struct SearchAction {
 #[derive(Debug, Default, serde::Deserialize)]
 struct SearchItem {
     #[serde(rename = "type", default)]
-    kind: String,
+    kind: SearchItemKind,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
-    status: Option<String>,
+    status: Option<SearchStatus>,
     #[serde(default)]
     action: Option<SearchAction>,
     #[serde(default)]
@@ -335,7 +357,7 @@ impl WebSearch {
     }
 
     fn annotation(&mut self, annotation: &SearchAnnotation) {
-        if annotation.kind == "url_citation" {
+        if annotation.kind == AnnotationKind::UrlCitation {
             if let Some(url) = self.link(annotation.url.as_deref(), annotation.title.as_deref()) {
                 self.citations.push(url);
             }
@@ -349,13 +371,13 @@ impl WebSearch {
     }
 
     fn item(&mut self, item: &SearchItem, index: u64) {
-        if item.kind == "message" {
+        if item.kind == SearchItemKind::Message {
             for part in item.content.as_deref().into_iter().flatten() {
                 self.annotations(part.annotations.as_deref());
             }
             return;
         }
-        if item.kind != "web_search_call" {
+        if item.kind != SearchItemKind::WebSearchCall {
             return;
         }
         let id = item.id.clone().unwrap_or_else(|| format!("ws_{index}"));
@@ -379,8 +401,8 @@ impl WebSearch {
                 self.calls.len() - 1
             });
         let call = &mut self.calls[slot];
-        if let Some(status) = item.status.as_deref() {
-            call.completed = status == "completed";
+        if let Some(status) = &item.status {
+            call.completed = *status == SearchStatus::Completed;
         }
         if let Some(action) = item.action.as_ref() {
             if let Some(query) = action
@@ -425,7 +447,10 @@ impl WebSearch {
             "response.output_item.added" | "response.output_item.done" => {
                 if let Some(item) = event.item.as_ref() {
                     self.item(item, event.output_index.unwrap_or_default());
-                    if self.only && item.kind == "message" && kind == "response.output_item.done" {
+                    if self.only
+                        && item.kind == SearchItemKind::Message
+                        && kind == "response.output_item.done"
+                    {
                         if self.answer.is_empty() {
                             self.answer = item
                                 .content
@@ -561,8 +586,7 @@ impl StreamTranslator {
     ) -> Self {
         let mut translator = Self::new(&request.model, message_id);
         translator.tool_names = tool_names;
-        translator.search.only =
-            matches!(request.tools.as_deref(), Some([tool]) if tool.kind == "web_search");
+        translator.search.only = matches!(request.tools.as_deref(), Some([tool]) if tool.kind == codex_translate::ResponsesToolKind::WebSearch);
         translator
     }
 

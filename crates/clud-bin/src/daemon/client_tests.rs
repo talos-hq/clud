@@ -207,7 +207,7 @@ fn write_unfinished_session(state_dir: &Path, id: &str) {
     let session = SessionSnapshot {
         id: id.to_string(),
         kind: super::super::types::SessionKind::Subprocess,
-        backend: Some("codex".to_string()),
+        backend: Some("codex".into()),
         launch_mode: Some(crate::backend::LaunchMode::Subprocess),
         repo_root: None,
         command: vec!["codex".to_string()],
@@ -259,7 +259,7 @@ fn spawn_silent_peer() -> (u16, Arc<AtomicBool>) {
 fn try_register_gc_watch_is_silent_when_daemon_is_unreachable() {
     let state = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let roots = [GcWatchRoot {
-        kind: "worktree".to_string(),
+        kind: "worktree".into(),
         watch_dir: state.path().join("worktrees").to_string_lossy().to_string(),
         repo_root: None,
     }];

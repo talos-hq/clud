@@ -18,7 +18,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::args::{Args, Command, ResurrectSubcommand};
-use crate::backend::{Backend, HarnessSelection, ModelProvider, ResolvedLaunchTarget};
+use crate::backend::{
+    Backend, HarnessSelection, ModelProvider, ProviderName, ResolvedLaunchTarget,
+};
 use crate::gc::{
     default_data_db_path, GcError, Registry, TerminalHint, TerminalSessionBinding, ENV_DATA_DB,
 };
@@ -475,7 +477,7 @@ pub fn apply_binding_to_args(
     binding: &TerminalSessionBinding,
     conversation_exists: impl Fn(&str, &str, &Path) -> bool,
 ) -> AppliedResurrect {
-    let parsed_harness = parse_harness(&binding.harness);
+    let parsed_harness = parse_harness(binding.harness.wire());
     let caller_harness = explicit_harness_from_args(args);
     let harness_matches = caller_harness.is_none() || caller_harness == parsed_harness;
 
@@ -487,8 +489,8 @@ pub fn apply_binding_to_args(
             }
         }
         if parsed_harness != Some(HarnessSelection::Antigravity) {
-            if let Some(provider_name) = binding.provider.as_deref() {
-                if let Some(provider) = parse_provider(provider_name) {
+            if let Some(provider_name) = &binding.provider {
+                if let Some(provider) = parse_provider(provider_name.wire()) {
                     args.provider = Some(provider);
                 }
             }
@@ -524,7 +526,7 @@ pub fn apply_binding_to_args(
             .map(str::trim)
             .filter(|id| !id.is_empty())
         {
-            if conversation_exists(&binding.harness, cid, cwd_path) {
+            if conversation_exists(binding.harness.wire(), cid, cwd_path) {
                 args.resume = Some(Some(cid.to_string()));
                 restored_conversation_id = Some(cid.to_string());
             } else {
@@ -680,11 +682,11 @@ pub fn record_launch_binding(
         return;
     };
     let stamp = now_unix();
-    let provider = (!target.effective_harness.owns_providers())
-        .then(|| target.model_provider.as_str().to_string());
+    let provider =
+        (!target.effective_harness.owns_providers()).then(|| target.model_provider.into());
     let binding = TerminalSessionBinding {
         token,
-        harness: harness_name(target.effective_harness).to_string(),
+        harness: harness_name(target.effective_harness).into(),
         provider,
         model: args.model.clone(),
         effort: args.effort.clone(),
@@ -931,7 +933,7 @@ fn run_show(state_dir: Option<&Path>, no_daemon: bool, token: &str, json: bool) 
     println!("harness:         {}", binding.harness);
     println!(
         "provider:        {}",
-        binding.provider.as_deref().unwrap_or("-")
+        binding.provider.as_ref().map_or("-", ProviderName::wire)
     );
     println!(
         "model:           {}",

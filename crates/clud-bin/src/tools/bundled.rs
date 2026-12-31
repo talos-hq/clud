@@ -1265,8 +1265,8 @@ mod tests {
             "soldr-clang-shim cargo-chef crgx",
             "soldr --version",
             "soldr_home = \"/root/.soldr\"",
-            "(\"soldr-home\", \"/root/.soldr\")",
-            "\"soldr-home\"",
+            "SOLDR_HOME = \"soldr-home\"",
+            "CacheRole.SOLDR_HOME: \"/root/.soldr\"",
         ] {
             assert!(
                 soldr.body.contains(required_marker),

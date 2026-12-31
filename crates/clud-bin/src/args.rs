@@ -1,7 +1,8 @@
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
-use crate::backend::{HarnessSelection, ModelProvider, RoutingMode};
+use crate::backend::{HarnessName, HarnessSelection, ModelProvider, RoutingMode};
 use crate::graphics::GraphicsMode;
 
 /// Legacy `--daemon=<MODE>` selector kept for forward compatibility (#135).
@@ -41,6 +42,11 @@ impl std::str::FromStr for DaemonMode {
             other => Self::Other(other.to_owned()),
         })
     }
+}
+
+/// `--mode` accepts only `unified`: `direct` is the default, not a choice.
+fn unified_mode_parser() -> impl TypedValueParser<Value = RoutingMode> {
+    PossibleValuesParser::new(["unified"]).map(|_| RoutingMode::Unified)
 }
 
 /// Fast CLI for running supported agent harnesses in YOLO mode.
@@ -155,8 +161,8 @@ pub struct Args {
     pub unified: bool,
 
     /// Generic spelling for the launch routing mode.
-    #[arg(long = "mode", value_parser = ["unified"], conflicts_with_all = ["claude", "codex", "deepseek", "kimi", "openrouter", "provider", "unified"])]
-    pub mode: Option<String>,
+    #[arg(long = "mode", value_parser = unified_mode_parser(), conflicts_with_all = ["claude", "codex", "deepseek", "kimi", "openrouter", "provider", "unified"])]
+    pub mode: Option<RoutingMode>,
 
     /// Ordered fallback routes for `--unified`, tried when the active route is
     /// exhausted, drained, or rejects its credential. Comma-separated, in
@@ -716,7 +722,7 @@ impl Args {
     }
 
     pub fn routing_mode(&self) -> RoutingMode {
-        if self.unified || self.mode.as_deref() == Some("unified") {
+        if self.unified || self.mode == Some(RoutingMode::Unified) {
             RoutingMode::Unified
         } else {
             RoutingMode::Direct
@@ -1485,7 +1491,7 @@ pub struct ExternTrustArgs {
 pub struct SessionNewArgs {
     /// Harness backend: `claude`, `codex`, or `antigravity`.
     #[arg(long = "backend", default_value = "claude")]
-    pub backend: String,
+    pub backend: HarnessName,
     /// Working directory; defaults to the current directory.
     #[arg(long = "cwd")]
     pub cwd: Option<std::path::PathBuf>,
@@ -1513,7 +1519,7 @@ pub struct GcListArgs {
     pub targets: bool,
     /// Restrict to a single managed kind (e.g. `worktree`, `trash`).
     #[arg(long = "kind")]
-    pub kind: Option<String>,
+    pub kind: Option<crate::gc::GcKind>,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -1528,10 +1534,10 @@ pub struct GcPruneArgs {
     /// Managed kind to prune (e.g. `worktree`, `uv-cache`, `trash`),
     /// or `all` for every managed kind (issue #506).
     #[arg(value_name = "KIND", conflicts_with = "kind")]
-    pub kind_pos: Option<String>,
+    pub kind_pos: Option<crate::gc::GcKind>,
     /// Compatibility alias for the positional `KIND`.
     #[arg(long = "kind", value_name = "KIND")]
-    pub kind: Option<String>,
+    pub kind: Option<crate::gc::GcKind>,
     /// With `trash` or `all`: also remove `safe-rm` entries that are still
     /// inside their 72 h restore window.
     #[arg(long = "include-recoverable")]
@@ -1553,10 +1559,10 @@ pub struct GcPurgeArgs {
     /// Managed kind to purge (e.g. `worktree`, `uv-cache`, `trash`),
     /// or `all` for every managed kind (issue #506).
     #[arg(value_name = "KIND", conflicts_with = "kind")]
-    pub kind_pos: Option<String>,
+    pub kind_pos: Option<crate::gc::GcKind>,
     /// Compatibility alias for the positional `KIND`.
     #[arg(long = "kind", value_name = "KIND")]
-    pub kind: Option<String>,
+    pub kind: Option<crate::gc::GcKind>,
 }
 
 #[derive(clap::Args, Debug, Clone)]

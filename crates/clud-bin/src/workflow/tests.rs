@@ -58,7 +58,9 @@ fn runs_pipeline_parallel_workflow_in_concurrent_batches() {
     second.sort();
     assert_eq!(second, vec!["verify:a", "verify:b", "verify:c"]);
     assert_eq!(log.len(), 2);
-    assert_eq!(out.agents[0].0.phase.as_deref(), Some("Review"));
+    assert_eq!(out.agents[0].0.phase_title.as_deref(), Some("Review"));
+    let wire = serde_json::to_value(&out.agents[0].0).unwrap();
+    assert_eq!(wire["phase"], "Review");
     assert_eq!(out.agents[0].0.schema, Some(json!({"type": "object"})));
 }
 
@@ -87,7 +89,7 @@ fn phase_sets_default_phase_and_unknown_phase_is_rejected() {
                phase('A'); await agent('p'); phase('B')";
     let mut seen = Vec::new();
     let mut runner = |b: &[AgentRequest]| {
-        seen.extend(b.iter().map(|r| r.phase.clone()));
+        seen.extend(b.iter().map(|r| r.phase_title.clone()));
         b.iter().map(|_| Ok(json!("ok"))).collect()
     };
     let err = run_script(src, &json!({}), &mut runner).unwrap_err();
@@ -134,7 +136,7 @@ mod runner_tests {
             id: 1,
             prompt: "do it".into(),
             label: None,
-            phase: None,
+            phase_title: None,
             model: Some("claude-haiku-5-5".into()),
             schema,
         }
@@ -197,21 +199,21 @@ mod board_tests {
             Row {
                 id: 1,
                 label: "review:bugs".into(),
-                phase: "Review".into(),
+                phase_title: "Review".into(),
                 status: RowStatus::Done,
                 detail: "3 turns $0.10".into(),
             },
             Row {
                 id: 2,
                 label: "a-very-long-label-that-must-be-truncated".into(),
-                phase: "Verify".into(),
+                phase_title: "Verify".into(),
                 status: RowStatus::Failed,
                 detail: "rate limited".into(),
             },
             Row {
                 id: 3,
                 label: "verify:c".into(),
-                phase: String::new(),
+                phase_title: String::new(),
                 status: RowStatus::Running,
                 detail: String::new(),
             },
@@ -249,7 +251,7 @@ mod cache_tests {
             id,
             prompt: prompt.into(),
             label: None,
-            phase: None,
+            phase_title: None,
             model: None,
             schema: None,
         }

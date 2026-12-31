@@ -14,7 +14,9 @@ use crate::command::LaunchPlan;
 use crate::sync::{Deadline, Mutex};
 
 use super::activity::DaemonActivity;
-use super::api_sessions::{ApiSessionState, ApiSessionStore, ApiTurnState, BeginApiTurn};
+use super::api_sessions::{
+    ApiEventKind, ApiSessionState, ApiSessionStore, ApiTurnState, BeginApiTurn,
+};
 use super::api_turn_controller::launch_claimed_turn;
 use super::process_utils::signal_process_tree_as;
 
@@ -300,7 +302,7 @@ impl ApiSessionLifecycle {
         let _ = self.store.append_event(
             session_id,
             Some(turn_id.clone()),
-            "interrupt_requested".to_string(),
+            ApiEventKind::InterruptRequested,
             serde_json::json!({"grace_ms": self.grace.as_millis()}),
         );
         if let Some(identity) = record

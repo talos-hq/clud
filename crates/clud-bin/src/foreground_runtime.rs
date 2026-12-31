@@ -1148,12 +1148,8 @@ pub fn launch_context_plan_facts_for_env(
     };
     crate::launch_context::PlanFacts {
         route,
-        harness: plan
-            .effective_harness()
-            .as_model_provider()
-            .as_str()
-            .to_string(),
-        provider: plan.model_provider().as_str().to_string(),
+        harness: plan.effective_harness().as_model_provider().as_str().into(),
+        provider: plan.model_provider().into(),
         wire_model,
     }
 }

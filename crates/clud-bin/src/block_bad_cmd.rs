@@ -161,13 +161,25 @@ fn rm_identity_denial_log_line(tool_name: &str, reason: &str) -> String {
 /// unit test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitPathCapture {
-    pub kind: &'static str,
+    pub kind: GitPathCaptureKind,
     pub path: PathBuf,
     pub origin_cwd: PathBuf,
 }
 
-pub const GIT_CLONE_CAPTURE_KIND: &str = "git-clone";
-pub const GIT_WORKTREE_ADD_CAPTURE_KIND: &str = "git-worktree-add";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitPathCaptureKind {
+    Clone,
+    WorktreeAdd,
+}
+
+impl std::fmt::Display for GitPathCaptureKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Clone => "git-clone",
+            Self::WorktreeAdd => "git-worktree-add",
+        })
+    }
+}
 
 /// `git clone` destinations outside a repo's `.extern-repos/` are denied
 /// by default; this is the rule id an agent sets via
@@ -1252,7 +1264,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         && evaluation
             .git_path_captures
             .iter()
-            .any(|capture| capture.kind == GIT_WORKTREE_ADD_CAPTURE_KIND)
+            .any(|capture| capture.kind == GitPathCaptureKind::WorktreeAdd)
     {
         evaluation.reason = crate::worktree_consent::refusal(payload.session_id.as_deref());
     }
@@ -2461,7 +2473,7 @@ fn git_path_capture_insert_input(
     now_unix: i64,
 ) -> crate::gc::InsertInput {
     crate::gc::InsertInput {
-        kind: gc_registry_kind(capture.kind).to_string(),
+        kind: gc_registry_kind(capture.kind),
         path: capture.path.to_string_lossy().to_string(),
         repo_root: repo_root.map(|p| p.to_string_lossy().to_string()),
         branch: None,
@@ -3532,7 +3544,7 @@ fn log_bad_cmd_denied(provenance: &DenialProvenance, payload: &HookPayloadView) 
 fn detect_git_path(
     invocation: &crate::shell_ast::Invocation,
     fallback_cwd: Option<&Path>,
-) -> Option<Result<GitPathCapture, &'static str>> {
+) -> Option<Result<GitPathCapture, GitPathCaptureKind>> {
     let argv = invocation.effective_argv();
     let program_known_git = argv
         .first()
@@ -3553,9 +3565,12 @@ fn detect_git_path(
     let (base, rest) = skip_git_global_options(&argv[1..], &origin_cwd)?;
     let texts: Vec<String> = rest.iter().map(|value| value.text().to_string()).collect();
     let (kind, destination) = match texts.first().map(String::as_str) {
-        Some("clone") => (GIT_CLONE_CAPTURE_KIND, git_clone_destination(&texts[1..])),
+        Some("clone") => (
+            GitPathCaptureKind::Clone,
+            git_clone_destination(&texts[1..]),
+        ),
         Some("worktree") if texts.get(1).map(String::as_str) == Some("add") => (
-            GIT_WORKTREE_ADD_CAPTURE_KIND,
+            GitPathCaptureKind::WorktreeAdd,
             git_worktree_add_destination(&texts[2..]),
         ),
         _ => return None,
@@ -3632,7 +3647,7 @@ fn worktree_root_violation_reason(
     context: &EvaluationContext<'_>,
     evaluation: &mut CommandEvaluation,
 ) -> Option<String> {
-    if capture.kind != GIT_WORKTREE_ADD_CAPTURE_KIND {
+    if capture.kind != GitPathCaptureKind::WorktreeAdd {
         return None;
     }
     let root = context.worktree_root?;
@@ -3799,12 +3814,12 @@ fn shell_word(text: &str) -> String {
 /// be shown to land in an allowed place, so the guard that would judge it
 /// refuses it (the Unknown policy for safety rules).
 fn unresolved_git_destination_reason(
-    kind: &'static str,
+    kind: GitPathCaptureKind,
     invocation: &crate::shell_ast::Invocation,
     context: &EvaluationContext<'_>,
     evaluation: &mut CommandEvaluation,
 ) -> Option<String> {
-    let (rule, guarded) = if kind == GIT_CLONE_CAPTURE_KIND {
+    let (rule, guarded) = if kind == GitPathCaptureKind::Clone {
         (
             CLONE_EXTERN_REPOS_GUARD_RULE_ID,
             context.repo_root.is_some(),
@@ -3953,7 +3968,7 @@ fn extern_repos_violation_reason(
     repo_root: Option<&Path>,
     evaluation: &mut CommandEvaluation,
 ) -> Option<String> {
-    if capture.kind != GIT_CLONE_CAPTURE_KIND {
+    if capture.kind != GitPathCaptureKind::Clone {
         return None;
     }
     let repo_root = repo_root?;
@@ -4115,13 +4130,12 @@ fn is_msys_drive_root(normalized: &str) -> bool {
 /// string it should be tracked under, reusing the existing tracked-entry
 /// taxonomy and its already-implemented sweep/prune policy (zackees/clud#532)
 /// rather than introducing a bespoke one: a `git worktree add` destination
-/// is exactly what `WORKTREE_KIND` already models, and an ad hoc `git
-/// clone` is exactly what `SIBLING_CLONE_KIND` already models.
-fn gc_registry_kind(capture_kind: &str) -> &'static str {
-    if capture_kind == GIT_WORKTREE_ADD_CAPTURE_KIND {
-        crate::gc::WORKTREE_KIND
-    } else {
-        crate::gc::SIBLING_CLONE_KIND
+/// is exactly what `GcKind::Worktree` already models, and an ad hoc `git
+/// clone` is exactly what `GcKind::SiblingClone` already models.
+fn gc_registry_kind(capture_kind: GitPathCaptureKind) -> crate::gc::GcKind {
+    match capture_kind {
+        GitPathCaptureKind::WorktreeAdd => crate::gc::GcKind::Worktree,
+        GitPathCaptureKind::Clone => crate::gc::GcKind::SiblingClone,
     }
 }
 
@@ -6937,7 +6951,7 @@ mod tests {
         let cwd = PathBuf::from("/repo/.extern-repos");
         let command = "git clone https://example.com/foo.git bar";
         let capture = detect_git_path_capture(command, Some(&cwd)).expect("clone should capture");
-        assert_eq!(capture.kind, GIT_CLONE_CAPTURE_KIND);
+        assert_eq!(capture.kind, GitPathCaptureKind::Clone);
         assert_eq!(capture.path, cwd.join("bar"));
         assert_eq!(capture.origin_cwd, cwd);
     }
@@ -6964,7 +6978,7 @@ mod tests {
         let cwd = PathBuf::from("/repo");
         let command = "git worktree add .claude/worktrees/agent-42 -b agent-42";
         let capture = detect_git_path_capture(command, Some(&cwd)).unwrap();
-        assert_eq!(capture.kind, GIT_WORKTREE_ADD_CAPTURE_KIND);
+        assert_eq!(capture.kind, GitPathCaptureKind::WorktreeAdd);
         assert_eq!(capture.path, cwd.join(".claude/worktrees/agent-42"));
     }
 
@@ -6985,7 +6999,7 @@ mod tests {
         let command = "sudo git clone https://example.com/foo.git bar";
         let capture = detect_git_path_capture(command, Some(&cwd))
             .expect("sudo-wrapped clone should still be captured, not silently skipped");
-        assert_eq!(capture.kind, GIT_CLONE_CAPTURE_KIND);
+        assert_eq!(capture.kind, GitPathCaptureKind::Clone);
         assert_eq!(capture.path, cwd.join("bar"));
     }
 
@@ -6995,7 +7009,7 @@ mod tests {
         let command = "sudo git worktree add .claude/worktrees/agent-9";
         let capture = detect_git_path_capture(command, Some(&cwd))
             .expect("sudo-wrapped worktree add should still be captured");
-        assert_eq!(capture.kind, GIT_WORKTREE_ADD_CAPTURE_KIND);
+        assert_eq!(capture.kind, GitPathCaptureKind::WorktreeAdd);
         assert_eq!(capture.path, cwd.join(".claude/worktrees/agent-9"));
     }
 
@@ -7021,13 +7035,13 @@ mod tests {
         // Regression test: the repo_root run() already resolved must reach
         // the GC registry row, not be dropped on the floor as `None`.
         let capture = GitPathCapture {
-            kind: GIT_CLONE_CAPTURE_KIND,
+            kind: GitPathCaptureKind::Clone,
             path: PathBuf::from("/repo/.extern-repos/foo"),
             origin_cwd: PathBuf::from("/repo/.extern-repos"),
         };
         let input =
             git_path_capture_insert_input(&capture, Some(Path::new("/repo")), 1_700_000_000);
-        assert_eq!(input.kind, crate::gc::SIBLING_CLONE_KIND);
+        assert_eq!(input.kind, crate::gc::GcKind::SiblingClone);
         assert_eq!(input.path, capture.path.to_string_lossy());
         assert_eq!(input.repo_root.as_deref(), Some("/repo"));
         assert_eq!(input.now_unix, 1_700_000_000);
@@ -7036,12 +7050,12 @@ mod tests {
     #[test]
     fn git_path_capture_insert_input_allows_no_repo_root() {
         let capture = GitPathCapture {
-            kind: GIT_WORKTREE_ADD_CAPTURE_KIND,
+            kind: GitPathCaptureKind::WorktreeAdd,
             path: PathBuf::from("/scratch/bar"),
             origin_cwd: PathBuf::from("/scratch"),
         };
         let input = git_path_capture_insert_input(&capture, None, 0);
-        assert_eq!(input.kind, crate::gc::WORKTREE_KIND);
+        assert_eq!(input.kind, crate::gc::GcKind::Worktree);
         assert!(input.repo_root.is_none());
     }
 
@@ -7093,7 +7107,7 @@ mod tests {
         assert_eq!(capture.path, cwd.join("bar"));
         assert_eq!(
             gc_registry_kind(capture.kind),
-            crate::gc::SIBLING_CLONE_KIND
+            crate::gc::GcKind::SiblingClone
         );
     }
 
@@ -7111,7 +7125,7 @@ mod tests {
         );
         assert!(evaluation.reason.is_none());
         let capture = &evaluation.git_path_captures[0];
-        assert_eq!(gc_registry_kind(capture.kind), crate::gc::WORKTREE_KIND);
+        assert_eq!(gc_registry_kind(capture.kind), crate::gc::GcKind::Worktree);
     }
 
     #[test]

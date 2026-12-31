@@ -59,7 +59,7 @@ struct CachedPeer {
     #[serde(default)]
     working_on: String,
     #[serde(default)]
-    state: String,
+    state: crate::daemon::BoardLeaseState,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -243,7 +243,8 @@ fn filter_conflicting_peers(agents: &[CachedPeer], caller: &CallerIdentity) -> V
     let mut out: Vec<CachedPeer> = agents
         .iter()
         .filter(|peer| {
-            let active = peer.state.is_empty() || peer.state == "active";
+            let active = peer.state.wire().is_empty()
+                || peer.state == crate::daemon::BoardLeaseState::Active;
             if !active || peer.id.is_empty() {
                 return false;
             }
@@ -355,11 +356,10 @@ fn parse_agents_response(body: &Value) -> Vec<CachedPeer> {
                             .unwrap_or("")
                             .trim()
                             .to_string(),
-                        state: v
-                            .get("state")
-                            .and_then(Value::as_str)
-                            .unwrap_or("active")
-                            .to_string(),
+                        state: v.get("state").and_then(Value::as_str).map_or(
+                            crate::daemon::BoardLeaseState::Active,
+                            crate::daemon::BoardLeaseState::from,
+                        ),
                     })
                 })
                 .collect()

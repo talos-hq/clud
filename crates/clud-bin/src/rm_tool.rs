@@ -36,6 +36,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::gc::CreatorRole;
+
 /// Path list (`std::env::split_paths` syntax) of the directories a session
 /// may delete under. Set by clud for every session child.
 pub const ROOTS_ENV: &str = "CLUD_RM_ROOTS";
@@ -917,7 +919,7 @@ pub struct Context {
     /// `~/.clud/state/logs/rm`; `None` skips the audit record.
     pub audit_dir: Option<PathBuf>,
     pub session_id: Option<String>,
-    pub role: String,
+    pub role: CreatorRole,
     /// Register the trash entry with the daemon's GC registry.
     pub register: bool,
     pub now: SystemTime,
@@ -962,7 +964,10 @@ impl Context {
         let role = std::env::var(ROLE_ENV)
             .ok()
             .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| if roots.from_env { "agent" } else { "user" }.to_string());
+            .map_or_else(
+                || CreatorRole::from(if roots.from_env { "agent" } else { "user" }),
+                CreatorRole::from,
+            );
         Ok((
             Self {
                 cwd,
@@ -1556,7 +1561,7 @@ fn register_entry(dir: &Path, origin: &str, now: SystemTime) {
         return;
     };
     let input = crate::gc::InsertInput {
-        kind: "trash".to_string(),
+        kind: crate::gc::GcKind::Trash,
         path: dir.to_string_lossy().into_owned(),
         repo_root: None,
         branch: None,

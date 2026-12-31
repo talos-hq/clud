@@ -11,7 +11,8 @@ use serde_json::Value;
 
 use crate::args::{BoardArgs, BoardSubcommand};
 use crate::daemon::{
-    read_api_info, resolve_board_state_dir, ApiClient, BoardAgentView, BoardRepoOccupancy,
+    read_api_info, resolve_board_state_dir, ApiClient, BoardAgentView, BoardLeaseState,
+    BoardRepoOccupancy,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -303,7 +304,7 @@ pub(crate) fn format_duration_ms(ms: u64, ceil_secs: bool) -> String {
 }
 
 fn format_lease_or_idle(agent: &BoardAgentView) -> String {
-    if agent.state == "active" {
+    if agent.state == BoardLeaseState::Active {
         format!(
             "{} left",
             format_duration_ms(agent.lease_remaining_ms, true)
@@ -316,7 +317,10 @@ fn format_lease_or_idle(agent: &BoardAgentView) -> String {
 /// Returns `true` when more than one independent active lineage occupies the
 /// same worktree (parent + its own subagent is one lineage, not a conflict).
 pub(crate) fn has_worktree_conflict(agents: &[BoardAgentView]) -> bool {
-    let active: Vec<&BoardAgentView> = agents.iter().filter(|a| a.state == "active").collect();
+    let active: Vec<&BoardAgentView> = agents
+        .iter()
+        .filter(|a| a.state == BoardLeaseState::Active)
+        .collect();
     if active.len() <= 1 {
         return false;
     }
@@ -474,8 +478,8 @@ pub(crate) fn format_repos_table(repos: &[BoardRepoOccupancy]) -> String {
                 };
                 vec![
                     format!("  {agent_col}"),
-                    agent.state.clone(),
-                    non_empty_or_dash(&agent.kind).to_string(),
+                    agent.state.to_string(),
+                    non_empty_or_dash(&agent.agent_type).to_string(),
                     non_empty_or_dash(&agent.branch).to_string(),
                     format_lease_or_idle(agent),
                     non_empty_or_dash(&agent.working_on).to_string(),
@@ -520,9 +524,9 @@ pub(crate) fn format_agents_table(
             };
             vec![
                 agent.id.clone(),
-                agent.state.clone(),
+                agent.state.to_string(),
                 non_empty_or_dash(&agent.parent).to_string(),
-                non_empty_or_dash(&agent.kind).to_string(),
+                non_empty_or_dash(&agent.agent_type).to_string(),
                 location,
                 non_empty_or_dash(&agent.branch).to_string(),
                 format_lease_or_idle(agent),
@@ -574,11 +578,11 @@ mod tests {
             parent: parent.to_string(),
             cwd: "/work/repo".to_string(),
             worktree: "/work/repo".to_string(),
-            kind: "claude".to_string(),
+            agent_type: "claude".to_string(),
             repo: "talos-hq/clud".to_string(),
             branch: "main".to_string(),
             working_on: "implementing feature".to_string(),
-            state: state.to_string(),
+            state: state.into(),
             lease_remaining_ms: if state == "active" { 245_000 } else { 0 },
             idle_ms: if state == "active" { 0 } else { 90_000 },
             ..BoardAgentView::default()
@@ -739,7 +743,7 @@ mod tests {
         );
         let missing = BoardAgentView {
             id: "ghost".to_string(),
-            state: "idle".to_string(),
+            state: "idle".into(),
             ..BoardAgentView::default()
         };
         assert_eq!(

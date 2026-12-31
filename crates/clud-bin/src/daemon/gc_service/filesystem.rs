@@ -1,10 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::gc::{
-    extract_pid_from_lock_reason, Registry, TrackedEntry, EXTERN_REPO_KIND, SIBLING_CLONE_KIND,
-    WORKTREE_KIND,
-};
+use crate::gc::{extract_pid_from_lock_reason, GcKind, Registry, TrackedEntry};
 use crate::session_registry::{LivenessProbe, OsLivenessProbe};
 use crate::worktrees;
 
@@ -63,12 +60,12 @@ where
         &format!("kind={} registry_id={} {evidence}", entry.kind, entry.id),
     )
     .map_err(|error| format!("refusing unaudited deletion: {error}"))?;
-    if entry.kind == "worktree" {
+    if entry.kind == GcKind::Worktree {
         let main_root = entry.repo_root.clone().unwrap_or_else(|| ".".to_string());
         // Git is the final independent dirty-tree guard. Never force or
         // fall back to recursive deletion after Git refuses the removal.
         git(Path::new(&main_root), &["worktree", "remove", &entry.path]).map(|_| ())
-    } else if entry.kind == "trash" {
+    } else if entry.kind == GcKind::Trash {
         remove_tree_summarized(Path::new(&entry.path))
     } else {
         let p = Path::new(&entry.path);
@@ -108,8 +105,8 @@ pub(super) fn remove_entry_and_delete_row(
 /// the row goes: there is nothing on disk left to delete.
 pub(super) fn forget_dangling_source_rows(registry: &Registry) -> Result<usize, String> {
     let mut forgotten = 0usize;
-    for kind in [WORKTREE_KIND, EXTERN_REPO_KIND, SIBLING_CLONE_KIND] {
-        for entry in registry.list(Some(kind)).map_err(|err| err.to_string())? {
+    for kind in [GcKind::Worktree, GcKind::ExternRepo, GcKind::SiblingClone] {
+        for entry in registry.list(Some(&kind)).map_err(|err| err.to_string())? {
             if std::fs::symlink_metadata(&entry.path)
                 .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
             {
@@ -144,7 +141,7 @@ pub(super) fn reap_trash_entries_at(
     now: std::time::SystemTime,
 ) -> Result<(usize, usize), String> {
     let entries = registry
-        .list(Some("trash"))
+        .list(Some(&GcKind::Trash))
         .map_err(|err| err.to_string())?;
     let mut removed = 0usize;
     let mut failed = 0usize;

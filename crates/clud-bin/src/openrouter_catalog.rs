@@ -37,7 +37,10 @@ pub struct Catalog {
 pub struct Model {
     pub id: String,
     pub name: String,
-    pub provider: String,
+    /// The upstream model vendor slug (`anthropic`, `z-ai`, ...). OpenRouter adds
+    /// vendors at will, so this is an open label, not a clud provider.
+    #[serde(rename = "provider")]
+    pub vendor_slug: String,
     pub context_length: u32,
     pub input_price_per_token: Option<f64>,
     pub output_price_per_token: Option<f64>,
@@ -173,7 +176,7 @@ impl Model {
             return Err(format!("invalid OpenRouter wire ID {:?}", self.id));
         }
         if self.name.is_empty()
-            || self.provider.is_empty()
+            || self.vendor_slug.is_empty()
             || !(1_000..=10_000_000).contains(&self.context_length)
         {
             return Err(format!(

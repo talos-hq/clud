@@ -22,15 +22,31 @@ impl Lane {
             Self::Both => "both",
         }
     }
+
+    fn selects(self, kind: ElementKind) -> bool {
+        match self {
+            Self::Lint => kind == ElementKind::Lint,
+            Self::Test => kind == ElementKind::Test,
+            Self::Both => true,
+        }
+    }
+}
+
+/// Which lane an element belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ElementKind {
+    Lint,
+    Test,
 }
 
 #[derive(Debug)]
 struct Element {
     id: &'static str,
-    kind: &'static str,
+    kind: ElementKind,
     argv: Vec<String>,
 }
-fn element(id: &'static str, kind: &'static str, argv: &[&str]) -> Element {
+fn element(id: &'static str, kind: ElementKind, argv: &[&str]) -> Element {
     Element {
         id,
         kind,
@@ -100,19 +116,19 @@ fn detect(repo: &Path) -> Vec<Element> {
         let soldr = crate::tools::soldr::SoldrClient::ambient();
         let lint_argv = rust_lint_argv(lint_table.is_some());
         let lint_refs: Vec<&str> = lint_argv.iter().map(String::as_str).collect();
-        items.push(element("soldr-lint", "lint", &lint_refs));
+        items.push(element("soldr-lint", ElementKind::Lint, &lint_refs));
         items.push(if which::which("cargo-nextest").is_ok() {
             let argv = soldr
                 .render(crate::tools::soldr::SoldrRequest::CargoNextestWorkspace)
                 .to_argv();
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            element("nextest", "test", &refs)
+            element("nextest", ElementKind::Test, &refs)
         } else {
             let argv = soldr
                 .render(crate::tools::soldr::SoldrRequest::CargoTestWorkspaceQuiet)
                 .to_argv();
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            element("cargo-test", "test", &refs)
+            element("cargo-test", ElementKind::Test, &refs)
         });
     }
     if repo.join("pyproject.toml").is_file() {
@@ -120,16 +136,16 @@ fn detect(repo: &Path) -> Vec<Element> {
         // command also enforces formatting, import order and basedpyright.
         if !lint_table.as_ref().is_some_and(table_runs_ruff_check) {
             let argv = &["ruff", "check", "."]; // ci-lint: allow GEN-039 runs in users' repos
-            items.push(element("ruff", "lint", argv));
+            items.push(element("ruff", ElementKind::Lint, argv));
         }
-        items.push(element("pytest", "test", &["pytest", "-q"]));
+        items.push(element("pytest", ElementKind::Test, &["pytest", "-q"]));
     }
     if let Ok(text) = fs::read_to_string(repo.join("package.json")) {
         if let Ok(package) = serde_json::from_str::<Value>(&text) {
             for (id, kind, args) in [
-                ("eslint", "lint", vec!["."]),
-                ("vitest", "test", vec!["run"]),
-                ("jest", "test", vec!["--runInBand"]),
+                ("eslint", ElementKind::Lint, vec!["."]),
+                ("vitest", ElementKind::Test, vec!["run"]),
+                ("jest", ElementKind::Test, vec!["--runInBand"]),
             ] {
                 if ["dependencies", "devDependencies"]
                     .iter()
@@ -148,7 +164,7 @@ fn detect(repo: &Path) -> Vec<Element> {
         }
     }
     // Complete the lint lane before running any tests, including mixed-language repos.
-    items.sort_by_key(|item| item.kind != "lint");
+    items.sort_by_key(|item| item.kind != ElementKind::Lint);
     items
 }
 
@@ -217,10 +233,7 @@ fn evaluate(
     let mut passed = Vec::new();
     let mut skipped = Vec::new();
     let mut failed = false;
-    for item in selected
-        .iter()
-        .filter(|item| matches!(lane, Lane::Both) || item.kind == lane.name())
-    {
+    for item in selected.iter().filter(|item| lane.selects(item.kind)) {
         if failed && fast_fail {
             skipped.push(json!({"id": item.id, "reason": "fast_fail: previous element failed"}));
             continue;

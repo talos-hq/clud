@@ -254,9 +254,16 @@ fn continue_pr_checks(gh: &Path, words: &[&str], deadline: Instant) -> Option<i3
     })
 }
 
+crate::wire_enum::wire_enum! {
+    /// ghd's run state. Only `completed` settles a wait.
+    enum RunState {
+        Completed = "completed",
+    }
+}
+
 #[derive(Deserialize)]
 struct RunResult {
-    state: String,
+    state: RunState,
     conclusion: Option<String>,
 }
 
@@ -266,7 +273,7 @@ fn run_result(request: &Watch<'_>, result: &CapturedOutput) -> Option<i32> {
         return Some(124);
     }
     let report: RunResult = serde_json::from_slice(&result.stdout).ok()?;
-    if report.state != "completed" || !matches!(result.exit, 0 | 10) {
+    if report.state != RunState::Completed || !matches!(result.exit, 0 | 10) {
         return None;
     }
     let conclusion = report.conclusion.as_deref()?;
@@ -277,6 +284,11 @@ fn run_result(request: &Watch<'_>, result: &CapturedOutput) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_state_keeps_unknown_text() {
+        crate::wire_enum::assert_wire_round_trip(RunState::known());
+    }
 
     #[test]
     fn accepts_release_versions_with_the_wait_command() {

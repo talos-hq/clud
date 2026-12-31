@@ -1,8 +1,8 @@
 //! Claude Code calls a client function named `WebSearch`, which in turn
 //! makes a separate Messages request for the server tool `web_search`.
 use super::{
-    invalid, Content, ContentBlock, MessagesRequest, ResponsesTool, ToolDefinition,
-    ToolResultContent, TranslateError,
+    invalid, Content, ContentBlock, LocationKind, MessageRole, MessagesRequest, ResponsesTool,
+    ResponsesToolKind, ToolDefinition, ToolKind, ToolResultContent, TranslateError,
 };
 use serde_json::json;
 use std::collections::HashSet;
@@ -11,8 +11,8 @@ pub(super) fn is_native(def: &ToolDefinition) -> bool {
     def.name == "web_search"
         && def.input_schema.is_none()
         && matches!(
-            def.kind.as_deref(),
-            Some("web_search_20250305" | "web_search_20260209")
+            def.kind,
+            Some(ToolKind::WebSearch20250305 | ToolKind::WebSearch20260209)
         )
 }
 
@@ -21,7 +21,7 @@ pub(super) fn native_tool(def: &ToolDefinition) -> Result<ResponsesTool, Transla
         return Err(invalid("Codex web search does not support blocked_domains"));
     }
     if let Some(location) = def.user_location.as_ref() {
-        if location.kind != "approximate" {
+        if location.kind != LocationKind::Approximate {
             return Err(invalid(format!(
                 "Codex web search only supports approximate user_location, not `{}`",
                 location.kind
@@ -29,7 +29,7 @@ pub(super) fn native_tool(def: &ToolDefinition) -> Result<ResponsesTool, Transla
         }
     }
     Ok(ResponsesTool {
-        kind: "web_search",
+        kind: ResponsesToolKind::WebSearch,
         name: String::new(),
         description: None,
         parameters: serde_json::Value::Null,
@@ -86,7 +86,7 @@ pub(super) fn pause_client_search(request: &MessagesRequest) -> bool {
     let mut misses = 0;
     for message in &request.messages {
         let Content::Blocks(blocks) = &message.content else {
-            if message.role == "user" {
+            if message.role == MessageRole::User {
                 pending.clear();
                 misses = 0;
             }
@@ -95,18 +95,18 @@ pub(super) fn pause_client_search(request: &MessagesRequest) -> bool {
         for block in blocks {
             match block {
                 ContentBlock::Text { text }
-                    if message.role == "user"
+                    if message.role == MessageRole::User
                         && !text.trim_start().starts_with("<system-reminder>") =>
                 {
                     pending.clear();
                     misses = 0;
                 }
-                ContentBlock::Image { .. } if message.role == "user" => {
+                ContentBlock::Image { .. } if message.role == MessageRole::User => {
                     pending.clear();
                     misses = 0;
                 }
                 ContentBlock::ToolUse { id, name, .. }
-                    if name == "WebSearch" && message.role == "assistant" =>
+                    if name == "WebSearch" && message.role == MessageRole::Assistant =>
                 {
                     pending.insert(id);
                 }

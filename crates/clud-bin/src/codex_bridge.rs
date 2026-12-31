@@ -5346,7 +5346,7 @@ fn record_context_recovery(
     };
     let event = serde_json::json!(diagnostics::Record {
         ts_ms: unix_ms(),
-        kind: "context_recovery",
+        kind: diagnostics::RecordKind::ContextRecovery,
         event: diagnostics::Event::ContextRecovery {
             trace: trace.fields(),
             conversation_scope: conversation_scope.to_string(),
@@ -5384,25 +5384,25 @@ fn add_failure_fields(event: &mut serde_json::Value, failure: &UpstreamFailure) 
     fields.insert("detail".into(), failure.detail().into());
 }
 
-fn upstream_error_kind(error: &UpstreamError) -> &'static str {
+fn upstream_error_kind(error: &UpstreamError) -> diagnostics::RecordKind {
     match error {
-        UpstreamError::Credentials(_) => "credentials",
-        UpstreamError::Transport(_) => "transport",
-        UpstreamError::CompactMalformed => "compact_malformed",
-        UpstreamError::Status(_) => "status",
-        UpstreamError::Timeout => "timeout",
-        UpstreamError::TooLarge => "too_large",
-        UpstreamError::Cancelled => "cancelled",
-        UpstreamError::Downstream(_) => "downstream",
+        UpstreamError::Credentials(_) => diagnostics::RecordKind::Credentials,
+        UpstreamError::Transport(_) => diagnostics::RecordKind::Transport,
+        UpstreamError::CompactMalformed => diagnostics::RecordKind::CompactMalformed,
+        UpstreamError::Status(_) => diagnostics::RecordKind::Status,
+        UpstreamError::Timeout => diagnostics::RecordKind::Timeout,
+        UpstreamError::TooLarge => diagnostics::RecordKind::TooLarge,
+        UpstreamError::Cancelled => diagnostics::RecordKind::Cancelled,
+        UpstreamError::Downstream(_) => diagnostics::RecordKind::Downstream,
     }
 }
 
-fn pipeline_error_kind(error: &PipelineError) -> &'static str {
+fn pipeline_error_kind(error: &PipelineError) -> diagnostics::RecordKind {
     match error {
-        PipelineError::Translate(_) => "translate",
-        PipelineError::Compaction(_) => "compaction",
-        PipelineError::ContinuationInvariant(_) => "continuation_invariant",
-        PipelineError::Provider(_) => "provider_in_band",
+        PipelineError::Translate(_) => diagnostics::RecordKind::Translate,
+        PipelineError::Compaction(_) => diagnostics::RecordKind::Compaction,
+        PipelineError::ContinuationInvariant(_) => diagnostics::RecordKind::ContinuationInvariant,
+        PipelineError::Provider(_) => diagnostics::RecordKind::ProviderInBand,
         PipelineError::Upstream(error) => upstream_error_kind(error),
     }
 }

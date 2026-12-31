@@ -159,7 +159,7 @@ fn dry_run(paths: &[PathBuf], trash_root: &Path) -> i32 {
 
 pub fn insert_input_for_record(record: &TrashRecord, now_unix: i64) -> InsertInput {
     InsertInput {
-        kind: "trash".to_string(),
+        kind: crate::gc::GcKind::Trash,
         path: record.quarantine_dir.to_string_lossy().to_string(),
         repo_root: None,
         branch: None,

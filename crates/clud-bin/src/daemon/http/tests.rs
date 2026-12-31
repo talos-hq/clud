@@ -36,7 +36,7 @@ fn fake_snapshot(id: &str, name: &str, cwd: &str) -> SessionSnapshot {
     SessionSnapshot {
         id: id.to_string(),
         kind: SessionKind::Pty,
-        backend: Some("codex".to_string()),
+        backend: Some("codex".into()),
         launch_mode: Some(crate::backend::LaunchMode::Pty),
         repo_root: Some("/dev".to_string()),
         command: vec!["codex".to_string(), "exec".to_string()],
@@ -300,7 +300,7 @@ fn api_create_list_get_and_auth_boundary_are_request_level_contracts() {
             .append_event(
                 id,
                 None,
-                "source_test".to_string(),
+                "source_test".into(),
                 serde_json::json!({"index": index}),
             )
             .unwrap();
@@ -480,7 +480,7 @@ fn dashboard_state_surfaces_api_sessions_as_nonattachable_rows() {
                 model: None,
                 safe: false,
                 model_provider: Some(crate::backend::ModelProvider::Codex),
-                harness: Some("codex".to_string()),
+                harness: Some("codex".into()),
                 routing_mode: None,
             },
         })
@@ -1015,7 +1015,7 @@ fn purge_request_defaults_when_body_is_empty() {
 fn purge_request_round_trips_kind_filter() {
     let json = r#"{"kind":"worktree"}"#;
     let parsed: PurgeRequest = serde_json::from_str(json).unwrap();
-    assert_eq!(parsed.kind.as_deref(), Some("worktree"));
+    assert_eq!(parsed.kind.as_ref().map(|k| k.wire()), Some("worktree"));
 }
 
 #[test]
@@ -1228,7 +1228,7 @@ fn build_state_surfaces_direct_runner_registry_rows() {
     let live = vec![LiveSession {
         pid: 4242,
         started_unix: 1_700_000_000,
-        backend: Some("claude".to_string()),
+        backend: Some("claude".into()),
         launch_mode: Some(crate::backend::LaunchMode::Subprocess),
         cwd: Some("/dev/repo".to_string()),
     }];
@@ -1264,7 +1264,7 @@ fn build_state_surfaces_completed_foreground_launch_records() {
         id: "1700000000000-4242".to_string(),
         source: "direct".to_string(),
         clud_pid: 4242,
-        backend: "codex".to_string(),
+        backend: "codex".into(),
         launch_mode: crate::backend::LaunchMode::Subprocess,
         cwd: Some("/dev/fastled5".to_string()),
         repo_root: Some("/dev/fastled5".to_string()),
@@ -1299,7 +1299,7 @@ fn build_state_surfaces_completed_foreground_launch_records() {
     let session = &state.sessions[0];
     assert_eq!(session.id, "launch-1700000000000-4242");
     assert_eq!(session.kind, "direct");
-    assert_eq!(session.backend.as_deref(), Some("codex"));
+    assert_eq!(session.backend.as_ref().map(|k| k.wire()), Some("codex"));
     assert_eq!(
         session
             .soul
@@ -1430,7 +1430,7 @@ fn end_to_end_state_endpoint_returns_all_three_kinds() {
     gc_tx
         .send(RegistryMsg::Op(GcRequestMsg {
             op: GcOp::Insert {
-                kind: "worktree".to_string(),
+                kind: "worktree".into(),
                 path: "/tmp/wt-x".to_string(),
                 repo_root: Some("/dev/repo".to_string()),
                 branch: Some("feat/x".to_string()),
@@ -1530,7 +1530,7 @@ fn end_to_end_purge_kind_round_trip_mutates_registry() {
         gc_tx
             .send(RegistryMsg::Op(GcRequestMsg {
                 op: GcOp::Insert {
-                    kind: "cache".to_string(),
+                    kind: "cache".into(),
                     path: p.to_string(),
                     repo_root: None,
                     branch: None,
@@ -1619,7 +1619,7 @@ fn end_to_end_per_row_delete_only_targets_requested_id() {
         gc_tx
             .send(RegistryMsg::Op(GcRequestMsg {
                 op: GcOp::Insert {
-                    kind: "cache".to_string(),
+                    kind: "cache".into(),
                     path: p.clone(),
                     repo_root: None,
                     branch: None,
@@ -1982,7 +1982,7 @@ fn dashboard_state_serializes_board_repos_and_deserializes_legacy_json() {
     crate::daemon::board::register_agent(AgentUpdate {
         id: agent_id.clone(),
         cwd: Some(wt.to_string_lossy().into_owned()),
-        kind: Some("claude".to_string()),
+        agent_type: Some("claude".to_string()),
         repo: Some("talos-hq/clud".to_string()),
         branch: Some("feat/3057".to_string()),
         working_on: Some("testing dashboard board snapshot".to_string()),
@@ -2181,4 +2181,9 @@ fn many_dropped_clients_leave_the_fd_count_bounded() {
         after <= before + 40,
         "fd count grew from {before} to {after} after 400 dropped clients"
     );
+}
+
+#[test]
+fn session_view_kind_keeps_unknown_text() {
+    crate::wire_enum::assert_wire_round_trip(SessionViewKind::known());
 }

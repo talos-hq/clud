@@ -104,7 +104,7 @@ fn outcomes(world: &World) -> Vec<String> {
         .ledger()
         .unwrap()
         .into_iter()
-        .map(|e| e.outcome)
+        .map(|e| e.outcome.as_str().to_string())
         .collect()
 }
 
@@ -543,4 +543,30 @@ fn a_blocked_store_put_releases_joiners_without_waiting_for_the_writer() {
         ..read(JOBS, &[])
     };
     assert!(store.get(&request.key()).unwrap().is_none());
+}
+
+/// The ledger is read by whichever clud version is installed, so an outcome it
+/// does not know must survive a read and rewrite.
+#[test]
+fn reported_outcomes_round_trip_known_and_unknown_text() {
+    for outcome in [
+        Outcome::Cache,
+        Outcome::NotModified,
+        Outcome::Incremental,
+        Outcome::Full,
+        Outcome::Passthrough,
+        Outcome::Deferred,
+        Outcome::Error,
+    ] {
+        let wire = serde_json::to_string(outcome.as_str()).unwrap();
+        let decoded: ReportedOutcome = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded, ReportedOutcome::Known(outcome), "{wire}");
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), wire);
+    }
+    let newer: ReportedOutcome = serde_json::from_str("\"from-a-newer-clud\"").unwrap();
+    assert_eq!(newer, ReportedOutcome::Other("from-a-newer-clud".into()));
+    assert_eq!(
+        serde_json::to_string(&newer).unwrap(),
+        "\"from-a-newer-clud\""
+    );
 }

@@ -7,9 +7,17 @@ use std::path::{Path, PathBuf};
 /// Matches the 50 MiB upper bound checked by the WezTerm paste action.
 const MAX_KITTY_PASTE_BYTES: usize = 50 * 1024 * 1024;
 
+/// What the clipboard held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KittyPasteKind {
+    Text,
+    Image,
+}
+
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct KittyPastePayload {
-    pub kind: &'static str,
+    pub kind: KittyPasteKind,
     pub value: String,
     pub bytes: usize,
 }
@@ -68,7 +76,7 @@ fn kitty_text_payload(text: String) -> io::Result<KittyPastePayload> {
         ));
     }
     Ok(KittyPastePayload {
-        kind: "text",
+        kind: KittyPasteKind::Text,
         value: text,
         bytes,
     })
@@ -161,7 +169,7 @@ fn kitty_image_payload_in(
         .persist_noclobber(&path)
         .map_err(|err| io::Error::other(format!("publish clipboard PNG: {err}")))?;
     Ok(KittyPastePayload {
-        kind: "image",
+        kind: KittyPasteKind::Image,
         value,
         bytes,
     })
@@ -584,7 +592,7 @@ mod tests {
     #[test]
     fn kitty_text_payload_counts_utf8_bytes_and_rejects_empty_or_oversized_text() {
         let payload = kitty_text_payload("hello 🦀".to_string()).unwrap();
-        assert_eq!(payload.kind, "text");
+        assert_eq!(payload.kind, KittyPasteKind::Text);
         assert_eq!(payload.value, "hello 🦀");
         assert_eq!(payload.bytes, "hello 🦀".len());
         assert!(kitty_text_payload(String::new()).is_err());
@@ -597,7 +605,7 @@ mod tests {
         let rgba = [255, 0, 0, 255];
         let first = kitty_image_payload_in(dir.path(), 1, 1, &rgba).unwrap();
         let second = kitty_image_payload_in(dir.path(), 1, 1, &rgba).unwrap();
-        assert_eq!(first.kind, "image");
+        assert_eq!(first.kind, KittyPasteKind::Image);
         assert_ne!(first.value, second.value);
         assert_eq!(
             first.bytes as u64,
@@ -621,7 +629,7 @@ mod tests {
         let mut stderr = Vec::new();
         let code = write_kitty_paste(
             Ok(KittyPastePayload {
-                kind: "text",
+                kind: KittyPasteKind::Text,
                 value: "hello 🦀".into(),
                 bytes: "hello 🦀".len(),
             }),
@@ -643,7 +651,7 @@ mod tests {
         let mut stderr = Vec::new();
         let code = write_kitty_paste(
             Ok(KittyPastePayload {
-                kind: "image",
+                kind: KittyPasteKind::Image,
                 value: "C:/Users/test/Pictures/clud-kitty-pastes/paste-1.png".into(),
                 bytes: 1234,
             }),
