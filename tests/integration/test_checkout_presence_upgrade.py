@@ -25,7 +25,7 @@ import psutil
 import pytest
 
 from tests import process
-from tests._timeouts import scaled_deadline
+from tests._timeouts import scaled_deadline, scaled_float
 
 from ._daemon_helpers import managed_env
 
@@ -153,6 +153,7 @@ def _wait_for_probes_to_stop(count_file: Path, session: process.Popen) -> int:
     The disabled notice is held until the session exits (#2163), so the
     probe count is the only live signal that presence gave up."""
     deadline = scaled_deadline(20)
+    settle = scaled_float(_SETTLE_SECS)
     last, since = _probes(count_file), time.monotonic()
     while time.monotonic() < deadline:
         assert session.poll() is None, f"session exited early: {session.returncode}"
@@ -160,7 +161,7 @@ def _wait_for_probes_to_stop(count_file: Path, session: process.Popen) -> int:
         now = _probes(count_file)
         if now != last:
             last, since = now, time.monotonic()
-        elif last > 0 and time.monotonic() - since >= _SETTLE_SECS:
+        elif last > 0 and time.monotonic() - since >= settle:
             return last
     raise AssertionError(f"presence never gave up on the newer daemon: {last} probes")
 
@@ -234,7 +235,7 @@ def test_old_session_disables_presence_when_a_newer_daemon_takes_over(
         assert session.poll() is None, "the session must keep running without presence"
         assert probes_after_quiet == 0, (
             f"the session kept probing the newer daemon: {probes_after_quiet} probes "
-            f"in {_QUIET_WINDOW_SECS}s after presence went quiet"
+            f"in {scaled_float(_QUIET_WINDOW_SECS)}s after presence went quiet"
         )
         assert cpu_used <= _MAX_IDLE_CPU_FRACTION * _QUIET_WINDOW_SECS, (
             f"session used {cpu_used:.2f}s of CPU in {_QUIET_WINDOW_SECS}s "
@@ -249,3 +250,25 @@ def test_old_session_disables_presence_when_a_newer_daemon_takes_over(
         if old_daemon is not None:
             with contextlib.suppress(psutil.NoSuchProcess):
                 old_daemon.kill()
+
+
+def test_busy_runner_must_settle_after_last_startup_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows ARM can take more than two seconds between startup probes."""
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("CLUD_TEST_TIMEOUT_SCALE", "3")
+    clock = Mock()
+    clock.monotonic.return_value = 0.0
+
+    def advance(seconds: float) -> None:
+        clock.monotonic.return_value += seconds
+
+    clock.sleep.side_effect = advance
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(module, "scaled_deadline", lambda seconds: 3 * seconds)
+    monkeypatch.setattr(module, "_probes", lambda _: 1 if clock.monotonic() < 2.5 else 2)
+    session = Mock()
+    session.poll.return_value = None
+    assert _wait_for_probes_to_stop(Path("unused"), session) == 2
+    assert clock.monotonic() >= 2.5 + 3 * _SETTLE_SECS
