@@ -89,6 +89,8 @@ APP_NAME = "Install clud.app"
 BUNDLE_ID = "com.talos-hq.clud.installer"
 # The x86_64 wheel's floor (macosx_10_15); arm64 needs 11.0 anyway.
 MINIMUM_MACOS = "10.15"
+CONTROL_SHA256 = "1de3e504243f47504a8d2dc713fe0ffa56bdc31838c67ea4369b937b642ef4ce"
+SPCTL_DENIAL = "rejected"
 UNIVERSAL_ARCHS = ("x86_64", "arm64")
 # Gatekeeper's online notarization-ticket lookup.
 TICKET_HOSTS = ("api.apple-cloudkit.com",)
@@ -478,7 +480,7 @@ def require_rejection(control: Path) -> None:
     result = assessment(control, "--type", "install")
     if (
         result.returncode != 3
-        or "rejected" not in result.output
+        or SPCTL_DENIAL not in result.output
         or NOTARIZED_SOURCE in result.output
     ):
         raise SigningError(
@@ -505,10 +507,7 @@ def independent_control(directory: Path) -> Path:
     # fixture. Never execute this file or include it in the published assets.
     path = directory / universal_name("2.8.78")
     data = public_bytes(f"https://github.com/talos-hq/clud/releases/download/2.8.78/{path.name}")
-    if (
-        hashlib.sha256(data).hexdigest()
-        != "1de3e504243f47504a8d2dc713fe0ffa56bdc31838c67ea4369b937b642ef4ce"
-    ):
+    if hashlib.sha256(data).hexdigest() != CONTROL_SHA256:
         raise SigningError("unexpected independent Gatekeeper control digest")
     path.write_bytes(data)
     path.chmod(0o755)
