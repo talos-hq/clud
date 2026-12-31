@@ -54,7 +54,30 @@ pub(crate) fn facts(session: bool) -> Facts {
         user_cap: sudo_grant::user_cap_from(
             std::env::var(sudo_grant::REMEMBER_ENV).ok().as_deref(),
         ),
+        leader_failed: false,
         over_the_shoulder: false,
+    }
+}
+
+/// Why the session leader did not take a request. Nothing was run.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Fallback {
+    #[error("remembering is off or unsupported here")]
+    Off,
+    #[error("there is no clud session")]
+    NoSession,
+    #[error("the socket directory is unusable: {0}")]
+    SocketDir(std::io::Error),
+    #[error("the session leader did not start: {0}")]
+    Start(std::io::Error),
+    #[error("the session leader could not open a password window")]
+    NoPrompt,
+}
+
+impl Fallback {
+    /// A session exists and should have been able to keep access.
+    pub(crate) fn leader_failed(&self) -> bool {
+        matches!(self, Self::SocketDir(_) | Self::Start(_) | Self::NoPrompt)
     }
 }
 
@@ -73,7 +96,7 @@ pub(crate) fn socket_name(session: Option<&str>) -> Option<String> {
 }
 
 fn socket_path() -> Option<PathBuf> {
-    let name = socket_name(std::env::var("CLUD_SESSION_ID").ok().as_deref())?;
+    let name = socket_name(crate::env::EnvKey::CludSessionId.var().ok().as_deref())?;
     Some(host::socket_dir().ok()?.join(name))
 }
 
@@ -122,22 +145,21 @@ pub(crate) enum Reply {
     Status(Option<GrantInfo>),
 }
 
-/// Run `options` through the session's leader. `None` means the leader did
-/// not handle the call (off, no session, no leader) and nothing was run.
-pub(crate) fn run(options: &SudoOptions) -> Option<i32> {
-    if !host::SUPPORTED {
-        return None;
+/// Run `options` through the session's leader. An error means the leader did
+/// not handle the call and nothing was run.
+pub(crate) fn run(options: &SudoOptions) -> Result<i32, Fallback> {
+    if !host::SUPPORTED || facts(true).picker_hidden() {
+        return Err(Fallback::Off);
     }
-    if facts(true).picker_hidden() {
-        return None;
-    }
-    let path = socket_path()?;
+    let name = socket_name(crate::env::EnvKey::CludSessionId.var().ok().as_deref())
+        .ok_or(Fallback::NoSession)?;
+    let path = host::socket_dir().map_err(Fallback::SocketDir)?.join(name);
     let stream = match host::connect(&path, Deadline::after(CONNECT_BUDGET)) {
         Ok(stream) => stream,
-        Err(error) if leader_is_missing(&error) => start_leader(&path)?,
+        Err(error) if leader_is_missing(&error) => start_leader(&path).map_err(Fallback::Start)?,
         Err(error) => {
             eprintln!("clud sudo: cannot connect to the session leader: {error}");
-            return Some(1);
+            return Ok(1);
         }
     };
     let request = Request::Run {
@@ -153,18 +175,18 @@ pub(crate) fn run(options: &SudoOptions) -> Option<i32> {
             if let Some(message) = message {
                 eprintln!("{message}");
             }
-            Some(code)
+            Ok(code)
         }
-        Ok(Reply::NoPrompt) => None,
+        Ok(Reply::NoPrompt) => Err(Fallback::NoPrompt),
         Ok(_) => {
             eprintln!("clud sudo: unexpected response from the session leader");
-            Some(1)
+            Ok(1)
         }
         Err(error) => {
             // The leader may have started the command. Falling back here
             // could execute the same command twice.
             eprintln!("clud sudo: session leader command outcome unavailable: {error}");
-            Some(1)
+            Ok(1)
         }
     }
 }
@@ -289,8 +311,8 @@ fn exchange(mut stream: host::Stream, request: &Request, stdio: bool) -> std::io
     Ok(serde_json::from_str(reply.trim_end())?)
 }
 
-fn start_leader(path: &Path) -> Option<host::Stream> {
-    let exe = std::env::current_exe().ok()?;
+fn start_leader(path: &Path) -> std::io::Result<host::Stream> {
+    let exe = std::env::current_exe()?;
     let mut argv = vec![
         exe.to_string_lossy().into_owned(),
         "sudo".to_owned(),
@@ -303,16 +325,16 @@ fn start_leader(path: &Path) -> Option<host::Stream> {
     ) {
         argv.remove(1);
     }
-    host::spawn_leader(&argv).ok()?;
+    host::spawn_leader(&argv)?;
     let deadline = Instant::now() + START_DEADLINE;
     let mut pause = Duration::from_millis(10);
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return None;
+            return Err(std::io::ErrorKind::TimedOut.into());
         }
         if let Ok(stream) = host::connect(path, Deadline::after(remaining.min(CONNECT_BUDGET))) {
-            return Some(stream);
+            return Ok(stream);
         }
         std::thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
         pause = (pause * 2).min(Duration::from_millis(200));

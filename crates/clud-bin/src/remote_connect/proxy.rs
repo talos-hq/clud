@@ -15,6 +15,7 @@ pub(crate) const HARNESS_ENV: &str = "CLUD_REMOTE_HARNESS";
 /// The loopback model endpoint of the session socket (`bridge.rs`), when the
 /// server offers one. Model requests go there instead of to the origin.
 const BRIDGE: &str = "CLUD_REMOTE_PROXY_BRIDGE";
+const SESSION_ID: &str = "CLUD_SESSION_ID";
 
 /// System-prompt guidance appended inside a `clud remote` Claude launch.
 pub(crate) const REMOTE_SESSION_DIRECTIVE: &str = "Remote session safety: load the bundled `clud-hermes-install` skill before installing, configuring, or troubleshooting Hermes. Never delete, wipe, reset, or overwrite existing user settings, credentials, or installations without an explicit user request.";
@@ -231,7 +232,22 @@ impl SessionProxy {
         let parent = Path::new(&config)
             .parent()
             .ok_or("invalid remote configuration directory")?;
-        Ok(self.environment(env, parent))
+        Ok(self.launch_environment(env, parent))
+    }
+
+    /// [`Self::environment`] for an agent clud launches inside the remote
+    /// shell. The scrub drops every `CLUD_*` key, including the id the launch
+    /// just gave the agent; without it `clud sudo` sees no session and offers
+    /// only "Just this once" (#3705).
+    fn launch_environment(
+        &self,
+        env: Vec<(String, String)>,
+        config: &Path,
+    ) -> Vec<(String, String)> {
+        let session = env.iter().find(|(key, _)| key == SESSION_ID).cloned();
+        let mut env = self.environment(env, config);
+        env.extend(session);
+        env
     }
 }
 
@@ -415,6 +431,30 @@ mod tests {
         assert!(!serde_json::to_string(&env).unwrap().contains("own-"));
         assert!(Path::new(&env["CLAUDE_CONFIG_DIR"]).starts_with(config.path()));
         assert_eq!(std::fs::read_dir(config.path()).unwrap().count(), 0);
+    }
+
+    /// #3705: `clud sudo` offers "This session" only to an agent that knows
+    /// its clud session, so the scrub must not take the launch's own id.
+    #[test]
+    fn a_launch_keeps_its_own_session_id_and_nothing_else_of_clud() {
+        let proxy = SessionProxy::new("https://clud.bot", BEARER, "m").unwrap();
+        let config = Path::new("/isolated");
+        let launch = || {
+            vec![
+                ("CLUD_SESSION_ID".into(), "clud-1-2-3".into()),
+                ("CLUD_UNSAFE_MODE".into(), "1".into()),
+            ]
+        };
+        let agent: BTreeMap<_, _> = proxy
+            .launch_environment(launch(), config)
+            .into_iter()
+            .collect();
+        assert_eq!(agent["CLUD_SESSION_ID"], "clud-1-2-3");
+        assert!(!agent.contains_key("CLUD_UNSAFE_MODE"));
+        // The operator's shell is not a clud launch: it must not inherit the
+        // id of whatever session started `clud remote`.
+        let shell: BTreeMap<_, _> = proxy.environment(launch(), config).into_iter().collect();
+        assert!(!shell.contains_key("CLUD_SESSION_ID"));
     }
 
     #[test]

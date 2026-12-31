@@ -162,6 +162,10 @@ descriptor passing and stays the parent of every `sudo`.
   one that does not parse limits everything to once.
   `CLUD_SUDO_REMEMBER_SECS=0` hides the picker; a positive value caps every
   grant at that many seconds. Outside a clud session only once is offered.
+  A launch inside `clud remote` keeps its `CLUD_SESSION_ID` through the proxy
+  scrub (`remote_connect/proxy.rs`), so `This session` is offered there (#3705).
+  When a session exists but its leader cannot take the request, clud prints the
+  cause, offers only once, and the dialog says so.
 - A grant ends at its deadline, on `clud sudo --forget` (this session) or
   `--forget --all` (every session of this user), when the clud session
   process that asked exits (the leader watches the `CLUD:<pid>` originator

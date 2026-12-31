@@ -945,12 +945,19 @@ pub fn run(options: &SudoOptions) -> i32 {
     if options.dry_run {
         return dry_run(options);
     }
-    if let Some(code) = super::sudo_cache::run(options) {
-        return code;
+    let fallback = match super::sudo_cache::run(options) {
+        Ok(code) => return code,
+        Err(fallback) => fallback,
+    };
+    if fallback.leader_failed() {
+        eprintln!("clud sudo: {fallback}; asking for this command only.");
     }
     // In-process: no leader holds a grant, so only "Just this once" is offered.
     let context = Context {
-        facts: super::sudo_cache::facts(false),
+        facts: super::sudo_grant::Facts {
+            leader_failed: fallback.leader_failed(),
+            ..super::sudo_cache::facts(false)
+        },
         ..Context::default()
     };
     match execute(options, &context).0 {

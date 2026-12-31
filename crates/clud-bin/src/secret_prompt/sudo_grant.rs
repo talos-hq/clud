@@ -31,8 +31,10 @@ pub(crate) const REMEMBER_ENV: &str = "CLUD_SUDO_REMEMBER_SECS";
 pub(crate) const WHY_POLICY: &str = "Limited by this computer's policy.";
 pub(crate) const WHY_NO_TICKET: &str =
     "Not available: this computer's sudo policy asks for the password every time.";
-pub(crate) const WHY_REMOTE: &str = "Not available for requests made through clud remote.";
+pub(crate) const WHY_REMOTE: &str = "Remote requests are limited to 4 hours.";
 pub(crate) const WHY_NO_SESSION: &str = "Not available outside a clud session.";
+pub(crate) const WHY_NO_LEADER: &str =
+    "Not available: clud could not start the process that keeps access for this session.";
 pub(crate) const WHY_OVER_THE_SHOULDER: &str =
     "Not available: UAC elevates to a different administrator account; only 'Just this once' is allowed.";
 pub(crate) const DOWNGRADED: &str =
@@ -253,6 +255,8 @@ pub(crate) struct Facts {
     pub remote: bool,
     /// A session leader exists to hold a grant.
     pub session: bool,
+    /// There is a clud session, but its leader could not take the request.
+    pub leader_failed: bool,
     /// `CLUD_SUDO_REMEMBER_SECS`: `Some(ZERO)` hides the picker; a positive
     /// value caps every grant.
     pub user_cap: Option<Duration>,
@@ -299,6 +303,9 @@ impl Facts {
         }
         if self.over_the_shoulder {
             return Some(WHY_OVER_THE_SHOULDER);
+        }
+        if self.leader_failed {
+            return Some(WHY_NO_LEADER);
         }
         if !self.session {
             return Some(WHY_NO_SESSION);
@@ -577,6 +584,18 @@ mod tests {
         assert!(picker[1..]
             .iter()
             .all(|option| option.why_disabled.as_deref() == Some(WHY_NO_SESSION)));
+    }
+
+    /// #3705: a session whose leader failed is not "outside a clud session".
+    #[test]
+    fn a_failed_leader_is_not_reported_as_a_missing_session() {
+        let failed = Facts {
+            leader_failed: true,
+            ..Facts::default()
+        };
+        assert_eq!(failed.why_disabled(Choice::Once), None);
+        assert_eq!(failed.why_disabled(Choice::Session), Some(WHY_NO_LEADER));
+        assert_eq!(failed.grant_length(Choice::Session), None);
     }
 
     #[test]
