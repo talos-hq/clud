@@ -277,7 +277,7 @@ impl UnifiedGatewayConfig {
             && self
                 .upstream_routing
                 .as_ref()
-                .is_some_and(|routing| routing.data_collection.as_deref() == Some("allow"));
+                .is_some_and(crate::route_plan::ProviderRouting::allows_training);
         crate::secret_redaction::policy::Policy::resolve(
             provider,
             model,

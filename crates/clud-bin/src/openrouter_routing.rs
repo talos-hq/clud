@@ -174,7 +174,7 @@ mod tests {
             only: Vec::new(),
             allow_fallbacks: true,
             zdr: true,
-            data_collection: Some("deny".to_string()),
+            data_collection: Some(crate::route_plan::DataCollection::Deny),
         };
         let body = policy_body(Some(r#"{"top_k":5}"#), &routing).unwrap();
         let value: Value = serde_json::from_str(&body).unwrap();

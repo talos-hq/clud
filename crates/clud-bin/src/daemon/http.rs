@@ -41,6 +41,7 @@ use crate::ctrl_c_track::{self, CtrlCEvent};
 use crate::launch_log::{self, LaunchRecord};
 use crate::session_registry::LiveSession;
 use crate::sync::{Deadline, DeadlineTcpStream, Mutex, WaitError};
+use crate::tool_run::ToolEventKind;
 
 mod transport;
 use transport::DashboardServer;
@@ -238,7 +239,7 @@ pub struct ToolCallEntry {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolEventIngest {
-    pub event: String,
+    pub event: ToolEventKind,
     pub id: String,
     pub name: String,
     pub start_time_ms: u64,
@@ -292,8 +293,8 @@ impl ToolTelemetryStore {
         let mut guard = self
             .inner
             .lock_for(Deadline::after(TELEMETRY_BUDGET), TELEMETRY_BUDGET)?;
-        match event.event.as_str() {
-            "start" => {
+        match event.event {
+            ToolEventKind::Start => {
                 if let Some(existing) = guard.entries.iter_mut().find(|entry| entry.id == event.id)
                 {
                     existing.name = event.name;
@@ -312,7 +313,7 @@ impl ToolTelemetryStore {
                     guard.entries.pop_front();
                 }
             }
-            "finish" => {
+            ToolEventKind::Finish => {
                 if let Some(existing) = guard.entries.iter_mut().find(|entry| entry.id == event.id)
                 {
                     existing.name = event.name;
@@ -334,7 +335,7 @@ impl ToolTelemetryStore {
                     guard.entries.pop_front();
                 }
             }
-            _ => {}
+            ToolEventKind::Other(_) => {}
         }
         Ok(())
     }

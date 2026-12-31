@@ -1571,11 +1571,8 @@ fn refuse_unproven_free_model(args: &args::Args, launch_target: backend::Resolve
     let source = args
         .resolved_model_selection
         .as_ref()
-        .and_then(|selection| selection.model_source)
-        .and_then(|source| serde_json::to_value(source).ok())
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| "unknown".to_string());
-    if let Some(notice) = clud::openrouter_free::price_notice(wire, &catalog, &source) {
+        .and_then(|selection| selection.model_source);
+    if let Some(notice) = clud::openrouter_free::price_notice(wire, &catalog, source) {
         eprintln!("{notice}");
     }
     // Free ids hit OpenRouter's caps mid-session, which Claude Code reports

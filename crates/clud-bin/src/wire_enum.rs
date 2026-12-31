@@ -159,6 +159,7 @@ mod tests {
         board_lease_state: crate::daemon::BoardLeaseState,
         api_event_kind: crate::daemon::api_sessions::ApiEventKind,
         gh_state: crate::loop_spec::GhState,
+        tool_event_kind: crate::tool_run::ToolEventKind,
         gh_broker_reply: crate::gh_broker::ReplyOutcome,
         crash_role: crate::crash_report::CrashRole,
         record_kind: crate::session_history::transcript::RecordKind,

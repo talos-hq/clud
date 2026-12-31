@@ -341,6 +341,14 @@ pub struct EffortPolicy {
     pub per_turn_capability: Option<String>,
 }
 
+/// Whether OpenRouter may route to providers that keep or train on prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataCollection {
+    Allow,
+    Deny,
+}
+
 /// OpenRouter's upstream routing object (`--provider-only`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderRouting {
@@ -349,7 +357,14 @@ pub struct ProviderRouting {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub zdr: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data_collection: Option<String>,
+    pub data_collection: Option<DataCollection>,
+}
+
+impl ProviderRouting {
+    /// The policy lets a provider train on prompts, so secrets need redaction.
+    pub(crate) fn allows_training(&self) -> bool {
+        self.data_collection == Some(DataCollection::Allow)
+    }
 }
 
 /// Whether a launch check is meaningful for a route, and why not when it is
@@ -1216,7 +1231,7 @@ pub fn resolve_with_catalog(
             plan.redact_secrets,
             provider_routing(plan)
                 .as_ref()
-                .is_some_and(|routing| routing.data_collection.as_deref() == Some("allow")),
+                .is_some_and(ProviderRouting::allows_training),
         ),
         timeout_ms: match backend {
             RouteBackend::Direct => DIRECT_TIMEOUT_MS.parse().ok(),
@@ -1602,7 +1617,7 @@ pub(crate) fn provider_routing(plan: &LaunchPlan) -> Option<ProviderRouting> {
         only: slugs.to_vec(),
         allow_fallbacks: slugs.is_empty(),
         zdr: plan.zdr,
-        data_collection: plan.no_data_collection.then(|| "deny".to_string()),
+        data_collection: plan.no_data_collection.then_some(DataCollection::Deny),
     })
 }
 

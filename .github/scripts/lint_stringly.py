@@ -22,7 +22,7 @@ Rules (AST-only):
           more quoted alternatives. The same names on ``str`` function
           parameters count too. A ``TypedDict`` describes wire text, so its
           fields stay ``str``. ``NewType("...Kind", str)`` is the same string.
-          So is any parameter typed ``SomeEnum | str``.
+          So is any parameter or field typed ``SomeEnum | str``.
   STR003  ``Enum.MEMBER.value`` / ``.name`` read on an enum class defined in the
           repo. Read ``.value`` only inside edge functions.
   STR004  ``Literal["a", "b", ...]`` with two or more string members.
@@ -232,9 +232,18 @@ def _is_struct(node: ast.ClassDef) -> bool:
 _STR_ANNOTATIONS = frozenset({"str", "str|None", "None|str"})
 
 
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
+_UNION_GENERICS = frozenset({"Union", "Optional"})
+
+
 def _union_names(ann: ast.expr) -> set[str | None]:
     if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
         return _union_names(ann.left) | _union_names(ann.right)
+    if isinstance(ann, ast.Subscript) and _name(ann.value) in _UNION_GENERICS:
+        parts = ann.slice.elts if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+        return {name for part in parts for name in _union_names(part)}
+    if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+        return _union_names(ast.parse(ann.value.strip(), mode="eval").body)
     return {_name(ann)}
 
 
@@ -436,6 +445,9 @@ class _Scanner(ast.NodeVisitor):
 
     def _struct_field(self, stmt: ast.stmt) -> None:
         if not (isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)):
+            return
+        if self._is_enum_or_str(stmt.annotation):
+            self._add(stmt, "STR002")
             return
         if not _is_str_annotation(stmt.annotation):
             return

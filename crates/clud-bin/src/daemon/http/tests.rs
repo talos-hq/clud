@@ -1159,7 +1159,7 @@ fn tool_telemetry_merges_start_finish_and_aggregates_recent_calls() {
     let now = 1_700_000_000_000;
     store
         .push_event(ToolEventIngest {
-            event: "start".to_string(),
+            event: ToolEventKind::Start,
             id: "call-1".to_string(),
             name: "hooks/check.py".to_string(),
             start_time_ms: now - 5_000,
@@ -1170,7 +1170,7 @@ fn tool_telemetry_merges_start_finish_and_aggregates_recent_calls() {
         .unwrap();
     store
         .push_event(ToolEventIngest {
-            event: "finish".to_string(),
+            event: ToolEventKind::Finish,
             id: "call-1".to_string(),
             name: "hooks/check.py".to_string(),
             start_time_ms: now - 5_000,
@@ -1181,7 +1181,7 @@ fn tool_telemetry_merges_start_finish_and_aggregates_recent_calls() {
         .unwrap();
     store
         .push_event(ToolEventIngest {
-            event: "finish".to_string(),
+            event: ToolEventKind::Finish,
             id: "call-2".to_string(),
             name: "tools/ok.py".to_string(),
             start_time_ms: now - 65_000,

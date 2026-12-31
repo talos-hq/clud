@@ -1009,6 +1009,17 @@ fn a_provider_only_pin_is_the_routes_upstream_routing() {
 }
 
 #[test]
+fn only_an_allow_policy_permits_training() {
+    for (policy, allowed) in [("allow", true), ("deny", false)] {
+        let routing: ProviderRouting = serde_json::from_value(serde_json::json!({
+            "only": [], "allow_fallbacks": true, "data_collection": policy
+        }))
+        .unwrap();
+        assert_eq!(routing.allows_training(), allowed, "{policy}");
+    }
+}
+
+#[test]
 fn openrouter_privacy_policy_survives_serialization() {
     let policy = serde_json::json!({
         "only": [], "allow_fallbacks": true, "zdr": true, "data_collection": "deny"
@@ -1025,7 +1036,7 @@ fn openrouter_privacy_flags_keep_fallbacks_until_a_provider_is_pinned() {
     let route = resolve(&plan, &Ambient::default());
     let routing = route.upstream_routing.unwrap();
     assert!(routing.zdr);
-    assert_eq!(routing.data_collection.as_deref(), Some("deny"));
+    assert_eq!(routing.data_collection, Some(DataCollection::Deny));
     assert!(routing.allow_fallbacks);
     plan.provider_only.push("parasail/fp8".to_string());
     let pinned = resolve(&plan, &Ambient::default())

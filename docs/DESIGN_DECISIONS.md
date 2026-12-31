@@ -9787,7 +9787,8 @@ keyed JSON reads outside `parse_*` (EDGE002), and findings hidden in the pyright
 baseline (BASE001). It fails rather than skipping a file it cannot read or parse.
 pyrighter enforces the type-aware half, including `reportUntypedObjectSignature`.
 In Rust, the Dylint covers struct fields, struct-like enum variants and function
-parameters whose name is a closed-set word or ends in one.
+parameters whose name is a closed-set word or ends in one, and functions so named
+that return `&'static str`.
 
 **Limits.** These are syntactic checks. They do not prove that a `parse_*`
 function only parses, that a string under an unusual name is free text, or that a

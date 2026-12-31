@@ -99,7 +99,7 @@ fn unified_gateway_injects_the_complete_openrouter_privacy_policy() {
         only: Vec::new(),
         allow_fallbacks: true,
         zdr: true,
-        data_collection: Some("deny".to_string()),
+        data_collection: Some(crate::route_plan::DataCollection::Deny),
     };
     let gateway =
         UnifiedGatewayConfig::new(None, false).with_upstream_routing(Some(policy.clone()));

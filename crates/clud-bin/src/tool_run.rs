@@ -1311,6 +1311,7 @@ fn build_child_env(cache_dir: &std::path::Path) -> Vec<(String, String)> {
 
 #[path = "tool_run_telemetry.rs"]
 mod tool_run_telemetry;
+pub use tool_run_telemetry::ToolEventKind;
 use tool_run_telemetry::{stderr_tail_200, ToolTelemetry};
 
 #[cfg(test)]
