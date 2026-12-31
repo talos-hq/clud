@@ -796,7 +796,7 @@ clud setup [OPTIONS] [PRODUCT]
 
 | Argument | Value | Default | Description |
 |---|---|---|---|
-| `PRODUCT` | `<PRODUCT>` |  | A product to install: hermes (hermes-slim) or talos. Equivalent to `clud install <product>`; a bare `clud setup` sets up clud itself. |
+| `PRODUCT` | `<PRODUCT>` |  | A product to install: hermes (official Nous Research Hermes Agent), hermes-slim (Hermes Slim, a separate product) or talos. Equivalent to `clud install <product>`; a bare `clud setup` sets up clud itself. |
 
 | Flag | Value | Default | Description |
 |---|---|---|---|
@@ -809,7 +809,7 @@ clud setup [OPTIONS] [PRODUCT]
 
 ### `clud install`
 
-Install another agent product (`hermes` = hermes-slim, `talos`) and offer to migrate clud's provider credentials into it (#2609). `clud setup <product>` is an exact alias. See docs/architecture/install-products.md
+Install another agent product (`hermes` = official Nous Research Hermes Agent, `hermes-slim`, `talos`) and offer to migrate clud's provider credentials into it (#2609). `clud setup <product>` is an exact alias. See docs/architecture/install-products.md
 
 ```text
 clud install [OPTIONS] <PRODUCT>
@@ -817,7 +817,7 @@ clud install [OPTIONS] <PRODUCT>
 
 | Argument | Value | Default | Description |
 |---|---|---|---|
-| `PRODUCT` | `<PRODUCT>` |  | Product to install: hermes (hermes-slim) or talos. Required. |
+| `PRODUCT` | `<PRODUCT>` |  | Product to install: hermes (official Nous Research Hermes Agent), hermes-slim (Hermes Slim, a separate product) or talos. Required. |
 
 | Flag | Value | Default | Description |
 |---|---|---|---|
@@ -825,9 +825,9 @@ clud install [OPTIONS] <PRODUCT>
 | `-y`, `--yes` | switch |  | Run without prompts (required without a terminal). Never migrates credentials on its own. |
 | `--dir` | `<DIR>` |  | Install directory; passed to the product's own installer. |
 | `--target` | `<PRODUCT_DIR>` |  | Existing install to configure; mutually exclusive with --dir. |
-| `--ref` | `<REFERENCE>` |  | Repository ref the product's bootstrap is fetched from. |
-| `--version` | `<VERSION>` |  | Product version, passed to the product's own installer. |
-| `--no-configure` | switch |  | Install and stop without the configure step. |
+| `--ref` | `<REFERENCE>` |  | Repository ref the product's bootstrap is fetched from. Not for hermes. |
+| `--version` | `<VERSION>` |  | Product version, passed to the product's own installer. Not for hermes. |
+| `--no-configure` | switch |  | Install and stop: skip clud's configure step and the setup wizard of hermes and hermes-slim. |
 | `--configure-only` | switch |  | Skip the install and only configure an existing product. |
 | `--migrate-credentials` | switch |  | Migrate clud's stored provider credentials without asking. |
 | `--migrate-provider` | `<ID>` (repeatable) |  | Copy only this provider (repeatable); implies credential migration. |

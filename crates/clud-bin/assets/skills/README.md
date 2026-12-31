@@ -92,8 +92,9 @@ every backend's skills dir on launch. `clud-loop` was retired once
   [computer-use.md](../../../../docs/architecture/computer-use.md).
 - [clud-hermes-install/](clud-hermes-install/SKILL.md) - Remote-only
   (`HarnessCapability::RemoteSession`), automatically invocable playbook for
-  installing, configuring, launching, and troubleshooting Hermes Agent /
-  Hermes Slim inside `clud remote` sessions: scrubs child-process proxy env
+  installing, configuring, launching, and troubleshooting official Nous
+  Research Hermes Agent inside `clud remote` sessions (Hermes Slim only when
+  the user names it, #3709): scrubs child-process proxy env
   vars and strictly forbids deleting, wiping, resetting, or overwriting
   existing user settings or credentials without an explicit user request.
   Deployed only when `SessionProxy::seed_agent_config` seeds an isolated

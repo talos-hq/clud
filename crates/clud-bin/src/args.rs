@@ -788,7 +788,8 @@ fn parse_setup_provider(value: &str) -> Result<crate::self_install::setup::Setup
 /// exact alias; a bare `clud setup` keeps setting up clud itself.
 #[derive(clap::Args, Debug, Clone)]
 pub struct InstallArgs {
-    /// Product to install: hermes (hermes-slim) or talos.
+    /// Product to install: hermes (official Nous Research Hermes Agent),
+    /// hermes-slim (Hermes Slim, a separate product) or talos.
     pub product: String,
     /// Print the resolved product, bootstrap and target, and change nothing.
     #[arg(long = "dry-run")]
@@ -803,13 +804,14 @@ pub struct InstallArgs {
     /// Existing install to configure; mutually exclusive with --dir.
     #[arg(long = "target")]
     pub product_dir: Option<std::path::PathBuf>,
-    /// Repository ref the product's bootstrap is fetched from.
+    /// Repository ref the product's bootstrap is fetched from. Not for hermes.
     #[arg(long = "ref")]
     pub reference: Option<String>,
-    /// Product version, passed to the product's own installer.
+    /// Product version, passed to the product's own installer. Not for hermes.
     #[arg(long)]
     pub version: Option<String>,
-    /// Install and stop without the configure step.
+    /// Install and stop: skip clud's configure step and the setup wizard of
+    /// hermes and hermes-slim.
     #[arg(long = "no-configure")]
     pub no_configure: bool,
     /// Skip the install and only configure an existing product.
@@ -990,7 +992,8 @@ pub struct OptimizeArgs {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct SetupArgs {
-    /// A product to install: hermes (hermes-slim) or talos. Equivalent to
+    /// A product to install: hermes (official Nous Research Hermes Agent),
+    /// hermes-slim (Hermes Slim, a separate product) or talos. Equivalent to
     /// `clud install <product>`; a bare `clud setup` sets up clud itself.
     pub product: Option<String>,
     /// Print every step and what is already in place; change nothing.
@@ -1681,8 +1684,8 @@ pub enum Command {
     /// --write-profile. Exits 0 on success, 2 for a refused request (no
     /// terminal without --yes, missing OpenRouter key), 1 on a failed step.
     Setup(Box<SetupArgs>),
-    /// Install another agent product (`hermes` = hermes-slim, `talos`) and offer
-    /// to migrate clud's provider credentials into it (#2609). `clud setup
+    /// Install another agent product (`hermes` = official Nous Research Hermes
+    /// Agent, `hermes-slim`, `talos`) and offer to migrate clud's provider credentials into it (#2609). `clud setup
     /// <product>` is an exact alias. See docs/architecture/install-products.md.
     Install(InstallArgs),
     /// Run the repo's declared `pr_checks.commands` in order and, when all

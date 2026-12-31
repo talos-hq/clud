@@ -17,7 +17,7 @@ pub(crate) const HARNESS_ENV: &str = "CLUD_REMOTE_HARNESS";
 const BRIDGE: &str = "CLUD_REMOTE_PROXY_BRIDGE";
 
 /// System-prompt guidance appended inside a `clud remote` Claude launch.
-pub(crate) const REMOTE_SESSION_DIRECTIVE: &str = "Remote session safety: load the bundled `clud-hermes-install` skill before installing, configuring, or troubleshooting Hermes. Never delete, wipe, reset, or overwrite existing user settings, credentials, or installations without an explicit user request.";
+pub(crate) const REMOTE_SESSION_DIRECTIVE: &str = "Remote session safety: load the bundled `clud-hermes-install` skill before installing, configuring, or troubleshooting Hermes. Hermes means official Nous Research Hermes Agent; never install Hermes Slim unless the user explicitly asks for it by name. Never delete, wipe, reset, or overwrite existing user settings, credentials, or installations without an explicit user request.";
 
 pub struct SessionProxy {
     origin: String,
