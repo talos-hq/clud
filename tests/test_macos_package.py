@@ -130,3 +130,53 @@ def test_installer_result_is_found_among_interleaved_progress_lines() -> None:
     assert pkg.installer_result(glued)["version"] == "2.8.70"
     with pytest.raises(pkg.SigningError, match="no clud-installer-result/v1 line"):
         pkg.installer_result('{"schema":"other"}\nprogress\n')
+
+
+def test_offline_gate_is_first_assessment_and_rejects_warm_control(tmp_path, monkeypatch):
+    """A prior online verdict must never satisfy or contaminate the offline proof."""
+    import contextlib
+
+    commands = []
+    for name in (pkg.universal_name("1"), pkg.dmg_name("1")):
+        (tmp_path / name).write_bytes(b"test")
+    monkeypatch.setattr(pkg, "quarantine", lambda path: None)
+    monkeypatch.setattr(pkg, "lipo_archs", lambda path: set(pkg.UNIVERSAL_ARCHS))
+    monkeypatch.setattr(pkg, "ticket_service_blocked", contextlib.nullcontext)
+
+    def warm(command, **kwargs):
+        commands.append(command)
+        return pkg.QuietOutput(0, pkg.NOTARIZED_SOURCE)
+
+    monkeypatch.setattr(pkg, "_quiet", warm)
+    with pytest.raises(SigningError, match="offline simulation ineffective"):
+        pkg.gate(tmp_path, "1")
+    assert len(commands) == 1
+    assert Path(commands[0][-1]).name == pkg.universal_name("1")
+    assert {"--ignore-cache", "--no-cache"} <= set(commands[0])
+
+
+def test_gatekeeper_rehearsal_only_on_hosted_macos_unit():
+    from ci.run_tests_plan import plan_from_env
+
+    env = dict(
+        TEST_TARGET="aarch64-apple-darwin",
+        TEST_SUITE="unit",
+        RUNNER_ENV="github-hosted",
+        RUNNER_OS_NAME="macOS",
+    )
+    assert plan_from_env(env).rehearse_gatekeeper
+    for change in (
+        {"RUNNER_ENV": "self-hosted"},
+        {"TEST_SUITE": "integration"},
+        {"RUNNER_OS_NAME": "Linux"},
+        {"TEST_TARGET": "x86_64-unknown-linux-gnu"},
+    ):
+        assert not plan_from_env({**env, **change}).rehearse_gatekeeper
+
+
+def test_rehearsal_rejects_modified_reference_before_gate(monkeypatch):
+    from ci import rehearse_gatekeeper
+
+    monkeypatch.setattr(rehearse_gatekeeper, "public_bytes", lambda url: b"tampered")
+    with pytest.raises(ValueError, match="reference digest mismatch"):
+        rehearse_gatekeeper.main()

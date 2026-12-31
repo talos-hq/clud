@@ -101,6 +101,11 @@ jobs:
           # shards skip the 117 MB apt install (#2054).
           native-window-runtime: ${{ fromJSON(steps.plan.outputs.plan).native_window_runtime }}
 
+      - name: Rehearse offline Gatekeeper on published macOS assets
+        if: ${{ fromJSON(steps.plan.outputs.plan).rehearse_gatekeeper }}
+        shell: bash
+        run: '"$VENV_PY" -m ci.rehearse_gatekeeper'
+
       - name: Download release wheel
         if: ${{ fromJSON(steps.plan.outputs.plan).is_wheel_smoke }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

@@ -7,7 +7,7 @@ A bare Mach-O cannot carry a notarization ticket (``stapler`` takes only
 Gatekeeper only when the Mac can reach Apple. The disk image fixes that:
 
 ``build --dist-dir dist --out-dir macos-installer --version X`` runs in Auto
-Release's ``package-macos`` job on a macOS runner, after ``notarize-macos``:
+Release's ``macos-release-attest`` job after wheel notarization:
 
 1. ``lipo`` the two signed, notarized thin ``clud`` executables from the macOS
    wheels into ``clud-X-universal-apple-darwin`` and prove the slices are
@@ -26,7 +26,7 @@ Release's ``package-macos`` job on a macOS runner, after ``notarize-macos``:
 3. Put the stapled app and ``READ ME if blocked.txt`` on ``clud-X-macos.dmg``
    (``hdiutil``), sign, notarize and staple the image.
 
-``gate --dir macos-installer --version X`` runs on both macOS architectures
+``gate --dir macos-installer --version X`` runs on the same hosted Mac
 with Apple's ticket service blocked (``/etc/hosts``) and the files
 quarantined as a browser would. A negative control proves the block works:
 the bare universal binary, which carries no ticket, must *not* assess as
@@ -323,7 +323,10 @@ def build_dmg(app: Path, output: Path, version: str, scratch: Path) -> None:
 
 
 def assess(target: Path, *args: str) -> str:
-    spctl_res = _quiet(["spctl", "--assess", *args, "-vv", str(target)], timeout=300)
+    spctl_res = _quiet(
+        ["spctl", "--assess", "--ignore-cache", "--no-cache", *args, "-vv", str(target)],
+        timeout=300,
+    )
     code, verdict = spctl_res.returncode, spctl_res.output
     print(f"spctl {target.name}: {verdict.strip()}")
     return verdict if code == 0 else ""
@@ -352,10 +355,8 @@ def build(dist_dir: Path, out_dir: Path, version: str, env: dict[str, str]) -> N
             codesign(dmg, signing.identity, keychain, runtime=False)
         submit_for_notarization(dmg, notary, dmg.name, _quiet_notary)
         staple(dmg)
-    if NOTARIZED_SOURCE not in assess(
-        dmg, "--type", "open", "--context", "context:primary-signature"
-    ):
-        raise SigningError(f"{dmg.name} does not assess as {NOTARIZED_SOURCE!r}")
+    # A live assessment here can prime Gatekeeper for the nested helper.
+    # The gate runs on this same Mac, so defer online assessment until last.
     for path in (universal, dmg):
         print(f"built: {path.name} ({path.stat().st_size} bytes)")
 
@@ -475,7 +476,7 @@ def gate(directory: Path, version: str) -> None:
             if NOTARIZED_SOURCE in assess(bare, "--type", "install"):
                 raise SigningError(
                     "offline simulation ineffective: the bare binary still "
-                    "assessed as notarized, so the ticket service was reached"
+                    "assessed as notarized (cached ticket or online lookup)"
                 )
             if NOTARIZED_SOURCE not in assess(
                 dmg, "--type", "open", "--context", "context:primary-signature"
@@ -500,6 +501,10 @@ def gate(directory: Path, version: str) -> None:
                 gate_mounted(mount, version, bare)
             finally:
                 _quiet(["hdiutil", "detach", "-force", str(mount)])
+    if NOTARIZED_SOURCE not in assess(
+        directory / dmg_name(version), "--type", "open", "--context", "context:primary-signature"
+    ):
+        raise SigningError(f"{dmg_name(version)} does not assess as {NOTARIZED_SOURCE!r}")
     print(f"offline Gatekeeper gate passed for {dmg_name(version)}")
 
 

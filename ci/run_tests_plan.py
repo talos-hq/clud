@@ -107,6 +107,7 @@ class RunTestsPlan:
     is_darling_unit: bool
     is_kvm_kernel: bool
     is_standard_bundle: bool
+    rehearse_gatekeeper: bool
     run_kitty_gui_smoke: bool
     install_glab: bool
     install_claude_code: bool
@@ -151,6 +152,12 @@ def compute_run_tests_plan(inp: RunTestsPlanInput) -> RunTestsPlan:
         is_darling_unit=is_darling_unit,
         is_kvm_kernel=is_kvm_kernel,
         is_standard_bundle=is_standard_bundle,
+        rehearse_gatekeeper=(
+            parsed_target is BuildTarget.MACOS_ARM64
+            and inp.suite is TestSuite.UNIT
+            and RunnerOs.from_wire(inp.runner_os) is RunnerOs.MACOS
+            and RunnerEnv.from_wire(inp.runner_env) is RunnerEnv.GITHUB_HOSTED
+        ),
         run_kitty_gui_smoke=run_kitty_gui_smoke,
         install_glab=install_glab,
         install_claude_code=install_claude_code,
