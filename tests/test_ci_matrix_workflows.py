@@ -358,6 +358,7 @@ def test_queue_cache_python_avoids_download_when_available(tmp_path: Path, avail
         "FORGE_TARGET": "x86_64-unknown-linux-gnu",
         "GITHUB_WORKSPACE": str(tmp_path),
         "LOG": str(log),
+        "BASH_ENV": "",  # clud's agent shells preload `set -u`; GitHub's do not
     }
     process.run([bash, "-ec", detect["run"]], check=True, env=_env.child_env(env))
     if available:
