@@ -1407,3 +1407,13 @@ def test_reusable_workflow_callers_grant_all_callee_permissions() -> None:
                         f"{caller_name}:{jid} grants {scope}={got} < {callee_name} needs {level}"
                     )
     assert errors == []
+
+
+def test_installer_matrix_tests_declare_yaml_in_clean_runner() -> None:
+    """The developer environment masks missing imports in catalog-unit (2.8.96)."""
+    workflow = yaml.safe_load(CI_YML.with_name("installer-check.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["catalog-unit"]["steps"]
+    script = next(step["run"] for step in steps if "tests/test_ci_matrix.py" in step.get("run", ""))
+    setup, invocation = script.split("python -m pytest", 1)
+    assert "tests/test_ci_matrix.py" in invocation
+    assert re.search(r"(?im)^python -m pip install .*\bpyyaml\b", setup)

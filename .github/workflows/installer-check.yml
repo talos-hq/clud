@@ -824,7 +824,7 @@ jobs:
           python-version: '3.11'
       - name: Unit tests
         run: |
-          python -m pip install pytest running-process
+          python -m pip install pytest==9.0.3 running-process==4.10.1 PyYAML==6.0.3
           python -m pytest -q \
             tests/test_installer_catalog.py \
             tests/test_installer_candidate_ci.py \
