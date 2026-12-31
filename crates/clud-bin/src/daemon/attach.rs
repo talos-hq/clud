@@ -323,6 +323,10 @@ pub(super) fn attach_to_session(
             return 1;
         }
     };
+    // Asked once, before any budget starts: a slow terminal's round trip must
+    // not count against the worker handshake (#3701).
+    let terminal =
+        matches!(session.kind, SessionKind::Pty).then(crate::graphics::detect_current_terminal);
     // The retry window decides whether another attempt may start; each attempt
     // gets its own I/O budget, so the final attempt after a rejected retry
     // still reaches the worker and reports its real answer (#3213 follow-up).
@@ -347,8 +351,6 @@ pub(super) fn attach_to_session(
                 return 1;
             }
         };
-        let terminal =
-            matches!(session.kind, SessionKind::Pty).then(crate::graphics::detect_current_terminal);
         let (rows, cols) = super::io_helpers::terminal_dimensions();
         let writer = match WorkerWriter::new(&stream) {
             Ok(writer) => Arc::new(writer),
@@ -358,7 +360,7 @@ pub(super) fn attach_to_session(
             }
         };
         let message = WorkerClientMessage::Attach {
-            terminal,
+            terminal: terminal.clone(),
             rows: Some(rows),
             cols: Some(cols),
         };

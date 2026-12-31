@@ -9689,3 +9689,21 @@ An empty skill is damaged; nonempty unmarked files remain user-owned. As with
 previous global sync, the launching binary supplies its matching managed
 assets even on downgrade: mixing newer workflow instructions with an older
 runtime is less predictable than refreshing on a version switch.
+
+## DD-260: clud installs its own pinned `uv` when the MCP bridge needs one (#3701)
+
+**Context.** DD-250 builds the native bridge venv with `uv`, but nothing
+installed `uv`. Every `connect.sh` / `install.sh` user without it launched with
+no `mcp__clud__*` tools and a note asking them to install it by hand.
+
+**Decision.** `uv_install.rs` downloads the `uv` release pinned in
+`shim_uv.rs`, checks its SHA-256, runs `uv --version`, then renames it into
+`~/.clud/state/uv/<version>/`, where `discover_uv` already looked. PATH is not
+changed and a `uv` on PATH still wins. A launch does this only when stderr is a
+terminal, the same condition as the note; `clud mcp serve` always does. A
+failure is remembered for an hour, so an offline host does not wait for the
+connect timeout on every launch.
+
+**Why not `curl | sh` from astral.sh?** It is unpinned and edits shell
+profiles. **Why not embed `uv`?** It would add some 45 MB to every binary for a
+tool most hosts already have.

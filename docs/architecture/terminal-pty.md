@@ -69,6 +69,10 @@ PTY → reader thread
   `should_answer_cursor_queries` (`session.rs:1084`) is true: on Windows, when
   stdin is not an interactive console. With a real console the real terminal
   answers, and a stub would be a second, wrong reply.
+- `graphics::detect_current_terminal` asks the user's terminal its own
+  questions before the pump starts. DA1 goes last, and echo stays off until
+  its reply arrives (2 s at most), so a slow link's reply is never echoed as
+  `^[[?1;2c` or typed into the child (#3701, `platform/unix/terminal_probe.rs`).
 - `OscTitleStripper` lives in `console_title_osc.rs:3`; `CodexLfNormalizer`
   in `codex_lf.rs:24`; the compositor writer in `session_output.rs:38`.
 - Daemon attach relays output through the same tracker and stripper

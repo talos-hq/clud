@@ -5,8 +5,9 @@
 //! A wheel install ships the bridge next to the `clud` binary, so the venv's
 //! `python` beside the running executable can import it. A native install
 //! (`install.sh`) has no such sibling: it runs the sources embedded in this
-//! binary from a persistent venv that `uv` builds once, and registers nothing
-//! only when `uv` is absent too.
+//! binary from a persistent venv that `uv` builds once. A host without `uv`
+//! gets clud's pinned one first (`uv_install`, #3701); the bridge is left out
+//! only when that fails too.
 //!
 //! The registered command is that venv's `python`, never a resident `uv run`:
 //! every agent session keeps its bridge alive for hours, and a live `uv run`
@@ -339,6 +340,16 @@ fn native_server(
     native_server_with(exe_dir, path_env, state_root, dry_run, materialize_venv)
 }
 
+/// Installs clud's pinned `uv` on a host that has none (#3701). Only a launch
+/// at a terminal does: a user is there to see the progress, and a scripted
+/// run never starts a download nobody asked for.
+fn install_uv(state_root: &Path, dry_run: bool) -> Option<PathBuf> {
+    use std::io::IsTerminal;
+    (!dry_run && std::io::stderr().is_terminal())
+        .then(|| crate::uv_install::ensure(state_root))
+        .flatten()
+}
+
 /// [`native_server`] with the venv builder injected, so tests never run `uv`.
 fn native_server_with(
     exe_dir: &Path,
@@ -352,7 +363,8 @@ fn native_server_with(
     let uv = if ready {
         None
     } else {
-        Some(crate::shim_uv::discover_uv(path_env, state_root)?)
+        let found = crate::shim_uv::discover_uv(path_env, state_root);
+        Some(found.or_else(|| install_uv(state_root, dry_run))?)
     };
     let package_root = if dry_run {
         bridge_package_root(state_root)

@@ -456,6 +456,9 @@ Console and terminal:
   paste, cursor), so the session can undo exactly those after Ctrl+C kills it
   (#1704, DD-147). See
   [session-lifecycle.md](../../../docs/architecture/session-lifecycle.md#terminal-restore).
+- `uv_install.rs` - downloads the pinned, SHA-256-verified `uv` into
+  `~/.clud/state/uv/<version>/` when the MCP bridge needs one and the host has
+  none (#3701, DD-260).
 - `terminal_queries.rs` - `TerminalQueryScanner`, the stub replies to a
   child's terminal queries when no real terminal answers, shared by the local
   pump and the daemon worker and resumable across PTY reads (#1310, #1347,
