@@ -128,6 +128,7 @@ class RunnerEnv(Enum):
 
     SELF_HOSTED = "self-hosted"
     HOSTED = "hosted"
+    GITHUB_HOSTED = "github-hosted"
     OTHER = ""
 
     # stringly: edge

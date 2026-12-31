@@ -155,8 +155,8 @@ def compute_run_tests_plan(inp: RunTestsPlanInput) -> RunTestsPlan:
         rehearse_gatekeeper=(
             parsed_target is BuildTarget.MACOS_ARM64
             and inp.suite is TestSuite.UNIT
-            and inp.runner_os == "macOS"
-            and inp.runner_env == "github-hosted"
+            and RunnerOs.from_wire(inp.runner_os) is RunnerOs.MACOS
+            and RunnerEnv.from_wire(inp.runner_env) is RunnerEnv.GITHUB_HOSTED
         ),
         run_kitty_gui_smoke=run_kitty_gui_smoke,
         install_glab=install_glab,
