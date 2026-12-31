@@ -691,6 +691,13 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
             return 1
     if args.profile == "release" and not args.target.endswith("-linux-gnu"):
         staged.extend(collect_debuginfo(args.target, profile, env=env))
+    if is_release and args.target.endswith("-apple-darwin"):
+        from ci.symbols import strip_macos_wheel
+
+        if not staged:
+            raise RuntimeError(f"missing dSYM for {args.target}")
+        for wheel in wheels:
+            strip_macos_wheel(wheel, staged[0])
     if staged and args.target.endswith("-linux-gnu"):
         # #1016: publish which binary this sidecar belongs to. Read from the
         # final wheel -- the shipped bytes -- in the same job that staged the

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import tomllib
 
-from ci import build_ids, process, symbols
+from ci import build_ids, process, release_payload, symbols
 from ci.platforms import IS_LINUX
 from ci.symbols import ElfTools
 
@@ -99,6 +99,9 @@ def test_split_wheel_moves_dwarf_into_the_sidecar(tmp_path: Path) -> None:
     assert ".debug_info" in _sections(staged)
     assert ".symtab" in _sections(staged)
     assert build_ids.read_gnu_build_id(staged.read_bytes()) == build_id
+    release_payload.check_split(wheel, staged)
+    with pytest.raises(ValueError, match="matching GNU build IDs"):
+        release_payload.check_split(wheel, source)
 
     with zipfile.ZipFile(wheel) as archive:
         for name in ("clud", "clud-shim"):
@@ -107,8 +110,8 @@ def test_split_wheel_moves_dwarf_into_the_sidecar(tmp_path: Path) -> None:
             sections = _sections(shipped)
             assert ".debug_" not in sections, name
             assert (".gnu_debuglink" in sections) == (name == "clud"), name
+            assert ".symtab" not in sections, name
             if name == "clud":
-                assert ".symtab" not in sections
                 assert ".dynsym" in sections
                 assert build_ids.read_gnu_build_id(shipped.read_bytes()) == build_id
             assert (archive.getinfo(f"clud-1.0.data/scripts/{name}").external_attr >> 16) & 0o111
@@ -186,3 +189,30 @@ def test_collect_native_stages_pdb_and_dsym(tmp_path: Path) -> None:
     )
     assert symbols.collect_native("x86_64-apple-darwin", target_dir, "release", out) is None
     assert symbols.collect_native("x86_64-unknown-linux-gnu", target_dir, "release", out) is None
+
+
+def test_macos_stripping_requires_matching_dsym(tmp_path: Path, monkeypatch) -> None:
+    import struct
+
+    def macho(uuid: bytes) -> bytes:
+        header = struct.pack("<8I", 0xFEEDFACF, 0x01000007, 3, 2, 1, 24, 0, 0)
+        return header + struct.pack("<II", 0x1B, 24) + uuid
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr(symbols, "_run", calls.append)
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    wheel = tmp_path / "clud.whl"
+    dsym = tmp_path / "clud.dSYM"
+    dwarf = dsym / "Contents" / "Resources" / "DWARF" / "clud"
+    dwarf.parent.mkdir(parents=True)
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("clud-1.data/scripts/clud", macho(b"a" * 16))
+        archive.writestr("clud-1.data/scripts/clud-webterm", macho(b"b" * 16))
+        archive.writestr("clud-1.dist-info/RECORD", "")
+    dwarf.write_bytes(macho(b"c" * 16))
+    with pytest.raises(RuntimeError, match="UUID"):
+        symbols.strip_macos_wheel(wheel, dsym)
+    calls.clear()
+    dwarf.write_bytes(macho(b"a" * 16))
+    symbols.strip_macos_wheel(wheel, dsym)
+    assert [cmd[:2] for cmd in calls] == [["llvm-strip", "-x"]] * 2

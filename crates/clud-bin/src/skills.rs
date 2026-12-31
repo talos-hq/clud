@@ -433,6 +433,12 @@ pub const BUNDLED_SKILLS: &[BundledSkill] = &[
         invocation_policy: InvocationPolicy::AutoDiscoverable,
     },
     BundledSkill {
+        name: "clud-release-preflight",
+        skill_md: include_str!("../assets/skills/clud-release-preflight/SKILL.md"),
+        required_capabilities: &[],
+        invocation_policy: InvocationPolicy::AutoDiscoverable,
+    },
+    BundledSkill {
         name: "clud-tag-release",
         skill_md: include_str!("../assets/skills/clud-tag-release/SKILL.md"),
         required_capabilities: &[],

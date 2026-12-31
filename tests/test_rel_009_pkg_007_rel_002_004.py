@@ -281,6 +281,16 @@ def test_dist_symbols_gate_rejects_embedded_elf_and_macho_debug_sections(
     assert any("__DWARF" in err for err in mac_errors)
 
 
+def test_dist_gate_rejects_static_symbols_but_keeps_dynamic_links(tmp_path: Path) -> None:
+    wheel = tmp_path / "clud.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("clud", _elf64_with_sections([".symtab", ".dynsym"]))
+        archive.writestr("shim", _elf64_with_sections([".dynsym", ".gnu_debuglink"]))
+    errors = check_dist_symbols.check_wheel(wheel)
+    assert len(errors) == 1
+    assert ".symtab" in errors[0]
+
+
 def test_dist_symbols_gate_accepts_clean_wheels_and_sdist(tmp_path: Path) -> None:
     linux_whl = tmp_path / "clud-2.8.86-py3-none-manylinux_2_17_x86_64.whl"
     with zipfile.ZipFile(linux_whl, "w") as archive:
@@ -414,3 +424,11 @@ def test_workflows_wire_rel_009_pkg_007_and_rel_004_gates() -> None:
     assert "python -m ci.release_manifest write" in release_wf
     assert "python -m ci.release_manifest verify" in release_wf
     assert "retention-days: 7" in release_wf
+
+
+@pytest.mark.parametrize("locals_count", [0, 20])
+def test_macho_local_symbols_excluded_but_exports_allowed(locals_count: int) -> None:
+    header = struct.pack("<8I", 0xFEEDFACF, 0x01000007, 3, 2, 1, 80, 0, 0)
+    command = struct.pack("<20I", 0xB, 80, 0, locals_count, locals_count, 2, *([0] * 14))
+    errors = check_dist_symbols.macho_debug_sections(header + command)
+    assert bool(errors) == bool(locals_count)

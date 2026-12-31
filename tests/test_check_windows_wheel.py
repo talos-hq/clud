@@ -345,3 +345,14 @@ def test_release_rejects_long_coff_debug_section_names(tmp_path: Path):
     errors = check_no_debug_symbols(wheel)
     assert len(errors) == 1
     assert ".debug_info" in errors[0]
+
+
+def test_release_rejects_embedded_coff_symbols(tmp_path: Path) -> None:
+    data = bytearray(_make_pe_with_imports(["KERNEL32.dll"]))
+    coff = struct.unpack_from("<I", data, 0x3C)[0] + 4
+    struct.pack_into("<II", data, coff + 8, len(data), 1)
+    data.extend(bytes(18) + struct.pack("<I", 4))
+    wheel = tmp_path / "clud-2.8.92-py3-none-win_amd64.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("clud.data/scripts/clud.exe", data)
+    assert any("COFF" in error for error in check_no_debug_symbols(wheel))

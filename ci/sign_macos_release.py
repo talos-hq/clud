@@ -105,6 +105,7 @@ MACHO_MAGICS = frozenset(
 MH_MAGIC_64 = b"\xcf\xfa\xed\xfe"
 MACH_HEADER_64_SIZE = 32
 LC_CODE_SIGNATURE = 0x1D
+LC_UUID = 0x1B
 # Code signing blobs are big-endian (xnu osfmk/kern/cs_blobs.h).
 CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
 CSMAGIC_CODEDIRECTORY = 0xFADE0C02
@@ -317,21 +318,38 @@ def wheel_machos(wheel: Path) -> StrBytesMap:
     return StrBytesMap({name: data for name, data in members.items() if is_macho(data)})
 
 
-def code_signature(data: bytes) -> bytes | None:
-    """The LC_CODE_SIGNATURE SuperBlob of a thin 64-bit Mach-O, or None."""
-    if data[:4] != MH_MAGIC_64:
+def _load_command(data: bytes, kind: int) -> bytes | None:
+    """Read one load command from a thin 64-bit Mach-O."""
+    if data[:4] != MH_MAGIC_64 or len(data) < MACH_HEADER_64_SIZE:
         raise SigningError("expected a thin 64-bit Mach-O (clud ships one triple per wheel)")
     (ncmds,) = struct.unpack_from("<I", data, 16)
     offset = MACH_HEADER_64_SIZE
     for _ in range(ncmds):
+        if offset + 8 > len(data):
+            raise SigningError("truncated Mach-O load command")
         cmd, cmdsize = struct.unpack_from("<II", data, offset)
-        if cmd == LC_CODE_SIGNATURE:
-            dataoff, datasize = struct.unpack_from("<II", data, offset + 8)
-            return data[dataoff : dataoff + datasize]
-        if cmdsize <= 0:
+        if cmdsize < 8 or offset + cmdsize > len(data):
             raise SigningError("malformed Mach-O load command")
+        if cmd == kind:
+            return data[offset : offset + cmdsize]
         offset += cmdsize
     return None
+
+
+def macho_uuid(data: bytes) -> bytes:
+    command = _load_command(data, LC_UUID)
+    if command is None or len(command) != 24:
+        raise SigningError("missing or malformed Mach-O UUID")
+    return command[8:]
+
+
+def code_signature(data: bytes) -> bytes | None:
+    """The LC_CODE_SIGNATURE SuperBlob of a thin 64-bit Mach-O, or None."""
+    command = _load_command(data, LC_CODE_SIGNATURE)
+    if command is None:
+        return None
+    dataoff, datasize = struct.unpack_from("<II", command, 8)
+    return data[dataoff : dataoff + datasize]
 
 
 def signature_blobs(superblob: bytes) -> IntBytesMap:

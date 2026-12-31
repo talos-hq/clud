@@ -18,6 +18,11 @@ bump. The gates, retry behavior and operator recovery are owned by
 [CI architecture](https://github.com/talos-hq/clud/blob/main/docs/architecture/ci.md#automatic-version-tags-2764).
 Other repositories with tag-triggered releases can use the manual fallback below.
 
+Before landing a clud version bump, use `clud-release-preflight` to run the
+release tests and measure the committed candidate locally. On a failed run,
+use it to reproduce the first failing gate before considering another tag.
+For an already running release, observe its existing run.
+
 ## Inspect clud's normal path
 
 1. Read the workspace version and matching `pyproject.toml` project version.

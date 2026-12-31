@@ -411,6 +411,7 @@ fn bundled_includes_all_known_skills() {
         "clud-review",
         "clud-step-back",
         "clud-ci-sentinel",
+        "clud-release-preflight",
         "clud-tag-release",
         "clud-docker-rust-app-dev",
         "clud-windows-trash",
@@ -1524,7 +1525,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         spec.skills_dir(home.path()),
         home.path().join(".gemini/config/skills")
     );
-    assert_eq!(first.installed.len(), 28);
+    assert_eq!(first.installed.len(), 29);
     assert!(first.refreshed.is_empty());
     assert!(!home.path().join(".gemini/config/skills.json").exists());
 
@@ -1576,7 +1577,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         .expect("antigravity target active");
     assert!(second.installed.is_empty());
     assert!(second.refreshed.is_empty());
-    assert_eq!(second.skipped_existing.len(), 28);
+    assert_eq!(second.skipped_existing.len(), 29);
 }
 
 #[test]
@@ -1680,7 +1681,7 @@ fn antigravity_preserves_user_owned_and_custom_skills_and_sweeps_retired() {
         .unwrap()
         .expect("antigravity active via .gemini/config");
 
-    assert_eq!(report.installed.len(), 27);
+    assert_eq!(report.installed.len(), 28);
     assert_eq!(report.skipped_existing, vec!["clud-git"]);
     assert_eq!(report.user_owned_diverged, vec!["clud-git"]);
     assert_eq!(
@@ -1713,9 +1714,9 @@ fn ensure_installed_at_populates_claude_codex_and_antigravity_with_capability_fi
             .installed
             .len()
     };
-    assert_eq!(count_for(SkillTarget::Claude), 39);
-    assert_eq!(count_for(SkillTarget::Codex), 30);
-    assert_eq!(count_for(SkillTarget::Antigravity), 28);
+    assert_eq!(count_for(SkillTarget::Claude), 40);
+    assert_eq!(count_for(SkillTarget::Codex), 31);
+    assert_eq!(count_for(SkillTarget::Antigravity), 29);
 
     assert!(home.path().join(".claude/skills/grind/SKILL.md").is_file());
     assert!(home.path().join(".claude/skills/do/SKILL.md").is_file());
@@ -2178,7 +2179,11 @@ fn relaxed_merge_rules_codified_in_fix_quick_and_git_skills() {
 /// fixer subagents, and Relaxed Merge Rules.
 #[test]
 fn clud_tag_release_and_grind_land_break_slow_retry_and_flake_loops() {
+    let preflight = flattened("clud-release-preflight");
+    assert!(preflight.contains("python -m ci.release_payload"));
+    assert!(preflight.contains("tests/test_symbols.py"));
     let tag_release = flattened("clud-tag-release");
+    assert!(tag_release.contains("clud-release-preflight"));
     for required in [
         "## Breaking Slow-Release Retry Loops",
         "gh run rerun --failed",
