@@ -81,6 +81,31 @@ fn clud_worktrees_and_repo_directories_are_not_artifacts() {
 }
 
 #[test]
+fn an_image_is_not_an_artifact_to_read_in_ranges() {
+    // `Read` shows an image as a picture: `offset`/`limit` do not apply, and
+    // its cost follows its dimensions, not its bytes on disk.
+    for name in [
+        "bar.png", "bar.jpg", "bar.jpeg", "bar.gif", "bar.webp", "BAR.PNG",
+    ] {
+        assert!(
+            !is_agent_artifact(&scratchpad_digest().with_file_name(name)),
+            "{name} in a scratchpad must be readable"
+        );
+        assert!(
+            !is_agent_artifact(&spill("/home/niteris").with_file_name(name)),
+            "{name} in tool-results must be readable"
+        );
+    }
+    // Text stays guarded: SVG is markup, and only the extension counts.
+    for name in ["chart.svg", "bar.png.txt", "png"] {
+        assert!(
+            is_agent_artifact(&scratchpad_digest().with_file_name(name)),
+            "{name} is text and stays guarded"
+        );
+    }
+}
+
+#[test]
 fn only_a_whole_file_read_is_guarded() {
     assert!(!is_ranged(Some(&json!({"file_path": "/a/b.txt"}))));
     assert!(is_ranged(Some(

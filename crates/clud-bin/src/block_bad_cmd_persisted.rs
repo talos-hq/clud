@@ -162,8 +162,12 @@ pub(super) fn is_session_artifact(path: &Path) -> bool {
 }
 
 /// Any harness artifact whose whole-file read re-injects a large output.
+///
+/// An image is not one: `Read` shows it as a picture, so there is no range to
+/// ask for. Repeated views have their own budget (`block_bad_cmd_imgview`).
 pub(super) fn is_agent_artifact(path: &Path) -> bool {
-    is_persisted_output(path) || is_session_artifact(path)
+    !super::block_bad_cmd_imgview::is_image(path)
+        && (is_persisted_output(path) || is_session_artifact(path))
 }
 
 fn guarded_len(path: &Path) -> Option<u64> {
