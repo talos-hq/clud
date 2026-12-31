@@ -607,3 +607,40 @@ def test_hosted_macos_arm_runs_only_on_ci_macos_pr_or_nightly_or_non_release_dis
     # Push / merge_group never acquire hosted macos-15.
     assert not resolve_hosted_macos_arm("push", "")
     assert not resolve_hosted_macos_arm("merge_group", "")
+
+
+def test_no_runner_also_fails_the_coverage_aggregate() -> None:
+    """Run 52966812366 reports an abandoned runner and its dependent coverage check."""
+    scope = "Verify promoted public bytes"
+    parent = f"{scope} on all host platforms and guests"
+    mac = {
+        "id": 1,
+        "name": f"{parent} / Public released native install on macos-15",
+        "conclusion": "cancelled",
+        "runner_name": "",
+        "steps": [],
+    }
+    coverage = {
+        "name": f"{parent} / Installer acceptance aggregate",
+        "runner_name": "GitHub Actions 2",
+        "conclusion": "failure",
+        "steps": [{"name": "Reject missing, skipped, or failed coverage", "conclusion": "failure"}],
+    }
+    for jobs in ([coverage, mac], [mac, coverage]):
+        diag = retry_mod.classify_jobs(jobs, scope_prefix=scope)
+        assert retry_mod.decide_retry(diag, attempt=1).should_retry
+        assert retry_mod.decide_retry(diag, attempt=2).should_rollback
+
+    unrelated = {**mac, "name": f"{scope} elsewhere / Public released native install on macos-15"}
+    failure = {**coverage, "steps": [{"name": "Download evidence", "conclusion": "failure"}]}
+    started = {**mac, "runner_name": "hosted"}
+    for jobs in (
+        [coverage],
+        [coverage, unrelated],
+        [coverage, started],
+        [mac, failure],
+        [mac, coverage, failure],
+    ):
+        assert retry_mod.decide_retry(
+            retry_mod.classify_jobs(jobs, scope_prefix=scope), attempt=1
+        ).should_rollback
