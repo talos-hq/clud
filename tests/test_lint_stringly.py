@@ -177,7 +177,7 @@ def test_edge001_rejects_marked_predicates(lint_stringly: ModuleType) -> None:
 def is_fast(raw: str) -> bool:
     return raw == "fast"
 
-# stringly: edge
+# pyrighter: edge
 def unannotated(raw: str): ...
 
 def parse_flag(raw: str) -> bool:
@@ -196,6 +196,69 @@ def parse_issue(doc: JsonObject) -> Issue:
     return Issue(doc.text("title"))
 """
     assert [(h.line, h.rule) for h in lint_stringly.scan_text(src)] == [(3, "EDGE002")]
+
+
+def test_str006_detects_closed_sets_spelled_as_constants(lint_stringly: ModuleType) -> None:
+    src = """
+CAT_OK = "ok"
+CAT_BAD = "bad"
+SOLO = "solo"
+DONE = frozenset({"merged", "closed"})
+# stringly-ok: file names, an open vocabulary
+FILES = {"lint", "test"}
+
+def check(raw: str) -> bool:
+    return raw == CAT_BAD or raw == SOLO or raw in DONE or raw in FILES
+"""
+    hits = lint_stringly.scan_text(src)
+    assert [(h.line, h.rule) for h in hits] == [(10, "STR006"), (10, "STR006")]
+
+
+def test_str006_follows_imported_constants(lint_stringly: ModuleType) -> None:
+    shared = lint_stringly.StringConstants(frozenset({"CAT_BAD"}), frozenset({"DONE"}))
+    used = "def f(raw: str) -> bool:\n    return raw == CAT_BAD or raw in DONE\n"
+    imported = "from models import CAT_BAD, DONE\n" + used
+    assert len(lint_stringly.scan_text(imported, shared=shared)) == 2
+    assert not lint_stringly.scan_text(used, shared=shared)
+
+
+def test_str002_newtype_and_wire_typed_dicts(lint_stringly: ModuleType) -> None:
+    src = """
+KindText = NewType("KindText", str)
+Title = NewType("Title", str)
+
+class Row(TypedDict):
+    backend: str
+
+class Choice(NamedTuple):
+    backend: str
+"""
+    assert [(h.line, h.rule) for h in lint_stringly.scan_text(src)] == [
+        (2, "STR002"),
+        (9, "STR002"),
+    ]
+
+
+def test_dict002_detects_dict_like_wrappers(lint_stringly: ModuleType) -> None:
+    src = """
+class Bag:
+    def get(self, key: str, default: object = None) -> object: ...
+    def __getitem__(self, key: str) -> object: ...
+
+class Cache:
+    def get(self, key: CacheKey) -> object: ...
+"""
+    hits = lint_stringly.scan_text(src)
+    assert [(h.line, h.rule) for h in hits] == [(3, "DICT002"), (4, "DICT002")]
+
+
+def test_unreadable_tree_fails_instead_of_passing(
+    lint_stringly: ModuleType, tmp_path: Path
+) -> None:
+    with pytest.raises(RuntimeError, match="nothing was checked"):
+        lint_stringly.tracked_python(tmp_path)
+    with pytest.raises(SyntaxError):
+        lint_stringly.scan_text("def broken(:")
 
 
 def test_scope_covers_every_production_tree(lint_stringly: ModuleType) -> None:

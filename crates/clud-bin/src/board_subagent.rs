@@ -17,11 +17,7 @@
 
 use serde_json::{json, Value};
 
-/// Harness event fired when a Claude Code subagent starts.
-pub const SUBAGENT_START_EVENT: &str = "SubagentStart";
-
-/// Harness event fired when a Claude Code subagent finishes.
-pub const SUBAGENT_STOP_EVENT: &str = "SubagentStop";
+use crate::hook_event::HookEvent;
 
 /// Longest slice of the harness's agent id kept in the board id.
 const AGENT_ID_CHARS: usize = 8;
@@ -258,7 +254,7 @@ fn build_output(parsed: &SubagentPayload, parent: &str, conflicts: &[Value]) -> 
     };
     json!({
         "hookSpecificOutput": {
-            "hookEventName": SUBAGENT_START_EVENT,
+            "hookEventName": HookEvent::SubagentStart.wire(),
             "additionalContext": additional,
         }
     })
@@ -294,7 +290,7 @@ mod tests {
         let out = output_for(stdin, "main-7").unwrap();
         assert_eq!(
             out["hookSpecificOutput"]["hookEventName"],
-            SUBAGENT_START_EVENT
+            HookEvent::SubagentStart.wire()
         );
         let ctx = out["hookSpecificOutput"]["additionalContext"]
             .as_str()
@@ -344,7 +340,7 @@ mod tests {
 
     fn additional(agent_type: &str) -> String {
         let stdin = json!({
-            "hook_event_name": SUBAGENT_START_EVENT,
+            "hook_event_name": HookEvent::SubagentStart.wire(),
             "agent_id": "abcdef0123",
             "agent_type": agent_type,
             "cwd": "/repo",

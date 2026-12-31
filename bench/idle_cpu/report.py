@@ -6,23 +6,18 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import NewType, TypedDict
+from typing import TypedDict
 
 CPU_MARGIN = 0.20
 EVENT_LINE_SLACK = 1
-
-
-#: Wire names of :class:`BenchMode` and :class:`ProcessRole`.
-BenchModeText = NewType("BenchModeText", str)
-ProcessRoleText = NewType("ProcessRoleText", str)
 
 
 class BenchMode(Enum):
     DAEMON = "daemon"
     PTY = "pty"
 
-    def to_wire(self) -> BenchModeText:
-        return BenchModeText(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 class ProcessRole(Enum):
@@ -33,8 +28,8 @@ class ProcessRole(Enum):
     PTY_BACKEND = "pty-backend"
     PTY_HELPER = "pty-helper"
 
-    def to_wire(self) -> ProcessRoleText:
-        return ProcessRoleText(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 @dataclass(frozen=True)
@@ -47,7 +42,7 @@ class ProcessSample:
 
 
 class ProcessCostWire(TypedDict):
-    role: ProcessRoleText
+    role: str
     pid: int
     cpu_seconds: float | None
     ctx_switches: int | float | None
@@ -62,7 +57,7 @@ class TotalsWire(TypedDict):
 
 class IdleReportWire(TypedDict):
     head: str
-    mode: BenchModeText
+    mode: str
     timestamp: str
     sessions: int
     window_secs: float

@@ -158,7 +158,7 @@ def test_error_label_extraction_is_allowlisted() -> None:
 
 
 def test_http_status_extraction_rejects_arbitrary_text() -> None:
-    assert safe_http_status(400) == "400"
-    assert safe_http_status("503") == "503"
+    assert safe_http_status(400) == 400
+    assert safe_http_status("503") == 503
     assert safe_http_status("400 private provider prose") is None
     assert safe_http_status(True) is None

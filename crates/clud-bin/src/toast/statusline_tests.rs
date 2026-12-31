@@ -291,7 +291,8 @@ fn transcript_stdin(path: &Path) -> Vec<u8> {
 #[test]
 fn fixture_transcript_dedupes_main_and_subagents_into_one_cumulative_line() {
     let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
-    let writer = StatusStateWriter::new_with_provider(state_path(dir.path(), 191), "openrouter");
+    let writer =
+        StatusStateWriter::new_with_provider(state_path(dir.path(), 191), &"openrouter".into());
     let path = fixture_transcript(dir.path(), true);
     let args = RunArgs {
         session_pid: 191,

@@ -53,6 +53,7 @@ if TYPE_CHECKING:
         DirectR2Session as DirectR2Session,
         DownloadResult as DownloadResult,
         FileDigest as FileDigest,
+        HttpMethod as HttpMethod,
         HttpResponse as HttpResponse,
         HttpScheme as HttpScheme,
         LeaseMode as LeaseMode,
@@ -103,6 +104,7 @@ else:
     DirectR2Session = _io_mod.DirectR2Session
     DownloadResult = _io_mod.DownloadResult
     FileDigest = _io_mod.FileDigest
+    HttpMethod = _io_mod.HttpMethod
     HttpResponse = _io_mod.HttpResponse
     HttpScheme = _io_mod.HttpScheme
     LeaseMode = _io_mod.LeaseMode
@@ -140,6 +142,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
 # Fallback for `clud._env` when this script runs without the package.
+# stringly-ok: spellings accepted for an environment flag
 _ON_SPELLINGS = frozenset({"1", "true", "yes", "on"})  # env-flag-ok: standalone CI script
 
 LOCAL_LAN_PROBE_TIMEOUT_SECS = 2.0
@@ -264,7 +267,7 @@ def exchange_github_oidc_token(
     resolved_audience = audience if audience else base
     oidc_url = _build_oidc_request_url(req_url, resolved_audience)
     try:
-        oidc_resp = _http_json_request("GET", oidc_url, token=req_token, timeout=timeout_s)
+        oidc_resp = _http_json_request(HttpMethod.GET, oidc_url, token=req_token, timeout=timeout_s)
     except urllib.error.URLError as exc:
         raise RuntimeError(f"GitHub OIDC token request failed: {exc.reason}") from exc
     if not (200 <= oidc_resp.status < 300):
@@ -274,7 +277,7 @@ def exchange_github_oidc_token(
     exchange_url = f"{base}/v1/auth/oidc"
     try:
         exchange_resp = _http_json_request(
-            "POST",
+            HttpMethod.POST,
             exchange_url,
             payload_json=json.dumps({"token": jwt}),
             timeout=timeout_s,
@@ -384,7 +387,7 @@ def _init_direct_r2_session(
     if ttl_secs is not None:
         payload["ttl_secs"] = ttl_secs
     resp = _http_json_request(
-        "POST",
+        HttpMethod.POST,
         f"{base}/v1/direct-r2/init/{key.lstrip('/')}",
         token=token,
         payload_json=json.dumps(payload),
@@ -528,7 +531,7 @@ def _complete_direct_r2_upload(
         "size_bytes": file_digest.size_bytes,
     }
     resp = _http_json_request(
-        "POST",
+        HttpMethod.POST,
         f"{base}/v1/direct-r2/complete/{key.lstrip('/')}",
         token=token,
         payload_json=json.dumps(payload),
@@ -1238,7 +1241,7 @@ def _acquire_lease(
     direct_r2_deadline = start + max(float(wait_secs), direct_r2_min_wait_secs)
     last_wait_log = 0.0
     while True:
-        resp = _http_json_request("POST", lease_url, token=token, timeout=20.0)
+        resp = _http_json_request(HttpMethod.POST, lease_url, token=token, timeout=20.0)
         now = time.monotonic()
         if _should_retry_lease(resp, now, not_found_deadline, direct_r2_deadline):
             if _is_direct_r2_inflight_conflict(resp) and now - last_wait_log >= 15.0:
@@ -1421,7 +1424,7 @@ def purge_prefix(
 ) -> PurgePrefixResult:
     base = cache_url.rstrip("/")
     purge_url = f"{base}/v1/artifacts/prefix/{prefix.lstrip('/')}"
-    resp = _http_json_request("DELETE", purge_url, token=token, timeout=timeout_s)
+    resp = _http_json_request(HttpMethod.DELETE, purge_url, token=token, timeout=timeout_s)
     if not (200 <= resp.status < 300):
         raise RuntimeError(f"purge-prefix HTTP {resp.status}: {resp.body_text}")
     return parse_purge_result(resp.body_text)

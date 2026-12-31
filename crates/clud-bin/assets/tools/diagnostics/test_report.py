@@ -21,7 +21,7 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, NewType, NoReturn, TypedDict
+from typing import BinaryIO, NoReturn, TypedDict
 
 from running_process import RunningProcess, TimeoutExpired
 
@@ -69,14 +69,10 @@ class TreeCleanup(enum.Enum):
     UNVERIFIED = "unverified"
 
 
-# A serialized enum member of the report.
-WireTag = NewType("WireTag", str)
-
-
 def wire_tag(
     member: Verdict | DiagnosticState | CaptureState | ArtifactState | TreeCleanup,
-) -> WireTag:
-    return WireTag(member.value)
+) -> str:
+    return member.value
 
 
 def is_windows() -> bool:
@@ -269,8 +265,8 @@ class OmittedWire(TypedDict):
 
 
 class SummaryWire(TypedDict):
-    verdict: WireTag
-    diagnostic_state: WireTag
+    verdict: str
+    diagnostic_state: str
     exit_code: int
     input_truncated: bool
     passed_lines: int
@@ -284,8 +280,8 @@ class SummaryWire(TypedDict):
 class CaptureWire(TypedDict, total=False):
     """A capture report: the full summary, or whatever part of it fits the limit."""
 
-    verdict: WireTag
-    diagnostic_state: WireTag
+    verdict: str
+    diagnostic_state: str
     exit_code: int | None
     input_truncated: bool
     passed_lines: int
@@ -295,10 +291,10 @@ class CaptureWire(TypedDict, total=False):
     diagnostics: list[str]
     omitted: OmittedWire
     truncated: bool
-    artifact_state: WireTag
-    evidence_state: WireTag
-    capture_state: WireTag
-    tree_cleanup: WireTag
+    artifact_state: str
+    evidence_state: str
+    capture_state: str
+    tree_cleanup: str
     termination_requested: bool
     artifact_reference_omitted: bool
 

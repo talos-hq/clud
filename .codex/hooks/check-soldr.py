@@ -25,14 +25,23 @@ import shutil
 import sys
 import threading
 import time
-from typing import NewType
+from enum import Enum
 
 CARGO = "cargo"
 GUARDED = (CARGO, "rustc", "rustfmt")
 # cargo subcommands that are validation runs: an agent harness reads their whole
 # pass/cache stream back into its transcript, so they are the ones worth pointing
 # at Soldr's bounded `--porcelain` mode (forge-ci/soldr#3924).
-VALIDATION_VERBS = ("build", "check", "clippy", "doc", "nextest", "run", "test")
+class ValidationVerb(Enum):
+    BUILD = "build"
+    CHECK = "check"
+    CLIPPY = "clippy"
+    DOC = "doc"
+    NEXTEST = "nextest"
+    RUN = "run"
+    TEST = "test"
+
+
 PORCELAIN_HINT = (
     "\nAgent validation runs: SOLDR_PORCELAIN=1 soldr cargo test ... prints "
     "ONE JSON line (verdict/exit_code/counts) plus a durable log_path instead "
@@ -48,10 +57,6 @@ STDIN_READ_CHUNK_BYTES = 64 * 1024
 STDIN_READ_MAX_BYTES = 1024 * 1024
 STDIN_READ_IDLE_TIMEOUT_SEC = 0.25
 STDIN_READ_DEADLINE_SEC = 2.0
-
-
-#: Free text shown to the agent whose command was refused.
-DenialReason = NewType("DenialReason", str)
 
 
 def first_command(cmd: str) -> str | None:
@@ -97,11 +102,14 @@ def cargo_verb(cmd: str) -> str | None:
     return None
 
 
-def porcelain_hint(cmd: str) -> str:
+def parse_validation_verb(cmd: str) -> ValidationVerb | None:
+    """The validation run `cmd` starts, else None for any other cargo verb."""
     verb = cargo_verb(cmd)
-    if verb in VALIDATION_VERBS:
-        return PORCELAIN_HINT
-    return ""
+    return next((known for known in ValidationVerb if known.value == verb), None)
+
+
+def porcelain_hint(cmd: str) -> str:
+    return "" if parse_validation_verb(cmd) is None else PORCELAIN_HINT
 
 
 def parse_command(raw: str) -> str | None:
@@ -120,8 +128,9 @@ def parse_command(raw: str) -> str | None:
     return None
 
 
-def deny(reason: DenialReason) -> int:
-    print(reason, file=sys.stderr)
+def deny(message: str) -> int:
+    """Refuse the command, telling the agent why on stderr."""
+    print(message, file=sys.stderr)
     return 2
 
 
@@ -193,10 +202,7 @@ def main() -> int:
     if base == "soldr":
         if not soldr_present:
             return deny(
-                DenialReason(
-                    "soldr is not installed but the command requires it.\n"
-                    + INSTALL_HINT
-                )
+                "soldr is not installed but the command requires it.\n" + INSTALL_HINT
             )
         return 0
 
@@ -205,20 +211,16 @@ def main() -> int:
 
     if not soldr_present:
         return deny(
-            DenialReason(
-                f"`{base}` is blocked: this repo requires Rust toolchain calls to "
-                "go through soldr (https://github.com/zackees/soldr), but soldr "
-                "is not on PATH.\n" + INSTALL_HINT
-            )
+            f"`{base}` is blocked: this repo requires Rust toolchain calls to "
+            "go through soldr (https://github.com/zackees/soldr), but soldr "
+            "is not on PATH.\n" + INSTALL_HINT
         )
 
     return deny(
-        DenialReason(
-            f"`{base}` is blocked: prefix Rust toolchain calls with `soldr` so "
-            "they resolve through the rustup-managed toolchain. "
-            f"Re-run as: soldr {base} ... (preserves remaining args)."
-            + porcelain_hint(command)
-        )
+        f"`{base}` is blocked: prefix Rust toolchain calls with `soldr` so "
+        "they resolve through the rustup-managed toolchain. "
+        f"Re-run as: soldr {base} ... (preserves remaining args)."
+        + porcelain_hint(command)
     )
 
 

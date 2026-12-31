@@ -16,20 +16,29 @@ Rules (AST-only):
           (``^[A-Za-z0-9_:-]+$``, not empty, not ``__main__``, not a ``-flag``) and
           a non-literal, or a ``case "tag":`` pattern. Compare against an enum
           member instead.
-  STR002  a ``str``-annotated field in a dataclass / NamedTuple / TypedDict whose
+  STR002  a ``str``-annotated field in a dataclass / NamedTuple whose
           name looks like a closed set (mode, kind, state, status, phase, tier,
           policy, reason, outcome, ...), or whose trailing comment lists two or
           more quoted alternatives. The same names on ``str`` function
-          parameters count too.
+          parameters count too. A ``TypedDict`` describes wire text, so its
+          fields stay ``str``. ``NewType("...Kind", str)`` is the same string.
   STR003  ``Enum.MEMBER.value`` / ``.name`` read on an enum class defined in the
           repo. Read ``.value`` only inside edge functions.
   STR004  ``Literal["a", "b", ...]`` with two or more string members.
   STR005  ``class X(StrEnum)`` (or ``(str, Enum)``), and a StrEnum member
           compared with a string literal.
+  STR006  the same comparison with the string moved into a named constant: ``==``
+          against one of several module constants sharing a prefix (``CAT_A``,
+          ``CAT_B``), or ``in`` a constant collection of two or more tags. That is
+          an enum spelled as constants. Open vocabularies (syntax-tree names, file
+          names, header names) say so with ``# stringly-ok: <reason>`` on the
+          constant's definition.
   DICT001 ``class X(dict[str, object])`` (or ``Any`` / ``JsonValue`` / a union /
           a nested dict value): a named subclass of an untyped bag is still an
           untyped bag. Use a frozen dataclass or a concrete ``TypedDict``.
-  EDGE001 ``# stringly: edge`` on a function that returns ``bool``, ``int``,
+  DICT002 a class whose ``get`` / ``__getitem__`` takes a ``str`` key: a wrapper
+          that reads like a dict hides missing and mistyped keys like one.
+  EDGE001 an edge marker (``stringly``, ``pyrighter`` or ``typing``) on a function that returns ``bool``, ``int``,
           ``None`` or nothing declared. An edge turns text into a type (or a type
           into text); a predicate over strings is core logic.
 
@@ -53,6 +62,7 @@ from __future__ import annotations
 import argparse
 import ast
 import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -95,13 +105,19 @@ TAG_RE = re.compile(r"^[A-Za-z0-9_:-]+$")
 TAG_EXCLUDED = frozenset({"__main__"})
 FIELD_RE = re.compile(
     r"(^|_)(mode|kind|state|status|phase|tier|policy|reason|outcome|result"
-    r"|verdict|trust|severity|class_name|runtime|action|role)$"
+    r"|verdict|trust|severity|class_name|runtime|action|role|backend|decision"
+    r"|conclusion|category|method|effort)$"
 )
 QUOTED_ALTERNATIVES_RE = re.compile(r"#.*?([\"'][^\"']+[\"'].*?){2,}")
 _OK = "OK"
-EDGE_MARKER = "# stringly: edge"
+STRINGLY_EDGE_RE = re.compile(r"#\s*stringly:\s*edge\b")
+ANY_EDGE_RE = re.compile(r"#\s*(?:stringly|pyrighter|typing):\s*edge\b")
 OK_MARKER_RE = re.compile(r"#\s*stringly-ok:\s*(\S.*)$")
-STRUCT_BASES = frozenset({"NamedTuple", "TypedDict"})
+NEWTYPE_RE = re.compile(
+    r"(Kind|Mode|Status|State|Role|Tag|Reason|Verdict|Backend|Conclusion)(Text)?$"
+)
+_NEW_TYPE = "NewType"
+_NAMED_TUPLE = "NamedTuple"
 EDGE_FUNC_RE = re.compile(r"^(main|_?parse_.*)$")  # pyrighter's edge pattern
 
 
@@ -177,12 +193,12 @@ def _name(node: ast.expr) -> str | None:
     return None
 
 
-# Python identifiers this lint looks for in the syntax tree (an open vocabulary).
 _DATACLASS = "dataclass"
 _LITERAL = "Literal"
 _OPTIONAL = "Optional"
 _STR = "str"
 _UNION = "Union"
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 _ENUM_ATTRS = frozenset({"value", "name"})
 
 
@@ -208,9 +224,10 @@ def _is_struct(node: ast.ClassDef) -> bool:
         target = dec.func if isinstance(dec, ast.Call) else dec
         if _name(target) == _DATACLASS:
             return True
-    return any(_name(base) in STRUCT_BASES for base in node.bases)
+    return any(_name(base) == _NAMED_TUPLE for base in node.bases)
 
 
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 _STR_ANNOTATIONS = frozenset({"str", "str|None", "None|str"})
 
 
@@ -230,12 +247,18 @@ def _is_str_annotation(ann: ast.expr) -> bool:
     return False
 
 
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 _DICT_BASES = frozenset(
     {"dict", "Dict", "UserDict", "OrderedDict", "defaultdict", "Mapping"}
     | {"MutableMapping"}
 )
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
+_KEYED_GETTERS = frozenset({"get", "__getitem__"})
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 _READER_METHODS = frozenset({"text", "integer", "child", "rows"})
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 _PREDICATE_RETURNS = frozenset({"bool", "int"})
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 _UNTYPED_VALUES = frozenset({"object", "Any", "JsonValue", "YamlValue", "TomlValue"})
 
 
@@ -259,6 +282,57 @@ def _is_bag_base(base: ast.expr) -> bool:
     )
 
 
+def _is_keyed_getter(node: ast.FunctionDef) -> bool:
+    if node.name not in _KEYED_GETTERS or len(node.args.args) < 2:
+        return False
+    key = node.args.args[1].annotation
+    return key is not None and _is_str_annotation(key)
+
+
+@dataclass(frozen=True)
+class StringConstants:
+    """Module constants that spell out a closed set of string tags."""
+
+    families: frozenset[str]
+    collections: frozenset[str]
+
+
+NO_CONSTANTS = StringConstants(frozenset(), frozenset())
+
+
+def _collection_tags(node: ast.expr) -> int:
+    """How many tags a set, tuple or list literal (or ``frozenset(...)``) holds."""
+    if isinstance(node, ast.Call) and len(node.args) == 1:
+        return _collection_tags(node.args[0])
+    if isinstance(node, (ast.Set, ast.Tuple, ast.List)):
+        return sum(is_tag(elt) for elt in node.elts)
+    return 0
+
+
+def string_constants(tree: ast.Module, lines: list[str]) -> StringConstants:
+    singles: list[str] = []
+    collections: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target, value = stmt.targets[0], stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            target, value = stmt.target, stmt.value
+        else:
+            continue
+        above = lines[max(0, stmt.lineno - 2) : stmt.end_lineno]
+        if not isinstance(target, ast.Name) or any(map(OK_MARKER_RE.search, above)):
+            continue
+        if is_tag(value):
+            singles.append(target.id)
+        elif _collection_tags(value) >= 2:
+            collections.add(target.id)
+    prefixes = Counter(name.lstrip("_").split("_")[0] for name in singles)
+    families = frozenset(
+        name for name in singles if prefixes[name.lstrip("_").split("_")[0]] >= 2
+    )
+    return StringConstants(families, frozenset(collections))
+
+
 def _returns_no_type(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     returns = node.returns
     if returns is None or (
@@ -280,6 +354,7 @@ class _Scanner(ast.NodeVisitor):
         self.strenums = strenums
         self.known_enums = (known_enums | set(enums)) - ENUM_VALUE_EXEMPT
         self.found: list[Finding] = []
+        self.constants = NO_CONSTANTS
         self._edge_depth = 0
 
     def _add(self, node: ast.AST, rule: str) -> None:
@@ -291,15 +366,25 @@ class _Scanner(ast.NodeVisitor):
             self.found.append(Finding(line, rule))
 
     def _def_is_edge(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-        if EDGE_FUNC_RE.match(node.name):
-            return True
+        return bool(EDGE_FUNC_RE.match(node.name)) or self._has_marker(
+            node, STRINGLY_EDGE_RE
+        )
+
+    def _is_marked(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        return not EDGE_FUNC_RE.match(node.name) and self._has_marker(
+            node, ANY_EDGE_RE
+        )
+
+    def _has_marker(
+        self, node: ast.FunctionDef | ast.AsyncFunctionDef, marker: re.Pattern[str]
+    ) -> bool:
         start = min([node.lineno] + [dec.lineno for dec in node.decorator_list])
         window = self.lines[max(0, start - 2) : node.lineno]
-        return any(EDGE_MARKER in line for line in window)
+        return any(marker.search(line) for line in window)
 
     def _function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         edge = self._def_is_edge(node)
-        if edge and not EDGE_FUNC_RE.match(node.name) and _returns_no_type(node):
+        if self._is_marked(node) and _returns_no_type(node):
             self._add(node, "EDGE001")
         if not edge and self._edge_depth == 0:
             self._parameters(node.args)
@@ -330,6 +415,9 @@ class _Scanner(ast.NodeVisitor):
             self._add(node, "STR005")
         if any(_is_bag_base(base) for base in node.bases):
             self._add(node, "DICT001")
+        for stmt in node.body:
+            if isinstance(stmt, ast.FunctionDef) and _is_keyed_getter(stmt):
+                self._add(stmt, "DICT002")
         if _is_struct(node):
             for stmt in node.body:
                 self._struct_field(stmt)
@@ -359,6 +447,8 @@ class _Scanner(ast.NodeVisitor):
                     (pair[0], pair[1]) if is_tag(pair[0]) else (pair[1], pair[0])
                 )
                 if not is_tag(lit) or _is_const(other):
+                    if {_name(lit), _name(other)} & self.constants.families:
+                        self._add(node, "STR006")
                     continue
                 if self._strenum_member(other):
                     self._add(node, "STR005")
@@ -369,6 +459,8 @@ class _Scanner(ast.NodeVisitor):
                     _tag_container(pair[1]) and not _is_const(pair[0])
                 ):
                     self._add(node, "STR001")
+                elif _name(pair[1]) in self.constants.collections:
+                    self._add(node, "STR006")
 
     def _strenum_member(self, node: ast.expr) -> bool:
         return (
@@ -378,6 +470,14 @@ class _Scanner(ast.NodeVisitor):
         )
 
     def visit_Call(self, node: ast.Call) -> None:
+        if (
+            _name(node.func) == _NEW_TYPE
+            and len(node.args) == 2
+            and _is_str_annotation(node.args[1])
+            and isinstance(name := node.args[0], ast.Constant)
+            and NEWTYPE_RE.search(str(name.value))
+        ):
+            self._add(node, "STR002")
         if (
             self._edge_depth == 0
             and isinstance(node.func, ast.Attribute)
@@ -418,18 +518,30 @@ class _Scanner(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def scan_text(text: str, known_enums: set[str] | None = None) -> list[Finding]:
+def scan_text(
+    text: str,
+    known_enums: set[str] | None = None,
+    shared: StringConstants = NO_CONSTANTS,
+) -> list[Finding]:
     """Return sorted findings for one module's source."""
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return []
+    tree = ast.parse(text)
     enum_names = enum_classes(tree)
     scanner = _Scanner(
         text.splitlines(),
         enum_names.all_enums,
         enum_names.str_enums,
         known_enums or set(),
+    )
+    own = string_constants(tree, text.splitlines())
+    imported = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
+    scanner.constants = StringConstants(
+        own.families | (shared.families & imported),
+        own.collections | (shared.collections & imported),
     )
     scanner.visit(tree)
     return sorted(scanner.found)
@@ -453,7 +565,7 @@ def tracked_python(root: Path = ROOT) -> list[str]:
         ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], root
     )
     if git_out.returncode != 0:
-        return []
+        raise RuntimeError("lint-stringly: git ls-files failed; nothing was checked")
     entries = [p for p in git_out.stdout.split("\0") if p]
     files: list[str] = []
     for path in sorted(set(entries)):
@@ -469,19 +581,20 @@ def tracked_python(root: Path = ROOT) -> list[str]:
 def scan(root: Path = ROOT) -> ScanFindings:
     sources: dict[str, str] = {}
     for path in tracked_python(root):
-        try:
-            sources[path] = (root / path).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
+        sources[path] = (root / path).read_text(encoding="utf-8")
     known: set[str] = set()
-    for text in sources.values():
-        try:
-            known |= enum_classes(ast.parse(text)).all_enums
-        except SyntaxError:
-            continue
+    families: set[str] = set()
+    collections: set[str] = set()
+    for path, text in sources.items():
+        tree = ast.parse(text, filename=path)
+        known |= enum_classes(tree).all_enums
+        constants = string_constants(tree, text.splitlines())
+        families |= constants.families
+        collections |= constants.collections
+    shared = StringConstants(frozenset(families), frozenset(collections))
     result = FindingsByFile()
     for path, text in sources.items():
-        hits = scan_text(text, known)
+        hits = scan_text(text, known, shared)
         if hits:
             result[path] = tuple(hits)
     return ScanFindings(by_file=result)

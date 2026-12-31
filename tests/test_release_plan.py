@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+from typing import TypedDict
 
 import pytest
 
@@ -28,7 +28,7 @@ from ci.release_plan import (
     evaluate_pre_sign_gate,
     evaluate_pre_smoke_gate,
 )
-from ci.workflow_plan_dsl import PlanObject, PoolMode, parse_plan_object, serialize_typed_plan
+from ci.workflow_plan_dsl import PoolMode, parse_needs, serialize_typed_plan
 
 
 def _plan_json(*, notarize_only: bool = False, resume_run_id: str = "", pool: bool = True) -> str:
@@ -49,17 +49,18 @@ def _plan_json(*, notarize_only: bool = False, resume_run_id: str = "", pool: bo
     return serialize_typed_plan(plan)
 
 
-def _preflight_need(*, notarize_only: bool = False, resume_run_id: str = "") -> PlanObject:
-    return parse_plan_object(
-        json.dumps(
-            {
-                "result": "success",
-                "outputs": {
-                    "plan": _plan_json(notarize_only=notarize_only, resume_run_id=resume_run_id),
-                },
-            }
-        )
-    )
+class PreflightOutputs(TypedDict):
+    plan: str
+
+
+class PreflightNeed(TypedDict):
+    result: str
+    outputs: PreflightOutputs
+
+
+def _preflight_need(*, notarize_only: bool = False, resume_run_id: str = "") -> PreflightNeed:
+    plan = _plan_json(notarize_only=notarize_only, resume_run_id=resume_run_id)
+    return {"result": "success", "outputs": {"plan": plan}}
 
 
 def test_release_plan_normal_vs_notarize_only_vs_resume() -> None:
@@ -127,40 +128,48 @@ def test_release_plan_normal_vs_notarize_only_vs_resume() -> None:
 def test_notarize_only_proof_run_allows_only_signing_chain_and_never_publishes() -> None:
     pf = _preflight_need(notarize_only=True)
 
-    pre_matrix = evaluate_pre_matrix_gate({"preflight": pf, "full-ci-gate": {"result": "skipped"}})
+    pre_matrix = evaluate_pre_matrix_gate(
+        parse_needs({"preflight": pf, "full-ci-gate": {"result": "skipped"}})
+    )
     assert pre_matrix.allow_release_matrix is True
     assert pre_matrix.allow_pool_release is True
     assert pre_matrix.allow_snapshot_public is False
 
     pre_build = evaluate_pre_build_gate(
-        {
-            "preflight": pf,
-            "full-ci-gate": {"result": "skipped"},
-            "release-matrix": {"result": "success"},
-            "pool-release": {"result": "skipped"},
-        }
+        parse_needs(
+            {
+                "preflight": pf,
+                "full-ci-gate": {"result": "skipped"},
+                "release-matrix": {"result": "success"},
+                "pool-release": {"result": "skipped"},
+            }
+        )
     )
     assert pre_build.allow_build is True
     assert pre_build.allow_static_musl is False
 
     pre_sign = evaluate_pre_sign_gate(
-        {
-            "preflight": pf,
-            "build": {"result": "success"},
-            "build-static-musl": {"result": "skipped"},
-        }
+        parse_needs(
+            {
+                "preflight": pf,
+                "build": {"result": "success"},
+                "build-static-musl": {"result": "skipped"},
+            }
+        )
     )
     assert pre_sign.allow_sign_macos is True
     assert pre_sign.allow_windows_signature_smoke is False
     assert pre_sign.allow_verify_static_musl_arm64 is False
 
     pre_smoke = evaluate_pre_smoke_gate(
-        {
-            "preflight": pf,
-            "release-matrix": {"result": "success"},
-            "build": {"result": "success"},
-            "sign-macos": {"result": "success"},
-        }
+        parse_needs(
+            {
+                "preflight": pf,
+                "release-matrix": {"result": "success"},
+                "build": {"result": "success"},
+                "sign-macos": {"result": "success"},
+            }
+        )
     )
     assert pre_smoke.allow_macos_release_attest is True
     assert pre_smoke.allow_wheel_smoke is False
@@ -168,121 +177,133 @@ def test_notarize_only_proof_run_allows_only_signing_chain_and_never_publishes()
     # Every publish / promote / site / verify / rollback gate is DENIED in notarize_only!
     assert (
         evaluate_pre_publish_release_gate(
-            {
-                "preflight": pf,
-                "full-ci-gate": {"result": "skipped"},
-                "snapshot-public": {"result": "skipped"},
-                "build": {"result": "success"},
-                "wheel-smoke": {"result": "skipped"},
-                "windows-signature-smoke": {"result": "skipped"},
-                "sign-macos": {"result": "success"},
-                "macos-release-attest": {"result": "success"},
-                "build-static-musl": {"result": "skipped"},
-                "verify-static-musl-arm64": {"result": "skipped"},
-            }
+            parse_needs(
+                {
+                    "preflight": pf,
+                    "full-ci-gate": {"result": "skipped"},
+                    "snapshot-public": {"result": "skipped"},
+                    "build": {"result": "success"},
+                    "wheel-smoke": {"result": "skipped"},
+                    "windows-signature-smoke": {"result": "skipped"},
+                    "sign-macos": {"result": "success"},
+                    "macos-release-attest": {"result": "success"},
+                    "build-static-musl": {"result": "skipped"},
+                    "verify-static-musl-arm64": {"result": "skipped"},
+                }
+            )
         ).allow_publish_release
         is False
     )
     assert (
         evaluate_pre_candidate_gate(
-            {"preflight": pf, "publish-release": {"result": "success"}}
+            parse_needs({"preflight": pf, "publish-release": {"result": "success"}})
         ).allow_publish_candidate_catalog
         is False
     )
     assert (
         evaluate_post_candidate_catalog_gate(
-            {
-                "preflight": pf,
-                "snapshot-public": {"result": "success"},
-                "publish-candidate-catalog": {"result": "success"},
-            }
+            parse_needs(
+                {
+                    "preflight": pf,
+                    "snapshot-public": {"result": "success"},
+                    "publish-candidate-catalog": {"result": "success"},
+                }
+            )
         ).allow_verify_candidate_public
         is False
     )
     assert (
         evaluate_pre_candidate_installer_gate(
-            {"preflight": pf, "verify-candidate-public": {"result": "success"}}
+            parse_needs({"preflight": pf, "verify-candidate-public": {"result": "success"}})
         ).allow_verify_candidate_installer
         is False
     )
     assert (
         evaluate_candidate_acceptance_gate(
-            {"preflight": pf, "verify-candidate-installer": {"result": "success"}}
+            parse_needs({"preflight": pf, "verify-candidate-installer": {"result": "success"}})
         ).allow_verify_prior_public
         is False
     )
     assert (
         evaluate_pre_publish_pypi_gate(
-            {
-                "preflight": pf,
-                "full-ci-gate": {"result": "success"},
-                "candidate-acceptance-gate": {"result": "success"},
-                "verify-prior-public": {"result": "success"},
-                "build": {"result": "success"},
-                "wheel-smoke": {"result": "success"},
-                "windows-signature-smoke": {"result": "success"},
-                "sign-macos": {"result": "success"},
-                "macos-release-attest": {"result": "success"},
-            }
+            parse_needs(
+                {
+                    "preflight": pf,
+                    "full-ci-gate": {"result": "success"},
+                    "candidate-acceptance-gate": {"result": "success"},
+                    "verify-prior-public": {"result": "success"},
+                    "build": {"result": "success"},
+                    "wheel-smoke": {"result": "success"},
+                    "windows-signature-smoke": {"result": "success"},
+                    "sign-macos": {"result": "success"},
+                    "macos-release-attest": {"result": "success"},
+                }
+            )
         ).allow_publish_pypi
         is False
     )
     assert (
         evaluate_pre_promote_gate(
-            {
-                "preflight": pf,
-                "publish-pypi": {"result": "success"},
-                "verify-prior-public": {"result": "success"},
-            }
+            parse_needs(
+                {
+                    "preflight": pf,
+                    "publish-pypi": {"result": "success"},
+                    "verify-prior-public": {"result": "success"},
+                }
+            )
         ).allow_promote_release
         is False
     )
     assert (
         evaluate_post_promote_gate(
-            {"preflight": pf, "promote-release": {"result": "success"}}
+            parse_needs({"preflight": pf, "promote-release": {"result": "success"}})
         ).allow_build_install_site
         is False
     )
     assert (
         evaluate_post_deploy_gate(
-            {"preflight": pf, "deploy-install-site": {"result": "success"}}
+            parse_needs({"preflight": pf, "deploy-install-site": {"result": "success"}})
         ).allow_verify_promoted_public
         is False
     )
     assert (
         evaluate_pre_published_installer_gate(
-            {"preflight": pf, "verify-promoted-public": {"result": "success"}}
+            parse_needs({"preflight": pf, "verify-promoted-public": {"result": "success"}})
         ).allow_verify_published_installer
         is False
     )
     assert (
         evaluate_post_verify_gate(
-            {"preflight": pf, "verify-published-installer": {"result": "failure"}}
+            parse_needs({"preflight": pf, "verify-published-installer": {"result": "failure"}})
         ).allow_check_provisioning
         is False
     )
     assert (
         evaluate_pre_retry_gate(
-            {
-                "preflight": pf,
-                "check-published-installer-provisioning": {
-                    "result": "success",
-                    "outputs": {"retry_eligible": "true"},
-                },
-            }
+            parse_needs(
+                {
+                    "preflight": pf,
+                    "check-published-installer-provisioning": {
+                        "result": "success",
+                        "outputs": {"retry_eligible": "true"},
+                    },
+                }
+            )
         ).allow_retry_published_installer
         is False
     )
     post_acc = evaluate_post_acceptance_gate(
-        {
-            "preflight": pf,
-            "publish-pypi": {"result": "success"},
-            "promote-release": {"result": "success"},
-            "deploy-install-site": {"result": "success"},
-            "verify-promoted-public": {"result": "success"},
-            "verify-published-installer": {"result": "failure"},
-            "released-acceptance-gate": {"result": "failure"},
-        }
+        parse_needs(
+            {
+                "preflight": pf,
+                "publish-pypi": {"result": "success"},
+                "promote-release": {"result": "success"},
+                "deploy-install-site": {"result": "success"},
+                "verify-promoted-public": {"result": "success"},
+                "verify-published-installer": {"result": "failure"},
+                "released-acceptance-gate": {"result": "failure"},
+            }
+        )
     )
     assert post_acc.allow_notify_stable_release is False
     assert post_acc.allow_rollback_public is False
@@ -291,45 +312,51 @@ def test_notarize_only_proof_run_allows_only_signing_chain_and_never_publishes()
 def test_resume_skips_builders_and_still_allows_publish_and_pypi() -> None:
     pf = _preflight_need(resume_run_id="555")
     pre_build = evaluate_pre_build_gate(
-        {
-            "preflight": pf,
-            "full-ci-gate": {"result": "success"},
-            "release-matrix": {"result": "success"},
-            "pool-release": {"result": "skipped"},
-        }
+        parse_needs(
+            {
+                "preflight": pf,
+                "full-ci-gate": {"result": "success"},
+                "release-matrix": {"result": "success"},
+                "pool-release": {"result": "skipped"},
+            }
+        )
     )
     assert pre_build.allow_build is False
     assert pre_build.allow_static_musl is False
 
     pub_rel = evaluate_pre_publish_release_gate(
-        {
-            "preflight": pf,
-            "full-ci-gate": {"result": "success"},
-            "snapshot-public": {"result": "success"},
-            "build": {"result": "skipped"},
-            "wheel-smoke": {"result": "skipped"},
-            "windows-signature-smoke": {"result": "skipped"},
-            "sign-macos": {"result": "skipped"},
-            "macos-release-attest": {"result": "skipped"},
-            "build-static-musl": {"result": "skipped"},
-            "verify-static-musl-arm64": {"result": "skipped"},
-        }
+        parse_needs(
+            {
+                "preflight": pf,
+                "full-ci-gate": {"result": "success"},
+                "snapshot-public": {"result": "success"},
+                "build": {"result": "skipped"},
+                "wheel-smoke": {"result": "skipped"},
+                "windows-signature-smoke": {"result": "skipped"},
+                "sign-macos": {"result": "skipped"},
+                "macos-release-attest": {"result": "skipped"},
+                "build-static-musl": {"result": "skipped"},
+                "verify-static-musl-arm64": {"result": "skipped"},
+            }
+        )
     )
     assert pub_rel.allow_publish_release is True
     assert pub_rel.is_fresh_release is False
 
     pub_pypi = evaluate_pre_publish_pypi_gate(
-        {
-            "preflight": pf,
-            "full-ci-gate": {"result": "success"},
-            "candidate-acceptance-gate": {"result": "success"},
-            "verify-prior-public": {"result": "success"},
-            "build": {"result": "skipped"},
-            "wheel-smoke": {"result": "skipped"},
-            "windows-signature-smoke": {"result": "skipped"},
-            "sign-macos": {"result": "skipped"},
-            "macos-release-attest": {"result": "skipped"},
-        }
+        parse_needs(
+            {
+                "preflight": pf,
+                "full-ci-gate": {"result": "success"},
+                "candidate-acceptance-gate": {"result": "success"},
+                "verify-prior-public": {"result": "success"},
+                "build": {"result": "skipped"},
+                "wheel-smoke": {"result": "skipped"},
+                "windows-signature-smoke": {"result": "skipped"},
+                "sign-macos": {"result": "skipped"},
+                "macos-release-attest": {"result": "skipped"},
+            }
+        )
     )
     assert pub_pypi.allow_publish_pypi is True
 
@@ -347,15 +374,17 @@ def test_post_acceptance_gate_routes_notify_vs_rollback(
 ) -> None:
     pf = _preflight_need()
     res = evaluate_post_acceptance_gate(
-        {
-            "preflight": pf,
-            "publish-pypi": {"result": "success"},
-            "promote-release": {"result": "success"},
-            "deploy-install-site": {"result": "success"},
-            "verify-promoted-public": {"result": "success"},
-            "verify-published-installer": {"result": "failure"},
-            "released-acceptance-gate": {"result": accepted_res},
-        }
+        parse_needs(
+            {
+                "preflight": pf,
+                "publish-pypi": {"result": "success"},
+                "promote-release": {"result": "success"},
+                "deploy-install-site": {"result": "success"},
+                "verify-promoted-public": {"result": "success"},
+                "verify-published-installer": {"result": "failure"},
+                "released-acceptance-gate": {"result": accepted_res},
+            }
+        )
     )
     assert res.allow_notify_stable_release is expect_notify
     assert res.allow_rollback_public is expect_rollback

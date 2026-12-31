@@ -120,9 +120,7 @@ _WORD = re.compile(r"[a-z0-9_-]{1,32}")
 _MODEL = re.compile(r"[A-Za-z0-9._/:@\[\]~+-]{1,128}")
 _VERSION = re.compile(r"[A-Za-z0-9._+-]{1,40}")
 
-# A serialized enum member, a `source` explanation, or the provider's own
-# stop word, passed through to the report unchanged.
-WireTag = NewType("WireTag", str)
+# The provider's own stop word, passed through to the report unchanged.
 StopWord = NewType("StopWord", str)
 
 
@@ -133,8 +131,8 @@ class SettingSource(enum.Enum):
     UNSET = "unset"
     UNKNOWN = "unknown"
 
-    def to_wire(self) -> WireTag:
-        return WireTag(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 class Route(enum.Enum):
@@ -153,8 +151,8 @@ class ContextError(enum.Enum):
     PROMPT_TOO_LONG = "prompt_too_long"
     CONTEXT_WINDOW_EXCEEDED = "context_window_exceeded"
 
-    def to_wire(self) -> WireTag:
-        return WireTag(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 # Lower-cased markers of a terminal context failure. Only the marker name is
@@ -169,7 +167,7 @@ CONTEXT_ERROR_MARKERS = (
 
 class SettingWire(TypedDict):
     value: int | None
-    source: WireTag
+    source: str
 
 
 class LaunchWire(TypedDict):
@@ -219,7 +217,7 @@ JumpWire = TypedDict(
 
 class ContextErrorWire(TypedDict):
     timestamp: str | None
-    kind: WireTag
+    kind: str
 
 
 class ToolResultsWire(TypedDict):
@@ -700,7 +698,7 @@ def analyze(
         },
         "max_context_tokens": launch.max_context_tokens.to_wire()
         if launch
-        else {"value": None, "source": WireTag(UNAVAILABLE)},
+        else {"value": None, "source": UNAVAILABLE},
         "launch_context": launch.to_wire() if launch else None,
         "per_response": [r.to_wire() for r in responses],
     }

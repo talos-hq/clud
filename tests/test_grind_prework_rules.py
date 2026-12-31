@@ -45,11 +45,11 @@ def test_prework_role_is_registered_in_every_place() -> None:
     assert '"agents/grind-prework.md"' in _read("crates/clud-bin/src/claude_files.rs")
     assert 'name: "grind-prework"' in _read("crates/clud-bin/src/skills.rs")
     caps = _read("crates/clud-bin/src/block_bad_cmd_grind_caps.rs")
-    assert 'PREWORK: &str = "grind-prework"' in caps
-    assert "        PREWORK => {" in caps
-    listed = re.search(r"fn is_grind_role.*?matches!\((.*?)\)", caps, re.DOTALL)
-    assert listed, "is_grind_role not found"
-    for role in ("PLANNER", "EDITOR", "REVIEWER", "INTEGRATOR", "LANDER", "PREWORK"):
+    assert '            Prework => "grind-prework",' in caps
+    assert "        Prework => {" in caps
+    listed = re.search(r"const ALL: \[Self; \d+\] = \[(.*?)\];", caps, re.DOTALL)
+    assert listed, "GrindRole::ALL not found"
+    for role in ("Planner", "Editor", "Reviewer", "Integrator", "Lander", "Prework"):
         assert role in listed.group(1), role
 
 

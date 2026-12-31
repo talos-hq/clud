@@ -46,6 +46,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 # ANSI escape sequences. Yellow for the warning, reset to clear.
@@ -64,8 +65,6 @@ RESET = _ansi("\x1b[0m")
 # any one of these on a `uv run` invocation makes it safe.
 SAFE_UV_RUN_FLAGS = {"--no-project", "--no-sync", "--frozen"}
 
-# Hook event keys we care about.
-#
 # `Stop` was excluded in v0 on the reasoning that it does not pay the
 # per-tool-call cost, so the rebuild penalty is smaller. #972 measured
 # the opposite: two Stop fires cost ~600s and ~400s, the second dying
@@ -77,7 +76,16 @@ SAFE_UV_RUN_FLAGS = {"--no-project", "--no-sync", "--frozen"}
 #
 # `SessionStart` stays out: it fires once, before the agent works, so
 # a sync there is startup cost the user is already paying.
-SCANNED_EVENTS = ("PreToolUse", "PostToolUse", "Stop")
+class HookEvent(Enum):
+    """The hook events we care about, scanned in this order."""
+
+    PRE_TOOL_USE = "PreToolUse"
+    POST_TOOL_USE = "PostToolUse"
+    STOP = "Stop"
+
+    def to_wire(self) -> str:
+        return self.value
+
 
 # Where the `clud-extern-repos` convention puts dependent checkouts.
 #
@@ -99,7 +107,7 @@ FOLLOWABLE_SCRIPT_EXTS = {".sh", ".bash", ".cmd", ".bat", ".ps1", ".py"}
 @dataclass(frozen=True)
 class Offender:
     config_path: Path
-    event: str
+    event: HookEvent
     matcher: str
     command: str
     indirect_via: Path | None = None  # set when surfaced via a wrapper script
@@ -109,9 +117,9 @@ class Offender:
 
     def render(self) -> str:
         loc = (
-            f"{self.config_path} → {self.event} ({self.matcher})"
+            f"{self.config_path} → {self.event.to_wire()} ({self.matcher})"
             if not self.indirect_via
-            else f"{self.config_path} → {self.event} ({self.matcher}) → {self.indirect_via}"
+            else f"{self.config_path} → {self.event.to_wire()} ({self.matcher}) → {self.indirect_via}"
         )
         roots = ", ".join(str(root) for root in self.risk_roots)
         return (
@@ -215,7 +223,7 @@ def _risk_roots(
 
 @dataclass(frozen=True)
 class HookEntry:
-    event: str
+    event: HookEvent
     matcher: str
     command: str
 
@@ -239,8 +247,8 @@ def parse_hook_config(text: str) -> list[HookEntry]:
     if not isinstance(hooks, dict):
         return []
     out: list[HookEntry] = []
-    for event in SCANNED_EVENTS:
-        for matcher_block in hooks.get(event) or []:
+    for event in HookEvent:
+        for matcher_block in hooks.get(event.value) or []:
             if not isinstance(matcher_block, dict):
                 continue
             matcher = str(matcher_block.get("matcher", ""))

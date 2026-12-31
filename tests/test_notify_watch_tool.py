@@ -41,10 +41,13 @@ def base(tmp_path, monkeypatch):
 
 def test_emit_dedupes_by_key_across_reloads(base) -> None:
     data = watch.load_state(base)
-    assert watch.emit(base, data, "pr-merged", "o/r#1", "x", "pr-merged:o/r#1:abc")
+    assert watch.emit(base, data, watch.WatchKind("pr-merged"), "o/r#1", "x", "pr-merged:o/r#1:abc")
     watch.save_state(base, data)
     data = watch.load_state(base)
-    assert watch.emit(base, data, "pr-merged", "o/r#1", "x", "pr-merged:o/r#1:abc") is None
+    assert (
+        watch.emit(base, data, watch.WatchKind("pr-merged"), "o/r#1", "x", "pr-merged:o/r#1:abc")
+        is None
+    )
     assert [e.seq for e in watch.read_events(base)] == [1]
 
 
@@ -58,7 +61,7 @@ def test_seen_set_is_bounded(base) -> None:
 def test_since_prints_only_newer_events_and_cursor(base, capsys) -> None:
     data = watch.load_state(base)
     for i in range(3):
-        watch.emit(base, data, "error", "s", "d", f"k{i}")
+        watch.emit(base, data, watch.WatchKind("error"), "s", "d", f"k{i}")
     assert watch.main(["since", "1"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert [line.split()[0] for line in lines[:-1]] == ["#2", "#3"]
@@ -138,7 +141,7 @@ def test_unknown_session_and_dead_daemon_are_error_events(base, monkeypatch) -> 
     data.sessions["sess-x"] = watch.SessionWatch()
     assert watch.poll_sessions(base, data).errored
     (event,) = watch.read_events(base)
-    assert event.kind == "error"
+    assert event.kind.to_wire() == "error"
     assert "connection refused" in event.detail
 
 
@@ -184,7 +187,7 @@ def test_frozen_session_emits_exactly_one_stall(base, monkeypatch) -> None:
     for _ in range(3):
         watch.poll_sessions(base, data, 10)
     (event,) = watch.read_events(base)
-    assert event.kind == "session-stalled"
+    assert event.kind.to_wire() == "session-stalled"
     assert json.loads(event.json_text)["minutes_idle"] >= 10
     assert "crates.io zccache" in event.detail
 
@@ -203,7 +206,7 @@ def test_stall_fires_again_after_progress_resumes(base, monkeypatch) -> None:
     _advance_clock(monkeypatch, 25)
     watch.poll_sessions(base, data, 10)
     events = watch.read_events(base)
-    assert [e.kind for e in events] == ["session-stalled"] * 2
+    assert [e.kind.to_wire() for e in events] == ["session-stalled"] * 2
     assert json.loads(events[0].json_text)["key"] != json.loads(events[1].json_text)["key"]
 
 
@@ -228,7 +231,7 @@ def test_terminal_outcomes_are_distinct(base, monkeypatch, state, disposition, k
     data.sessions["sess-k"] = watch.SessionWatch()
     watch.poll_sessions(base, data)
     (event,) = watch.read_events(base)
-    assert event.kind == kind
+    assert event.kind.to_wire() == kind
     assert event.ok is (kind == "session-sealed")
     assert json.loads(event.json_text)["disposition"] == disposition
     assert phrase in event.detail
@@ -237,9 +240,9 @@ def test_terminal_outcomes_are_distinct(base, monkeypatch, state, disposition, k
 
 def test_cursor_pages_over_new_kinds(base, capsys) -> None:
     data = watch.load_state(base)
-    watch.emit(base, data, "session-stalled", "s", "d", "k1", minutes_idle=11.0)
-    watch.emit(base, data, "session-terminated", "s", "d", "k2", ok=False)
-    watch.emit(base, data, "session-sealed", "s", "d", "k3", ok=True)
+    watch.emit(base, data, watch.WatchKind("session-stalled"), "s", "d", "k1", minutes_idle=11.0)
+    watch.emit(base, data, watch.WatchKind("session-terminated"), "s", "d", "k2", ok=False)
+    watch.emit(base, data, watch.WatchKind("session-sealed"), "s", "d", "k3", ok=True)
     assert watch.main(["since", "1", "--json"]) == 0
     lines = [watch.json.loads(x) for x in capsys.readouterr().out.splitlines()]
     assert [e.get("kind") for e in lines[:-1]] == ["session-terminated", "session-sealed"]

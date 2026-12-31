@@ -921,7 +921,13 @@ fn substitution_response(
         crate::block_bad_cmd::parse_payload(&raw, Path::new("/repo")).expect("payload parses");
     let rewritten = sub(&payload.command)?;
     let notice = substitution_notice(&payload.command, &rewritten);
-    crate::block_bad_cmd::cd_substitution_output(&payload, rewritten, &notice, "PreToolUse", mode)
+    crate::block_bad_cmd::cd_substitution_output(
+        &payload,
+        rewritten,
+        &notice,
+        &crate::hook_event::HookEvent::PreToolUse,
+        mode.map(Into::into),
+    )
 }
 
 fn bash_input() -> serde_json::Value {
@@ -1000,8 +1006,8 @@ fn issue_2571_repeated_substitution_notice_is_short_but_every_command_is_rewritt
             &payload,
             rewritten.clone(),
             &notice,
-            "PreToolUse",
-            Some("bypassPermissions"),
+            &crate::hook_event::HookEvent::PreToolUse,
+            Some("bypassPermissions".into()),
         )
         .unwrap();
         assert_eq!(

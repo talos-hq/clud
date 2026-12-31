@@ -31,6 +31,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from http import HTTPMethod
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -186,7 +187,7 @@ def evicted(
     return sorted(found)
 
 
-def api(path: str, method: str = "GET") -> JsonObject:
+def api(path: str, method: HTTPMethod = HTTPMethod.GET) -> JsonObject:
     request = Request(
         f"https://api.github.com/{path}",
         method=method,
@@ -231,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             continue
         try:
-            api(f"repos/{repo}/actions/runs/{run_id}/cancel", method="POST")
+            api(f"repos/{repo}/actions/runs/{run_id}/cancel", method=HTTPMethod.POST)
         except HTTPError as error:
             # A run that finished meanwhile can no longer be cancelled (409).
             print(f"run {run_id}: cancel returned {error.code}; leaving it")

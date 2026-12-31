@@ -357,6 +357,28 @@ fn selected(models: &[ModelMatch], request: &Request<'_>, payload: &Value) -> Re
     Ok(false)
 }
 
+/// A rules-document section, named by its key when a rule has a problem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleKind {
+    Default,
+    DefaultRaw,
+    Override,
+    OverrideRaw,
+    Filter,
+}
+
+impl std::fmt::Display for RuleKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(match self {
+            Self::Default => "default",
+            Self::DefaultRaw => "default-raw",
+            Self::Override => "override",
+            Self::OverrideRaw => "override-raw",
+            Self::Filter => "filter",
+        })
+    }
+}
+
 /// Evaluate a rule's selector, recording a malformed condition as a problem.
 /// A rule whose condition cannot be read never rewrites anything.
 fn rule_applies(
@@ -364,7 +386,7 @@ fn rule_applies(
     request: &Request<'_>,
     payload: &Value,
     outcome: &mut Outcome,
-    kind: &str,
+    kind: RuleKind,
 ) -> bool {
     match selected(models, request, payload) {
         Ok(selected) => selected,
@@ -446,7 +468,7 @@ pub fn apply_request(rules: &PayloadRules, request: &Request<'_>, payload: &mut 
     let mut outcome = Outcome::default();
     outcome.defaulted += apply_set_rules(
         &rules.default,
-        "default",
+        RuleKind::Default,
         true,
         request,
         payload,
@@ -454,7 +476,7 @@ pub fn apply_request(rules: &PayloadRules, request: &Request<'_>, payload: &mut 
     );
     outcome.defaulted += apply_raw_rules(
         &rules.default_raw,
-        "default-raw",
+        RuleKind::DefaultRaw,
         true,
         request,
         payload,
@@ -462,7 +484,7 @@ pub fn apply_request(rules: &PayloadRules, request: &Request<'_>, payload: &mut 
     );
     outcome.overridden += apply_set_rules(
         &rules.override_rules,
-        "override",
+        RuleKind::Override,
         false,
         request,
         payload,
@@ -470,7 +492,7 @@ pub fn apply_request(rules: &PayloadRules, request: &Request<'_>, payload: &mut 
     );
     outcome.overridden += apply_raw_rules(
         &rules.override_raw,
-        "override-raw",
+        RuleKind::OverrideRaw,
         false,
         request,
         payload,
@@ -484,7 +506,7 @@ pub fn apply_request(rules: &PayloadRules, request: &Request<'_>, payload: &mut 
 /// `default` (only when the path is absent or null) rather than an `override`.
 fn apply_set_rules(
     rules: &[SetRule],
-    kind: &str,
+    kind: RuleKind,
     fill_missing: bool,
     request: &Request<'_>,
     payload: &mut Value,
@@ -513,7 +535,7 @@ fn apply_set_rules(
 /// value at load time; a bad value here is still reported per rule, never fatal.
 fn apply_raw_rules(
     rules: &[RawSetRule],
-    kind: &str,
+    kind: RuleKind,
     fill_missing: bool,
     request: &Request<'_>,
     payload: &mut Value,
@@ -555,13 +577,15 @@ fn apply_filter_rules(
 ) -> usize {
     let mut removed = 0;
     for rule in rules {
-        if !rule_applies(&rule.models, request, payload, outcome, "filter") {
+        if !rule_applies(&rule.models, request, payload, outcome, RuleKind::Filter) {
             continue;
         }
         for path in &rule.params {
             match segments(path) {
                 Ok(parts) => removed += remove_in(payload, &parts),
-                Err(reason) => outcome.problems.push(format!("filter {path}: {reason}")),
+                Err(reason) => outcome
+                    .problems
+                    .push(format!("{} {path}: {reason}", RuleKind::Filter)),
             }
         }
     }

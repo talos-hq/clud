@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Literal, NewType, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 from ci.ci_types import StrIntMap
 
-RequestKindText = NewType("RequestKindText", str)
-SweepModeText = NewType("SweepModeText", str)
-StopReasonText = NewType("StopReasonText", str)
 
 
 class RequestKind(Enum):
@@ -17,8 +14,8 @@ class RequestKind(Enum):
     COMPACT_SUMMARY = "compact_summary"
     SIDE_CALL = "side_call"
 
-    def to_wire(self) -> RequestKindText:
-        return RequestKindText(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 class SweepMode(Enum):
@@ -26,16 +23,35 @@ class SweepMode(Enum):
     FULL = "full"
     BRACKET = "bracket"
 
-    def to_wire(self) -> SweepModeText:
-        return SweepModeText(self.value)
+    def to_wire(self) -> str:
+        return self.value
+
+
+class Effort(Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    XHIGH = "xhigh"
+    MAX = "max"
+    OTHER = "other"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+def parse_effort(text: str) -> Effort:
+    try:
+        return Effort(text)
+    except ValueError:
+        return Effort.OTHER
 
 
 class StopReason(Enum):
     TOOL_USE = "tool_use"
     END_TURN = "end_turn"
 
-    def to_wire(self) -> StopReasonText:
-        return StopReasonText(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 # ---------------------------------------------------------------- both providers
@@ -99,7 +115,7 @@ class MessageBody(TypedDict):
     role: Literal["assistant"]
     model: str
     content: list[TextBlock]
-    stop_reason: StopReasonText | None
+    stop_reason: str | None
     stop_sequence: NotRequired[None]
     usage: MessagesUsage
 
@@ -137,7 +153,7 @@ class ContentBlockStop(TypedDict):
 
 
 class StopDelta(TypedDict):
-    stop_reason: StopReasonText
+    stop_reason: str
     stop_sequence: None
 
 
@@ -276,7 +292,7 @@ class CompactReply(TypedDict):
 
 class RequestRecordWire(TypedDict):
     seq: int
-    kind: RequestKindText
+    kind: str
     model: str
     max_tokens: int | None
     effort: str | None
@@ -334,7 +350,7 @@ class CaseResultWire(TypedDict):
 
 class SweepReportWire(TypedDict):
     schema: str
-    mode: SweepModeText
+    mode: str
     results: list[CaseResultWire]
 
 

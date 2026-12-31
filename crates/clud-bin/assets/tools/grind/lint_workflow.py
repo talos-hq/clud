@@ -65,6 +65,28 @@ class AgentKind(Enum):
     REVIEWER = "grind-reviewer"
     OTHER = "other"
 
+    def to_wire(self) -> str:
+        return self.value
+
+
+class Step(Enum):
+    """What an agent was started for, from its label `<step>:<id>#n`."""
+
+    WORK = "work"
+    DRAFT = "draft"
+    ASSEMBLE = "assemble"
+    FIXUP = "fixup"
+    EJECT = "eject"
+    CLEANUP = "cleanup"
+    CHAPERONE = "chaperone"
+    PROMOTE = "promote"
+    CLOSE_DRAFTS = "close-drafts"
+    # These three need no `:<id>` part.
+    FEATURE_PR = "feature-pr"
+    TRIAGE = "triage"
+    REVIEW = "review"
+    OTHER = "other"
+
 
 class ReplyStatus(Enum):
     PUSHED = "pushed"
@@ -116,6 +138,17 @@ def parse_agent_kind(raw: object) -> AgentKind:
         return AgentKind.OTHER
 
 
+def parse_step(label: str) -> Step:
+    for step in (Step.FEATURE_PR, Step.TRIAGE, Step.REVIEW):
+        if label.startswith(step.value):
+            return step
+    head, colon, _ = label.partition(":")
+    try:
+        return Step(head) if colon else Step.OTHER
+    except ValueError:
+        return Step.OTHER
+
+
 def parse_reply_status(raw: object) -> ReplyStatus:
     try:
         return ReplyStatus(raw)
@@ -157,9 +190,18 @@ def parse_count(raw: object) -> int:
 FOREGROUND_PHRASE = "foreground"
 PR_MERGE_PHRASE = "pr_merge"
 
-ALLOWED_AGENT_TYPES = {"grind-orchestrator", "grind-worker", "grind-chaperone", "grind-reviewer"}
-CENTRAL_PREFIXES = ("work:", "draft:", "assemble:", "fixup:", "eject:", "cleanup:", "feature-pr")
-CHAPERONE_PREFIXES = ("chaperone:", "promote:", "close-drafts:")
+COORDINATOR_ROLES = tuple(kind for kind in AgentKind if kind is not AgentKind.OTHER)
+CENTRAL_STEPS = frozenset(
+    {
+        Step.WORK,
+        Step.DRAFT,
+        Step.ASSEMBLE,
+        Step.FIXUP,
+        Step.EJECT,
+        Step.CLEANUP,
+        Step.FEATURE_PR,
+    }
+)
 TERMINAL = frozenset({VerdictKind.MERGED, VerdictKind.STUCK, VerdictKind.BASE_RED})
 SIM_TIMEOUT_S = 60
 MAX_AGENTS = 600
@@ -554,6 +596,18 @@ class TraceEvent:
     prompt: str
     reply: Reply
 
+    @property
+    def step(self) -> Step:
+        return parse_step(self.label)
+
+    @property
+    def central(self) -> bool:
+        """Does this agent work in the one central checkout?"""
+        promoted = self.step is Step.PROMOTE and (
+            parse_agent_kind(self.agent_type) is AgentKind.WORKER
+        )
+        return promoted or self.step in CENTRAL_STEPS
+
 
 def parse_trace_event(raw: object) -> TraceEvent:
     event = raw if isinstance(raw, dict) else {}
@@ -607,6 +661,7 @@ def parse_run(text: str) -> SimRun:
 
 def static_findings(src: str) -> list[Finding]:
     out: list[Finding] = []
+    roles = ", ".join(sorted(kind.to_wire() for kind in COORDINATOR_ROLES))
     if src.count("export const meta =") != 1:
         out.append(Finding("GW001", "expected exactly one `export const meta =` literal"))
     else:
@@ -629,11 +684,11 @@ def static_findings(src: str) -> list[Finding]:
             )
         )
     for m in re.finditer(r"agentType\s*:\s*['\"]([^'\"]+)['\"]", src):
-        if m.group(1) not in ALLOWED_AGENT_TYPES:
+        if parse_agent_kind(m.group(1)) not in COORDINATOR_ROLES:
             out.append(
                 Finding(
                     "GW004",
-                    f"agent type `{m.group(1)}` is not a coordinator role ({', '.join(sorted(ALLOWED_AGENT_TYPES))})",
+                    f"agent type `{m.group(1)}` is not a coordinator role ({roles})",
                 )
             )
     if re.search(r"\bworkflow\s*\(", src.split("export const meta =", 1)[-1]):
@@ -771,12 +826,6 @@ def watched_head(prompt: str) -> str:
     return m.group(1) if m else ""
 
 
-def is_central(label: str, agent_type: str | None = None) -> bool:
-    if label.startswith("promote:") and parse_agent_kind(agent_type) is AgentKind.WORKER:
-        return True
-    return label.startswith(CENTRAL_PREFIXES)
-
-
 class TraceCheck:
     """The coordinator invariants, checked on one simulated run."""
 
@@ -821,9 +870,9 @@ class TraceCheck:
         standalone = {t for t, obj in self.tasks.items() if obj.standalone}
         for s in self.starts:
             lab, prompt = s.label, s.prompt
-            if lab.startswith("draft:") and task_of(lab) in standalone:
+            if s.step is Step.DRAFT and task_of(lab) in standalone:
                 self.add("SS103", f"{lab} drafted a standalone task; must use work:")
-            if lab.startswith("assemble:"):
+            if s.step is Step.ASSEMBLE:
                 m = re.search(r"\((\d+)\s+items:\s*([^)]+)\)", prompt)
                 if not m:
                     m = re.search(r",\s*(\d+)\s+items:\s*([^)]+)\)", prompt)
@@ -843,8 +892,10 @@ class TraceCheck:
     def _check_stack_receipts(self) -> None:
         bad_heads: set[str] = set()
         for e in self.trace:
-            if e.ev is not TraceEv.END or not e.label.startswith(
-                ("assemble:", "fixup:", "eject:")
+            if e.ev is not TraceEv.END or e.step not in (
+                Step.ASSEMBLE,
+                Step.FIXUP,
+                Step.EJECT,
             ):
                 continue
             head = e.reply.head_sha
@@ -855,7 +906,7 @@ class TraceCheck:
         for s in self.starts:
             lab = s.label
             head = watched_head(s.prompt)
-            if lab.startswith("chaperone:") and head in bad_heads:
+            if s.step is Step.CHAPERONE and head in bad_heads:
                 self.add("SS104", f"{lab} watched unverified/unattested rollup head {head}")
 
     def _check_stack_close_order(self) -> None:
@@ -864,11 +915,11 @@ class TraceCheck:
             lab = e.label
             if (
                 e.ev is TraceEv.END
-                and lab.startswith("chaperone:")
+                and e.step is Step.CHAPERONE
                 and e.reply.verdict is VerdictKind.MERGED
             ):
                 merged_stacks.add(task_of(lab))
-            if e.ev is TraceEv.START and lab.startswith("close-drafts:"):
+            if e.ev is TraceEv.START and e.step is Step.CLOSE_DRAFTS:
                 sid = task_of(lab)
                 if sid not in merged_stacks:
                     self.add("SS107", f"{lab} ran before chaperone:{sid} reported merged")
@@ -883,14 +934,14 @@ class TraceCheck:
                 "GS101",
                 f"{lab} runs with isolation={s.isolation}; the central checkout is the only workspace",
             )
-        if not lab.startswith((*CENTRAL_PREFIXES, *CHAPERONE_PREFIXES, "triage", "review")):
+        if s.step is Step.OTHER:
             self.add("GS107", f"agent label `{lab}` is outside the coordinator label contract")
-        if lab.startswith("chaperone:"):
+        if s.step is Step.CHAPERONE:
             self.chaperone_role(lab, at, model, s.prompt.lower())
-        elif lab.startswith(("promote:", "close-drafts:")):
-            if lab.startswith("close-drafts:") and agent_kind is not AgentKind.CHAPERONE:
+        elif s.step in (Step.PROMOTE, Step.CLOSE_DRAFTS):
+            if s.step is Step.CLOSE_DRAFTS and agent_kind is not AgentKind.CHAPERONE:
                 self.add("GS107", f"{lab} must run as grind-chaperone, not {at}")
-        elif is_central(lab):
+        elif s.central:
             if agent_kind is not AgentKind.WORKER:
                 self.add("GS107", f"{lab} must run as grind-worker, not {at}")
             if model_kind is ModelKind.HAIKU:
@@ -924,7 +975,7 @@ class TraceCheck:
         central_ids: set[int] = set()
         for e in self.trace:
             eid, lab = e.id, e.label
-            if e.ev is TraceEv.START and is_central(lab, e.agent_type):
+            if e.ev is TraceEv.START and e.central:
                 central_ids.add(eid)
             if eid not in central_ids:
                 continue
@@ -952,7 +1003,7 @@ class TraceCheck:
         per: dict[str, int] = {}
         for s in self.starts:
             lab = s.label
-            if lab.startswith("chaperone:"):
+            if s.step is Step.CHAPERONE:
                 t = task_of(lab)
                 per[t] = per.get(t, 0) + 1
         for t, n in per.items():
@@ -975,17 +1026,17 @@ class TraceCheck:
         watched: dict[str, set[str]] = {}
         for s in self.starts:
             lab = s.label
-            if lab.startswith("chaperone:"):
+            if s.step is Step.CHAPERONE:
                 watched.setdefault(task_of(lab), set()).add(watched_head(s.prompt))
         for e in self.trace:
             lab = e.label
             if (
                 e.ev is TraceEv.END
-                and lab.startswith(("work:", "fixup:", "assemble:", "eject:"))
+                and e.step in (Step.WORK, Step.FIXUP, Step.ASSEMBLE, Step.EJECT)
                 and e.reply.status is ReplyStatus.PUSHED
             ):
                 t, head = task_of(lab), e.reply.head_sha or ""
-                if lab.startswith(("assemble:", "eject:")) or t.startswith("stack-"):
+                if e.step in (Step.ASSEMBLE, Step.EJECT) or t.startswith("stack-"):
                     if not e.reply.receipt_ok(self.pol.attestation_mode):
                         continue
                 if head not in watched.get(t, set()):
@@ -1018,26 +1069,26 @@ class Walk:
         self.last_report = {
             task_of(e.label): e.seq
             for e in tc.trace
-            if e.ev is TraceEv.END and e.label.startswith("chaperone:")
+            if e.ev is TraceEv.END and e.step is Step.CHAPERONE
         }
 
     def on_start(self, e: TraceEvent) -> None:
         lab = e.label
-        if is_central(lab, e.agent_type):
-            if self.need_cleanup and not lab.startswith("cleanup:"):
+        if e.central:
+            if self.need_cleanup and e.step is not Step.CLEANUP:
                 self.tc.add(
                     "GS105", f"{lab} started on a dirty central checkout; a cleanup must run first"
                 )
-            if lab.startswith("cleanup:"):
+            if e.step is Step.CLEANUP:
                 self.need_cleanup = False
-        if lab.startswith("work:"):
+        if e.step is Step.WORK:
             self.start_work(lab, task_of(lab))
-        elif lab.startswith("draft:"):
+        elif e.step is Step.DRAFT:
             self.start_draft(lab, task_of(lab))
-        elif lab.startswith("assemble:"):
+        elif e.step is Step.ASSEMBLE:
             self.start_assemble(lab)
-        elif lab.startswith(("fixup:", "eject:")):
-            self.start_fixup(lab, task_of(lab))
+        elif e.step in (Step.FIXUP, Step.EJECT):
+            self.start_fixup(e, task_of(lab))
 
     def start_draft(self, lab: str, t: str) -> None:
         if t in self.worked:
@@ -1093,8 +1144,9 @@ class Walk:
             if d not in self.merged:
                 self.tc.add("GS108", f"{lab} started before its dependency {d} merged")
 
-    def start_fixup(self, lab: str, t: str) -> None:
-        if lab.startswith("fixup:"):
+    def start_fixup(self, e: TraceEvent, t: str) -> None:
+        lab = e.label
+        if e.step is Step.FIXUP:
             self.fixups[t] = self.fixups.get(t, 0) + 1
             if self.fixups[t] > self.tc.pol.max_fixups:
                 self.tc.add("GS106", f"{lab} exceeds maxFixups {self.tc.pol.max_fixups}")
@@ -1114,11 +1166,11 @@ class Walk:
     def on_end(self, e: TraceEvent) -> None:
         lab, r = e.label, e.reply
         t = task_of(lab)
-        if is_central(lab) and r.left_dirty:
+        if e.step in CENTRAL_STEPS and r.left_dirty:
             self.need_cleanup = True
-        if lab.startswith(("work:", "assemble:")):
+        if e.step in (Step.WORK, Step.ASSEMBLE):
             if r.status is ReplyStatus.PUSHED:
-                if lab.startswith("work:") or (
+                if e.step is Step.WORK or (
                     r.gate_passed and r.verified_head_sha == r.head_sha
                 ):
                     self.pushed.add(t)
@@ -1126,7 +1178,7 @@ class Walk:
                 r.status is ReplyStatus.COVERED and r.covered_state is ReplyStatus.MERGED
             ):
                 self.merged.add(t)
-        if lab.startswith("chaperone:"):
+        if e.step is Step.CHAPERONE:
             self.report(t, r, e.seq)
 
     def report(self, t: str, r: Reply, seq: int) -> None:

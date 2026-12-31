@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 from installer import verify_site
@@ -36,7 +37,14 @@ INSTALL_FILES = (
 )
 MODEL_FILE = PageFile("models/manifest.json", "models.json")
 CODEX_MODEL_RE = re.compile(r"gpt-[1-9][0-9]*(?:\.[0-9]+)?-(?:astra|sol|luna|terra)")
-VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+class CodexEffort(Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    XHIGH = "xhigh"
+    MAX = "max"
 
 
 def _fetch_url(url: str, dest: Path, *, retries: int = 3, retry_delay: float = 5.0) -> bool:
@@ -103,7 +111,7 @@ class ModelManifestError(ValueError):
 @dataclass(frozen=True)
 class CodexDefaults:
     model: str
-    effort: str
+    effort: CodexEffort
 
 
 def parse_model_manifest(raw: str) -> CodexDefaults:
@@ -117,10 +125,11 @@ def parse_model_manifest(raw: str) -> CodexDefaults:
     model = str(codex.get("model", ""))
     if not CODEX_MODEL_RE.fullmatch(model):
         raise ModelManifestError(f"Unexpected codex default model: {codex.get('model')!r}")
-    effort = codex.get("effort")
-    if effort not in VALID_EFFORTS:
-        raise ModelManifestError(f"Unexpected codex default effort: {effort!r}")
-    return CodexDefaults(model=model, effort=str(effort))
+    raw_effort = codex.get("effort")
+    effort = next((known for known in CodexEffort if known.value == raw_effort), None)
+    if effort is None:
+        raise ModelManifestError(f"Unexpected codex default effort: {raw_effort!r}")
+    return CodexDefaults(model=model, effort=effort)
 
 
 def _verify_model_manifest() -> None:

@@ -25,6 +25,18 @@ const MAX_STDERR_LOG_BYTES: u64 = 256 * 1024;
 /// appends in `fail` and the panic hook would record every line twice.
 static STDERR_REDIRECTED: AtomicBool = AtomicBool::new(false);
 
+/// One startup step, as named in the daemon event log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum StartupPhase {
+    StaleStateCleanup,
+    ApiSessionReconcile,
+    LoopbackBind,
+    GcRegistryWorker,
+    DaemonInfoWrite,
+    DashboardBind,
+}
+
 pub(super) struct StartupPhases<'a> {
     state_dir: &'a Path,
     started: Instant,
@@ -36,7 +48,7 @@ impl<'a> StartupPhases<'a> {
     }
 
     /// Record that `phase` just finished.
-    pub(super) fn mark(&self, phase: &'static str) {
+    pub(super) fn mark(&self, phase: StartupPhase) {
         daemon_events::log_event(
             self.state_dir,
             "daemon_startup_phase",
@@ -49,7 +61,7 @@ impl<'a> StartupPhases<'a> {
 
     /// Report an early exit: stderr, `daemon.stderr.log`, and a
     /// `daemon_start_failed` event. Returns the exit code (1).
-    pub(super) fn fail(&self, phase: &'static str, error: &str) -> i32 {
+    pub(super) fn fail(&self, phase: StartupPhase, error: &str) -> i32 {
         let message = format!("[clud] {error}");
         eprintln!("{message}");
         if !STDERR_REDIRECTED.load(Ordering::SeqCst) {
@@ -171,13 +183,30 @@ mod tests {
     fn phases_are_logged_in_order_with_monotonic_elapsed() {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let phases = StartupPhases::new(tmp.path(), Instant::now());
-        for name in ["a", "b", "c"] {
-            phases.mark(name);
+        for phase in [
+            StartupPhase::StaleStateCleanup,
+            StartupPhase::ApiSessionReconcile,
+            StartupPhase::LoopbackBind,
+            StartupPhase::GcRegistryWorker,
+            StartupPhase::DaemonInfoWrite,
+            StartupPhase::DashboardBind,
+        ] {
+            phases.mark(phase);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let got = events(tmp.path());
         let names: Vec<_> = got.iter().map(|e| e["phase"].as_str().unwrap()).collect();
-        assert_eq!(names, ["a", "b", "c"]);
+        assert_eq!(
+            names,
+            [
+                "stale_state_cleanup",
+                "api_session_reconcile",
+                "loopback_bind",
+                "gc_registry_worker",
+                "daemon_info_write",
+                "dashboard_bind"
+            ]
+        );
         let ms: Vec<u64> = got
             .iter()
             .map(|e| e["elapsed_ms"].as_u64().unwrap())
@@ -190,7 +219,7 @@ mod tests {
     fn fail_records_event_and_stderr_log() {
         let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let phases = StartupPhases::new(tmp.path(), Instant::now());
-        assert_eq!(phases.fail("loopback_bind", "boom"), 1);
+        assert_eq!(phases.fail(StartupPhase::LoopbackBind, "boom"), 1);
         let got = events(tmp.path());
         assert_eq!(got[0]["op"], "daemon_start_failed");
         assert_eq!(got[0]["phase"], "loopback_bind");

@@ -67,7 +67,11 @@ def _queue(
 def _follow(watcher, monkeypatch, states, jobs=None, required=None, log="") -> int:
     seq = iter(states)
     monkeypatch.setattr(watcher, "fetch_queue_state", lambda _r, _p: next(seq))
-    monkeypatch.setattr(watcher, "fetch_merge_group_jobs", lambda _r, _s, _since=None: jobs or [])
+    parsed = [
+        watcher.MergeGroupRunJobs(watcher.parse_workflow_run(run), watcher.parse_checks(found))
+        for run, found in jobs or []
+    ]
+    monkeypatch.setattr(watcher, "fetch_merge_group_jobs", lambda _r, _s, _since=None: parsed)
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda _r, _b: required)
     monkeypatch.setattr(watcher, "fetch_failure_log_explained", lambda _r, _run, _job: (log, ""))
     with pytest.raises(SystemExit) as exit_info:
@@ -93,7 +97,7 @@ def test_a_required_merge_group_failure_ejects_at_once_and_names_the_job(
 ) -> None:
     jobs = [
         (
-            {"name": "CI"},
+            {"name": "CI", "id": 7},
             [
                 {"name": "lint", "conclusion": None},
                 {"name": "advisory", "conclusion": "failure"},
@@ -119,7 +123,7 @@ def test_an_ejection_names_the_first_error_line(watcher, monkeypatch, capsys) ->
 
 
 def test_a_cancelled_merge_group_job_is_a_queue_rebuild_not_a_verdict(watcher, monkeypatch) -> None:
-    jobs = [({"name": "CI"}, [{"name": "build", "conclusion": "cancelled"}])]
+    jobs = [({"name": "CI", "id": 7}, [{"name": "build", "conclusion": "cancelled"}])]
     states = [_queue(watcher), _queue(watcher, state=watcher.PRState.MERGED, entry=None)]
     assert _follow(watcher, monkeypatch, states, jobs) == watcher.EXIT_GREEN
 

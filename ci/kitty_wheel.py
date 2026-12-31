@@ -15,6 +15,7 @@ import zipfile
 from pathlib import Path
 
 from ci.wheel_rewrite import new_entry, record_line, rewrite_wheel, wheel_dist_info_dir
+from ci.workflow_plan_dsl import BuildTarget
 
 # Mirrors the runtime portion of the fork's Windows portable release. PDBs are
 # deliberately excluded; license notices and source provenance are mandatory.
@@ -47,6 +48,11 @@ KITTY_PE_FILES = tuple(
 )
 KITTY_PASTE_HELPER = "clud-kittyterm-paste.exe"
 KITTY_GUI_REQUIRED_OPTION = b"wait-exit"
+
+
+def is_kitty_target(target: str | None) -> bool:
+    """The Kitty GUI ships only in the Windows x64 wheel."""
+    return BuildTarget.from_wire(target) is BuildTarget.WINDOWS_X64
 
 
 def _pe_machine(data: bytes) -> int:
@@ -179,7 +185,7 @@ def add_kitty_bundle(
     function requires the exact checked-in fork revision in SOURCE_REVISION;
     CI remains responsible for obtaining the artifact from that revision.
     """
-    if target != KITTY_TARGET:
+    if not is_kitty_target(target):
         raise ValueError(f"Kitty GUI bundle supports only {KITTY_TARGET}: {target}")
     validate_kitty_bundle(bundle)
     if not config.is_file():

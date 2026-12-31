@@ -163,16 +163,18 @@ def test_stale_aggregate_in_the_rollup_fallback_never_cancels_the_live_run(
     """RED before #1742: the first (rollup-only) poll exited 1 and cancelled
     every running run on the head, the live run included."""
     live_running = watcher.HeadChecks(
-        [*_stale_checks(), _check(3, "build", LIVE_RUN, "in_progress", None)],
-        _runs("in_progress", None),
+        watcher.parse_checks([*_stale_checks(), _check(3, "build", LIVE_RUN, "in_progress", None)]),
+        watcher.parse_workflow_runs(_runs("in_progress", None)),
     )
     live_green = watcher.HeadChecks(
-        [
-            *_stale_checks(),
-            _check(3, "build", LIVE_RUN, "completed", "success"),
-            _check(4, AGGREGATE, LIVE_RUN, "completed", "success"),
-        ],
-        _runs("completed", "success"),
+        watcher.parse_checks(
+            [
+                *_stale_checks(),
+                _check(3, "build", LIVE_RUN, "completed", "success"),
+                _check(4, AGGREGATE, LIVE_RUN, "completed", "success"),
+            ]
+        ),
+        watcher.parse_workflow_runs(_runs("completed", "success")),
     )
 
     result = _drive(
@@ -201,8 +203,8 @@ def test_judged_stale_aggregate_keeps_watching_and_cancels_nothing(watcher) -> N
     """The shared rule itself: the superseded run's failed aggregate is pending
     on the newer in-progress run, never a failure with a cancel scope."""
     verdict = watcher.judge_check_runs(
-        [*_stale_checks(), _check(3, "build", LIVE_RUN, "in_progress", None)],
-        _runs("in_progress", None),
+        watcher.parse_checks([*_stale_checks(), _check(3, "build", LIVE_RUN, "in_progress", None)]),
+        watcher.parse_workflow_runs(_runs("in_progress", None)),
         SHA,
         None,
         head_branch="feat",

@@ -714,11 +714,28 @@ fn handle_secret_key(
     }
 }
 
+/// Why a stored key is present but unusable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredKeyFault {
+    Malformed,
+    Rejected,
+}
+
+impl std::fmt::Display for StoredKeyFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(match self {
+            Self::Malformed => "malformed",
+            Self::Rejected => "rejected",
+        })
+    }
+}
+
 fn write_credential_status(
     stdout: &mut dyn Write,
     backend: CredentialBackend,
     json: bool,
-    status: &str,
+    status: StoredKeyFault,
     fingerprint: &str,
 ) {
     if json {
@@ -814,7 +831,7 @@ fn run_with_probe(
                         stdout,
                         store.backend(),
                         *json,
-                        "malformed",
+                        StoredKeyFault::Malformed,
                         &fingerprint,
                     );
                     2
@@ -824,7 +841,7 @@ fn run_with_probe(
                         stdout,
                         store.backend(),
                         *json,
-                        "rejected",
+                        StoredKeyFault::Rejected,
                         &fingerprint,
                     );
                     2

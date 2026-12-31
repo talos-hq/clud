@@ -39,6 +39,7 @@ WEBTERM_TARGET_FORMATS: dict[str, BinaryFormat] = {
     "aarch64-apple-darwin": BinaryFormat(BinaryKind.MACHO, "aarch64"),
 }
 
+# stringly-ok: directory names on disk, an open vocabulary
 _IGNORED_DIRS = frozenset({"target", ".git", "__pycache__"})
 
 

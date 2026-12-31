@@ -15,6 +15,7 @@ pytest.importorskip("anyio")
 
 from clud import mcp_server
 from clud._mcp_wire import GatewayWire
+from clud.backend_protocol import Backend
 from clud.serve_mcp import _STDERR_TAIL_LIMIT, GatewayManager
 
 
@@ -45,7 +46,7 @@ def test_gateway_startup_failure_surfaces_bounded_redacted_stderr(tmp_path: Path
         orig = asyncio.create_subprocess_exec
         asyncio.create_subprocess_exec = _redirect  # type: ignore[assignment]
         try:
-            return await mgr.start("fake-clud", "claude", False, 0)
+            return await mgr.start("fake-clud", Backend.CLAUDE, False, 0)
         finally:
             asyncio.create_subprocess_exec = orig  # type: ignore[assignment]
 

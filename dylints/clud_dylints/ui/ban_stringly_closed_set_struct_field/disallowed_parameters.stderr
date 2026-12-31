@@ -1,0 +1,58 @@
+error: function parameter `mode` names the closed set `mode` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_parameters.rs:3:13
+   |
+LL | fn set_mode(mode: &str) -> bool {
+   |             ^^^^^^^^^^
+   |
+   = note: `#[deny(ban_stringly_closed_set_struct_field)]` on by default
+
+error: function parameter `exit_status` names the closed set `status` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_parameters.rs:7:23
+   |
+LL | fn record(path: &str, exit_status: Option<&str>, role: String) -> usize {
+   |                       ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: function parameter `role` names the closed set `role` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_parameters.rs:7:50
+   |
+LL | fn record(path: &str, exit_status: Option<&str>, role: String) -> usize {
+   |                                                  ^^^^^^^^^^^^
+
+error: function parameter `triple` names the closed set `triple` with a stringly type; use `crate::target_triple::TargetTriple` (#3553)
+  --> $DIR/disallowed_parameters.rs:11:9
+   |
+LL | fn show(triple: Cow<'_, str>, reported_state: Option<String>) -> usize {
+   |         ^^^^^^^^^^^^^^^^^^^^
+
+error: function parameter `reported_state` names the closed set `state` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_parameters.rs:11:31
+   |
+LL | fn show(triple: Cow<'_, str>, reported_state: Option<String>) -> usize {
+   |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: function parameter `kind` names the closed set `kind` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_parameters.rs:18:26
+   |
+LL |     fn insert(&mut self, kind: &str) -> bool {
+   |                          ^^^^^^^^^^
+
+error: function parameter `backend` names the closed set `backend` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_parameters.rs:22:15
+   |
+LL |     fn parsed(backend: &str) -> bool {
+   |               ^^^^^^^^^^^^^
+
+error: function parameter `harness` names the closed set `harness` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_parameters.rs:28:19
+   |
+LL |     fn ask(&self, harness: &str) -> bool;
+   |                   ^^^^^^^^^^^^^
+
+error: function parameter `policy` names the closed set `policy` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_parameters.rs:30:23
+   |
+LL |     fn confirm(&self, policy: &str) -> bool {
+   |                       ^^^^^^^^^^^^
+
+error: aborting due to 9 previous errors
+

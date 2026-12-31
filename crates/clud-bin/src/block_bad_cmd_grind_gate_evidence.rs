@@ -9,6 +9,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use crate::file_lock::FileExt;
+use crate::hook_event::HookEvent;
 use serde_json::{json, Value};
 
 use super::{authorize, bound_check, native_label, HookPayloadView};
@@ -160,12 +161,15 @@ fn read(file: &mut File) -> Result<Value, String> {
 }
 
 pub(super) fn observe(
-    event: &str,
+    event: &HookEvent,
     raw: &Value,
     payload: &HookPayloadView,
     facts: &Value,
 ) -> Result<(), String> {
-    if !matches!(event, "PostToolUse" | "PostToolUseFailure") {
+    if !matches!(
+        event,
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure
+    ) {
         return Ok(());
     }
     let mut file = open(payload, true)?;
@@ -186,7 +190,7 @@ pub(super) fn observe(
     if payload.command != check && payload.command != wrapped(&check, nonce(&state)?) {
         return Err("tool outcome does not identify the approved execution".into());
     }
-    let success = event == "PostToolUse" && completed_success(raw, &state);
+    let success = *event == HookEvent::PostToolUse && completed_success(raw, &state);
     state["outcome"] = json!(if success { "success" } else { "failure" });
     let bytes = encode(&state)?;
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;

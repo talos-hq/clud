@@ -91,10 +91,10 @@ def _load_bus():
 
 if TYPE_CHECKING:
     import bus
-    from bus import Event, KindTag
+    from bus import Event, ManualKind, WatchKind
 else:
     bus = _load_bus()
-    Event, KindTag = bus.Event, bus.KindTag
+    Event, ManualKind, WatchKind = bus.Event, bus.ManualKind, bus.WatchKind
 
 
 # How a turn ended, as the daemon words it (`exit_1`, `terminal_kill`, ...).
@@ -103,23 +103,12 @@ Disposition = NewType("Disposition", str)
 TurnText = NewType("TurnText", str)
 
 
-class WatchKind(enum.Enum):
-    """The event kinds this tool detects (`emit` can record others by hand)."""
+class TelegramMethod(enum.Enum):
+    SEND_MESSAGE = "sendMessage"
+    SEND_CHAT_ACTION = "sendChatAction"
 
-    SESSION_SEALED = "session-sealed"
-    SESSION_TERMINATED = "session-terminated"
-    SESSION_FAILED = "session-failed"
-    SESSION_STALLED = "session-stalled"
-    PR_QUEUED = "pr-queued"
-    PR_MERGED = "pr-merged"
-    PR_EJECTED = "pr-ejected"
-    PR_FAILED = "pr-failed"
-    PR_CLOSED = "pr-closed"
-    CHECKS_TIMED_OUT = "checks-timed-out"
-    ERROR = "error"
-
-    def to_wire(self) -> KindTag:
-        return KindTag(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 class TurnState(enum.Enum):
@@ -275,7 +264,7 @@ class WatchStateWire(WatchListWire):
 class EventWire(TypedDict):
     seq: int
     ts: str
-    kind: KindTag
+    kind: str
     subject: str
     detail: str
     key: str
@@ -461,7 +450,7 @@ def save_state(base: Path, data: WatchState) -> None:
 def emit(
     base: Path,
     data: WatchState,
-    kind: KindTag,
+    kind: WatchKind | ManualKind,
     subject: str,
     detail: str,
     key: str,
@@ -477,7 +466,7 @@ def emit(
     wire: EventWire = {
         "seq": data.seq,
         "ts": datetime.now(UTC).isoformat(timespec="seconds"),
-        "kind": kind,
+        "kind": kind.to_wire(),
         "subject": subject,
         "detail": detail,
         "key": key,
@@ -504,7 +493,7 @@ def emit_error(
     return emit(
         base,
         data,
-        WatchKind.ERROR.to_wire(),
+        WatchKind.ERROR,
         subject,
         f"{source}: {detail}",
         f"error:{source}:{subject}:{hour}",
@@ -761,8 +750,7 @@ def note_progress(
         f"\nlast activity: {activity}" if activity else ""
     )
     key = f"session-stalled:{sid}:{mark}"
-    kind = WatchKind.SESSION_STALLED.to_wire()
-    emit(base, data, kind, sid, detail, key, minutes_idle=round(idle_min, 1))
+    emit(base, data, WatchKind.SESSION_STALLED, sid, detail, key, minutes_idle=round(idle_min, 1))
 
 
 def poll_sessions(
@@ -793,7 +781,7 @@ def poll_sessions(
             emit(
                 base,
                 data,
-                checked.event_type.to_wire(),
+                checked.event_type,
                 sid,
                 checked.detail,
                 checked.key,
@@ -966,7 +954,7 @@ def poll_prs(base: Path, data: WatchState, queue_timeout: int) -> PollResult:
             open_count += 1
             continue
         for transition in pr_transitions(subject, pr, watch, time.time(), queue_timeout):
-            kind = transition.event_type.to_wire()
+            kind = transition.event_type
             emit(base, data, kind, subject, transition.detail, transition.key)
         watch.enqueued_at = pr.queue_entry.enqueued_at if pr.queue_entry else None
         if pr.merged or pr.state is PrState.CLOSED:
@@ -998,12 +986,12 @@ def telegram_creds(env_path: str | None) -> TelegramCreds | None:
     return TelegramCreds(env.get("TELEGRAM_BOT_TOKEN", ""), env.get("TELEGRAM_HOME_CHANNEL", ""))
 
 
-def telegram(creds: TelegramCreds, method: str, fields: dict[str, str]) -> str | None:
+def telegram(creds: TelegramCreds, method: TelegramMethod, fields: dict[str, str]) -> str | None:
     """None on success, else the error text. Plain text only: no parse_mode,
     so a worker's stray `_` or `*` cannot 400 the message."""
     payload = urllib.parse.urlencode({"chat_id": creds.channel, **fields}).encode()
     req = urllib.request.Request(
-        TELEGRAM_API.format(token=creds.bot_token, method=method), data=payload
+        TELEGRAM_API.format(token=creds.bot_token, method=method.to_wire()), data=payload
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -1025,8 +1013,8 @@ def deliver(base: Path, data: WatchState, creds: TelegramCreds | None) -> bool:
     for event in read_events(base):
         if event.seq <= data.telegram_cursor:
             continue
-        text = f"[clud {event.kind}] {event.subject}\n{event.detail}"[:4000]
-        failure = telegram(creds, "sendMessage", {"text": text})
+        text = f"[clud {event.kind.to_wire()}] {event.subject}\n{event.detail}"[:4000]
+        failure = telegram(creds, TelegramMethod.SEND_MESSAGE, {"text": text})
         if failure:
             print(f"watch error [telegram] {failure}", file=sys.stderr)
             return True
@@ -1060,12 +1048,12 @@ def cmd_loop(args: argparse.Namespace) -> int:
         deadline = time.monotonic() + args.interval
         while time.monotonic() < deadline:
             if creds and creds.bot_token and load_state(state_dir()).sessions:
-                telegram(creds, "sendChatAction", {"action": "typing"})
+                telegram(creds, TelegramMethod.SEND_CHAT_ACTION, {"action": "typing"})
             time.sleep(min(TYPING_EVERY_S, args.interval))
 
 
 def format_event(event: Event) -> str:
-    return f"#{event.seq} {event.ts} {event.kind} {event.subject}: {event.detail}"
+    return f"#{event.seq} {event.ts} {event.kind.to_wire()} {event.subject}: {event.detail}"
 
 
 def cmd_since(args: argparse.Namespace) -> int:
@@ -1089,7 +1077,7 @@ def cmd_emit(args: argparse.Namespace) -> int:
     with locked(base):
         data = load_state(base)
         key = args.key or f"{args.kind}:{args.subject}:{time.time()}"
-        event = emit(base, data, KindTag(args.kind), args.subject, args.detail, key)
+        event = emit(base, data, bus.parse_event_kind(args.kind), args.subject, args.detail, key)
         save_state(base, data)
     print(format_event(event) if event else "duplicate key; not emitted")
     return 0

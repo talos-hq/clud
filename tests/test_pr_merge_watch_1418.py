@@ -80,7 +80,11 @@ def gate(
 ):
     head_checks = None
     if runs is not None or check_runs is not None:
-        head_checks = watcher.HeadChecks(list(check_runs or []), list(runs or []), [])
+        head_checks = watcher.HeadChecks(
+            watcher.parse_checks(list(check_runs or [])),
+            watcher.parse_workflow_runs(list(runs or [])),
+            [],
+        )
     return watcher.GateSnapshot(
         pr=snap(watcher, head, mergeable, merge_state),
         checks=list(checks),
@@ -203,7 +207,9 @@ def test_a_slow_external_required_check_is_not_cut_off_by_the_grace(
     monkeypatch.setattr(watcher, "fetch_required_check_names", lambda *a: {"lint"})
     pending = [watcher.CheckRow("buildkite", "pending", watcher.CheckRowState.PENDING)]
     env["set_gates"](lambda n: gate(watcher, pending, runs=[], check_runs=[]))
-    watcher_statuses = [{"context": "buildkite", "state": "pending", "id": 1}]
+    watcher_statuses = watcher.parse_commit_statuses(
+        [{"context": "buildkite", "state": "pending", "id": 1}]
+    )
     real_gate = gate
 
     def with_status(n):
@@ -266,7 +272,9 @@ def test_judge_keeps_missing_required_pending_until_runs_finish(watcher) -> None
         "conclusion": "success",
     }
     assert (
-        watcher.judge_check_runs([], [done_run], "aaa111", {"lint"}).state
+        watcher.judge_check_runs(
+            [], watcher.parse_workflow_runs([done_run]), "aaa111", {"lint"}
+        ).state
         is watcher.VerdictState.NEVER_REPORTED
     )
 

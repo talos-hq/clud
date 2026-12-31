@@ -20,7 +20,14 @@ from enum import Enum
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
-from clud._json_node import JsonNode, encode_json, parse_json_text, parse_json_tree
+from clud._json_node import (
+    JsonNode,
+    encode_json,
+    parse_json_text,
+    parse_json_tree,
+    parse_member,
+    parse_text_member,
+)
 from clud._mcp_wire import (
     BoardNoteWire,
     CodexModelsWire,
@@ -52,12 +59,6 @@ _VERSION_DIR_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)")
 _DEFAULT_WAIT_SECONDS = 300
 BOARD_POLL_REARM_SECONDS = 120
 _BUNDLED_CODEX_CHECKED_AT = "2026-12-15T00:00:00Z"
-_CODEX_FAMILY_DEFAULT_EFFORTS: dict[str, str] = {
-    "astra": "medium",
-    "sol": "low",
-    "terra": "medium",
-    "luna": "medium",
-}
 
 
 class _LogCtx(Protocol):
@@ -194,6 +195,35 @@ class BoardPollResult:
     error: ErrorWire | None
 
 
+class CodexEffort(Enum):
+    """Efforts the daemon accepts (``EffortLevel`` in ``provider_catalog.rs``)."""
+
+    NONE = "none"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    XHIGH = "xhigh"
+    MAX = "max"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+def parse_codex_effort(text: str | None) -> CodexEffort | None:
+    try:
+        return CodexEffort(text)
+    except ValueError:
+        return None
+
+
+_CODEX_FAMILY_DEFAULT_EFFORTS: dict[str, CodexEffort] = {
+    "astra": CodexEffort.MEDIUM,
+    "sol": CodexEffort.LOW,
+    "terra": CodexEffort.MEDIUM,
+    "luna": CodexEffort.MEDIUM,
+}
+
+
 class CodexDefaultsSource(Enum):
     BUILT_IN = "built_in"
     PUBLISHED_CACHE = "published_cache"
@@ -213,33 +243,25 @@ class ModelFamily:
 
 @dataclass(frozen=True)
 class CodexExtract:
-    """What one cache file says about Codex; empty fields mean "not stated"."""
+    """What one cache file says about Codex; unset fields mean "not stated"."""
 
     model: str = ""
-    effort: str = ""
+    effort: CodexEffort | None = None
     families: tuple[ModelFamily, ...] = ()
 
 
 @dataclass(frozen=True)
 class CodexDefaults:
     model: str
-    effort: str
+    effort: CodexEffort
     source: CodexDefaultsSource
 
 
-def build_argv(clud_bin: str, prompt: str, backend: str, model: str, extra_flags: str) -> list[str]:
+def build_argv(
+    clud_bin: str, prompt: str, backend: Backend, model: str, extra_flags: str
+) -> list[str]:
     """Assemble the clud argv for a prompt run."""
-    argv = [clud_bin, "-p", prompt]
-    try:
-        parsed_backend = Backend.from_wire(backend)
-    except ValueError:
-        parsed_backend = None
-    if parsed_backend is Backend.CODEX:
-        argv.append("--codex")
-    elif parsed_backend is Backend.CLAUDE:
-        argv.append("--claude")
-    elif parsed_backend is Backend.ANTIGRAVITY:
-        argv.append("--antigravity")
+    argv = [clud_bin, "-p", prompt, f"--{backend.to_wire()}"]
     if model:
         argv.extend(("--model", model))
     if extra_flags:
@@ -573,10 +595,12 @@ class WorktreeConflicts:
 
 
 def parse_worktree_conflicts(payload: JsonNode) -> WorktreeConflicts:
-    conflicts = payload.get("conflicts")
+    conflicts = parse_member(payload, "conflicts")
     entries = conflicts.items if conflicts is not None and conflicts.items else ()
     return WorktreeConflicts(
-        tuple(peer_id for entry in entries if (peer_id := entry.text("id")) is not None)
+        tuple(
+            peer_id for entry in entries if (peer_id := parse_text_member(entry, "id")) is not None
+        )
     )
 
 
@@ -665,39 +689,43 @@ class ProviderModels:
     listed: JsonNode | None
 
 
-def parse_provider_models(catalog: JsonNode, backend: str) -> ProviderModels:
-    return ProviderModels(catalog.get(backend))
+def parse_provider_models(catalog: JsonNode, backend: Backend) -> ProviderModels:
+    return ProviderModels(parse_member(catalog, backend.to_wire()))
 
 
-def only_provider(catalog: JsonNode, backend: str) -> JsonNode:
+def only_provider(catalog: JsonNode, backend: Backend) -> JsonNode:
     """The catalog cut down to ``backend``, with a note when it has no entry."""
     managed: ManagedModelsWire = {"note": "managed by harness default"}
     listed = parse_provider_models(catalog, backend).listed
-    return parse_json_tree({backend: parse_json_tree(managed) if listed is None else listed})
+    return parse_json_tree(
+        {backend.to_wire(): parse_json_tree(managed) if listed is None else listed}
+    )
 
 
 def parse_manifest_codex(doc: JsonNode) -> CodexExtract:
-    checked_at = doc.text("checked_at")
+    checked_at = parse_text_member(doc, "checked_at")
     if checked_at is None or checked_at < _BUNDLED_CODEX_CHECKED_AT:
         return CodexExtract()
-    defaults = doc.get("defaults")
-    codex = defaults.get("codex") if defaults is not None else None
+    defaults = parse_member(doc, "defaults")
+    codex = parse_member(defaults, "codex") if defaults is not None else None
     return CodexExtract(
-        model=(codex.text("model") if codex is not None else None) or "",
-        effort=(codex.text("effort") if codex is not None else None) or "",
-        families=parse_model_families(doc.get("families")),
+        model=(parse_text_member(codex, "model") if codex is not None else None) or "",
+        effort=parse_codex_effort(
+            parse_text_member(codex, "effort") if codex is not None else None
+        ),
+        families=parse_model_families(parse_member(doc, "families")),
     )
 
 
 def parse_server_settings_codex(doc: JsonNode) -> CodexExtract:
-    sections = doc.get("sections")
-    codex = sections.get("codex") if sections is not None else None
+    sections = parse_member(doc, "sections")
+    codex = parse_member(sections, "codex") if sections is not None else None
     if codex is None:
         return CodexExtract()
     return CodexExtract(
-        model=codex.text("default_model") or "",
-        effort=codex.text("default_effort") or "",
-        families=parse_model_families(codex.get("families")),
+        model=parse_text_member(codex, "default_model") or "",
+        effort=parse_codex_effort(parse_text_member(codex, "default_effort")),
+        families=parse_model_families(parse_member(codex, "families")),
     )
 
 
@@ -739,7 +767,7 @@ def cached_codex_models_fallback() -> ModelsWire:
         "terra": "gpt-6.1-terra",
         "luna": "gpt-6-luna",
     }
-    defaults = CodexDefaults("gpt-6.3-astra", "medium", CodexDefaultsSource.BUILT_IN)
+    defaults = CodexDefaults("gpt-6.3-astra", CodexEffort.MEDIUM, CodexDefaultsSource.BUILT_IN)
     defaults = apply_codex_cache(
         cache / "models" / "manifest.json",
         parse_manifest_codex,
@@ -757,7 +785,7 @@ def cached_codex_models_fallback() -> ModelsWire:
     source = defaults.source.to_wire()
     codex: CodexModelsWire = {
         "default_model": defaults.model,
-        "default_effort": defaults.effort,
+        "default_effort": defaults.effort.to_wire(),
         "default_source": source,
         "families": families,
         "models": [
@@ -769,8 +797,8 @@ def cached_codex_models_fallback() -> ModelsWire:
                 "default_effort": (
                     defaults.effort
                     if wire_id == defaults.model
-                    else _CODEX_FAMILY_DEFAULT_EFFORTS.get(family, "medium")
-                ),
+                    else _CODEX_FAMILY_DEFAULT_EFFORTS.get(family, CodexEffort.MEDIUM)
+                ).to_wire(),
                 "source": source,
             }
             for family, wire_id in families.items()

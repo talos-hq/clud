@@ -1,11 +1,8 @@
 //! Per-dispatch diagnostics. Concurrent side calls can share a conversation,
 //! so correlate by a fresh bridge ID, never by prompt, session or URL.
 use super::{new_message_id, SharedBridgeLog, UpstreamError};
-use crate::codex_auth::{REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY};
 use crate::codex_sse::ProviderKind;
-use crate::codex_upstream::{
-    CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED, STREAM_ENDED_BEFORE_TERMINAL,
-};
+use crate::codex_upstream::{CredentialFailure, STREAM_ENDED_BEFORE_TERMINAL};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -41,10 +38,12 @@ pub(super) enum Reason {
 pub(super) fn reason(error: &UpstreamError) -> Option<Reason> {
     use UpstreamError::{Credentials, Transport};
     Some(match error {
-        Credentials(CLUD_CREDENTIALS_EXPIRED | CREDENTIALS_EXPIRED) => Reason::Expired,
-        Credentials(REFRESH_REJECTED) => Reason::RefreshRejected,
-        Credentials(REFRESH_TEMPORARY) => Reason::RefreshTemporary,
-        Credentials(REFRESH_MALFORMED) => Reason::RefreshMalformed,
+        Credentials(CredentialFailure::CludLoginExpired | CredentialFailure::CodexLoginExpired) => {
+            Reason::Expired
+        }
+        Credentials(CredentialFailure::RefreshRejected) => Reason::RefreshRejected,
+        Credentials(CredentialFailure::RefreshTemporary) => Reason::RefreshTemporary,
+        Credentials(CredentialFailure::RefreshMalformed) => Reason::RefreshMalformed,
         Transport("connection failed") => Reason::Connect,
         Transport("read failed") => Reason::Read,
         Transport("read timed out") => Reason::ReadTimeout,

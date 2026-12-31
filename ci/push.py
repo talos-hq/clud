@@ -42,6 +42,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 from ci import process
@@ -55,7 +56,6 @@ REMOTE_BUILD_ENABLED = "1"
 RUST_LANE = "rust"
 HOST_LANES = ("py-static", RUST_LANE)
 CROSS_LANES: tuple[str, ...] = ()
-PROTECTED = ("main", "master")
 EX_TEMPFAIL = 75
 
 
@@ -101,8 +101,19 @@ def soldr_is_paired(env: Mapping[str, str], *, home: Path | None = None) -> bool
 
 # The value `soldr` and `./push` give their own switches.
 _FLAG_SET = "1"
-# What `git rev-parse --abbrev-ref HEAD` prints on a detached checkout.
-_DETACHED_BRANCH = "HEAD"
+
+
+class BranchKind(Enum):
+    DETACHED = "detached"
+    PROTECTED = "protected"
+    FEATURE = "feature"
+
+
+def parse_branch_kind(abbrev_ref: str) -> BranchKind:
+    """Classify the output of `git rev-parse --abbrev-ref HEAD`."""
+    if abbrev_ref in ("", "HEAD"):
+        return BranchKind.DETACHED
+    return BranchKind.PROTECTED if abbrev_ref in ("main", "master") else BranchKind.FEATURE
 
 
 def should_bypass_remote(*, local: bool, dry_run: bool, env: Mapping[str, str]) -> bool:
@@ -209,9 +220,10 @@ def plan(branch: str, options: PlanOptions) -> list[Step]:
 
 
 def refusal(branch: str, dirty: bool) -> str | None:
-    if not branch or branch == _DETACHED_BRANCH:
+    kind = parse_branch_kind(branch)
+    if kind is BranchKind.DETACHED:
         return "detached HEAD: switch to a feature branch first"
-    if branch in PROTECTED:
+    if kind is BranchKind.PROTECTED:
         return f"refusing to push {branch}: open a feature branch (git switch -c <name>)"
     if dirty:
         return "dirty tree: commit first, prooft attests commits"

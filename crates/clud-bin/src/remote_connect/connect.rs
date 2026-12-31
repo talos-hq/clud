@@ -261,9 +261,10 @@ fn classify(event: &Value) -> ProxyEvent {
         "hello" | "state" if state == "expired" => {
             ProxyEvent::Ended("This keyword expired. Run `clud connect` again.")
         }
-        "hello" | "state" => super::end_message(state).map_or(ProxyEvent::Other, ProxyEvent::Ended),
+        "hello" | "state" => super::SessionEnd::from_wire(state)
+            .map_or(ProxyEvent::Other, |end| ProxyEvent::Ended(end.message())),
         "denied" => ProxyEvent::Ended("The operator denied this proxy request."),
-        "disconnect" => super::end_message(kind).map_or(ProxyEvent::Other, ProxyEvent::Ended),
+        "disconnect" => ProxyEvent::Ended(super::SessionEnd::Ended.message()),
         "proxy_ended" => ProxyEvent::Notice("The operator ended the proxy."),
         "key_request" => ProxyEvent::KeyRequest,
         _ => ProxyEvent::Other,
@@ -493,7 +494,7 @@ fn run_proxy_session(host: &str) -> Result<i32, String> {
             return Err(err);
         }
     }
-    let mut session = transport::create(&base, Some(Mode::Proxy.wire()))?;
+    let mut session = transport::create(&base, Some(Mode::Proxy))?;
     if session.mode != Some(transport::SessionMode::Proxy) {
         return Err("this server cannot ask for proxy consent; nothing was enabled".into());
     }
@@ -510,7 +511,8 @@ fn run_proxy_session(host: &str) -> Result<i32, String> {
             // The operator may have decided while the handshake was in flight.
             if let Some(message) = transport::terminal_status(&base, &session)
                 .as_deref()
-                .and_then(super::end_message)
+                .and_then(super::SessionEnd::from_wire)
+                .map(super::SessionEnd::message)
             {
                 println!("{message}");
                 return Ok(0);

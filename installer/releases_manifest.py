@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Literal, NewType, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit
 
 from installer.catalog import (
@@ -31,8 +31,6 @@ from installer.catalog import (
 from installer.verify_native_assets import verify_universal_macho
 from installer.wire import GithubAsset, GithubRelease
 
-#: A :class:`PackageKind` as published; readers tolerate unknown kinds.
-PackageKindText = NewType("PackageKindText", str)
 
 
 class PackageKind(Enum):
@@ -47,8 +45,8 @@ class PackageKind(Enum):
     OTHER = "other"
 
     # stringly: edge
-    def to_wire(self) -> PackageKindText:
-        return PackageKindText(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
     # stringly: edge
     @classmethod
@@ -92,7 +90,7 @@ class _PackageSortKey:
 
 class PackageEntryWire(TypedDict):
     name: str
-    kind: PackageKindText
+    kind: str
     os: str | None
     arch: str | None
     variant: str | None

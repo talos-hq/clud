@@ -63,7 +63,7 @@ fn issue_3286_same_cwd_two_tokens_survive_crash_and_restore_1_to_1() {
             "tok-pane-1",
             "conv-aaa-111",
             Some(&cwd_str),
-            Some("antigravity"),
+            Some(&HarnessName::Antigravity),
             Some("Pane 1 work"),
             1_010,
         )?);
@@ -71,7 +71,7 @@ fn issue_3286_same_cwd_two_tokens_survive_crash_and_restore_1_to_1() {
             "tok-pane-2",
             "conv-bbb-222",
             Some(&cwd_str),
-            Some("claude"),
+            Some(&HarnessName::Claude),
             Some("Pane 2 work"),
             1_020,
         )?);
@@ -179,7 +179,7 @@ fn issue_3286_twenty_way_concurrent_restore_storm_against_sqlite() {
                         &token,
                         &conv,
                         Some(&cwd),
-                        Some("antigravity"),
+                        Some(&HarnessName::Antigravity),
                         None,
                         3_100 + i as i64,
                     )
@@ -283,7 +283,7 @@ fn issue_3286_extract_hook_binding_supports_antigravity_claude_and_codex() {
     let (id, cwd, harness) = extract_hook_binding(&agy_payload).unwrap();
     assert_eq!(id, "a0d97545-a7ec-4148-82af-230a64701eef");
     assert!(cwd.is_some());
-    assert_eq!(harness.as_deref(), Some("antigravity"));
+    assert_eq!(harness, Some(HarnessName::Antigravity));
 
     let claude_payload = serde_json::json!({
         "session_id": "claude-sess-42",
@@ -302,7 +302,7 @@ fn issue_3286_extract_hook_binding_supports_antigravity_claude_and_codex() {
     .to_string();
     let (id, _cwd, harness) = extract_hook_binding(&codex_payload).unwrap();
     assert_eq!(id, "codex-thread-9");
-    assert_eq!(harness.as_deref(), Some("codex"));
+    assert_eq!(harness, Some(HarnessName::Codex));
 }
 
 #[test]
@@ -384,31 +384,31 @@ fn issue_3286_rejects_path_traversal_conversation_ids() {
     std::fs::create_dir_all(&brain).unwrap();
     assert!(!conversation_exists_under(
         dir.path(),
-        "antigravity",
+        &HarnessName::Antigravity,
         "..",
         dir.path()
     ));
     assert!(!conversation_exists_under(
         dir.path(),
-        "antigravity",
+        &HarnessName::Antigravity,
         ".",
         dir.path()
     ));
     assert!(!conversation_exists_under(
         dir.path(),
-        "antigravity",
+        &HarnessName::Antigravity,
         "a/b",
         dir.path()
     ));
     assert!(!conversation_exists_under(
         dir.path(),
-        "antigravity",
+        &HarnessName::Antigravity,
         r"a\b",
         dir.path()
     ));
     assert!(!conversation_exists_under(
         dir.path(),
-        "antigravity",
+        &HarnessName::Antigravity,
         "",
         dir.path()
     ));
@@ -579,7 +579,7 @@ fn issue_3302_codex_conversation_exists_checks_sessions_store_and_falls_back_saf
     // Conservative when ~/.codex/sessions does not exist.
     assert!(conversation_exists_under(
         home,
-        "codex",
+        &HarnessName::Codex,
         "01a1a5ed-757d-7dc2-806a-accb8ba0b306",
         home
     ));
@@ -600,13 +600,13 @@ fn issue_3302_codex_conversation_exists_checks_sessions_store_and_falls_back_saf
 
     assert!(conversation_exists_under(
         home,
-        "codex",
+        &HarnessName::Codex,
         "01a1a5ed-live-1111",
         home
     ));
     assert!(!conversation_exists_under(
         home,
-        "codex",
+        &HarnessName::Codex,
         "01a1a5ed-deleted-2222",
         home
     ));
@@ -652,7 +652,7 @@ fn issue_3302_codex_hook_capture_detects_turn_id_and_transcript_without_clobberi
     let (id, extracted_cwd, harness) = extract_hook_binding(&turn_payload).unwrap();
     assert_eq!(id, "01a1a5ed-codex-turn-1");
     assert!(extracted_cwd.is_some());
-    assert_eq!(harness.as_deref(), Some("codex"));
+    assert_eq!(harness, Some(HarnessName::Codex));
 
     // Codex payload with transcript_path under .codex/sessions/rollout-*.jsonl.
     let transcript_payload = serde_json::json!({
@@ -663,7 +663,7 @@ fn issue_3302_codex_hook_capture_detects_turn_id_and_transcript_without_clobberi
     .to_string();
     let (id2, _, harness2) = extract_hook_binding(&transcript_payload).unwrap();
     assert_eq!(id2, "01a1a5ed-codex-rollout-2");
-    assert_eq!(harness2.as_deref(), Some("codex"));
+    assert_eq!(harness2, Some(HarnessName::Codex));
 
     // Pre-existing Codex token binding metadata must not be clobbered on live update.
     let mut initial = sample_binding("tok-codex-meta", "codex", &cwd, None, 7_000);
@@ -677,7 +677,7 @@ fn issue_3302_codex_hook_capture_detects_turn_id_and_transcript_without_clobberi
             "tok-codex-meta",
             &id,
             Some(&cwd),
-            harness.as_deref(),
+            harness.as_ref(),
             None,
             7_050,
         )?;
@@ -705,7 +705,7 @@ fn issue_3302_codex_hook_capture_detects_turn_id_and_transcript_without_clobberi
     let (env_id, _, env_harness) =
         extract_hook_binding_with_env(&minimal_payload, Some("01a1a5ed-env-thread-3")).unwrap();
     assert_eq!(env_id, "01a1a5ed-env-thread-3");
-    assert_eq!(env_harness.as_deref(), Some("codex"));
+    assert_eq!(env_harness, Some(HarnessName::Codex));
 
     // Inherited CODEX_THREAD_ID must NOT mislabel a foreign Claude session_id payload.
     let foreign_claude_payload = serde_json::json!({

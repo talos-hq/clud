@@ -631,19 +631,19 @@ class _SplitLogNames:
         for entry in self.entries:
             if entry.run == run:
                 return entry.log_name
-        return f"{self.harness_name}-{run.category}"
+        return f"{self.harness_name}-{run.module}"
 
 
 def _split_log_names(harness_name: str, runs: Sequence[harness_plan.HarnessRun]) -> _SplitLogNames:
-    counts = Counter(run.category for run in runs if not run.terminal)
+    counts = Counter(run.module for run in runs if not run.terminal)
     seen: Counter[str] = Counter()
     entries: list[_SplitLogEntry] = []
     for run in runs:
         if run.terminal:
             continue
-        seen[run.category] += 1
-        suffix = f"-{seen[run.category]}" if counts[run.category] > 1 else ""
-        entries.append(_SplitLogEntry(run=run, log_name=f"{harness_name}-{run.category}{suffix}"))
+        seen[run.module] += 1
+        suffix = f"-{seen[run.module]}" if counts[run.module] > 1 else ""
+        entries.append(_SplitLogEntry(run=run, log_name=f"{harness_name}-{run.module}{suffix}"))
     return _SplitLogNames(harness_name=harness_name, entries=tuple(entries))
 
 
@@ -661,10 +661,10 @@ def _run_split_entry(
         rc = run_terminal_test(run_argv, run.tests[0], env, capture_output=buffered)
         return run.tests[0] if rc != 0 else None
 
-    log_path = rust_harness_log_path(log_name or f"{harness_name}-{run.category}")
-    label = f"{harness_name}:{run.category}"
+    log_path = rust_harness_log_path(log_name or f"{harness_name}-{run.module}")
+    label = f"{harness_name}:{run.module}"
     if not buffered:
-        print(f"+ {harness_name}: {run.category} ({len(run.tests)} tests)", flush=True)
+        print(f"+ {harness_name}: {run.module} ({len(run.tests)} tests)", flush=True)
         rc = run_streamed(run_argv, env, log_path)
         return _report_harness_failure(label, rc, log_path) if rc != 0 else None
 
@@ -677,7 +677,7 @@ def _run_split_entry(
         output = ""
     with _OUTPUT_LOCK:
         print(
-            f"+ {harness_name}: {run.category} ({len(run.tests)} tests) [{elapsed:.2f}s]",
+            f"+ {harness_name}: {run.module} ({len(run.tests)} tests) [{elapsed:.2f}s]",
             flush=True,
         )
         if output:

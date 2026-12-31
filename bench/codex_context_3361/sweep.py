@@ -36,6 +36,7 @@ from bench.codex_context_3361.wire import (
     CaseResultWire,
     DiscoveryPage,
     DiscoveryRow,
+    Effort,
     ErrorBody,
     FileArguments,
     MessageBody,
@@ -48,6 +49,7 @@ from bench.codex_context_3361.wire import (
     SweepCaseWire,
     SweepMode,
     SweepReportWire,
+    parse_effort,
 )
 from ci.ci_types import EnvDict
 
@@ -67,7 +69,7 @@ class RequestRecord:
     kind: RequestKind
     model: str
     max_tokens: int | None
-    effort: str | None
+    effort: Effort | None
     message_count: int
     tool_count: int
     body_bytes: int
@@ -86,7 +88,7 @@ class RequestRecord:
             "kind": self.kind.to_wire(),
             "model": self.model,
             "max_tokens": self.max_tokens,
-            "effort": self.effort,
+            "effort": self.effort.to_wire() if self.effort else None,
             "message_count": self.message_count,
             "tool_count": self.tool_count,
             "body_bytes": self.body_bytes,
@@ -109,7 +111,7 @@ class SweepCase:
     auto_compact_window: int | None
     autocompact_pct_override: int | None
     disable_auto_compact: bool
-    effort: str | None
+    effort: Effort | None
     trace_name: str
     oracle_budget: int
     message_guard: int | None = 14
@@ -124,7 +126,7 @@ class SweepCase:
             "auto_compact_window": self.auto_compact_window,
             "autocompact_pct_override": self.autocompact_pct_override,
             "disable_auto_compact": self.disable_auto_compact,
-            "effort": self.effort,
+            "effort": self.effort.to_wire() if self.effort else None,
             "trace_name": self.trace_name,
             "oracle_budget": self.oracle_budget,
             "message_guard": self.message_guard,
@@ -153,7 +155,7 @@ class MessagesRequest:
     kind: RequestKind
     model: str
     max_tokens: int | None
-    effort: str | None
+    effort: Effort | None
     message_count: int
     tool_count: int
     body_bytes: int
@@ -224,7 +226,7 @@ def parse_messages_request(raw: bytes) -> MessagesRequest:
         max_tokens=max_tokens
         if isinstance(max_tokens, int) and not isinstance(max_tokens, bool)
         else None,
-        effort=effort if isinstance(effort, str) else None,
+        effort=parse_effort(effort) if isinstance(effort, str) else None,
         message_count=len(messages),
         tool_count=len(raw_tools) if isinstance(raw_tools, list) else 0,
         body_bytes=len(raw),
@@ -672,7 +674,7 @@ def run_case(
             "--no-session-persistence",
         ]
         if case.effort:
-            cmd.extend(["--effort", case.effort])
+            cmd.extend(["--effort", case.effort.to_wire()])
 
         env = _build_child_env(case, base_url, config_dir)
         started = time.monotonic()
@@ -749,7 +751,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                     None,
                     None,
                     False,
-                    "medium",
+                    Effort.MEDIUM,
                     pr3360.name,
                     258_400,
                 ),
@@ -763,7 +765,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                     180_000,
                     None,
                     False,
-                    "medium",
+                    Effort.MEDIUM,
                     pr3360.name,
                     258_400,
                 ),
@@ -782,7 +784,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                 None,
                 None,
                 False,
-                "medium",
+                Effort.MEDIUM,
                 pr3360.name,
                 258_400,
             ),
@@ -799,7 +801,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                     180_000,
                     None,
                     False,
-                    "medium",
+                    Effort.MEDIUM,
                     pr3360.name,
                     258_400,
                 ),
@@ -818,7 +820,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                     win,
                     None,
                     False,
-                    "medium",
+                    Effort.MEDIUM,
                     pr3360.name,
                     258_400,
                 ),
@@ -836,7 +838,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                 180_000,
                 None,
                 False,
-                "medium",
+                Effort.MEDIUM,
                 dense.name,
                 258_400,
                 message_guard=None,
@@ -853,7 +855,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                 180_000,
                 None,
                 False,
-                "medium",
+                Effort.MEDIUM,
                 dense.name,
                 258_400,
                 message_guard=None,
@@ -870,7 +872,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                 180_000,
                 None,
                 False,
-                "high",
+                Effort.HIGH,
                 dense.name,
                 258_400,
                 message_guard=None,
@@ -888,7 +890,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                 180_000,
                 None,
                 False,
-                "medium",
+                Effort.MEDIUM,
                 dense_big_out.name,
                 258_400,
                 message_guard=None,
@@ -909,7 +911,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                     180_000,
                     None,
                     False,
-                    "medium",
+                    Effort.MEDIUM,
                     tr.name,
                     258_400,
                     message_guard=None,
@@ -927,7 +929,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                 180_000,
                 50,
                 False,
-                "medium",
+                Effort.MEDIUM,
                 pr3360.name,
                 258_400,
             ),
@@ -943,7 +945,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                 180_000,
                 None,
                 True,
-                "medium",
+                Effort.MEDIUM,
                 pr3360.name,
                 258_400,
             ),
@@ -961,7 +963,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                 180_000,
                 None,
                 False,
-                "medium",
+                Effort.MEDIUM,
                 drops.name,
                 258_400,
                 message_guard=None,
@@ -978,7 +980,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                 200_000,
                 None,
                 False,
-                "medium",
+                Effort.MEDIUM,
                 drops.name,
                 258_400,
                 message_guard=None,
@@ -996,7 +998,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                 180_000,
                 None,
                 False,
-                "medium",
+                Effort.MEDIUM,
                 missing.name,
                 258_400,
                 message_guard=None,
@@ -1014,7 +1016,7 @@ def build_default_matrix(mode: SweepMode) -> list[MatrixCase]:
                 180_000,
                 None,
                 False,
-                "medium",
+                Effort.MEDIUM,
                 burst.name,
                 258_400,
                 message_guard=None,
@@ -1103,7 +1105,7 @@ def build_bracket_matrix() -> list[MatrixCase]:
         )
         tr = TraceFixture(cid, cid, samples, "c1_bracket")
         case = SweepCase(
-            cid, model, max_ctx, win, pct, False, "medium", cid, 258_400, message_guard=None
+            cid, model, max_ctx, win, pct, False, Effort.MEDIUM, cid, 258_400, message_guard=None
         )
         out.append(MatrixCase(case, tr))
 

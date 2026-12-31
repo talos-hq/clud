@@ -20,7 +20,13 @@ import anyio
 from mcp.server.session import ServerSession
 
 from clud import mcp_validate as v
-from clud._json_node import JsonNode, encode_json, parse_json_tree
+from clud._json_node import (
+    JsonNode,
+    encode_json,
+    parse_json_tree,
+    parse_member,
+    parse_text_member,
+)
 from clud._mcp_helpers import (
     _SUPPORTED_API_VERSION,
     ApiDiscoveryResult,
@@ -145,9 +151,9 @@ class DaemonHealth:
 
 def parse_daemon_health(resp: ApiResponse) -> DaemonHealth:
     """Read a ``/v1/health`` reply; anything but a healthy answer is not ``ok``."""
-    if resp.status != 200 or resp.payload.text("status") != "ok":
+    if resp.status != 200 or parse_text_member(resp.payload, "status") != "ok":
         return DaemonHealth(ok=False)
-    return DaemonHealth(ok=True, api_version=resp.payload.text("api_version") or "")
+    return DaemonHealth(ok=True, api_version=parse_text_member(resp.payload, "api_version") or "")
 
 
 async def probe_v1_health(
@@ -273,7 +279,7 @@ async def start_turn(
     endpoint: DaemonEndpoint,
     *,
     prompt: str,
-    backend: str,
+    backend: Backend,
     cwd: str,
     model: str,
     safe: bool,
@@ -288,7 +294,7 @@ async def start_turn(
     session_id = resume_session_id
     if not session_id:
         request = CreateSession(
-            backend=Backend(backend),
+            backend=backend,
             cwd=workdir,
             safe=bool(safe),
             name=name or None,
@@ -637,7 +643,7 @@ async def result_payload(
 async def resolve_and_start(
     host: BridgeHost,
     prompt: str,
-    backend: str,
+    backend: Backend,
     cwd: str,
     model: str,
     safe: bool,
@@ -648,8 +654,6 @@ async def resolve_and_start(
     """Validate + discover + submit. Returns ResolvedStart(endpoint, session_id, turn_id)."""
     resolved_cwd = resolve_cwd(cwd, "") if cwd else ""
     rejected = v.first_error(
-        v.check_prompt(prompt, tool),
-        v.check_backend(backend, tool),
         v.check_goal_length(prompt),
         v.check_model(model),
         v.check_cwd(cwd, resolved_cwd),
@@ -683,16 +687,16 @@ class DirectMail:
 
 def parse_direct_mail(payload: JsonNode, identity: str) -> tuple[DirectMail, ...]:
     """The board messages addressed to ``identity`` itself."""
-    listed = payload.get("messages")
+    listed = parse_member(payload, "messages")
     mail: list[DirectMail] = []
     for entry in listed.items if listed is not None and listed.items else ():
-        if entry.text("to") != identity:
+        if parse_text_member(entry, "to") != identity:
             continue
-        cursor = entry.get("cursor")
+        cursor = parse_member(entry, "cursor")
         raw = cursor.scalar if cursor is not None else None
         mail.append(
             DirectMail(
-                sender=str(entry.get("from") or "unknown"),
+                sender=str(parse_member(entry, "from") or "unknown"),
                 cursor=raw if isinstance(raw, int) else None,
             )
         )

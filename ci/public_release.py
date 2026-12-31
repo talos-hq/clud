@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from email.message import Message
 from enum import Enum
+from http import HTTPMethod
 from pathlib import Path
 from typing import TypedDict
 from urllib.error import HTTPError
@@ -577,7 +578,7 @@ def _should_retry_api_error(error: HTTPError, body: str) -> bool:
 def api(
     path: str,
     *,
-    method: str = "GET",
+    method: HTTPMethod = HTTPMethod.GET,
     body: ReleaseUpdate | None = None,
     max_attempts: int = 5,
     base_delay: float = 2.0,
@@ -686,7 +687,7 @@ def latest_release() -> Release:
 
 
 def update_release(release_id: int, update: ReleaseUpdate) -> Release:
-    return parse_release(api(f"releases/{release_id}", method="PATCH", body=update))
+    return parse_release(api(f"releases/{release_id}", method=HTTPMethod.PATCH, body=update))
 
 
 def load(path: Path) -> CandidateSnapshot:

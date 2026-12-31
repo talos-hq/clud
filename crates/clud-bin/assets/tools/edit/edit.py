@@ -385,17 +385,13 @@ class TomlArray:
 
 @dataclass(frozen=True)
 class TomlEntry:
-    key: str
     node: TomlNode
 
 
 @dataclass(frozen=True)
 class TomlTable:
-    entries: tuple[TomlEntry, ...]  # sorted by key, so equality ignores file order
+    entries: dict[str, TomlEntry]
     python_text: str = field(compare=False)
-
-    def get(self, key: str) -> TomlNode | None:
-        return next((entry.node for entry in self.entries if entry.key == key), None)
 
     def text(self) -> str:
         return self.python_text
@@ -406,8 +402,8 @@ TomlNode = Union[TomlLeaf, TomlArray, TomlTable]
 
 def parse_toml_node(raw: object) -> TomlNode:
     if isinstance(raw, dict):
-        entries = (TomlEntry(str(key), parse_toml_node(raw[key])) for key in sorted(raw))
-        return TomlTable(tuple(entries), str(raw))
+        entries = {str(k): TomlEntry(parse_toml_node(v)) for k, v in raw.items()}
+        return TomlTable(entries, str(raw))
     if isinstance(raw, list):
         return TomlArray(tuple(parse_toml_node(v) for v in raw), str(raw))
     if isinstance(raw, (str, int, float, dt.datetime, dt.date, dt.time)):
@@ -561,10 +557,9 @@ def toml_value(raw: str, as_string: bool) -> str:
 def _lookup(data: TomlNode, segs: list[Seg]) -> TomlNode:
     cur = data
     for seg in segs:
-        found = cur.get(seg.key) if isinstance(cur, TomlTable) else None
-        if found is None:
+        if not isinstance(cur, TomlTable) or seg.key not in cur.entries:
             raise KeyError(seg.key)
-        cur = found
+        cur = cur.entries[seg.key].node
         if seg.sel is not None:
             cur = _select(cur, seg.sel)
     return cur
@@ -581,8 +576,8 @@ def _select(array: TomlNode, sel: str) -> TomlNode:
         t
         for t in array.items
         if isinstance(t, TomlTable)
-        and (node := t.get(k)) is not None
-        and (node == want or node.text() == v)
+        and k in t.entries
+        and (t.entries[k].node == want or t.entries[k].node.text() == v)
     ]
     if len(hits) != 1:
         raise KeyError(sel)

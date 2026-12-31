@@ -75,6 +75,16 @@ def _parse_gateway_url(banner: str) -> str:
     return url
 
 
+def parse_gateway_backend(text: str) -> Backend:
+    try:
+        backend = Backend.from_wire(text)
+    except ValueError:
+        backend = None
+    if backend not in (Backend.CLAUDE, Backend.CODEX):
+        raise ValueError("backend must be claude or codex")
+    return backend
+
+
 class GatewayManager:
     """Keep a gateway reachable by handle and reap it on MCP shutdown."""
 
@@ -95,17 +105,13 @@ class GatewayManager:
             return {"running": False, "starting": True}
         return self._connection.to_wire()
 
-    async def start(self, binary: str, backend: str, openrouter: bool, port: int) -> GatewayWire:
-        try:
-            parsed_backend = Backend.from_wire(backend)
-        except ValueError:
-            parsed_backend = None
-        if parsed_backend not in (Backend.CLAUDE, Backend.CODEX):
-            return ErrorWire(error="backend must be claude or codex")
+    async def start(
+        self, binary: str, backend: Backend, openrouter: bool, port: int
+    ) -> GatewayWire:
         if not 0 <= port <= 65535:
             return ErrorWire(error="port must be between 0 and 65535")
         async with self._lock:
-            selection = GatewaySelection(parsed_backend, openrouter, port)
+            selection = GatewaySelection(backend, openrouter, port)
             if self._running() and self._connection is not None:
                 if selection != self._connection.selection:
                     return ErrorWire(

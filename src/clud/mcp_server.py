@@ -79,13 +79,12 @@ from clud.backend_protocol import (
     InjectionReply,
     InjectTurn,
     RequestBody,
-    RequestedInjectionKind,
     SessionRecord,
 )
 from clud.backend_protocol import (
     SessionEvent as SessionEvent,
 )
-from clud.serve_mcp import GatewayManager
+from clud.serve_mcp import GatewayManager, parse_gateway_backend
 
 #: Upper bound on harness output returned to the client, in characters. Hermes'
 #: own MCP client hard-caps a single result at 2,000,000 chars; stay well under
@@ -100,7 +99,6 @@ _gateway = GatewayManager()
 
 #: The bridge keeps no per-connection lifespan state.
 _ToolContext = Context[None]
-_DEFAULT_INJECTION_KIND = RequestedInjectionKind("directive")
 
 
 @asynccontextmanager
@@ -144,7 +142,7 @@ server = MCPServer(
 )
 
 
-def _build_argv(prompt: str, backend: str, model: str, extra_flags: str) -> list[str]:
+def _build_argv(prompt: str, backend: Backend, model: str, extra_flags: str) -> list[str]:
     return _h.build_argv(os.environ.get("CLUD_BIN", "clud"), prompt, backend, model, extra_flags)
 
 
@@ -152,7 +150,7 @@ def _build_argv(prompt: str, backend: str, model: str, extra_flags: str) -> list
 async def run(
     prompt: str,
     ctx: _ToolContext,
-    backend: str = "claude",
+    backend: str = "claude",  # stringly-ok: MCP tool schema
     cwd: str = "",
     model: str = "",
     timeout: int = 1800,
@@ -178,20 +176,20 @@ async def run(
     """
     clud_bin = os.environ.get("CLUD_BIN", "clud")
     workdir = _h.resolve_cwd(cwd, "") if cwd else None
-    rejected = v.first_error(
-        v.check_prompt(prompt, "run"),
-        v.check_backend(backend, "run"),
-        v.check_goal_length(prompt),
-        v.check_model(model),
-        v.check_extra_flags(extra_flags),
-        v.check_cwd(cwd, workdir or ""),
-        v.check_seconds("timeout", timeout, minimum=1, tool="run"),
-        v.check_clud_bin(clud_bin),
-    )
-    if rejected is not None:
+    try:
+        harness = v.parse_launch_backend(backend, prompt, "run")
+        v.raise_first(
+            v.check_goal_length(prompt),
+            v.check_model(model),
+            v.check_extra_flags(extra_flags),
+            v.check_cwd(cwd, workdir or ""),
+            v.check_seconds("timeout", timeout, minimum=1, tool="run"),
+            v.check_clud_bin(clud_bin),
+        )
+    except v.ToolError as rejected:
         return _dump(rejected.payload())
 
-    argv = _build_argv(prompt, backend, model, extra_flags)
+    argv = _build_argv(prompt, harness, model, extra_flags)
 
     try:
         await ctx.info(f"running: {shlex.join(argv)}")
@@ -497,7 +495,7 @@ def _bound_first_read(page: BoardPage) -> JsonNode:
 async def session_start(
     prompt: str,
     ctx: _ToolContext,
-    backend: str = "claude",
+    backend: str = "claude",  # stringly-ok: MCP tool schema
     cwd: str = "",
     model: str = "",
     safe: bool = False,
@@ -547,8 +545,9 @@ async def session_start(
     if rejected is not None:
         return _dump(rejected.payload())
     try:
+        harness = v.parse_launch_backend(backend, prompt, "session_start")
         started = await _resolve_and_start(
-            prompt, backend, cwd, model, safe, name, resume_session_id
+            prompt, harness, cwd, model, safe, name, resume_session_id
         )
     except (SessionError, v.ToolError) as exc:
         return _dump(exc.payload())
@@ -819,7 +818,7 @@ async def session_inject(
     interrupt: bool = False,
     client_msg_id: str = "",
     ticket: str = "",
-    kind: RequestedInjectionKind = _DEFAULT_INJECTION_KIND,
+    kind: str = "directive",  # stringly-ok: MCP tool schema
 ) -> str:
     """Inject a user message into a RUNNING clud session (steer it mid-run).
 
@@ -1297,7 +1296,7 @@ async def board_read(after: int = -1, wait_seconds: int = 0, agent_id: str = "")
 async def dry_run(
     prompt: str,
     ctx: _ToolContext,
-    backend: str = "claude",
+    backend: str = "claude",  # stringly-ok: MCP tool schema
     model: str = "",
     extra_flags: str = "",
 ) -> str:
@@ -1310,21 +1309,16 @@ async def dry_run(
         extra_flags: Optional space-separated extra clud flags.
     """
     clud_bin = _clud_bin()
-    rejected = v.first_error(
-        v.check_prompt(prompt, "dry_run"),
-        v.check_backend(backend, "dry_run"),
-        v.check_model(model),
-        v.check_extra_flags(extra_flags),
-        v.check_clud_bin(clud_bin),
-    )
-    if rejected is not None:
+    try:
+        harness = v.parse_launch_backend(backend, prompt, "dry_run")
+        v.raise_first(
+            v.check_model(model), v.check_extra_flags(extra_flags), v.check_clud_bin(clud_bin)
+        )
+    except v.ToolError as rejected:
         return _dump(rejected.payload())
     argv = [clud_bin, "--dry-run", "-p", prompt]
-    parsed_backend = Backend.from_wire(backend)
-    if parsed_backend is Backend.CODEX:
-        argv.append("--codex")
-    elif parsed_backend is Backend.ANTIGRAVITY:
-        argv.append("--antigravity")
+    if harness is not Backend.CLAUDE:
+        argv.append(f"--{harness.to_wire()}")
     if model:
         argv.extend(("--model", model))
     if extra_flags:
@@ -1353,7 +1347,7 @@ async def dry_run(
 async def run_json(
     prompt: str,
     ctx: _ToolContext,
-    backend: str = "claude",
+    backend: str = "claude",  # stringly-ok: MCP tool schema
     cwd: str = "",
     model: str = "",
     safe: bool = False,
@@ -1381,8 +1375,9 @@ async def run_json(
     if rejected is not None:
         return _dump(rejected.payload())
     try:
+        harness = v.parse_launch_backend(backend, prompt, "run_json")
         started = await _resolve_and_start(
-            prompt, backend, cwd, model, safe, "", resume_session_id, tool="run_json"
+            prompt, harness, cwd, model, safe, "", resume_session_id, tool="run_json"
         )
         endpoint, session_id, turn_id = started.endpoint, started.session_id, started.turn_id
         waited = await _wait_for_turn(endpoint, session_id, turn_id, timeout)
@@ -1415,7 +1410,7 @@ async def run_json(
 
 
 @server.tool()
-async def list_models(backend: str = "") -> str:
+async def list_models(backend: str = "") -> str:  # stringly-ok: MCP tool schema
     """Return the current server-updated provider models and defaults (e.g. Codex Astra 6.3).
 
     Reads live server-side settings and published model manifests via the clud
@@ -1425,18 +1420,17 @@ async def list_models(backend: str = "") -> str:
     Args:
         backend: Optional backend filter (currently "codex", or "" for all).
     """
-    filter_backend = (backend or "").strip().lower()
-    if filter_backend:
-        try:
-            Backend.from_wire(filter_backend)
-        except ValueError:
-            return _dump(
-                v.ToolError(
-                    "invalid_argument",
-                    f"backend must be '', 'codex', 'claude', or 'antigravity', not {backend!r}",
-                    "Pass backend='codex' or omit backend to inspect all server-updated models.",
-                ).payload()
-            )
+    filter_text = (backend or "").strip().lower()
+    try:
+        provider = Backend.from_wire(filter_text) if filter_text else None
+    except ValueError:
+        return _dump(
+            v.ToolError(
+                "invalid_argument",
+                f"backend must be '', 'codex', 'claude', or 'antigravity', not {backend!r}",
+                "Pass backend='codex' or omit backend to inspect all server-updated models.",
+            ).payload()
+        )
     payload: JsonNode | None = None
     try:
         endpoint = await _discover_api()
@@ -1447,13 +1441,17 @@ async def list_models(backend: str = "") -> str:
         payload = None
     if payload is None:
         payload = parse_json_tree(_h.cached_codex_models_fallback())
-    if filter_backend:
-        return _dump(_h.only_provider(payload, filter_backend))
+    if provider is not None:
+        return _dump(_h.only_provider(payload, provider))
     return _dump(payload)
 
 
 @server.tool()
-async def serve_start(backend: str = "codex", openrouter: bool = False, port: int = 0) -> str:
+async def serve_start(
+    backend: str = "codex",  # stringly-ok: MCP tool schema
+    openrouter: bool = False,
+    port: int = 0,
+) -> str:
     """Start a local Claude/Codex model API and return connection details for Hermes.
 
     Returns base_url, models_url, messages_url, auth_header and client_token.
@@ -1469,7 +1467,11 @@ async def serve_start(backend: str = "codex", openrouter: bool = False, port: in
         openrouter: Add the route configured by clud auth login openrouter.
         port: Loopback port; 0 chooses an available port.
     """
-    return _dump(await _gateway.start(_clud_bin(), backend, openrouter, port))
+    try:
+        provider = parse_gateway_backend(backend)
+    except ValueError as exc:
+        return _dump(ErrorWire(error=str(exc)))
+    return _dump(await _gateway.start(_clud_bin(), provider, openrouter, port))
 
 
 @server.tool()

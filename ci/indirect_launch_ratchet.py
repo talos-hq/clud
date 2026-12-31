@@ -71,6 +71,7 @@ RUST_INDIRECT_BASELINE: dict[str, int] = {
     "crates/clud-bin/src/toast/statusline.rs": 1,
 }
 
+# stringly-ok: executable file names, an open vocabulary
 SHELL_EXECUTABLES = frozenset(
     {
         "sh",
@@ -86,6 +87,7 @@ SHELL_EXECUTABLES = frozenset(
         "env",
     }
 )
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 PY_EXEC_CALLEES = frozenset(
     {
         "RunningProcess",
@@ -103,7 +105,9 @@ PY_EXEC_CALLEES = frozenset(
         "_require",
     }
 )
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 OS_ZERO_TOLERANCE_CALLEES = frozenset({"os.system", "os.popen"})
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 OS_EXEC_CALLEES = frozenset(
     {
         "os.execl",

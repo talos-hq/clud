@@ -7,10 +7,7 @@ import json
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import NewType, TypedDict
-
-
-ProcStateText = NewType("ProcStateText", str)
+from typing import TypedDict
 
 
 class ProcState(Enum):
@@ -30,8 +27,8 @@ class ProcState(Enum):
     IDLE = "I"
     OTHER = "?"
 
-    def to_wire(self) -> ProcStateText:
-        return ProcStateText(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 def parse_proc_state(letter: str) -> ProcState:
@@ -46,7 +43,7 @@ class MatchedProcessWire(TypedDict):
     parent: int
     session: int
     start: int
-    state: ProcStateText
+    state: str
     name: str
     origin: int | None
     matched_by: str

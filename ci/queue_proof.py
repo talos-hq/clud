@@ -7,6 +7,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from typing import cast
 
 from ci.ci_ok_attempt import (
@@ -22,12 +23,23 @@ from ci.ci_ok_attempt import (
 from ci.ci_types import JsonObject, parse_object
 from ci.workflow_plan_dsl import WorkflowEvent
 
-_QUEUE_JOBS = frozenset({"queue-rust", "queue-python", "queue-policy", "CI OK"})
+
+class QueueJobName(Enum):
+    """The checks a merge-group run must have passed, as GitHub names them."""
+
+    RUST = "queue-rust"
+    PYTHON = "queue-python"
+    POLICY = "queue-policy"
+    CI_OK = "CI OK"
+
+
+def parse_queue_job_name(raw: object) -> QueueJobName | None:
+    return next((known for known in QueueJobName if known.value == raw), None)
 
 
 @dataclass(frozen=True)
 class QueueJob:
-    name: str
+    name: QueueJobName
     job_id: int
 
 
@@ -98,9 +110,10 @@ def parse_queue_run(raw: JsonObject) -> QueueRun:
 
 
 def _queue_job_ids(rows: Sequence[WorkflowJob], run_id: int, *, live: bool) -> frozenset[QueueJob]:
-    ids: dict[str, int] = {}
+    ids: dict[QueueJobName, int] = {}
     for row in rows:
-        if row.name not in _QUEUE_JOBS:
+        name = parse_queue_job_name(row.name)
+        if name is None:
             if live:
                 continue
             raise ValueError("unexpected queue job")
@@ -109,12 +122,12 @@ def _queue_job_ids(rows: Sequence[WorkflowJob], run_id: int, *, live: bool) -> f
             or row.job_id <= 0
             or row.run_id != run_id
             or row.conclusion is not JobConclusion.SUCCESS
-            or row.name in ids
+            or name in ids
             or row.job_id in ids.values()
         ):
             raise ValueError(f"invalid or duplicate queue job {row.name}")
-        ids[row.name] = row.job_id
-    if ids.keys() != _QUEUE_JOBS:
+        ids[name] = row.job_id
+    if ids.keys() != set(QueueJobName):
         raise ValueError("incomplete queue proof")
     return frozenset(QueueJob(name, job_id) for name, job_id in ids.items())
 

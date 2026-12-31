@@ -25,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# stringly-ok: directory names on disk, an open vocabulary
 EXCLUDED_PARTS = frozenset(
     {
         ".git",

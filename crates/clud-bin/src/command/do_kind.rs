@@ -60,17 +60,29 @@ fn other_forge_issue(target: &str) -> bool {
         && (lower.contains("/issues/") || lower.contains("/-/issues/"))
 }
 
+/// [`DO_KIND_ENV`] text that names no [`DoKind`].
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{DO_KIND_ENV}={0} is not `single` or `meta`")]
+pub struct UnknownDoKind(String);
+
+/// Decode [`DO_KIND_ENV`]. Unset or blank means no override.
+pub fn parse_override(raw: Option<&str>) -> Result<Option<DoKind>, UnknownDoKind> {
+    match raw.map(str::trim) {
+        Some("single") => Ok(Some(DoKind::Single)),
+        Some("meta") => Ok(Some(DoKind::Meta)),
+        Some("") | None => Ok(None),
+        Some(other) => Err(UnknownDoKind(other.to_string())),
+    }
+}
+
 /// Classify `target`. `query` returns the issue's native sub-issues as the
-/// `gh api` JSON array; `override_kind` is [`DO_KIND_ENV`].
-pub fn classify<Q>(target: &str, override_kind: Option<&str>, query: Q) -> Result<DoKind, String>
+/// `gh api` JSON array; `override_kind` is the decoded [`DO_KIND_ENV`].
+pub fn classify<Q>(target: &str, override_kind: Option<DoKind>, query: Q) -> Result<DoKind, String>
 where
     Q: FnOnce(&IssueRef) -> Result<Value, String>,
 {
-    match override_kind.map(str::trim) {
-        Some("single") => return Ok(DoKind::Single),
-        Some("meta") => return Ok(DoKind::Meta),
-        Some("") | None => {}
-        Some(other) => return Err(format!("{DO_KIND_ENV}={other} is not `single` or `meta`")),
+    if let Some(kind) = override_kind {
+        return Ok(kind);
     }
     let Some(issue) = github_issue(target) else {
         if other_forge_issue(target) {
@@ -193,8 +205,28 @@ mod tests {
     #[test]
     fn override_skips_the_query() {
         let target = "https://github.com/o/r/issues/1";
-        assert_eq!(classify(target, Some("meta"), never), Ok(DoKind::Meta));
-        assert_eq!(classify(target, Some("single"), never), Ok(DoKind::Single));
-        assert!(classify(target, Some("bogus"), never).is_err());
+        for kind in [DoKind::Single, DoKind::Meta] {
+            assert_eq!(classify(target, Some(kind), never), Ok(kind));
+        }
+    }
+
+    #[test]
+    fn override_text_is_trimmed_and_unknown_text_is_refused() {
+        for (raw, expected) in [
+            (None, Ok(None)),
+            (Some("  "), Ok(None)),
+            (Some(" single "), Ok(Some(DoKind::Single))),
+            (Some("meta"), Ok(Some(DoKind::Meta))),
+            (
+                Some(" bogus "),
+                Err("CLUD_DO_KIND=bogus is not `single` or `meta`".to_string()),
+            ),
+        ] {
+            assert_eq!(
+                parse_override(raw).map_err(|error| error.to_string()),
+                expected,
+                "{raw:?}"
+            );
+        }
     }
 }

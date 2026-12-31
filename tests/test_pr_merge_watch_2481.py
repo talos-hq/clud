@@ -24,12 +24,16 @@ def test_runs_before_the_entry_are_stale() -> None:
         {"id": 1, "created_at": "2026-10-31T22:03:00Z"},
         {"id": 2, "created_at": "2026-10-31T22:31:00Z"},
     ]
-    assert [r["id"] for r in watcher.current_attempt_runs(runs, ENQUEUED)] == [2]
+    assert [
+        r.run_id for r in watcher.current_attempt_runs(watcher.parse_workflow_runs(runs), ENQUEUED)
+    ] == [2]
 
 
 def test_without_an_entry_time_every_run_counts() -> None:
     runs = [{"id": 1, "created_at": "2026-10-31T22:03:00Z"}, {"id": 2}]
-    assert [r["id"] for r in watcher.current_attempt_runs(runs, None)] == [1, 2]
+    assert [
+        r.run_id for r in watcher.current_attempt_runs(watcher.parse_workflow_runs(runs), None)
+    ] == [1, 2]
 
 
 def test_queue_state_reads_enqueued_at() -> None:

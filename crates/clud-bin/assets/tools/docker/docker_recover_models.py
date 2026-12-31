@@ -134,19 +134,6 @@ def parse_disk_action(raw: str) -> DiskAction:
     return DiskAction.UNKNOWN
 
 
-def parse_remedy_steps(raw_steps: list[str]) -> set[RemedyStep]:
-    found: set[RemedyStep] = set()
-    for item in raw_steps:
-        for member in RemedyStep:
-            if member.value == item:
-                found.add(member)
-    return found
-
-
-def parse_recovery_mode(label: str) -> RecoveryMode:
-    return RecoveryMode.RESET if label == "reset" else RecoveryMode.RESTART
-
-
 def parse_container_state(raw: str) -> ContainerState:
     return (
         ContainerState.RUNNING
@@ -290,15 +277,30 @@ GC_DEFAULT_AGE_HOURS = 24.0
 # The canonical WSL engine-disk filename Docker Desktop writes.
 DOCKER_DATA_FILENAME = "docker_data.vhdx"
 
-# Failure categories — classified before any action is taken.
-CAT_HEALTHY = "healthy"
-CAT_ENGINE_UNAVAILABLE = "engine-unavailable"
-# Issue #891: the distro is Running and the server *answers* — with a 5xx —
-# while RAM and disk are fine. `restart` does not fix this; the engine's data
-# disk is wedged, and the ladder has to reach the gated data-disk reset.
-CAT_ENGINE_WEDGED = "engine-wedged"
-CAT_RESOURCE_PRESSURE = "resource-pressure"
-CAT_STORAGE_PRESSURE = "storage-pressure"
+class FailureCategory(Enum):
+    """Classified before any action is taken."""
+
+    HEALTHY = "healthy"
+    ENGINE_UNAVAILABLE = "engine-unavailable"
+    # Issue #891: the distro is Running and the server *answers* — with a 5xx —
+    # while RAM and disk are fine. `restart` does not fix this; the engine's data
+    # disk is wedged, and the ladder has to reach the gated data-disk reset.
+    ENGINE_WEDGED = "engine-wedged"
+    RESOURCE_PRESSURE = "resource-pressure"
+    STORAGE_PRESSURE = "storage-pressure"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class Confidence(Enum):
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+    def to_wire(self) -> str:
+        return self.value
+
 
 # Storage kinds. WSL and Hyper-V/legacy locations are never conflated.
 KIND_WSL = DiskKind.WSL
@@ -328,11 +330,11 @@ class HealthSnapshot:
 @dataclass
 class HealthReport:
     healthy: bool
-    category: str
+    category: FailureCategory
     failures: list[str] = field(default_factory=list)
     advisories: list[str] = field(default_factory=list)
 
-def classify_failure(snap: HealthSnapshot) -> str:
+def classify_failure(snap: HealthSnapshot) -> FailureCategory:
     """Classify the host state BEFORE acting.
 
     A reachable server is healthy regardless of low resources (those are
@@ -342,14 +344,14 @@ def classify_failure(snap: HealthSnapshot) -> str:
     `com.docker.build` child, pipe absent while the UI stayed alive).
     """
     if snap.server_ok:
-        return CAT_HEALTHY
+        return FailureCategory.HEALTHY
     if snap.free_disk_bytes is not None and snap.free_disk_bytes < LOW_DISK_BYTES:
-        return CAT_STORAGE_PRESSURE
+        return FailureCategory.STORAGE_PRESSURE
     if snap.free_mem_bytes is not None and snap.free_mem_bytes < LOW_MEM_BYTES:
-        return CAT_RESOURCE_PRESSURE
+        return FailureCategory.RESOURCE_PRESSURE
     if engine_is_wedged(snap):
-        return CAT_ENGINE_WEDGED
-    return CAT_ENGINE_UNAVAILABLE
+        return FailureCategory.ENGINE_WEDGED
+    return FailureCategory.ENGINE_UNAVAILABLE
 
 def engine_is_wedged(snap: HealthSnapshot) -> bool:
     """Distro Running + server answering 5xx + resources fine (issue #891).
@@ -427,12 +429,12 @@ class DiskCandidate:
     signals: list[str] = field(default_factory=list)
 
     @property
-    def confidence(self) -> str:
+    def confidence(self) -> Confidence:
         if self.score >= 75:
-            return "high"
+            return Confidence.HIGH
         if self.score >= 40:
-            return "medium"
-        return "low"
+            return Confidence.MEDIUM
+        return Confidence.LOW
 
 @dataclass
 class DiskResolution:
@@ -1132,7 +1134,7 @@ def _print_resolution(out, resolution: DiskResolution) -> None:
         out.write(
             f"  {marker} [{cand.kind.to_wire()}] {cand.path} "
             f"size={_human_bytes(cand.size_bytes)} "
-            f"confidence={cand.confidence} score={cand.score} "
+            f"confidence={cand.confidence.to_wire()} score={cand.score} "
             f"({', '.join(cand.signals)}) via {cand.source.to_wire()}\n"
         )
     if resolution.chosen is not None:

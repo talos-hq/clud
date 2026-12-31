@@ -79,7 +79,9 @@ ZSTD_ARCHIVE_NAME = "bundle.tar.zst"
 #: bundle where each harness statically links the whole workspace. Dropping them
 #: is a size optimization only: an entry listed here can never contain a test
 #: that would have run on the excluded platform.
+# stringly-ok: test harness file stems, an open vocabulary
 WINDOWS_ONLY = ("ctrlc_windows_events", "utf8_codepage", "shift_enter_dual_reader")
+# stringly-ok: test harness file stems, an open vocabulary
 UNIX_ONLY = ("ctrlc_signal_kinds",)
 
 

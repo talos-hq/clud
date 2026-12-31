@@ -43,7 +43,7 @@ pub(super) fn decide_with_verdict(
         Err(_) => return legacy,
     };
     if verdict.state == RepoWorktreeState::Reclaimable && inputs.status != WorktreeStatus::Dirty {
-        return apply_lock_prefix(Action::Reclaim(verdict.reason.clone()), lock_prefix);
+        return apply_lock_prefix(Action::Reclaim(verdict.reason.to_string()), lock_prefix);
     }
     match legacy {
         Action::Skip(reason) => Action::Skip(format!("{reason}; verdict: {}", verdict.reason)),

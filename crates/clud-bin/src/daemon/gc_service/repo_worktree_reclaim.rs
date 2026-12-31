@@ -238,7 +238,7 @@ mod tests {
             mtime_unix: 0,
             verdict: RepoWorktreeVerdict {
                 state,
-                reason: reason.to_string(),
+                reason: reason.into(),
             },
             reservation: false,
         }

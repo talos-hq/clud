@@ -17,7 +17,6 @@ use std::time::Duration;
 use std::{collections::BTreeMap, collections::HashMap, collections::HashSet};
 
 use crate::cache_health::TokenUsage;
-use crate::codex_auth::{REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY};
 use crate::codex_history::{ConversationHistory, HistoryError};
 use crate::codex_model::ModelSpec;
 use crate::codex_sse::{
@@ -29,8 +28,8 @@ use crate::codex_translate::{
     SystemPlacement, TranslateError, TranslateOptions,
 };
 use crate::codex_upstream::{
-    CredentialSource, FailureClass, StreamSink, UpstreamClient, UpstreamError, UpstreamFailure,
-    UpstreamTarget, CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED, STREAM_ENDED_BEFORE_TERMINAL,
+    CredentialFailure, CredentialSource, FailureClass, StreamSink, UpstreamClient, UpstreamError,
+    UpstreamFailure, UpstreamTarget, STREAM_ENDED_BEFORE_TERMINAL,
 };
 
 /// "Client Closed Request". Not in the RFC status registry, but the
@@ -217,8 +216,8 @@ impl PipelineError {
             Self::Translate(TranslateError::Invalid(_)) => 400,
             Self::ContinuationInvariant(_) => 400,
             Self::Compaction(_) => 502,
-            Self::Upstream(UpstreamError::Credentials(REFRESH_TEMPORARY)) => 503,
-            Self::Upstream(UpstreamError::Credentials(REFRESH_MALFORMED)) => 502,
+            Self::Upstream(UpstreamError::Credentials(CredentialFailure::RefreshTemporary)) => 503,
+            Self::Upstream(UpstreamError::Credentials(CredentialFailure::RefreshMalformed)) => 502,
             // The caller already authenticated to the bridge. Its bearer is
             // not invalid just because the bridge cannot authenticate upstream.
             Self::Upstream(UpstreamError::Credentials(_)) => 502,
@@ -288,7 +287,7 @@ impl PipelineError {
     /// act on personally; everything else is the bridge's problem.
     pub fn is_terminal_account_failure(&self) -> bool {
         matches!(self.failure_class(), Some(FailureClass::Exhausted))
-            || matches!(self, Self::Upstream(UpstreamError::Credentials(what)) if *what != REFRESH_TEMPORARY && *what != REFRESH_MALFORMED)
+            || matches!(self, Self::Upstream(UpstreamError::Credentials(what)) if !matches!(what, CredentialFailure::RefreshTemporary | CredentialFailure::RefreshMalformed))
             || matches!(self, Self::Provider(failure) if failure.kind == ProviderKind::AuthenticationError)
     }
 
@@ -329,12 +328,12 @@ impl PipelineError {
             // names an environment variable and stays behind the generic text.
             Self::Upstream(UpstreamError::Credentials(what))
                 if matches!(
-                    *what,
-                    CLUD_CREDENTIALS_EXPIRED
-                        | CREDENTIALS_EXPIRED
-                        | REFRESH_TEMPORARY
-                        | REFRESH_REJECTED
-                        | REFRESH_MALFORMED
+                    what,
+                    CredentialFailure::CludLoginExpired
+                        | CredentialFailure::CodexLoginExpired
+                        | CredentialFailure::RefreshTemporary
+                        | CredentialFailure::RefreshRejected
+                        | CredentialFailure::RefreshMalformed
                 ) =>
             {
                 what.to_string()
@@ -2630,7 +2629,9 @@ mod tests {
         struct NoCredentials;
         impl CredentialSource for NoCredentials {
             fn resolve(&self) -> Result<UpstreamTarget, UpstreamError> {
-                Err(UpstreamError::Credentials("OPENAI_API_KEY is not set"))
+                Err(UpstreamError::Credentials(CredentialFailure::Other(
+                    "OPENAI_API_KEY is not set",
+                )))
             }
         }
         let pipeline = Pipeline::new(UpstreamClient::new(
@@ -2689,11 +2690,15 @@ mod tests {
         assert_eq!(error.http_status(), 502);
         assert!(!error.client_message().contains("secret-token"));
 
-        let rejected = PipelineError::Upstream(UpstreamError::Credentials(REFRESH_REJECTED));
+        let rejected = PipelineError::Upstream(UpstreamError::Credentials(
+            CredentialFailure::RefreshRejected,
+        ));
         assert_eq!(rejected.http_status(), 502);
         assert!(rejected.client_message().contains("clud auth login codex"));
 
-        let transient = PipelineError::Upstream(UpstreamError::Credentials(REFRESH_TEMPORARY));
+        let transient = PipelineError::Upstream(UpstreamError::Credentials(
+            CredentialFailure::RefreshTemporary,
+        ));
         assert_eq!(transient.http_status(), 503);
     }
 
@@ -2786,13 +2791,16 @@ mod tests {
 
     #[test]
     fn an_expired_login_is_the_one_credential_reason_forwarded_verbatim() {
-        let expired = PipelineError::Upstream(UpstreamError::Credentials(CREDENTIALS_EXPIRED));
+        let expired = PipelineError::Upstream(UpstreamError::Credentials(
+            CredentialFailure::CodexLoginExpired,
+        ));
         assert_eq!(expired.http_status(), 502);
         assert!(expired.client_message().contains("codex login"));
 
         // Every other reason stays generic: they name environment variables.
-        let missing =
-            PipelineError::Upstream(UpstreamError::Credentials("OPENAI_API_KEY is not set"));
+        let missing = PipelineError::Upstream(UpstreamError::Credentials(
+            CredentialFailure::Other("OPENAI_API_KEY is not set"),
+        ));
         assert!(!missing.client_message().contains("OPENAI_API_KEY"));
     }
 

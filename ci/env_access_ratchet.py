@@ -45,6 +45,7 @@ ADAPTERS = frozenset(
         "src/clud/_env.py",
     }
 )
+# stringly-ok: directory names on disk, an open vocabulary
 EXCLUDED_DIR_NAMES = frozenset(
     {
         "vendor",
@@ -62,6 +63,7 @@ RUST_PROCESS_ENV_RE = re.compile(
     r"\benv\s*::\s*(?:var|var_os|vars|vars_os|set_var|remove_var)\s*\("
 )
 RUST_CHILD_ENV_RE = re.compile(r"\.\s*(?:env|envs|env_remove|env_clear)\s*\(")
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 PY_OS_ENV_NAMES = frozenset({"environ", "getenv", "putenv", "unsetenv"})
 
 _RUST_MASK_TOKEN_RE = re.compile(r'b?r(#*)"|//|/\*|"')
@@ -69,8 +71,11 @@ _BLOCK_COMMENT_TOKEN_RE = re.compile(r"/\*|\*/")
 _STRING_END_RE = re.compile(r'(?:\\.|[^"\\])*\\?(?:"|$)', re.DOTALL)
 _STRING_MASK_INNER_RE = re.compile(r"\\.?|[^\n\\]+", re.DOTALL)
 
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 ADAPTER_MODULE_ALIASES = frozenset({"_env", "clud_env"})
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 ADAPTER_BUILDERS = frozenset({"child_env", "snapshot"})
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 DICT_MUTATORS = frozenset({"update", "pop", "popitem", "setdefault", "clear"})
 FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 

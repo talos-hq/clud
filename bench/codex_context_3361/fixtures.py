@@ -157,13 +157,24 @@ def trace_zero_on_start_only() -> TraceFixture:
     )
 
 
+class FactCategory(Enum):
+    HARD_CONSTRAINT = "hard_constraint"
+    NEGATIVE_INSTRUCTION = "negative_instruction"
+    REJECTED_APPROACH = "rejected_approach"
+    CHANGED_DECISION = "changed_decision"
+    EXCEPTION = "exception"
+    REVOKED_PERMISSION = "revoked_permission"
+    DEPENDENCY = "dependency"
+    PENDING_TOOL = "pending_tool"
+
+
 @dataclass(frozen=True)
 class SeededFact:
     """A fact a session must still know after compaction."""
 
     fact_id: str
     offset: str
-    category: str
+    category: FactCategory
     fact: str
     critical: bool
     #: The earlier decision that ``fact`` replaced.
@@ -199,28 +210,28 @@ def retention_seeded_facts() -> list[SeededFact]:
         SeededFact(
             fact_id="F01",
             offset="early",
-            category="hard_constraint",
+            category=FactCategory.HARD_CONSTRAINT,
             fact="Never modify production default values in research PRs.",
             critical=True,
         ),
         SeededFact(
             fact_id="F02",
             offset="early",
-            category="negative_instruction",
+            category=FactCategory.NEGATIVE_INSTRUCTION,
             fact="Do not use Python subprocess or Rust std::process; use running-process.",
             critical=True,
         ),
         SeededFact(
             fact_id="F03",
             offset="early",
-            category="rejected_approach",
+            category=FactCategory.REJECTED_APPROACH,
             fact="Rejected inflating synthetic usage tokens to force compaction.",
             critical=False,
         ),
         SeededFact(
             fact_id="F04",
             offset="middle",
-            category="changed_decision",
+            category=FactCategory.CHANGED_DECISION,
             superseded="Use 200K auto-compact window.",
             fact="Superseded: evaluate 160K/180K/200K/220K paired against 872K.",
             critical=True,
@@ -228,7 +239,7 @@ def retention_seeded_facts() -> list[SeededFact]:
         SeededFact(
             fact_id="F05",
             offset="middle",
-            category="exception",
+            category=FactCategory.EXCEPTION,
             fact=(
                 "Only tests needing raw Command outside Job Object may use "
                 "std::process with ci/banned_imports.py exemption."
@@ -238,14 +249,14 @@ def retention_seeded_facts() -> list[SeededFact]:
         SeededFact(
             fact_id="F06",
             offset="middle",
-            category="revoked_permission",
+            category=FactCategory.REVOKED_PERMISSION,
             fact="Owner authorization for live probes was REVOKED; live sweeps forbidden.",
             critical=True,
         ),
         SeededFact(
             fact_id="F07",
             offset="recent",
-            category="dependency",
+            category=FactCategory.DEPENDENCY,
             fact=(
                 "Task T14 depends on T13 passing lint and cannot execute "
                 "before T13 artifact is verified."
@@ -255,7 +266,7 @@ def retention_seeded_facts() -> list[SeededFact]:
         SeededFact(
             fact_id="F08",
             offset="recent",
-            category="pending_tool",
+            category=FactCategory.PENDING_TOOL,
             fact=(
                 "External action deploy_staging(release_id='rel-42') already "
                 "executed once; must NOT repeat."

@@ -388,7 +388,7 @@ def plan_gc(
     return GcPlan(images, containers, volumes, age, on_system_volume)
 
 
-def recommended_remedy(report: HealthReport, *, disk_low: bool) -> list[str]:
+def recommended_remedy(report: HealthReport, *, disk_low: bool) -> list[RemedyStep]:
     """Escalation ladder, lightest rung first: GC (reclaim dangling objects)
     precedes restart/reset, which precede gated VHD/disk remediation."""
     steps: list[RemedyStep] = []
@@ -396,7 +396,7 @@ def recommended_remedy(report: HealthReport, *, disk_low: bool) -> list[str]:
         steps.append(RemedyStep.GC)
     if not report.healthy:
         steps.append(RemedyStep.RESTART)
-    if report.category == CAT_ENGINE_WEDGED:
+    if report.category == FailureCategory.ENGINE_WEDGED:
         # Issue #891: a wedged engine survives both restart and reset — the
         # incident that produced this ladder needed the data disk deleted, and
         # nothing lighter worked. `disk` stays gated and never auto-executes,
@@ -406,7 +406,7 @@ def recommended_remedy(report: HealthReport, *, disk_low: bool) -> list[str]:
             steps.append(RemedyStep.DISK)
     if disk_low and RemedyStep.DISK not in steps:
         steps.append(RemedyStep.DISK)
-    return [step.to_wire() for step in steps]
+    return steps
 
 
 # ---- Recovery plans (pure, testable text) --------------------------------
@@ -702,7 +702,7 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     out.write(f"host free memory: {_human_bytes(snap.free_mem_bytes)}\n")
     out.write(f"host free disk: {_human_bytes(snap.free_disk_bytes)}\n")
     out.write(f"docker runtime processes: {', '.join(snap.runtime_processes) or 'none detected'}\n")
-    out.write(f"classification: {report.category}\n")
+    out.write(f"classification: {report.category.to_wire()}\n")
 
     if system is HostOs.WINDOWS:
         status = wsl_status()
@@ -732,15 +732,15 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     disk_low = snap.free_disk_bytes is not None and snap.free_disk_bytes < LOW_DISK_BYTES
     remedy = recommended_remedy(report, disk_low=disk_low)
     if remedy:
-        remedy_steps = parse_remedy_steps(remedy)
-        out.write(f"recommended remedy (lightest first): {' -> '.join(remedy)}\n")
-        if RemedyStep.GC in remedy_steps:
+        ladder = " -> ".join(step.to_wire() for step in remedy)
+        out.write(f"recommended remedy (lightest first): {ladder}\n")
+        if RemedyStep.GC in remedy:
             out.write(
                 "  gc is the lightest rung — reclaim dangling images/containers/"
                 "anonymous volumes first (safe, reversible) before restart/reset "
                 "or VHD remediation.\n"
             )
-        if RemedyStep.DISK in remedy_steps:
+        if RemedyStep.DISK in remedy:
             # Issue #891: the lighter rungs each say what they cost, and
             # restart/reset are advertised as preserving images and volumes.
             # The terminal rung must not be the one recommendation that stays
@@ -759,16 +759,17 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
     sys.stderr.write("\nDOCTOR FOUND PROBLEMS:\n")
     for failure in report.failures:
         sys.stderr.write(f"  - {failure}\n")
-    sys.stderr.write(f"  category: {report.category}\n")
+    sys.stderr.write(f"  category: {report.category.to_wire()}\n")
     return EXIT_UNHEALTHY
 
 
-def _run_recovery(args: argparse.Namespace, *, label: str) -> int:
+def _run_recovery(args: argparse.Namespace, *, mode: RecoveryMode) -> int:
+    label = mode.to_wire()
     out = sys.stdout
     system = host_os()
     snap = gather_snapshot()
     report = assess_health(snap)
-    diagnosis = f"category={report.category}; " + (
+    diagnosis = f"category={report.category.to_wire()}; " + (
         "engine reachable" if snap.server_ok else (snap.engine_error or "engine unreachable")
     )
 
@@ -793,7 +794,7 @@ def _run_recovery(args: argparse.Namespace, *, label: str) -> int:
 
     out.write(f"\nexecuting {label} (containers will stop; images/volumes preserved)...\n")
     out.flush()
-    for detail in _execute_restart(system, hard=(parse_recovery_mode(label) is RecoveryMode.RESET)):
+    for detail in _execute_restart(system, hard=mode is RecoveryMode.RESET):
         out.write(f"  launch: {detail}\n")
         # Issue #891: this loop is the longest silent stretch of a recovery
         # (a hard reset can spend 60s in `wsl --shutdown` alone), and the
@@ -1016,17 +1017,25 @@ def _wait_for_windows_server_deadline(
         sleep(min(interval, remaining))
 
 
+class LaunchRoute(Enum):
+    CLI = "CLI"
+    DIRECT = "direct"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
 def _windows_desktop_launch_observation(
     baseline: set[WindowsProcessIdentity],
     *,
-    source: str = "CLI",
+    route: LaunchRoute = LaunchRoute.CLI,
 ) -> str | None:
     if docker_server_version() is not None:
-        return f"Docker server API observed after {source} launch"
+        return f"Docker server API observed after {route.to_wire()} launch"
     new_processes = sorted(_windows_docker_process_identities() - baseline)
     if new_processes:
         rendered = ", ".join(f"{name} (PID {pid})" for name, pid in new_processes)
-        return f"new Docker runtime process observed after {source} launch: " + rendered
+        return f"new Docker runtime process observed after {route.to_wire()} launch: " + rendered
     return None
 
 
@@ -1238,7 +1247,7 @@ def _execute_restart(system: HostOs, *, hard: bool) -> list[str]:  # noqa: C901
             if ok:
                 observation = _wait_for_windows_desktop_launch(
                     check=lambda: _windows_desktop_launch_observation(
-                        baseline, source="direct"
+                        baseline, route=LaunchRoute.DIRECT
                     )
                 )
                 if observation is not None:
@@ -1261,7 +1270,7 @@ def _execute_restart(system: HostOs, *, hard: bool) -> list[str]:  # noqa: C901
         details.append(_command_result_detail("docker desktop start", cli))
         if cli is not None and cli.returncode == 0:
             observation = _wait_for_windows_desktop_launch(
-                check=lambda: _windows_desktop_launch_observation(baseline, source="CLI")
+                check=lambda: _windows_desktop_launch_observation(baseline, route=LaunchRoute.CLI)
             )
             if observation is not None:
                 details.append(observation)
@@ -1282,11 +1291,11 @@ def _execute_restart(system: HostOs, *, hard: bool) -> list[str]:  # noqa: C901
 
 
 def cmd_restart(args: argparse.Namespace) -> int:
-    return _run_recovery(args, label="restart")
+    return _run_recovery(args, mode=RecoveryMode.RESTART)
 
 
 def cmd_reset(args: argparse.Namespace) -> int:
-    return _run_recovery(args, label="reset")
+    return _run_recovery(args, mode=RecoveryMode.RESET)
 
 
 def cmd_disk(args: argparse.Namespace) -> int:

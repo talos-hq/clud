@@ -30,8 +30,11 @@ use std::collections::HashSet;
 
 use serde_json::{json, Map, Value};
 
+use crate::codex_sse::ResponsesEventType;
+use crate::codex_translate::MessageRole;
 use crate::openai_ingress::{
-    append_system_blocks, sanitize_tool_name, tool_results_first, IngressError, DEFAULT_MAX_TOKENS,
+    append_system_blocks, sanitize_tool_name, tool_results_first, IngressError, TurnRole,
+    DEFAULT_MAX_TOKENS,
 };
 
 /// Translate one OpenAI Responses request body into an Anthropic Messages body.
@@ -82,11 +85,11 @@ pub fn translate_responses_request(body: &[u8]) -> Result<Value, IngressError> {
         system.push(json!({ "type": "text", "text": instructions }));
     }
 
-    let mut turns: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut turns: Vec<(TurnRole, Vec<Value>)> = Vec::new();
     match request.get("input") {
         Some(Value::String(text)) => {
             if !text.trim().is_empty() {
-                push_turn(&mut turns, "user", vec![text_block(text)]);
+                push_turn(&mut turns, TurnRole::User, vec![text_block(text)]);
             }
         }
         Some(Value::Array(items)) => translate_items(items, &mut system, &mut turns)?,
@@ -103,7 +106,7 @@ pub fn translate_responses_request(body: &[u8]) -> Result<Value, IngressError> {
         }
         // An empty `messages` array is not a Messages request, and a system-only
         // history still has to leave the client one place to answer.
-        turns.push(("user".into(), vec![text_block("")]));
+        turns.push((TurnRole::User, vec![text_block("")]));
     }
 
     if !system.is_empty() {
@@ -179,7 +182,7 @@ pub fn run_translate_stdin() -> i32 {
 fn translate_items(
     items: &[Value],
     system: &mut Vec<Value>,
-    turns: &mut Vec<(String, Vec<Value>)>,
+    turns: &mut Vec<(TurnRole, Vec<Value>)>,
 ) -> Result<(), IngressError> {
     // Tool results may only follow a call that was actually emitted, so the ids
     // seen so far are tracked in order (upstream's `emittedRawToolUses`).
@@ -187,9 +190,10 @@ fn translate_items(
     let mut leading_system = true;
     for item in items {
         let item = item.as_object().ok_or(IngressError::NotJson)?;
-        let role = item.get("role").and_then(Value::as_str).unwrap_or_default();
-        leading_system &= is_system_role(role);
-        if is_system_role(role) {
+        let role = MessageRole::from(item.get("role").and_then(Value::as_str).unwrap_or_default());
+        let is_system = matches!(role, MessageRole::System | MessageRole::Developer);
+        leading_system &= is_system;
+        if is_system {
             append_system_blocks(
                 leading_system,
                 system_content_blocks(item.get("content"))?,
@@ -210,7 +214,7 @@ fn translate_items(
                 if let Some(id) = call.get("id").and_then(Value::as_str) {
                     emitted_calls.insert(id.to_string());
                 }
-                push_turn(turns, "assistant", vec![call]);
+                push_turn(turns, TurnRole::Assistant, vec![call]);
             }
             "function_call_output" | "custom_tool_call_output" => {
                 let raw_id = item
@@ -222,14 +226,22 @@ fn translate_items(
                     // Claude rejects an orphan tool_result, and the client sent
                     // output it never paired with a call (a delegation seed, for
                     // example). Keep the content as plain user text.
-                    push_turn(turns, "user", standalone_output_blocks(item.get("output"))?);
+                    push_turn(
+                        turns,
+                        TurnRole::User,
+                        standalone_output_blocks(item.get("output"))?,
+                    );
                     continue;
                 }
-                push_turn(turns, "user", vec![tool_result_block(item, raw_id)?]);
+                push_turn(
+                    turns,
+                    TurnRole::User,
+                    vec![tool_result_block(item, raw_id)?],
+                );
             }
             "reasoning" => {
                 if let Some(block) = reasoning_block(item) {
-                    push_turn(turns, "assistant", vec![block]);
+                    push_turn(turns, TurnRole::Assistant, vec![block]);
                 }
             }
             "additional_tools" => {}
@@ -246,11 +258,11 @@ fn translate_items(
 
 fn translate_message(
     item: &Map<String, Value>,
-    turns: &mut Vec<(String, Vec<Value>)>,
+    turns: &mut Vec<(TurnRole, Vec<Value>)>,
 ) -> Result<(), IngressError> {
     let content = item.get("content");
     let mut blocks: Vec<Value> = Vec::new();
-    let mut role: Option<&str> = None;
+    let mut role: Option<TurnRole> = None;
     match content {
         Some(Value::String(text)) => {
             if !text.trim().is_empty() {
@@ -272,8 +284,8 @@ fn translate_message(
     }
     // Fall back to the stated role when the content types were not decisive.
     let role = role.unwrap_or(match item.get("role").and_then(Value::as_str) {
-        Some("assistant") => "assistant",
-        _ => "user",
+        Some("assistant") => TurnRole::Assistant,
+        _ => TurnRole::User,
     });
     if !blocks.is_empty() {
         push_turn(turns, role, blocks);
@@ -282,14 +294,19 @@ fn translate_message(
 }
 
 /// One content part of a `message` item, and the role its type implies.
-fn message_part(part: &Map<String, Value>) -> Result<(Option<Value>, &'static str), IngressError> {
+fn message_part(part: &Map<String, Value>) -> Result<(Option<Value>, TurnRole), IngressError> {
     let kind = part.get("type").and_then(Value::as_str).unwrap_or_default();
     match kind {
-        "input_text" => Ok((part_text(part, "text").map(text_block), "user")),
-        "output_text" | "text" => Ok((part_text(part, "text").map(text_block), "assistant")),
-        "refusal" => Ok((part_text(part, "refusal").map(text_block), "assistant")),
-        "input_image" => Ok((image_block(part)?, "user")),
-        "input_file" => Ok((document_block(part)?, "user")),
+        "input_text" => Ok((part_text(part, "text").map(text_block), TurnRole::User)),
+        "output_text" | "text" => {
+            Ok((part_text(part, "text").map(text_block), TurnRole::Assistant))
+        }
+        "refusal" => Ok((
+            part_text(part, "refusal").map(text_block),
+            TurnRole::Assistant,
+        )),
+        "input_image" => Ok((image_block(part)?, TurnRole::User)),
+        "input_file" => Ok((document_block(part)?, TurnRole::User)),
         other => Err(IngressError::UnsupportedPart(format!("item-part:{other}"))),
     }
 }
@@ -614,13 +631,13 @@ fn tool_choice(choice: Option<&Value>, tool_names: &HashSet<String>) -> Option<V
 ///
 /// Two consecutive items with the same role are one Anthropic turn; keeping them
 /// separate is rejected by the Messages API.
-fn push_turn(turns: &mut Vec<(String, Vec<Value>)>, role: &str, blocks: Vec<Value>) {
+fn push_turn(turns: &mut Vec<(TurnRole, Vec<Value>)>, role: TurnRole, blocks: Vec<Value>) {
     if blocks.is_empty() {
         return;
     }
     match turns.last_mut() {
-        Some((previous, content)) if previous == role => content.extend(blocks),
-        _ => turns.push((role.to_string(), blocks)),
+        Some((previous, content)) if *previous == role => content.extend(blocks),
+        _ => turns.push((role, blocks)),
     }
 }
 
@@ -629,7 +646,7 @@ fn push_turn(turns: &mut Vec<(String, Vec<Value>)>, role: &str, blocks: Vec<Valu
 /// An interrupted Responses turn replays as an assistant tool_use with no
 /// partner; the Messages API rejects that history instead of letting the model
 /// continue from it, so the gap is closed with an explicit error result.
-fn repair_dangling_tool_uses(turns: &mut Vec<(String, Vec<Value>)>) {
+fn repair_dangling_tool_uses(turns: &mut Vec<(TurnRole, Vec<Value>)>) {
     let answered: HashSet<String> = turns
         .iter()
         .flat_map(|(_, blocks)| blocks.iter())
@@ -659,11 +676,7 @@ fn repair_dangling_tool_uses(turns: &mut Vec<(String, Vec<Value>)>) {
             })
         })
         .collect();
-    turns.push(("user".into(), blocks));
-}
-
-fn is_system_role(role: &str) -> bool {
-    matches!(role, "system" | "developer")
+    turns.push((TurnRole::User, blocks));
 }
 
 /// Claude tool ids are `[a-zA-Z0-9_-]+`; OpenAI's carry the same alphabet in
@@ -1223,6 +1236,16 @@ struct ResponseEnvelope {
     output: Vec<Value>,
 }
 
+/// The `status` of the Responses object this translator writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ResponseStatus {
+    InProgress,
+    Completed,
+    Incomplete,
+    Failed,
+}
+
 impl ResponseEnvelope {
     fn new(model: &str) -> Self {
         let created_at = now_seconds();
@@ -1234,7 +1257,12 @@ impl ResponseEnvelope {
         }
     }
 
-    fn status_json(&self, status: &str, details: Option<Value>, usage: Option<Value>) -> Value {
+    fn status_json(
+        &self,
+        status: ResponseStatus,
+        details: Option<Value>,
+        usage: Option<Value>,
+    ) -> Value {
         json!({
             "id": self.id,
             "object": "response",
@@ -1373,9 +1401,9 @@ pub fn translate_responses_response(
     }
     let details = incomplete_details(&stop_reason);
     let status = if details.is_some() {
-        "incomplete"
+        ResponseStatus::Incomplete
     } else {
-        "completed"
+        ResponseStatus::Completed
     };
     Ok(envelope.status_json(status, details, Some(usage.render())))
 }
@@ -1596,8 +1624,8 @@ impl ResponsesStreamTranslator {
         }
     }
 
-    fn event(&mut self, kind: &str, mut fields: Map<String, Value>) -> Value {
-        fields.insert("type".into(), Value::String(kind.to_string()));
+    fn event(&mut self, kind: ResponsesEventType, mut fields: Map<String, Value>) -> Value {
+        fields.insert("type".into(), json!(kind));
         fields.insert("sequence_number".into(), json!(self.sequence));
         self.sequence += 1;
         Value::Object(fields)
@@ -1641,16 +1669,16 @@ impl ResponsesStreamTranslator {
             return Vec::new();
         }
         self.terminal = true;
-        let mut response = self
-            .envelope
-            .status_json("failed", None, Some(self.usage.render()));
+        let mut response =
+            self.envelope
+                .status_json(ResponseStatus::Failed, None, Some(self.usage.render()));
         response["error"] = json!({
             "code": "server_error",
             "message": "the upstream stream ended before the response was complete",
         });
         let mut fields = Map::new();
         fields.insert("response".into(), response);
-        vec![self.event("response.failed", fields)]
+        vec![self.event(ResponsesEventType::Failed, fields)]
     }
 
     fn push_event(&mut self, event: &Value) -> Vec<Value> {
@@ -1690,14 +1718,18 @@ impl ResponsesStreamTranslator {
         }
         self.usage
             .merge(message.and_then(|message| message.get("usage")));
-        let created = self.envelope.status_json("in_progress", None, None);
+        let created = self
+            .envelope
+            .status_json(ResponseStatus::InProgress, None, None);
         let mut created_fields = Map::new();
         created_fields.insert("response".into(), created.clone());
-        let made = self.event("response.created", created_fields);
-        let in_progress = self.envelope.status_json("in_progress", None, None);
+        let made = self.event(ResponsesEventType::Created, created_fields);
+        let in_progress = self
+            .envelope
+            .status_json(ResponseStatus::InProgress, None, None);
         let mut progress_fields = Map::new();
         progress_fields.insert("response".into(), in_progress);
-        let started = self.event("response.in_progress", progress_fields);
+        let started = self.event(ResponsesEventType::InProgress, progress_fields);
         vec![made, started]
     }
 
@@ -1725,7 +1757,7 @@ impl ResponsesStreamTranslator {
             let mut fields = Map::new();
             fields.insert("output_index".into(), json!(output_index));
             fields.insert("item".into(), item);
-            out.push(self.event("response.output_item.added", fields));
+            out.push(self.event(ResponsesEventType::OutputItemAdded, fields));
         }
         if opens_text {
             let mut fields = Map::new();
@@ -1733,7 +1765,7 @@ impl ResponsesStreamTranslator {
             fields.insert("output_index".into(), json!(output_index));
             fields.insert("content_index".into(), json!(0));
             fields.insert("part".into(), output_text_part(""));
-            out.push(self.event("response.content_part.added", fields));
+            out.push(self.event(ResponsesEventType::ContentPartAdded, fields));
         }
         out
     }
@@ -1815,13 +1847,13 @@ impl ResponsesStreamTranslator {
         match kind.as_str() {
             "text_delta" => {
                 fields.insert("content_index".into(), json!(0));
-                vec![self.event("response.output_text.delta", fields)]
+                vec![self.event(ResponsesEventType::OutputTextDelta, fields)]
             }
             "thinking_delta" => {
                 fields.insert("summary_index".into(), json!(0));
-                vec![self.event("response.reasoning_summary_text.delta", fields)]
+                vec![self.event(ResponsesEventType::ReasoningSummaryTextDelta, fields)]
             }
-            _ => vec![self.event("response.function_call_arguments.delta", fields)],
+            _ => vec![self.event(ResponsesEventType::FunctionCallArgumentsDelta, fields)],
         }
     }
 
@@ -1849,13 +1881,13 @@ impl ResponsesStreamTranslator {
                 done.insert("content_index".into(), json!(0));
                 done.insert("text".into(), Value::String(text.clone()));
                 done.insert("logprobs".into(), json!([]));
-                out.push(self.event("response.output_text.done", done));
+                out.push(self.event(ResponsesEventType::OutputTextDone, done));
                 let mut part_done = Map::new();
                 part_done.insert("item_id".into(), Value::String(id.clone()));
                 part_done.insert("output_index".into(), json!(output_index));
                 part_done.insert("content_index".into(), json!(0));
                 part_done.insert("part".into(), output_text_part(&text));
-                out.push(self.event("response.content_part.done", part_done));
+                out.push(self.event(ResponsesEventType::ContentPartDone, part_done));
                 self.envelope.output.push(message_output_item(&id, &text));
             }
             OpenItem::Reasoning {
@@ -1868,7 +1900,7 @@ impl ResponsesStreamTranslator {
                 done.insert("output_index".into(), json!(output_index));
                 done.insert("summary_index".into(), json!(0));
                 done.insert("text".into(), Value::String(text.clone()));
-                out.push(self.event("response.reasoning_summary_text.done", done));
+                out.push(self.event(ResponsesEventType::ReasoningSummaryTextDone, done));
                 let mut part_done = Map::new();
                 part_done.insert("item_id".into(), Value::String(id.clone()));
                 part_done.insert("output_index".into(), json!(output_index));
@@ -1877,7 +1909,7 @@ impl ResponsesStreamTranslator {
                     "part".into(),
                     json!({ "type": "summary_text", "text": text }),
                 );
-                out.push(self.event("response.reasoning_summary_part.done", part_done));
+                out.push(self.event(ResponsesEventType::ReasoningSummaryPartDone, part_done));
                 self.envelope
                     .output
                     .push(reasoning_output_item(&id, &text, &signature));
@@ -1892,7 +1924,7 @@ impl ResponsesStreamTranslator {
                 done.insert("item_id".into(), Value::String(id.clone()));
                 done.insert("output_index".into(), json!(output_index));
                 done.insert("arguments".into(), Value::String(arguments.clone()));
-                out.push(self.event("response.function_call_arguments.done", done));
+                out.push(self.event(ResponsesEventType::FunctionCallArgumentsDone, done));
                 self.envelope
                     .output
                     .push(function_call_output_item(&id, &call_id, &name, &arguments));
@@ -1902,7 +1934,7 @@ impl ResponsesStreamTranslator {
         let mut fields = Map::new();
         fields.insert("output_index".into(), json!(output_index));
         fields.insert("item".into(), item);
-        out.push(self.event("response.output_item.done", fields));
+        out.push(self.event(ResponsesEventType::OutputItemDone, fields));
         out
     }
 
@@ -1921,9 +1953,9 @@ impl ResponsesStreamTranslator {
         self.terminal = true;
         let details = self.stop_reason.incomplete_details();
         let (kind, status) = if details.is_some() {
-            ("response.incomplete", "incomplete")
+            (ResponsesEventType::Incomplete, ResponseStatus::Incomplete)
         } else {
-            ("response.completed", "completed")
+            (ResponsesEventType::Completed, ResponseStatus::Completed)
         };
         let usage = self.usage.render();
         let response = self.envelope.status_json(status, details, Some(usage));
@@ -1939,13 +1971,13 @@ impl ResponsesStreamTranslator {
             .and_then(|error| error.get("message"))
             .and_then(Value::as_str)
             .unwrap_or("the upstream stream failed");
-        let mut response = self
-            .envelope
-            .status_json("failed", None, Some(self.usage.render()));
+        let mut response =
+            self.envelope
+                .status_json(ResponseStatus::Failed, None, Some(self.usage.render()));
         response["error"] = json!({ "code": "server_error", "message": message });
         let mut fields = Map::new();
         fields.insert("response".into(), response);
-        self.event("response.failed", fields)
+        self.event(ResponsesEventType::Failed, fields)
     }
 }
 

@@ -1,4 +1,4 @@
-use super::startup_phases::StartupPhases;
+use super::startup_phases::{StartupPhase, StartupPhases};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -100,14 +100,16 @@ pub(super) fn run_daemon_uninterrupted(state_dir: &Path) -> i32 {
 
 /// Bind the IPC listener on an ephemeral loopback port (`loopback_bind`).
 fn bind_loopback(phases: &StartupPhases) -> Result<(TcpListener, u16), i32> {
-    let fail = |what: &str, err: io::Error| phases.fail("loopback_bind", &format!("{what}: {err}"));
+    let fail = |what: &str, err: io::Error| {
+        phases.fail(StartupPhase::LoopbackBind, &format!("{what}: {err}"))
+    };
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|err| fail("failed to bind daemon listener", err))?;
     let port = listener
         .local_addr()
         .map_err(|err| fail("failed to read daemon listener addr", err))?
         .port();
-    phases.mark("loopback_bind");
+    phases.mark(StartupPhase::LoopbackBind);
     Ok((listener, port))
 }
 
@@ -118,11 +120,11 @@ fn publish_daemon_info(
 ) -> Result<(), i32> {
     write_json_file(&daemon_info_path(state_dir), info).map_err(|err| {
         phases.fail(
-            "daemon_info_write",
+            StartupPhase::DaemonInfoWrite,
             &format!("failed to persist daemon info: {err}"),
         )
     })?;
-    phases.mark("daemon_info_write");
+    phases.mark(StartupPhase::DaemonInfoWrite);
     #[cfg(test)]
     tests::notify_daemon_ready(info);
     daemon_events::log_event(
@@ -197,7 +199,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
     );
 
     cleanup_stale_state(state_dir);
-    phases.mark("stale_state_cleanup");
+    phases.mark(StartupPhase::StaleStateCleanup);
     // A new daemon never adopts a persisted provider PID. Seal active turns
     // before accepting either HTTP or RPC lifecycle mutations.
     let api_lifecycle = Arc::new(
@@ -224,7 +226,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
             [("error", json!(error.to_string()))],
         );
     }
-    phases.mark("api_session_reconcile");
+    phases.mark(StartupPhase::ApiSessionReconcile);
 
     let (listener, port) = match bind_loopback(&phases) {
         Ok(bound) => bound,
@@ -244,7 +246,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
             None
         }
     };
-    phases.mark("gc_registry_worker");
+    phases.mark(StartupPhase::GcRegistryWorker);
 
     // Issue #183: in-process HTTP dashboard. Bind a second loopback port
     // alongside the IPC listener and run the HTTP server on a worker
@@ -275,7 +277,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
         api_lifecycle: Some(Arc::clone(&api_lifecycle)),
         shutdown: Some(Arc::clone(&shutdown_requested)),
     });
-    phases.mark("dashboard_bind");
+    phases.mark(StartupPhase::DashboardBind);
 
     // Workers inherit these private capability values and use them for their
     // telemetry POSTs. The value is never returned by a dashboard endpoint.

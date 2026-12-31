@@ -172,7 +172,11 @@ def _drive_main(
             human_review_ids=frozenset(),
             coderabbit_probe=watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.NOT_DETECTED, 0),
             coderabbit=watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET),
-            head_checks=watcher.HeadChecks(poll.check_runs, poll.workflow_runs, []),
+            head_checks=watcher.HeadChecks(
+                watcher.parse_checks(poll.check_runs),
+                watcher.parse_workflow_runs(poll.workflow_runs),
+                [],
+            ),
         )
 
     monkeypatch.setattr(watcher, "fetch_gate_snapshot", fake_gate)
@@ -418,13 +422,17 @@ def test_judge_check_runs_ignores_zero_step_cancelled_shapes(
     check = _check(
         JANITOR_JOB, "CI Pre / Cache janitor", JANITOR_RUN, "completed", "cancelled", **extra
     )
-    assert watcher.is_zero_step_cancelled_job(check) is expected
+    assert watcher.is_zero_step_cancelled_job(watcher.parse_check(check)) is expected
     verdict = watcher.judge_check_runs(
-        [check, _check(BUDGET_JOB, "Cache Budget", BUDGET_RUN, "in_progress", None)],
-        [
-            _run(JANITOR_RUN, JANITOR_WORKFLOW, "completed", "cancelled"),
-            _run(BUDGET_RUN, BUDGET_WORKFLOW, "in_progress", None),
-        ],
+        watcher.parse_checks(
+            [check, _check(BUDGET_JOB, "Cache Budget", BUDGET_RUN, "in_progress", None)]
+        ),
+        watcher.parse_workflow_runs(
+            [
+                _run(JANITOR_RUN, JANITOR_WORKFLOW, "completed", "cancelled"),
+                _run(BUDGET_RUN, BUDGET_WORKFLOW, "in_progress", None),
+            ]
+        ),
         SHA,
         None,
     )

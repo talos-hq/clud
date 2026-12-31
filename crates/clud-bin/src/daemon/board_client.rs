@@ -22,6 +22,7 @@ use super::types::ENV_STATE_DIR;
 /// marker so they never steal or release their parent's lease.
 pub(crate) const BOARD_OWNER_ENV: &str = "CLUD_BOARD_OWNER";
 
+use crate::backend::HarnessName;
 use crate::sync::{Deadline, Mutex, MutexGuard, WaitError};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
@@ -252,10 +253,10 @@ pub fn start_foreground_board_presence(
     plan: &crate::command::LaunchPlan,
 ) -> Option<ForegroundBoardPresence> {
     let kind = match plan.backend {
-        crate::backend::Backend::Antigravity => "antigravity",
-        other => other.executable_name(),
+        crate::backend::Backend::Antigravity => HarnessName::Antigravity,
+        other => HarnessName::from(other.executable_name()),
     };
-    start_foreground_board_presence_for(state_dir, plan.cwd.as_deref().map(Path::new), kind)
+    start_foreground_board_presence_for(state_dir, plan.cwd.as_deref().map(Path::new), &kind)
 }
 
 /// Shared foreground board lease registration for both `run_backend_direct`
@@ -263,7 +264,7 @@ pub fn start_foreground_board_presence(
 pub fn start_foreground_board_presence_for(
     state_dir: Option<&Path>,
     cwd: Option<&Path>,
-    kind: &str,
+    kind: &HarnessName,
 ) -> Option<ForegroundBoardPresence> {
     let resolved_dir = resolve_state_dir(state_dir)?;
     let in_clud = non_empty_env("IN_CLUD").as_deref() == Some("1");
@@ -498,7 +499,7 @@ impl WorkerBoardPresence {
         state_dir: &Path,
         identity: &WorkerBoardIdentity,
         cwd: Option<&str>,
-        kind: &str,
+        kind: &HarnessName,
     ) -> Self {
         let mut payload = json!({
             "id": identity.id,

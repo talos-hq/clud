@@ -256,7 +256,7 @@ fn run_session_tracking_stdin(
     stdin_slot: &mut Option<mpsc::Receiver<String>>,
 ) -> Result<i32, String> {
     let base = transport::base_url(host)?;
-    let mut session = transport::create(&base, mode.map(connect::Mode::wire))?;
+    let mut session = transport::create(&base, mode)?;
     println!("Connecting to {}connect#k={}", base, session.keyword);
     std::io::stdout()
         .flush()
@@ -266,7 +266,8 @@ fn run_session_tracking_stdin(
         Err(error) => {
             if let Some(message) = transport::terminal_status(&base, &session)
                 .as_deref()
-                .and_then(end_message)
+                .and_then(SessionEnd::from_wire)
+                .map(SessionEnd::message)
             {
                 println!("{message}");
                 return Ok(0);
@@ -1337,9 +1338,9 @@ impl State {
             }
             self.terminal.configure_proxy(proxy)?;
         }
-        if let Some(message) = end_message(event["state"].as_str().unwrap_or("")) {
+        if let Some(end) = SessionEnd::from_wire(event["state"].as_str().unwrap_or("")) {
             self.revoke();
-            self.console.line(message);
+            self.console.line(end.message());
             return Ok(true);
         }
         if std::mem::take(&mut self.resuming) {
@@ -1374,9 +1375,9 @@ impl State {
                 false
             }
             other => {
-                if let Some(message) = end_message(other) {
+                if let Some(end) = SessionEnd::from_wire(other) {
                     self.revoke();
-                    self.console.line(message);
+                    self.console.line(end.message());
                     true
                 } else {
                     false
@@ -1457,11 +1458,12 @@ impl State {
                     json!({"type":"key_supplied", "request_id":event["request_id"], "stored":false}),
                 )?;
             }
-            "disconnect" | "denied" => {
+            kind @ ("disconnect" | "denied") => {
                 // Leave a remote full-screen program first, or the notice goes with it.
                 self.revoke();
-                self.console
-                    .line(end_message(event["type"].as_str().unwrap()).unwrap());
+                if let Some(end) = SessionEnd::from_wire(kind) {
+                    self.console.line(end.message());
+                }
                 return Ok(true);
             }
             _ => {}
@@ -1493,11 +1495,30 @@ fn control_response(id: &str, allow: bool) -> Value {
     json!({"type":"control_response", "request_id":id, "allow":allow})
 }
 
-fn end_message(kind: &str) -> Option<&'static str> {
-    match kind {
-        "disconnect" | "ended" => Some("clud.bot has ended a connection to this client."),
-        "denied" => Some("clud.bot denied this connection."),
-        "expired" => Some("This keyword expired. Run `clud remote connect clud.bot` again."),
-        _ => None,
+/// How the server ended a session, from an event's `type` or its `state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEnd {
+    Ended,
+    Denied,
+    Expired,
+}
+
+impl SessionEnd {
+    /// `None` for a live state, or one this build does not know.
+    fn from_wire(text: &str) -> Option<Self> {
+        match text {
+            "disconnect" | "ended" => Some(Self::Ended),
+            "denied" => Some(Self::Denied),
+            "expired" => Some(Self::Expired),
+            _ => None,
+        }
+    }
+
+    const fn message(self) -> &'static str {
+        match self {
+            Self::Ended => "clud.bot has ended a connection to this client.",
+            Self::Denied => "clud.bot denied this connection.",
+            Self::Expired => "This keyword expired. Run `clud remote connect clud.bot` again.",
+        }
     }
 }

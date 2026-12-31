@@ -64,14 +64,46 @@ import sys
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import NamedTuple, NewType, TypedDict
+from typing import NamedTuple, TypedDict
 
 DEFAULT_BUFFER = 256
 CONNECT_TIMEOUT_S = 2.0
 
-# An event kind as recorded. Not a closed set: `watch.py emit` and
-# `bus.py publish` accept any kind by hand.
-KindTag = NewType("KindTag", str)
+
+class WatchKind(enum.Enum):
+    """The event kinds notify/watch.py detects by itself."""
+
+    SESSION_SEALED = "session-sealed"
+    SESSION_TERMINATED = "session-terminated"
+    SESSION_FAILED = "session-failed"
+    SESSION_STALLED = "session-stalled"
+    PR_QUEUED = "pr-queued"
+    PR_MERGED = "pr-merged"
+    PR_EJECTED = "pr-ejected"
+    PR_FAILED = "pr-failed"
+    PR_CLOSED = "pr-closed"
+    CHECKS_TIMED_OUT = "checks-timed-out"
+    ERROR = "error"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+@dataclass(frozen=True)
+class ManualKind:
+    """Any other kind: `watch.py emit` and `bus.py publish` accept free text."""
+
+    text: str
+
+    def to_wire(self) -> str:
+        return self.text
+
+
+def parse_event_kind(raw: str) -> WatchKind | ManualKind:
+    try:
+        return WatchKind(raw)
+    except ValueError:
+        return ManualKind(raw)
 
 
 class OsFamily(enum.Enum):
@@ -86,7 +118,7 @@ class Event:
 
     seq: int
     ts: str
-    kind: KindTag
+    kind: WatchKind | ManualKind
     subject: str
     detail: str
     ok: bool | None
@@ -100,7 +132,7 @@ def parse_event(raw: object) -> Event:
     return Event(
         seq=int(raw.get("seq", 0)),
         ts=str(raw.get("ts")),
-        kind=KindTag(str(raw.get("kind"))),
+        kind=parse_event_kind(str(raw.get("kind"))),
         subject=str(raw.get("subject")),
         detail=str(raw.get("detail")),
         ok=None if ok is None else bool(ok),
@@ -110,7 +142,7 @@ def parse_event(raw: object) -> Event:
 
 class ManualEventWire(TypedDict):
     seq: int
-    kind: KindTag
+    kind: str
     subject: str
     detail: str
 
@@ -464,7 +496,7 @@ def publish_event(event: Event) -> bool:
 
 def format_event(event: Event) -> str:
     ok = "" if event.ok is None else f" ok={str(event.ok).lower()}"
-    return f"#{event.seq} {event.kind} {event.subject}{ok}: {event.detail}"
+    return f"#{event.seq} {event.kind.to_wire()} {event.subject}{ok}: {event.detail}"
 
 
 def _cursor_file(name: str) -> Path:
@@ -545,7 +577,7 @@ def main(argv: list[str] | None = None) -> int:
         return subscribe(args.name)
     event: ManualEventWire = {
         "seq": args.seq,
-        "kind": KindTag(args.kind),
+        "kind": args.kind,
         "subject": args.subject,
         "detail": args.detail,
     }

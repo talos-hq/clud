@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable, Mapping
+from enum import Enum
 from typing import TypeVar, overload
 
 from ._env_keys import EnvKey
@@ -77,13 +78,26 @@ def is_set(key: EnvKey) -> bool:
     return key.value in os.environ
 
 
+class _FlagSetting(Enum):
+    ON = "on"
+    OFF = "off"
+    UNRECOGNIZED = "unrecognized"
+
+
+def _parse_flag_setting(value: str) -> _FlagSetting:
+    spelling = value.strip().lower()
+    if spelling in _OWNED_ON:
+        return _FlagSetting.ON
+    return _FlagSetting.OFF if spelling in _EXPLICIT_OFF else _FlagSetting.UNRECOGNIZED
+
+
 def flag_value(value: str) -> bool:
     """True iff ``value`` is an owned-switch 'on' spelling (#3552).
 
     Mirrors ``clud::env_flag::flag_value``: trimmed, ASCII case-insensitive,
     allowlist of ``{"1", "true", "yes", "on"}``. Unrecognized values default off.
     """
-    return value.strip().lower() in _OWNED_ON
+    return _parse_flag_setting(value) is _FlagSetting.ON
 
 
 def is_off_value(value: str) -> bool:
@@ -92,7 +106,7 @@ def is_off_value(value: str) -> bool:
     Mirrors ``clud::env_flag::is_off_value``: trimmed, ASCII case-insensitive,
     ``{"0", "false", "no", "off"}``. Empty is absent, not explicitly off.
     """
-    return value.strip().lower() in _EXPLICIT_OFF
+    return _parse_flag_setting(value) is _FlagSetting.OFF
 
 
 def foreign_flag_value(value: str) -> bool:

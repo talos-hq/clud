@@ -16,6 +16,7 @@ import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http import HTTPMethod
 from pathlib import Path
 from typing import Literal, TypedDict
 from urllib.error import HTTPError
@@ -147,7 +148,7 @@ def version_bump_timestamp(sha: str) -> datetime | None:
 def api(
     path: str,
     *,
-    method: str = "GET",
+    method: HTTPMethod = HTTPMethod.GET,
     body: LabelBody | CommentBody | IssueBody | CloseBody | None = None,
 ) -> bytes:
     """Call the GitHub REST API for the current repository and return its body."""
@@ -260,7 +261,7 @@ def _ensure_label() -> None:
     try:
         api(
             "labels",
-            method="POST",
+            method=HTTPMethod.POST,
             body={
                 "name": DRIFT_LABEL,
                 "color": "D93F0B",
@@ -302,7 +303,7 @@ def reconcile(
         for number in open_issues:
             api(
                 f"issues/{number}/comments",
-                method="POST",
+                method=HTTPMethod.POST,
                 body={
                     "body": (
                         f"Resolved on `{sha}`: `main` (`{report.main_version}`) now matches "
@@ -310,7 +311,7 @@ def reconcile(
                     )
                 },
             )
-            api(f"issues/{number}", method="PATCH", body={"state": "closed"})
+            api(f"issues/{number}", method=HTTPMethod.PATCH, body={"state": "closed"})
         return report
 
     if not report.alarm_due:
@@ -320,14 +321,14 @@ def reconcile(
     body = _format_issue_body(report, repo=repo, sha=sha, run_url=run_url)
     if open_issues:
         number = open_issues[0]
-        api(f"issues/{number}/comments", method="POST", body={"body": body})
+        api(f"issues/{number}/comments", method=HTTPMethod.POST, body={"body": body})
         print(f"::warning::Updated release-drift issue #{number}: {report.summary}", flush=True)
     else:
         _ensure_label()
         created = parse_created_issue(
             api(
                 "issues",
-                method="POST",
+                method=HTTPMethod.POST,
                 body={"title": ISSUE_TITLE, "labels": [DRIFT_LABEL], "body": body},
             )
         )

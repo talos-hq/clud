@@ -101,6 +101,7 @@ pub mod grind_reconcile;
 pub mod harness_picker;
 pub mod hermes_link;
 pub mod home;
+pub mod hook_event;
 pub mod hook_handshake;
 pub mod hook_health;
 pub mod hook_payload_guard;

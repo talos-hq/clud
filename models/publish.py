@@ -15,9 +15,13 @@ from typing import TypedDict
 
 from installer.site import published_paths
 from models.manifest import (
+    CodexEffort,
+    CodexFamily,
     PublishedManifest,
     PublishTrigger,
     merge_manifest,
+    parse_codex_effort,
+    parse_codex_family,
     parse_manifest,
     parse_publish_trigger,
     should_publish,
@@ -28,9 +32,9 @@ from models.manifest import (
 @dataclass(frozen=True)
 class SelectionPolicy:
     blocked_chatgpt_backend_models: tuple[str, ...] = ()
-    default_codex_family: str | None = None
+    default_codex_family: CodexFamily | None = None
     default_codex_model: str | None = None
-    default_codex_effort: str | None = None
+    default_codex_effort: CodexEffort | None = None
 
 
 class SelectionPolicyWire(TypedDict, total=False):
@@ -127,9 +131,9 @@ def load_policy(policy_path: Path | None = None) -> SelectionPolicy:
     policy = parse_policy((policy_path or POLICY_PATH).read_text(encoding="utf-8"))
     return SelectionPolicy(
         blocked_chatgpt_backend_models=tuple(policy.get("blocked_chatgpt_backend_models", [])),
-        default_codex_family=policy.get("default_codex_family"),
+        default_codex_family=parse_codex_family(policy.get("default_codex_family")),
         default_codex_model=policy.get("default_codex_model"),
-        default_codex_effort=policy.get("default_codex_effort"),
+        default_codex_effort=parse_codex_effort(policy.get("default_codex_effort")),
     )
 
 
@@ -162,9 +166,9 @@ def stage_site(
     *,
     trigger: PublishTrigger,
     now: datetime,
-    default_family: str | None = None,
+    default_family: CodexFamily | None = None,
     default_model: str | None = None,
-    default_effort: str | None = None,
+    default_effort: CodexEffort | None = None,
 ) -> str:
     """Return 'publish', 'unchanged', or 'recent-manual'. Errors leave Pages untouched."""
     previous = _previous_document()
@@ -172,13 +176,12 @@ def stage_site(
         return "recent-manual"
     checked_at = now.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     policy = load_policy()
-    explicit_family = (default_family or "").strip()
     explicit_model = (default_model or "").strip()
-    effective_family = explicit_family or policy.default_codex_family
+    effective_family = default_family or policy.default_codex_family
     effective_model = explicit_model or (
-        None if explicit_family else policy.default_codex_model
+        None if default_family else policy.default_codex_model
     )
-    effective_effort = (default_effort or "").strip() or policy.default_codex_effort
+    effective_effort = default_effort or policy.default_codex_effort
     document = merge_manifest(
         previous.families if previous else None,
         observed_model_ids(),
@@ -231,9 +234,9 @@ def main() -> None:
         args.destination,
         trigger=parse_publish_trigger(args.trigger),
         now=datetime.now(timezone.utc),
-        default_family=args.default_family or None,
+        default_family=parse_codex_family(args.default_family),
         default_model=args.default_model or None,
-        default_effort=args.default_effort or None,
+        default_effort=parse_codex_effort(args.default_effort),
     )
     if args.github_output:
         with args.github_output.open("a", encoding="utf-8") as output:

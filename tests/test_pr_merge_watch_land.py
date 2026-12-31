@@ -131,7 +131,7 @@ def _install(monkeypatch, api, method=None):
     monkeypatch.setattr(w, "fetch_merged_at", lambda repo, pr: "2026-11-01T12:00:00Z")
     monkeypatch.setattr(w, "_STRATEGY_CACHE", {})
     monkeypatch.setattr(w, "LAND_WHEN_READY", True)
-    monkeypatch.setattr(w, "MERGE_METHOD", method)
+    monkeypatch.setattr(w, "MERGE_METHOD", w.parse_merge_method(method))
     return api
 
 

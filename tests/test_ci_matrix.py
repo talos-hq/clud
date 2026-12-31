@@ -32,7 +32,7 @@ from ci.ci_matrix import (
     static_musl_matrix,
 )
 from ci.ci_types import StrMap
-from ci.workflow_plan_dsl import PoolMode
+from ci.workflow_plan_dsl import PoolMode, parse_needs
 
 CI_YML = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
 BUILD_YML = CI_YML.with_name("_build-target.yml")
@@ -1130,19 +1130,23 @@ def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() ->
     )
     for cm_result, expected in (("success", True), ("skipped", True), ("failure", False)):
         lint_gate = evaluate_pre_lint_gate(
-            {
-                "static": {"result": "success", "outputs": {"plan": plan_json}},
-                "cache-maint": {"result": cm_result, "outputs": {}},
-                "lint-pool": {"result": "skipped", "outputs": {}},
-            }
+            parse_needs(
+                {
+                    "static": {"result": "success", "outputs": {"plan": plan_json}},
+                    "cache-maint": {"result": cm_result, "outputs": {}},
+                    "lint-pool": {"result": "skipped", "outputs": {}},
+                }
+            )
         )
         assert lint_gate.allow_lint is expected, cm_result
         build_gate = evaluate_pre_build_gate(
-            {
-                "static": {"result": "success", "outputs": {"plan": plan_json}},
-                "cache-maint": {"result": cm_result, "outputs": {}},
-                "pool-builds": {"result": "skipped", "outputs": {}},
-            },
+            parse_needs(
+                {
+                    "static": {"result": "success", "outputs": {"plan": plan_json}},
+                    "cache-maint": {"result": cm_result, "outputs": {}},
+                    "pool-builds": {"result": "skipped", "outputs": {}},
+                }
+            ),
             forge_pool_labels="",
         )
         assert build_gate.allow_build_linux_x64 is expected, cm_result

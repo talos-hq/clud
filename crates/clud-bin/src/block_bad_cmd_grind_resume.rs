@@ -2,6 +2,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+use crate::hook_event::HookEvent;
 use serde_json::Value;
 
 use super::super::HookPayloadView;
@@ -28,8 +29,8 @@ fn graph_call(payload: &HookPayloadView, facts: Option<&Value>) -> bool {
     }) || facts.is_some_and(|facts| facts.get("orchestration").is_some_and(Value::is_object))
 }
 
-pub(super) fn observe(event: &str, raw: &Value, payload: &HookPayloadView) {
-    if event != "PostToolUse" || payload.tool_name != "Workflow" {
+pub(super) fn observe(event: &HookEvent, raw: &Value, payload: &HookPayloadView) {
+    if *event != HookEvent::PostToolUse || payload.tool_name != "Workflow" {
         return;
     }
     let facts = crate::grind_facts::lookup(payload.session_id.as_deref());
@@ -239,7 +240,7 @@ mod tests {
         assert!(reason_for(&payload, None).is_none());
         let response =
             json!({"tool_response": {"runId": "wf-new", "scriptPath": "/native/script.js"}});
-        observe("PreToolUse", &response, &payload);
+        observe(&HookEvent::PreToolUse, &response, &payload);
         payload.tool_input = Some(
             json!({"resumeFromRunId": "wf-new", "scriptPath": "/native/script.js",
             "args": {"orchestration": {}, "gateEpochs": {}}}),
@@ -252,7 +253,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("resumeFromRunId");
-        observe("PostToolUse", &response, &payload);
+        observe(&HookEvent::PostToolUse, &response, &payload);
         payload.tool_input.as_mut().unwrap()["resumeFromRunId"] = json!("wf-new");
         payload.tool_input.as_mut().unwrap()["args"]["gateEpochs"] = json!({});
         completed_snapshot(&path);
@@ -279,7 +280,7 @@ mod tests {
         assert!(!path.with_extension("").exists());
         let response =
             json!({"tool_response": {"runId": "wf-new", "scriptPath": "/native/script.js"}});
-        observe("PostToolUse", &response, &payload);
+        observe(&HookEvent::PostToolUse, &response, &payload);
         payload.tool_input = Some(
             json!({"resumeFromRunId": "wf-new", "scriptPath": "/native/script.js",
             "args": {"orchestration": {}, "gateEpochs": {}}}),
@@ -321,7 +322,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(30));
             std::fs::write(target, record(json!("2.1.306"), "session")).unwrap();
         });
-        observe("PostToolUse", &response, &payload);
+        observe(&HookEvent::PostToolUse, &response, &payload);
         writer.join().unwrap();
         assert!(path
             .with_extension("")
@@ -338,7 +339,7 @@ mod tests {
         payload.tool_input = Some(json!({"name": "grind-run", "args": {"orchestration": {}}}));
         let response =
             json!({"tool_response": {"runId": "wf-new", "scriptPath": "/native/script.js"}});
-        observe("PostToolUse", &response, &payload);
+        observe(&HookEvent::PostToolUse, &response, &payload);
         completed_snapshot(&path);
         payload.tool_input = Some(
             json!({"resumeFromRunId": "wf-new", "scriptPath": "/native/script.js",
@@ -367,7 +368,7 @@ mod tests {
         payload.tool_input = Some(json!({"scriptPath": "/native/script.js", "args": args}));
         let response =
             json!({"tool_response": {"runId": "wf-new", "scriptPath": "/native/script.js"}});
-        observe("PostToolUse", &response, &payload);
+        observe(&HookEvent::PostToolUse, &response, &payload);
         let directory = path.with_extension("").join("workflows");
         std::fs::create_dir_all(&directory).unwrap();
         let snapshot = json!({"runId": "wf-new", "scriptPath": "/native/script.js",

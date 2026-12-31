@@ -9778,16 +9778,23 @@ PY-002) asks for enums and typed records inside, strings and dicts only at the
 edge. clud ran the lints, but 263 `lint_stringly` hits and about 2,400 pyrighter
 findings sat in shrink-only baselines, and several patterns passed unseen.
 
-**Decision.** Every finding fails, and there is no baseline to raise.
-`lint_stringly.py` covers all production Python and also reports capitalized
-tags, `case "tag":`, closed-set `str` parameters, `dict` subclasses that rename
-an untyped bag (DICT001), and `# stringly: edge` on predicates (EDGE001).
+**Decision.** Every finding of these rules fails, and there is no baseline to
+raise. The docstring of `.github/scripts/lint_stringly.py` lists them. Beyond the
+fleet rules it rejects the usual ways around them: closed sets spelled as named
+constants (STR006) or `NewType`, dict subclasses (DICT001) and dict-like wrappers
+(DICT002), edge markers on functions that decide instead of decode (EDGE001),
+keyed JSON reads outside `parse_*` (EDGE002), and findings hidden in the pyrighter
+baseline (BASE001). It fails rather than skipping a file it cannot read or parse.
 pyrighter enforces the type-aware half, including `reportUntypedObjectSignature`.
-Its baseline may still hold other rules' debt; BASE001 rejects any string or dict
-finding recorded there. The Rust Dylint covers fields named exactly `kind`,
-`mode`, `state` and so on, and struct-like enum variants, not only `_kind`
-suffixes.
+In Rust, the Dylint covers struct fields, struct-like enum variants and function
+parameters whose name is a closed-set word or ends in one.
 
-**Consequences.** New JSON goes through a `parse_*` function that returns a
-dataclass, enum or concrete `TypedDict`. `ci_lint`'s CMD001/CMD002 (typed command
-launchers) is a separate policy and is not enforced here.
+**Limits.** These are syntactic checks. They do not prove that a `parse_*`
+function only parses, that a string under an unusual name is free text, or that a
+`TypedDict` read was validated; review still has to. `# stringly-ok: <reason>` is
+for open vocabularies only.
+
+**Not part of this policy.** `reportArgparseNamespace` (new in pyrighter 0.6.0)
+starts from a baseline and may only shrink. `serde_json::Value` decodes keep the
+`ci/banned_untyped_json.py` ratchet. `ci_lint`'s CMD001/CMD002 command-launcher
+rules are not enforced here.

@@ -59,7 +59,7 @@ pub fn statusline_writer(plan: &LaunchPlan, cfg: ToastLaunchCfg) -> Option<Arc<S
     let state_dir = crate::daemon::default_state_dir().ok()?;
     Some(Arc::new(StatusStateWriter::new_with_provider(
         state_path(&state_dir, std::process::id()),
-        plan.model_provider().as_str(),
+        &plan.model_provider().into(),
     )))
 }
 

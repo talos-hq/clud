@@ -107,6 +107,7 @@ def parse_kvm_check_status(raw: str) -> KvmCheckStatus:
 
 #: Harnesses whose entire contents require a real Darwin kernel (real PTYs,
 #: daemons, signal delivery, orphan reaper, mock-agent binary, or CLI subprocesses).
+# stringly-ok: test harness file stems, an open vocabulary
 TIER2_ONLY_HARNESSES: frozenset[str] = frozenset({"integration", "cli", "ready"})
 
 #: Maximum filter argv budget per test invocation.
@@ -197,14 +198,14 @@ def classify_test(harness_name: str, test_name: str) -> TestTierAssignment:
         if rule.matches(test_name):
             return TestTierAssignment(
                 tier=TestTier.TIER3_HOST_TOOLS,
-                rationale=f"{rule.category}: {rule.reason}",
+                rationale=f"{rule.surface.to_wire()}: {rule.reason}",
                 rule=rule.pattern,
             )
     for rule in TIER2_KERNEL_SURFACE_RULES:
         if rule.matches(test_name):
             return TestTierAssignment(
                 tier=TestTier.TIER2_KVM,
-                rationale=f"{rule.category}: {rule.reason}",
+                rationale=f"{rule.surface.to_wire()}: {rule.reason}",
                 rule=rule.pattern,
             )
     return TestTierAssignment(tier=TestTier.TIER1_DARLING, rationale="pure Rust unit test")

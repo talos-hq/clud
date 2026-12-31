@@ -74,8 +74,8 @@ def test_hook_config_keeps_scanned_commands_and_skips_malformed_entries() -> Non
         }
     }
     assert guard.parse_hook_config(json.dumps(config)) == [
-        guard.HookEntry("PreToolUse", "Bash", "uv run a"),
-        guard.HookEntry("Stop", "", "uv run b"),
+        guard.HookEntry(guard.HookEvent.PRE_TOOL_USE, "Bash", "uv run a"),
+        guard.HookEntry(guard.HookEvent.STOP, "", "uv run b"),
     ]
     assert guard.parse_hook_config("[]") == []
     assert guard.parse_hook_config('{"hooks": []}') == []

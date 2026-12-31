@@ -44,11 +44,10 @@ class RunStatus(Enum):
 
 @dataclass(frozen=True)
 class RunState:
-    """A release run; ``conclusion`` is GitHub's text for the failure message."""
+    """A release run; ``failure`` is GitHub's own wording for a run that did not succeed."""
 
     status: RunStatus
-    succeeded: bool
-    conclusion: str | None
+    failure: str | None
     html_url: str
 
 
@@ -132,8 +131,9 @@ def parse_run_state(raw: str) -> RunState:
     completed = doc.get("status") == RunStatus.COMPLETED.value
     return RunState(
         status=RunStatus.COMPLETED if completed else RunStatus.OTHER,
-        succeeded=doc.get("conclusion") == "success",
-        conclusion=parse_str(doc.get("conclusion")),
+        failure=None
+        if doc.get("conclusion") == "success"
+        else str(parse_str(doc.get("conclusion"))),
         html_url=parse_str(doc.get("html_url")) or "",
     )
 
@@ -269,8 +269,8 @@ def wait_for_run(repo: str, run_id: int) -> None:
         lookup = read_run(repo, run_id, etag)
         etag, state = lookup.etag, lookup.run
         if state is not None and state.status is RunStatus.COMPLETED:
-            if not state.succeeded:
-                raise SystemExit(f"release failed: {state.conclusion} {state.html_url}".rstrip())
+            if state.failure is not None:
+                raise SystemExit(f"release failed: {state.failure} {state.html_url}".rstrip())
             log(f"  {RELEASE_WORKFLOW} completed in {int(time.time() - started)}s")
             return
         time.sleep(RELEASE_POLL_SEC)

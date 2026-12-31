@@ -215,7 +215,7 @@ fn purge_pool_worker(rx: crossbeam_channel::Receiver<PurgeJob>) {
                 crate::gc::delete_audit::record_outcome(
                     "gc.repo-worktree-reclaim",
                     Path::new(&reclaim.row.path),
-                    &format!("{outcome:?}"),
+                    &outcome,
                 );
                 let _ = job.completion_tx.send(RegistryMsg::RepoWorktreeReclaimed {
                     path: reclaim.row.path.clone(),
@@ -1448,7 +1448,7 @@ fn repo_worktree_list_rows(
                     crate::gc::keep_list::KEPT_REASON.to_string(),
                 )
             } else {
-                (r.verdict.state.into(), r.verdict.reason.clone())
+                (r.verdict.state.into(), r.verdict.reason.to_string())
             };
             ListRow {
                 id: 0,
@@ -1795,7 +1795,7 @@ fn process_op(
                             if let Some(repo_row) = repo_by_path.get(row.path.as_str()) {
                                 row.evaluated_unix = repo_evaluated;
                                 row.state = repo_row.verdict.state.into();
-                                row.reason = Some(repo_row.verdict.reason.clone());
+                                row.reason = Some(repo_row.verdict.reason.to_string());
                                 row.reclaimable = repo_row.verdict.state
                                     == repo_worktree::RepoWorktreeState::Reclaimable;
                             }
@@ -1951,7 +1951,7 @@ fn process_op(
                 &token,
                 &conversation_id,
                 cwd.as_deref(),
-                harness.as_ref().map(crate::backend::HarnessName::wire),
+                harness.as_ref(),
                 title.as_deref(),
                 stamp,
             ) {

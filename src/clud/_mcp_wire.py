@@ -6,7 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, TypedDict
 
-from clud._json_node import JsonNode, encode_json, parse_json_tree
+from clud._json_node import JsonNode, encode_json, parse_json_tree, parse_member
 from clud.backend_protocol import (
     AgentCardWire,
     InjectionReplyWire,
@@ -311,9 +311,9 @@ class Outcome:
 
 
 def parse_outcome(payload: JsonNode) -> Outcome:
-    error = payload.get("error")
+    error = parse_member(payload, "error")
     return Outcome(
-        enveloped=not payload.is_object or payload.get("ok") is not None,
+        enveloped=not payload.is_object or parse_member(payload, "ok") is not None,
         error=None if error is None else str(error),
     )
 

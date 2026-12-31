@@ -63,18 +63,7 @@ SHARD_PATTERNS = (
     ),
 )
 
-NON_GREEN_CONCLUSIONS = frozenset(
-    {
-        "failure",
-        "cancelled",
-        "timed_out",
-        "startup_failure",
-        "action_required",
-        "stale",
-    }
-)
-
-# GitHub's own text, compared through `parse_conclusion` and printed back unchanged.
+# GitHub's own text, decoded once by the `parse_*` functions.
 WireSpelling: TypeAlias = str
 
 RUN_LIST_FIELDS = (
@@ -102,8 +91,38 @@ class RunStatus(Enum):
 
 
 class ConclusionKind(Enum):
+    SUCCESS = "success"
+    NEUTRAL = "neutral"
+    SKIPPED = "skipped"
+    FAILURE = "failure"
+    CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
     STARTUP_FAILURE = "startup_failure"
+    ACTION_REQUIRED = "action_required"
+    STALE = "stale"
     OTHER = "other"
+
+
+NON_GREEN_CONCLUSIONS = frozenset(
+    {
+        ConclusionKind.FAILURE,
+        ConclusionKind.CANCELLED,
+        ConclusionKind.TIMED_OUT,
+        ConclusionKind.STARTUP_FAILURE,
+        ConclusionKind.ACTION_REQUIRED,
+        ConclusionKind.STALE,
+    }
+)
+
+
+@dataclass(frozen=True)
+class Conclusion:
+    kind: ConclusionKind
+    text: str  # GitHub's word for it, printed back unchanged
+
+    @property
+    def non_green(self) -> bool:
+        return self.kind in NON_GREEN_CONCLUSIONS
 
 
 class Backend(Enum):
@@ -114,10 +133,12 @@ class Backend(Enum):
         return self.value
 
 
-def parse_conclusion(raw: WireSpelling) -> ConclusionKind:
-    if raw == "startup_failure":
-        return ConclusionKind.STARTUP_FAILURE
-    return ConclusionKind.OTHER
+def parse_conclusion(raw: WireSpelling | None) -> Conclusion:
+    text = raw.lower() if isinstance(raw, str) else ""
+    for member in ConclusionKind:
+        if member.value == text:
+            return Conclusion(member, text)
+    return Conclusion(ConclusionKind.OTHER, text)
 
 
 # `gh run --json` output, unvalidated: a field may be missing or mistyped.
@@ -183,7 +204,7 @@ class RunSummary:
     database_id: int
     workflow_name: str
     status: RunStatus
-    conclusion: str
+    conclusion: Conclusion
     created_at: str
     head_branch: str
     event: str
@@ -196,7 +217,7 @@ class JobFailure:
     workflow_name: str
     raw_name: str
     normalized_name: str
-    conclusion: str
+    conclusion: Conclusion
     created_at: str
     zero_step: bool
     shard_label: str | None
@@ -205,7 +226,7 @@ class JobFailure:
 @dataclass(frozen=True)
 class FailureCluster:
     job: str
-    conclusion: str
+    conclusion: Conclusion
     runs: int
     hits: int
     max_shards_in_run: int
@@ -256,7 +277,7 @@ class NormalizedJob:
 @dataclass(frozen=True)
 class ClusterKey:
     normalized_name: str
-    conclusion: str
+    conclusion: Conclusion
 
 
 def resolve_backend() -> BackendSpec:
@@ -377,7 +398,7 @@ def parse_runs(raw: str) -> list[RunSummary]:
                 database_id=run_id,
                 workflow_name=_as_str(item.get("workflowName"), "workflow"),
                 status=RunStatus.from_wire(_as_str(item.get("status"))),
-                conclusion=_as_str(item.get("conclusion")).lower(),
+                conclusion=parse_conclusion(item.get("conclusion")),
                 created_at=_as_str(item.get("createdAt")),
                 head_branch=_as_str(item.get("headBranch")),
                 event=_as_str(item.get("event")),
@@ -386,10 +407,10 @@ def parse_runs(raw: str) -> list[RunSummary]:
     return runs
 
 
-def _run_level_anomaly(run: RunSummary, conclusion: str) -> JobFailure:
+def _run_level_anomaly(run: RunSummary, conclusion: Conclusion) -> JobFailure:
     label = (
         f"{run.workflow_name} (startup_failure)"
-        if parse_conclusion(conclusion) is ConclusionKind.STARTUP_FAILURE
+        if conclusion.kind is ConclusionKind.STARTUP_FAILURE
         else f"{run.workflow_name} (0 jobs)"
     )
     return JobFailure(
@@ -405,8 +426,8 @@ def _run_level_anomaly(run: RunSummary, conclusion: str) -> JobFailure:
     )
 
 
-def _job_has_zero_steps(job: JobWire, conclusion: str) -> bool:
-    if parse_conclusion(conclusion) is ConclusionKind.STARTUP_FAILURE:
+def _job_has_zero_steps(job: JobWire, conclusion: Conclusion) -> bool:
+    if conclusion.kind is ConclusionKind.STARTUP_FAILURE:
         return True
     steps = job.get("steps")
     return isinstance(steps, list) and len(steps) == 0
@@ -418,11 +439,10 @@ def extract_failures(run: RunSummary, view_payload: RunViewWire) -> list[JobFail
         return [_run_level_anomaly(run, run.conclusion)]
     jobs = view_payload.get("jobs")
     total_count = _as_int(view_payload.get("total_count"))
-    run_conclusion = (
-        _as_str(view_payload.get("conclusion"), run.conclusion).lower() or run.conclusion
-    )
+    viewed = parse_conclusion(view_payload.get("conclusion"))
+    run_conclusion = viewed if viewed.text else run.conclusion
     if (
-        parse_conclusion(run_conclusion) is ConclusionKind.STARTUP_FAILURE
+        run_conclusion.kind is ConclusionKind.STARTUP_FAILURE
         or total_count == 0
         or not isinstance(jobs, list)
         or len(jobs) == 0
@@ -433,8 +453,8 @@ def extract_failures(run: RunSummary, view_payload: RunViewWire) -> list[JobFail
     for job in jobs:
         if not isinstance(job, dict):
             continue
-        conclusion = _as_str(job.get("conclusion")).lower()
-        if conclusion not in NON_GREEN_CONCLUSIONS:
+        conclusion = parse_conclusion(job.get("conclusion"))
+        if not conclusion.non_green:
             continue
         raw_name = _as_str(job.get("name"), "<unnamed job>")
         normalized = normalize_job_name(raw_name)
@@ -451,7 +471,7 @@ def extract_failures(run: RunSummary, view_payload: RunViewWire) -> list[JobFail
                 shard_label=normalized.shard,
             )
         )
-    if not failures and run_conclusion in NON_GREEN_CONCLUSIONS:
+    if not failures and run_conclusion.non_green:
         return [_run_level_anomaly(run, run_conclusion)]
     return failures
 
@@ -472,7 +492,7 @@ def _build_cluster(
     repo: str,
     backend: Backend,
     normalized_name: str,
-    conclusion: str,
+    conclusion: Conclusion,
     items: list[JobFailure],
     min_count: int,
 ) -> FailureCluster:
@@ -498,7 +518,7 @@ def _build_cluster(
         flags.append("recurring")
     if max_shards >= min_count:
         flags.append("parallel-shards")
-    if parse_conclusion(conclusion) is ConclusionKind.STARTUP_FAILURE:
+    if conclusion.kind is ConclusionKind.STARTUP_FAILURE:
         flags.append("startup-failure")
     elif zero_step_count > 0:
         flags.append("zero-step")
@@ -563,7 +583,7 @@ def scan_runs(
     if branch:
         list_args.extend(["--branch", branch])
     runs = parse_runs(run_gh(prefix, list_args))
-    non_green = [run for run in runs if run.conclusion in NON_GREEN_CONCLUSIONS]
+    non_green = [run for run in runs if run.conclusion.non_green]
 
     failures: list[JobFailure] = []
     for run in non_green:
@@ -588,7 +608,7 @@ def scan_runs(
 def _cluster_to_wire(cluster: FailureCluster) -> ClusterWire:
     return {
         "job": cluster.job,
-        "conclusion": cluster.conclusion,
+        "conclusion": cluster.conclusion.text,
         "runs": cluster.runs,
         "hits": cluster.hits,
         "max_shards_in_run": cluster.max_shards_in_run,
@@ -671,7 +691,7 @@ def render_table(report: ScanReport, max_clusters: int) -> str:
         flags_text = ",".join(cluster.flags) if cluster.flags else "-"
         lines.append(
             f"{status:<8} {clip(cluster.job, MAX_JOB_COL):<{MAX_JOB_COL}} "
-            f"{cluster.conclusion:<15} {cluster.runs:>4} {cluster.hits:>4}  {flags_text}"
+            f"{cluster.conclusion.text:<15} {cluster.runs:>4} {cluster.hits:>4}  {flags_text}"
         )
     omitted = len(report.clusters) - len(shown)
     if omitted > 0:

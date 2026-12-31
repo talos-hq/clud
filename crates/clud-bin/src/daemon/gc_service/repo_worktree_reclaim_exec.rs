@@ -360,7 +360,7 @@ fn remove_verified_worktree(
     // 2. Persist the evidence before touching source. Escalate to
     //    --force --force only for verified-clean submodule trees (#3035).
     let reason = fresh.verdict.reason;
-    let idle_published = reason == super::repo_worktree::IDLE_PUBLISHED;
+    let idle_published = reason == super::repo_worktree::VerdictReason::IdlePublished;
     let rule = format!(
         "verified {} branch={branch} tip={tip} repo={}",
         reason, job.row.repo_root
@@ -402,7 +402,7 @@ fn remove_verified_worktree(
 
     if idle_published {
         return ReclaimOutcome::Removed {
-            notes: vec![reason],
+            notes: vec![reason.to_string()],
         };
     }
     finish_reclaim_refs(job, repo_root, branch, tip)

@@ -1605,7 +1605,7 @@ fn repo_worktree_rows_surface_in_gc_list_shape() {
         mtime_unix: 5,
         verdict: RepoWorktreeVerdict {
             state: RepoWorktreeState::Reclaimable,
-            reason: reason.to_string(),
+            reason: reason.into(),
         },
         reservation: false,
     };

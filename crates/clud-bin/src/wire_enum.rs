@@ -147,6 +147,11 @@ mod tests {
 
     round_trip! {
         harness_name: crate::backend::HarnessName,
+        hook_event: crate::hook_event::HookEvent,
+        permission_mode: crate::loop_plan_mode::PermissionMode,
+        responses_event_type: crate::codex_sse::ResponsesEventType,
+        gemini_role: crate::gemini_ingress::GeminiRole,
+        message_block_kind: crate::gemini_ingress::MessageBlockKind,
         provider_name: crate::backend::ProviderName,
         gc_kind: crate::gc::GcKind,
         gc_row_state: crate::daemon::GcRowState,

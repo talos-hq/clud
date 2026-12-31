@@ -6,7 +6,7 @@
 use std::sync::atomic::AtomicBool;
 
 use crate::args::{AuthProvider, AuthSubcommand, CodexAuthSubcommand, DeepseekAuthSubcommand};
-use crate::backend::ModelProvider;
+use crate::backend::{ModelProvider, ProviderName};
 use crate::provider_auth::{CredentialBackend, NativeSecretStore, SecretStore};
 use crate::provider_registry::{self, AnthropicCompatProvider};
 
@@ -57,8 +57,12 @@ pub fn codex_alias_replacement(subcommand: &CodexAuthSubcommand) -> String {
             }
             command
         }
-        CodexAuthSubcommand::Status { json } => replacement_with_json("status", "codex", *json),
-        CodexAuthSubcommand::Logout { json } => replacement_with_json("logout", "codex", *json),
+        CodexAuthSubcommand::Status { json } => {
+            replacement_with_json("status", &ProviderName::Codex, *json)
+        }
+        CodexAuthSubcommand::Logout { json } => {
+            replacement_with_json("logout", &ProviderName::Codex, *json)
+        }
     }
 }
 
@@ -69,15 +73,15 @@ pub fn deepseek_alias_replacement(subcommand: &DeepseekAuthSubcommand) -> String
     match subcommand {
         DeepseekAuthSubcommand::Login => descriptor.login_command.to_string(),
         DeepseekAuthSubcommand::Status { json } => {
-            replacement_with_json("status", descriptor.settings_id, *json)
+            replacement_with_json("status", &ProviderName::DeepSeek, *json)
         }
         DeepseekAuthSubcommand::Logout { json } => {
-            replacement_with_json("logout", descriptor.settings_id, *json)
+            replacement_with_json("logout", &ProviderName::DeepSeek, *json)
         }
     }
 }
 
-fn replacement_with_json(action: &str, provider: &str, json: bool) -> String {
+fn replacement_with_json(action: &str, provider: &ProviderName, json: bool) -> String {
     format!(
         "clud auth {action} {provider}{}",
         if json { " --json" } else { "" }

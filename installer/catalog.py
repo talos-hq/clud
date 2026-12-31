@@ -16,6 +16,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from enum import Enum
 from email.message import Message
 from pathlib import Path
 from typing import Literal
@@ -424,14 +425,23 @@ def catalog_from_releases(
     }
 
 
-def _is_stable_catalog(catalog: CatalogWire) -> bool:
-    return (
+class CatalogScope(Enum):
+    """Whether a catalog is the one this site publishes for stable releases."""
+
+    STABLE = "stable"
+    UNRECOGNIZED = "unrecognized"
+
+
+def parse_catalog_scope(catalog: CatalogWire) -> CatalogScope:
+    if (
         catalog.get("kind") == CATALOG_KIND
         and catalog.get("schema_version") == 1
         and catalog.get("tool") == CATALOG_TOOL
         and catalog.get("online_url") in ACCEPTED_ONLINE_URLS
         and set(catalog["channels"]) == {"latest-stable"}
-    )
+    ):
+        return CatalogScope.STABLE
+    return CatalogScope.UNRECOGNIZED
 
 
 def candidate_catalog_from_release(
@@ -443,7 +453,7 @@ def candidate_catalog_from_release(
         raise ValueError("candidate must be a public prerelease")
     if not VERSION.fullmatch(version) or "-" in version:
         raise ValueError("candidate requires a stable-form version")
-    if not _is_stable_catalog(stable_catalog):
+    if parse_catalog_scope(stable_catalog) is not CatalogScope.STABLE:
         raise ValueError("previous stable catalog is invalid")
     previous = stable_catalog["channels"]["latest-stable"]
     if version_key(version) <= version_key(previous):

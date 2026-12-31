@@ -43,117 +43,96 @@ def _w() -> Any:
     return _HOST
 
 if TYPE_CHECKING:
-    from pr_merge_watch import PRSnapshot
     from pr_merge_watch_models import (
-        CheckItemWire, GhdDocumentWire, LogFieldsWire, MergeFieldsWire, NoChecksReason, QueuedJobWire,
-        StepWire, StuckJobWire, WireSpelling,
         ACTIVE_RUN_STATUSES, BrokerOutcome, CANCEL_MODE_CHOICES, CANCEL_ON_CHOICES,
         CANCEL_ON_DEFAULTS, CARGO_TEST_OUTCOME, CLASSIFIERS, CODERABBIT_ABSENT_GRACE_SEC,
-        CODERABBIT_CONFIG_FILES, CODERABBIT_RECHECK_POLLS, CODERABBIT_STATUS_CONTEXT, CancelTrigger,
-        CheckBucket, CheckConclusion, CheckCounts, CheckRow,
-        CheckRowState, CheckRunStatus, ClassifierRule, CodeRabbitOutcome,
-        CommitStatusState, DEFAULT_CODERABBIT_WAIT_SEC, DEFAULT_NO_CHECKS_GRACE_SEC, DEFAULT_TIMEOUT_SEC,
+        CODERABBIT_CONFIG_FILES, CODERABBIT_RECHECK_POLLS, CODERABBIT_STATUS_CONTEXT,
+        CancelTrigger, CheckBucket, CheckConclusion, CheckCounts, CheckRow, CheckRowState,
+        CheckRunStatus, ClassifierRule, CodeRabbitOutcome, CommitStatusState,
+        DEFAULT_CODERABBIT_WAIT_SEC, DEFAULT_NO_CHECKS_GRACE_SEC, DEFAULT_TIMEOUT_SEC,
         EXIT_APPROVAL_REQUIRED, EXIT_CONFLICT, EXIT_EJECTED, EXIT_GITHUB_UNREACHABLE,
-        EXIT_GREEN, EXIT_NEVER_REPORTED, EXIT_NOT_ENQUEUED, EXIT_NO_CHECKS,
-        EXIT_PR_CLOSED, EXIT_QUEUED, EXIT_REQUIRED_FAIL, EXIT_REVIEW_ACTIVITY,
-        EXIT_STALE, EXIT_TIMEOUT, EXIT_UNMERGEABLE, EXIT_USAGE,
-        EnqueueRefusal, EnvKey, GENERIC_STEP_EXIT, GHA_ANNOTATION,
-        GH_CALL_TIMEOUT_SEC, GhBackend, GhResult, GhSubcmd,
-        GhdOutcome, HeadBranchAction, HeadBranchView,
-        JudgmentState, LOG_LINE_PREFIX, LegacyCommitStatus,
-        MAX_CONSECUTIVE_API_FAILURES, MAX_LOG_LINES, MERGEABLE_UNKNOWN_MAX_POLLS, MergeMethodKind,
-        MergeState, NO_CHECKS_SETTLE_SEC, PRState, QUEUED_STATUSES,
-        QueueDropReason, RulesetEnforcement, RulesetRuleType, RulesetTarget,
-        RunIdMap, RunStatus, SKIP_CI_MARKER, VerdictState,
-        WatchExit, WatchLog, WatchLogEvent, WorkflowEvent,
-        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser,
-        _parse_bucket, _print_triggers, _repo_slug,
-        _resolve_cancel_options, _utc_now, _utc_text, _watch_root,
-        check_counts, normalize_log, parse_args,
-        parse_broker_outcome, parse_cancel_triggers, parse_check_status, parse_coderabbit_outcome,
-        parse_commit_status, parse_commit_status_state, parse_conclusion, parse_enqueue_refusal,
-        parse_gh_subcmd, parse_ghd_outcome, parse_head_branch_action, parse_is_legacy_status_workflow,
-        parse_merge_methods, parse_queue_drop_reason, parse_raw_status_text, parse_ruleset_enforcement,
-        parse_ruleset_rule_type, parse_ruleset_target, parse_run_head_sha, parse_watch_log_event,
-        parse_workflow_event,
+        EXIT_GREEN, EXIT_NEVER_REPORTED, EXIT_NOT_ENQUEUED, EXIT_NO_CHECKS, EXIT_PR_CLOSED,
+        EXIT_QUEUED, EXIT_REQUIRED_FAIL, EXIT_REVIEW_ACTIVITY, EXIT_STALE, EXIT_TIMEOUT,
+        EXIT_UNMERGEABLE, EXIT_USAGE, EnqueueRefusal, EnvKey, GENERIC_STEP_EXIT, GHA_ANNOTATION,
+        GH_CALL_TIMEOUT_SEC, GhBackend, GhResult, GhSubcmd, GhdDocumentWire, GhdFallbackReason,
+        GhdOutcome, HeadBranchAction, JudgmentState, LOG_LINE_PREFIX, LegacyCommitStatus,
+        LogFieldsWire, MAX_CONSECUTIVE_API_FAILURES, MAX_LOG_LINES, MERGEABLE_UNKNOWN_MAX_POLLS,
+        MergeFieldsWire, MergeMethodKind, MergeState, NO_CHECKS_SETTLE_SEC, NoChecksReason,
+        PRState, QUEUED_STATUSES, QueueDropReason, QueuedJobWire, RulesetEnforcement,
+        RulesetRuleType, RulesetTarget, RunIdMap, RunStatus, SKIP_CI_MARKER, StuckJobWire,
+        VerdictState, WatchExit, WatchLog, WatchLogEvent, WireSpelling, WorkflowEvent,
+        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser, _as_int, _lower, _parse_bucket,
+        _parse_iso, _print_triggers, _repo_slug, _resolve_cancel_options, _utc_now, _utc_text,
+        _watch_root, check_counts, normalize_log, parse_args, parse_broker_outcome,
+        parse_cancel_triggers, parse_check_status, parse_commit_status,
+        parse_commit_status_state, parse_conclusion, parse_enqueue_refusal, parse_gh_subcmd,
+        parse_ghd_outcome, parse_ghd_report, parse_is_legacy_status_workflow,
+        parse_queue_drop_reason, parse_ruleset_enforcement, parse_ruleset_rule_type,
+        parse_ruleset_target, parse_watch_log_event, parse_workflow_event,
+    )
+    from pr_merge_watch_records import (
+        CheckItemWire, PRSnapshot, RunViewJobWire, RunViewWire, StepWire, WorkflowRunWire,
+        _METHOD_FLAGS, parse_checks, parse_commit_message, parse_file_content, parse_jobs_reply,
+        parse_run_attempt_state, parse_run_view, parse_workflow_file_names,
     )
     from pr_merge_watch_checks import (
-        ANSI_ESCAPE, CARGO_TEST_OK, CheckGroupKey, CheckJudgment,
-        CheckRunEntry, FIRST_ERROR_CAP_CHARS, FIRST_ERROR_PATTERNS, FailureClassification,
+        ANSI_ESCAPE, CARGO_TEST_OK, CheckGroupKey, CheckJudgment, CheckRunEntry,
+        FIRST_ERROR_CAP_CHARS, FIRST_ERROR_PATTERNS, FailureClassification,
         FailureClassificationExplained, FailureLogResult, FailureReport, HeadChecks,
         LOG_EMPTY_RETRY_DELAY_SEC, LOG_PROBE_TIMEOUT_SEC, MAX_PAGES, PANIC_THREAD,
-        PASSING_CONCLUSIONS, PER_PAGE, ROOT_CAUSE_REPORTS, RunAttemptKey,
-        RunOrderKey, Verdict, _as_int, _created_before,
-        _effective, _find_zero_step_cancelled_ids, _from_older_attempt, _is_cancelled,
-        _is_head_workflow_run, _is_skipped, _log_failure_reason, _lower,
-        _matching_job, _parse_classic_required_checks, _parse_ruleset_required_checks, _pass_is_superseded,
-        _ruleset_rule_contexts, _run_order, _run_succeeded, _step_ran,
-        _workflow_key, classify_failure, classify_failure_explained, fetch_checks,
-        fetch_failure_log, fetch_failure_log_explained, fetch_head_checks, fetch_head_workflow_runs,
-        fetch_required_check_names, first_error_line, has_active_head_workflow_run, is_zero_step_cancelled_job,
-        judge_check_runs, root_cause_reports, strip_ansi,
+        PASSING_CONCLUSIONS, PER_PAGE, ROOT_CAUSE_REPORTS, RunAttemptKey, RunOrderKey, Verdict,
+        _created_before, _effective, _find_zero_step_cancelled_ids, _from_older_attempt,
+        _is_cancelled, _is_head_workflow_run, _is_skipped, _log_failure_reason, _matching_job,
+        _pass_is_superseded, _run_order, _run_succeeded, classify_failure,
+        classify_failure_explained, fetch_checks, fetch_failure_log,
+        fetch_failure_log_explained, fetch_head_checks, fetch_head_workflow_runs,
+        fetch_required_check_names, first_error_line, has_active_head_workflow_run,
+        is_zero_step_cancelled_job, judge_check_runs, root_cause_reports, strip_ansi,
     )
     from pr_merge_watch_reviews import (
-        CODERABBIT_LOGINS, CancelMode, CancelOptions, CodeRabbitObservation,
-        CodeRabbitProbe, CodeRabbitProbeState, CodeRabbitSignature, CodeRabbitState,
-        CodeRabbitStatusRead, GateSnapshot, PrUrlRef, ReviewState,
-        SelectorError, WatchKilled, YamlPathEntry, _GITHUB_PR_URL,
-        _GITHUB_REMOTE, _MAX_ROLLUP_PAGES, _REVIEWS_PAGE_QUERY, _ROLLUP_PAGE_QUERY,
-        _THREADS_PAGE_QUERY, _THREAD_COMMENTS_PAGE_QUERY, _YAML_FALSE, _all_node_connection,
-        _all_rollup_contexts, _cancel_for_exit, _connection_truncated, _exit_after_cancel,
-        _exit_unreachable, _finish_exit, _git_line, _git_origin_url,
-        _is_coderabbit, _is_coderabbit_context, _keep_failing_run, _report_cancel,
-        _resolve_origin_repo, _rollup_check, _snapshot_gap, cancel_pr_runs,
-        classify_coderabbit, coderabbit_config_disables_auto_review, coderabbit_gate_note, coderabbit_status_age,
-        coderabbit_status_outcome, fetch_coderabbit, fetch_coderabbit_status, fetch_coderabbit_suppressed,
-        fetch_gate_snapshot, github_pr_from_url, github_repo_from_url, install_kill_handlers,
-        newest_coderabbit_status, probe_coderabbit, resolve_pr_selector,
+        CODERABBIT_LOGINS, CancelMode, CancelOptions, CodeRabbitObservation, CodeRabbitProbe,
+        CodeRabbitProbeState, CodeRabbitSignature, CodeRabbitState, CodeRabbitStatusRead,
+        GateSnapshot, PrUrlRef, ReviewState, SelectorError, WatchKilled, YamlPathEntry,
+        _GITHUB_PR_URL, _GITHUB_REMOTE, _MAX_ROLLUP_PAGES, _REVIEWS_PAGE_QUERY,
+        _ROLLUP_PAGE_QUERY, _THREADS_PAGE_QUERY, _THREAD_COMMENTS_PAGE_QUERY,
+        _all_node_connection, _all_rollup_contexts, _cancel_for_exit, _exit_after_cancel,
+        _exit_unreachable, _finish_exit, _git_line, _git_origin_url, _is_coderabbit,
+        _is_coderabbit_context, _keep_failing_run, _report_cancel, _resolve_origin_repo,
+        _snapshot_gap, cancel_pr_runs, classify_coderabbit,
+        coderabbit_config_disables_auto_review, coderabbit_gate_note, coderabbit_status_age,
+        coderabbit_status_outcome, fetch_coderabbit, fetch_coderabbit_status,
+        fetch_coderabbit_suppressed, fetch_gate_snapshot, github_pr_from_url,
+        github_repo_from_url, install_kill_handlers, newest_coderabbit_status, probe_coderabbit,
+        resolve_pr_selector,
     )
     from pr_merge_watch_land import (
         ENQUEUE_GRACE_POLLS, ENQUEUE_MUTATION, FailedMergeGroupJob, FollowBudget,
         HeadBranchDecision, MERGE_GROUP_FAILURES, MERGE_QUEUE_PROBE, MERGE_QUEUE_QUERY,
-        MergeFollow, MergeGroupRunJobs, MergeMethodChoice, QueueEntryState,
-        QueueExit, QueuePosition, QueueRemoval, QueueState,
-        READY_QUERY, Readiness, ReadinessProblem, RemovalCandidate,
-        Strategy, StrategyKey, StrategyKind, _GREEN_CONCLUSIONS,
-        _METHOD_FLAGS, _PENDING_STATUS_STATES, _STATE_CODES, _UNTIL_MERGED_LABELS,
-        _drop_allows_requeue, _enqueue_step, _history_uses_merge_commits,
-        _id_text, _merge_group_verdict, _merge_rejected, _poll_queue,
-        _pr_gate_problem, _queue_probe, _queue_rulesets, _queue_verdict,
-        _read_queue, _refuse, _removal, _required_check_problem,
-        _ruleset_targets, _stacked_pr_numbers, _stamp, _status_problem,
-        after_merge_branch, cached_strategy, choose_merge_method, current_attempt_runs,
-        detect_strategy, enqueue_pr, failed_merge_group_job, fetch_merge_group_jobs,
-        fetch_merged_at, fetch_queue_state, fetch_readiness, follow_merge,
-        head_branch_decision, is_timeout_drop, judge_readiness, maybe_enqueue,
+        MergeFollow, MergeGroupRunJobs, MergeMethodChoice, QueueEntryState, QueueExit,
+        QueuePosition, QueueRemoval, QueueState, READY_QUERY, Readiness, ReadinessProblem,
+        RemovalCandidate, Strategy, StrategyKey, StrategyKind, _STATE_CODES,
+        _UNTIL_MERGED_LABELS, _drop_allows_requeue, _enqueue_step, _history_uses_merge_commits,
+        _merge_group_verdict, _merge_rejected, _poll_queue, _pr_gate_problem, _queue_probe,
+        _queue_rulesets, _queue_verdict, _read_queue, _refuse, _required_check_problem,
+        _ruleset_targets, _stamp, after_merge_branch, cached_strategy, choose_merge_method,
+        current_attempt_runs, detect_strategy, enqueue_pr, failed_merge_group_job,
+        fetch_merge_group_jobs, fetch_merged_at, fetch_queue_state, fetch_readiness,
+        follow_merge, head_branch_decision, is_timeout_drop, judge_readiness, maybe_enqueue,
         maybe_merge_direct, merge_group_cause, merge_group_failure, merge_pr_direct,
         parse_queue_state,
     )
 
-# pyrighter: edge
 def fetch_workflow_presence(repo: str, ref: str) -> bool | None:
     """True/False when the base branch does/doesn't have workflow files;
     None when GitHub could not be asked."""
-    res = _w().gh("api", f"repos/{repo}/contents/.github/workflows?ref={ref}")
+    res: GhResult = _w().gh("api", f"repos/{repo}/contents/.github/workflows?ref={ref}")
     if not res.ok:
         return False if "HTTP 404" in res.stderr else None
-    try:
-        entries = json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(entries, list):
-        return None
-    return any(
-        isinstance(e, dict) and str(e.get("name", "")).endswith((".yml", ".yaml")) for e in entries
-    )
+    names = parse_workflow_file_names(res.stdout)
+    return bool(names) if names is not None else None
 
-# pyrighter: edge
 def fetch_head_commit_message(repo: str, sha: str) -> str | None:
-    data = _w().gh_json("api", f"repos/{repo}/commits/{sha}")
-    if not isinstance(data, dict):
-        return None
-    message = (data.get("commit") or {}).get("message")
-    return message if isinstance(message, str) else None
+    return parse_commit_message(_w().gh_json("api", f"repos/{repo}/commits/{sha}"))
 
 PR_TRIGGER_EVENTS = ("pull_request", "pull_request_target")
 
@@ -303,26 +282,18 @@ def triggers_for_base(workflows: dict[str, str], base: str) -> BaseTriggers:
                 break
     return BaseTriggers({"pr_workflows": pr_workflows, "dispatchable": dispatchable})
 
-# pyrighter: edge
 def fetch_workflow_texts(repo: str, ref: str) -> WorkflowTexts | None:
     """`{file name: YAML text}` for `.github/workflows` at `ref`; None if unreadable."""
     res = _w().gh("api", f"repos/{repo}/contents/.github/workflows?ref={ref}")
-    if not res.ok:
-        return None
-    try:
-        entries = json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(entries, list):
+    names = parse_workflow_file_names(res.stdout) if res.ok else None
+    if names is None:
         return None
     texts = WorkflowTexts()
-    for entry in entries:
-        name = str(entry.get("name", "")) if isinstance(entry, dict) else ""
-        if not name.endswith((".yml", ".yaml")):
-            continue
-        data = _w().gh_json("api", f"repos/{repo}/contents/.github/workflows/{name}?ref={ref}")
-        content = data.get("content") if isinstance(data, dict) else None
-        if not isinstance(content, str):
+    for name in names:
+        content = parse_file_content(
+            _w().gh_json("api", f"repos/{repo}/contents/.github/workflows/{name}?ref={ref}")
+        )
+        if content is None:
             return None
         texts[name] = base64.b64decode(content).decode("utf-8", errors="replace")
     return texts
@@ -346,14 +317,14 @@ def immediate_no_checks_reason(repo: str, snapshot: PRSnapshot) -> NoChecksReaso
         return NoChecksReason.SKIP_CI_MARKER
     return None
 
-# pyrighter: edge
 def fetch_queued_jobs(repo: str, run_id: int) -> list[QueuedJobWire]:
-    data = _w().gh_json("api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
-    jobs = data.get("jobs") if isinstance(data, dict) else None
+    read = parse_jobs_reply(
+        _w().gh_json("api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
+    )
     return [
-        {"name": str(j.get("name", "?")), "labels": list(j.get("labels") or [])}
-        for j in jobs or []
-        if isinstance(j, dict) and _w()._lower(j.get("status")) in QUEUED_STATUSES
+        {"name": job.name if job.name is not None else "?", "labels": list(job.labels)}
+        for job in read.jobs
+        if job.status in QUEUED_STATUSES
     ]
 
 QUEUE_WARN_SEC = 600  # 10 min queued = surface a warning (#440)
@@ -362,39 +333,6 @@ STEP_WARN_SEC = 300  # 5 min on the same step = possible stuck (#440)
 
 def _now_epoch_ms() -> int:
     return int(time.time() * 1000)
-
-def _parse_iso(ts: str | None) -> float | None:
-    """Parse an RFC3339 / ISO-8601 timestamp into epoch seconds. Returns
-    None on any malformed input."""
-    if not ts:
-        return None
-    try:
-        # Strip trailing Z; datetime.fromisoformat handles offsets but
-        # not the 'Z' suffix until Python 3.11.
-        ts = ts.replace("Z", "+00:00")
-        from datetime import datetime
-
-        return datetime.fromisoformat(ts).timestamp()
-    except (ValueError, TypeError):
-        return None
-
-class RunViewJobWire(TypedDict):
-    name: str | None
-    status: WireSpelling | None
-    conclusion: WireSpelling
-    startedAt: str | None
-    completedAt: str | None
-    steps: list[StepWire]
-
-class RunViewWire(TypedDict):
-    """What `gh run view --json jobs,status,...` prints."""
-
-    status: WireSpelling | None
-    conclusion: WireSpelling
-    createdAt: str | None
-    updatedAt: str | None
-    workflowName: str | None
-    jobs: list[RunViewJobWire]
 
 class JobCountsWire(TypedDict):
     total: int
@@ -437,7 +375,6 @@ class ProgressReportWire(TypedDict):
     current_jobs: list[CurrentJobWire]
     warnings: list[str]
 
-# pyrighter: edge
 def fetch_run_jobs(run_id: str, repo: str | None) -> RunViewWire | None:
     """One run and its jobs, in the shape `gh run view --json
     jobs,status,conclusion,createdAt,updatedAt,workflowName` prints, read
@@ -445,47 +382,12 @@ def fetch_run_jobs(run_id: str, repo: str | None) -> RunViewWire | None:
     porcelain view is never brokered). None on any error."""
     if not repo:
         return None
-    run = _w().gh_json("api", f"repos/{repo}/actions/runs/{run_id}")
-    jobs: list[CheckItemWire] | None = _w().paginate(
-        f"repos/{repo}/actions/runs/{run_id}/jobs", "jobs"
-    )
+    run: WorkflowRunWire | None = _w().gh_json("api", f"repos/{repo}/actions/runs/{run_id}")
+    jobs = _w().paginate(f"repos/{repo}/actions/runs/{run_id}/jobs", "jobs")
     if not isinstance(run, dict) or jobs is None:
         return None
+    return parse_run_view(run, jobs)
 
-    def steps(job: CheckItemWire) -> list[StepWire]:
-        return [step(raw) for raw in job.get("steps") or [] if isinstance(raw, dict)]
-
-    def step(raw: StepWire) -> StepWire:
-        return {
-            "name": raw.get("name"),
-            "number": raw.get("number"),
-            "status": raw.get("status"),
-            "conclusion": raw.get("conclusion"),
-            "startedAt": raw.get("started_at"),
-            "completedAt": raw.get("completed_at"),
-        }
-
-    return {
-        "status": run.get("status"),
-        "conclusion": run.get("conclusion") or "",
-        "createdAt": run.get("created_at"),
-        "updatedAt": run.get("updated_at"),
-        "workflowName": run.get("name"),
-        "jobs": [
-            {
-                "name": job.get("name"),
-                "status": job.get("status"),
-                "conclusion": job.get("conclusion") or "",
-                "startedAt": job.get("started_at"),
-                "completedAt": job.get("completed_at"),
-                "steps": steps(job),
-            }
-            for job in jobs
-            if isinstance(job, dict)
-        ],
-    }
-
-# pyrighter: edge
 def aggregate_jobs(run_info: RunViewWire) -> JobAggregateWire:
     """Compute per-poll aggregate stats + per-job rows from a
     `gh run view --json jobs` payload."""
@@ -528,7 +430,6 @@ def aggregate_jobs(run_info: RunViewWire) -> JobAggregateWire:
         "warnings": warnings,
     }
 
-# pyrighter: edge
 def _summarize_job(j: RunViewJobWire, now: float, warnings: list[str]) -> CurrentJobWire:
     name = j.get("name", "?")
     started = _parse_iso(j.get("startedAt"))
@@ -557,7 +458,6 @@ def _summarize_job(j: RunViewJobWire, now: float, warnings: list[str]) -> Curren
         "current_step": current_step,
     }
 
-# pyrighter: edge
 def emit_progress_report(
     pr: int, repo: str | None, snapshot: PRSnapshot, checks: list[CheckRow]
 ) -> None:
@@ -606,19 +506,19 @@ def emit_progress_report(
             file=sys.stderr,
         )
         for j in agg["current_jobs"]:
-            step = j.get("current_step") or {}
-            step_str = step.get("name", "—") if step else "—"
+            step = j["current_step"]
+            step_str = step["name"] if step else "—"
+            step_elapsed = step["elapsed_sec"] if step else "—"
             print(
                 f"    {j['name']:<24} in_progress  "
                 f"{step_str:<22} "
-                f"{j.get('elapsed_sec', '—')}s "
-                f"step elapsed {step.get('elapsed_sec', '—')}s",
+                f"{j['elapsed_sec']}s "
+                f"step elapsed {step_elapsed}s",
                 file=sys.stderr,
             )
         for w in agg["warnings"]:
             print(f"    WARN: {w}", file=sys.stderr)
 
-# pyrighter: edge
 def _exit_green(
     pr: int,
     repo: str | None,
@@ -784,22 +684,19 @@ def _exit_if_queued_too_long(
     stuck = [
         run
         for run in head.workflow_runs
-        if isinstance(run, dict)
-        and run.get("head_sha") == snapshot.head_sha
-        and _w()._lower(run.get("status")) in QUEUED_STATUSES
-        and (created := _parse_iso(run.get("created_at"))) is not None
-        and now - created > max_queued
+        if run.head_sha == snapshot.head_sha
+        and run.status in QUEUED_STATUSES
+        and run.created_at is not None
+        and now - run.created_at > max_queued
     ]
     if not stuck:
         return
     jobs: list[StuckJobWire] = []
     for run in stuck:
-        run_id = _w()._as_int(run.get("id"))
-        if run_id is None:
-            continue
+        run_id = run.run_id
         found: list[QueuedJobWire] = _w().fetch_queued_jobs(repo, run_id)
         if not found:
-            found = [{"name": str(run.get("name") or run_id), "labels": []}]
+            found = [{"name": run.name or str(run_id), "labels": []}]
         for queued in found:
             stuck_job: StuckJobWire = {**queued, "run_id": run_id}
             jobs.append(stuck_job)
@@ -876,7 +773,7 @@ def _act_on_verdict(  # noqa: C901
             "required_failure",
             check={
                 "name": first.name,
-                "state": first.conclusion,
+                "state": first.wire_text,
                 "link": first.link,
                 "workflow": first.workflow,
             },
@@ -924,21 +821,22 @@ def _act_on_verdict(  # noqa: C901
     _w()._finish_exit(EXIT_REQUIRED_FAIL, "fail", log)
     return False
 
-# pyrighter: edge
 def _failure_run_is_fresh(j: CheckJudgment, repo: str) -> bool:
     """Only positive, fresh evidence permits acting on a failed attempt (#2512)."""
     stale_before = _w().STALE_READS
-    run = _w().gh_json("api", f"repos/{repo}/actions/runs/{j.run_id}")
-    if not isinstance(run, dict) or parse_check_status(run.get("status")) is not CheckRunStatus.COMPLETED:
+    run = parse_run_attempt_state(
+        _w().gh_json("api", f"repos/{repo}/actions/runs/{j.run_id}")
+    )
+    if run is None or run.status is not RunStatus.COMPLETED:
         return False
-    attempt = _w()._as_int(run.get("run_attempt"))
+    attempt = run.attempt
     if attempt is None or attempt != j.run_attempt:
         return False
     jobs = _w().paginate(f"repos/{repo}/actions/runs/{j.run_id}/attempts/{attempt}/jobs", "jobs")
     return (
         _w().STALE_READS == stale_before
         and jobs is not None
-        and all(parse_check_status(job.get("status")) is CheckRunStatus.COMPLETED for job in jobs)
+        and all(job.status is RunStatus.COMPLETED for job in parse_checks(jobs))
     )
 
 def _rerun_since_verdict(verdict: Verdict, repo: str | None) -> int | None:
@@ -1000,19 +898,19 @@ _GHD_MAX_TIMEOUT = 1800
 _GHD_VERSION = re.compile(r"^ghd (\d+)\.(\d+)\.(\d+)(-[\w.-]+)?(?:\+[\w.-]+)?(?:\s|$)")
 
 _GHD_EXITS = {
-    (0, "checks_passed"): WatchExit.GREEN,
-    (0, "merged"): WatchExit.GREEN,
-    (3, "queued"): WatchExit.QUEUED,
-    (4, "timeout"): WatchExit.TIMEOUT,
-    (10, "check_failed"): WatchExit.REQUIRED_FAIL,
-    (10, "dequeued"): WatchExit.EJECTED,
-    (10, "closed"): WatchExit.PR_CLOSED,
+    (0, GhdOutcome.CHECKS_PASSED): WatchExit.GREEN,
+    (0, GhdOutcome.MERGED): WatchExit.GREEN,
+    (3, GhdOutcome.QUEUED): WatchExit.QUEUED,
+    (4, GhdOutcome.TIMEOUT): WatchExit.TIMEOUT,
+    (10, GhdOutcome.CHECK_FAILED): WatchExit.REQUIRED_FAIL,
+    (10, GhdOutcome.DEQUEUED): WatchExit.EJECTED,
+    (10, GhdOutcome.CLOSED): WatchExit.PR_CLOSED,
 }
 
 _GHD_FALLBACK = {
-    (11, "github_not_found"),
-    (11, "github_forbidden"),
-    (12, "github_auth_required"),
+    (11, GhdFallbackReason.GITHUB_NOT_FOUND),
+    (11, GhdFallbackReason.GITHUB_FORBIDDEN),
+    (12, GhdFallbackReason.GITHUB_AUTH_REQUIRED),
 }
 
 def _ghd_eligible(ns: argparse.Namespace, opts: CancelOptions) -> bool:
@@ -1055,32 +953,23 @@ def _ghd_supported(executable: str, log: WatchLog, deadline: float) -> bool:
         log.emit("ghd_fallback", reason="unsupported_version")
     return supported
 
-# pyrighter: edge
 def _ghd_result(code: int, stdout: str, log: WatchLog) -> WatchExit | None:
-    document: GhdDocumentWire
-    try:
-        document = json.loads(stdout)
-    except (ValueError, TypeError):
-        document = {}
-    if not isinstance(document, dict):
-        document = {}
-    outcome, reason = document.get("outcome"), document.get("reason")
-    if code in {11, 12} and isinstance(reason, str) and (code, reason) in _GHD_FALLBACK:
-        log.emit("ghd_fallback", reason=reason, ghd_exit=code)
+    report = parse_ghd_report(stdout)
+    if (code, report.reason) in _GHD_FALLBACK:
+        log.emit("ghd_fallback", reason=report.reason.to_wire(), ghd_exit=code)
         return None
-    verdict = _GHD_EXITS.get((code, outcome)) if isinstance(outcome, str) else None
-    if verdict is None or not isinstance(outcome, str):
+    verdict = _GHD_EXITS.get((code, report.outcome))
+    outcome = report.outcome.to_wire()
+    if verdict is None:
         print(f"GITHUB-UNREACHABLE  ghd pr-wait returned exit {code} without a known result")
         verdict, outcome = WatchExit.GITHUB_UNREACHABLE, "github_unreachable"
     else:
-        label = "PR-STATE" if parse_ghd_outcome(outcome) in {GhdOutcome.MERGED, GhdOutcome.CLOSED} else "GHD"
-        print(f"{label}  {outcome.upper()}")
-        checks = document.get("failing_checks")
-        if verdict == WatchExit.REQUIRED_FAIL and isinstance(checks, list):
-            for check in checks:
-                if isinstance(check, dict):
-                    print(f"FAIL  {check.get('name', '')} {check.get('url', '')}".rstrip())
-    log.emit("EXIT", code=verdict, reason=outcome, ghd_exit=code, result=document)
+        settled = report.outcome in {GhdOutcome.MERGED, GhdOutcome.CLOSED}
+        print(f"{'PR-STATE' if settled else 'GHD'}  {outcome.upper()}")
+        if verdict == WatchExit.REQUIRED_FAIL:
+            for check in report.failing_checks:
+                print(f"FAIL  {check.get('name', '')} {check.get('url', '')}".rstrip())
+    log.emit("EXIT", code=verdict, reason=outcome, ghd_exit=code, result=report.document)
     log.close()
     return verdict
 

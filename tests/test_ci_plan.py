@@ -11,6 +11,7 @@ import pytest
 from ci import build_target_plan, ci_plan, ci_workflow_spec, run_tests_plan
 from ci.ci_plan import (
     CiGateStage,
+    CiJob,
     CiMode,
     CiPlanInput,
     compute_ci_ok_gate_plan,
@@ -26,7 +27,13 @@ from ci.ci_plan import (
 )
 from ci.queue_proof import parse_reuse_proof
 from ci.run_tests_plan import compute_run_tests_plan, compute_timeout_minutes
-from ci.workflow_plan_dsl import PlanObject, PoolMode, serialize_typed_plan
+from ci.workflow_plan_dsl import (
+    NeedResult,
+    PoolMode,
+    parse_needs,
+    parse_plan,
+    serialize_typed_plan,
+)
 
 
 def _plan_input(
@@ -170,8 +177,13 @@ def test_verified_pr_defers_builds_to_queue() -> None:
         )
     )
     static = {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}}
-    assert compute_ci_ok_gate_plan({"static": static})["required_jobs"] == ["static", "lint"]
-    failed = compute_ci_ok_gate_plan({"static": static, "build-linux-x64": {"result": "failure"}})
+    assert compute_ci_ok_gate_plan(parse_needs({"static": static}))["required_jobs"] == [
+        "static",
+        "lint",
+    ]
+    failed = compute_ci_ok_gate_plan(
+        parse_needs({"static": static, "build-linux-x64": {"result": "failure"}})
+    )
     assert failed["required_jobs"] == ["static", "lint", "build-linux-x64"]
     for normal in (
         replace(inp, skip_lint=False),
@@ -317,32 +329,38 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
     plan_json = serialize_typed_plan(plan)
 
     lint_gate = evaluate_pre_lint_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": plan_json}},
-            "cache-maint": {"result": "skipped"},
-            "lint-pool": {"result": "success", "outputs": {"runner-labels": '["self-hosted"]'}},
-        }
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "cache-maint": {"result": "skipped"},
+                "lint-pool": {"result": "success", "outputs": {"runner-labels": '["self-hosted"]'}},
+            }
+        )
     )
     assert lint_gate.allow_lint is True
     assert lint_gate.runner_labels == '["self-hosted"]'
 
     # Failed cache-maint blocks lint
     lint_blocked = evaluate_pre_lint_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": plan_json}},
-            "cache-maint": {"result": "failure"},
-            "lint-pool": {"result": "success"},
-        }
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "cache-maint": {"result": "failure"},
+                "lint-pool": {"result": "success"},
+            }
+        )
     )
     assert lint_blocked.allow_lint is False
 
     # Pre-build gate survives skipped pool-builds and falls back cleanly
     pre_build = evaluate_pre_build_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": plan_json}},
-            "cache-maint": {"result": "skipped"},
-            "pool-builds": {"result": "skipped", "outputs": {}},
-        },
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "cache-maint": {"result": "skipped"},
+                "pool-builds": {"result": "skipped", "outputs": {}},
+            }
+        ),
         forge_pool_labels='["self-hosted","forge-pool"]',
     )
     assert pre_build.allow_build_linux_x64 is True
@@ -358,14 +376,16 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
     # Dell pool runs ONLY fast Rust unit tests inline and offloads sharded Python unit
     # tests (py1of3..py3of3) to hosted ubuntu-24.04 concurrently (#3602).
     pre_build_dell = evaluate_pre_build_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": plan_json}},
-            "cache-maint": {"result": "skipped"},
-            "pool-builds": {
-                "result": "success",
-                "outputs": {"linux_x64": '["self-hosted","forge-pool"]'},
-            },
-        },
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "cache-maint": {"result": "skipped"},
+                "pool-builds": {
+                    "result": "success",
+                    "outputs": {"linux_x64": '["self-hosted","forge-pool"]'},
+                },
+            }
+        ),
         forge_pool_labels='["self-hosted","forge-pool"]',
     )
     assert pre_build_dell.linux_x64_pool is True
@@ -374,14 +394,16 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
     assert pre_build_dell.publish_linux_x64_bundle is True
 
     post_linux = evaluate_post_linux_build_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": plan_json}},
-            "pre-build-gate": {
-                "result": "success",
-                "outputs": {"plan": serialize_typed_plan(pre_build_dell)},
-            },
-            "build-linux-x64": {"result": "success"},
-        }
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "pre-build-gate": {
+                    "result": "success",
+                    "outputs": {"plan": serialize_typed_plan(pre_build_dell)},
+                },
+                "build-linux-x64": {"result": "success"},
+            }
+        )
     )
     assert post_linux.allow_unit is True
     assert post_linux.unit_shards == ("py1of3", "py2of3", "py3of3")
@@ -389,34 +411,40 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
     assert post_linux.allow_harness is True
 
     post_linux_hosted = evaluate_post_linux_build_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": plan_json}},
-            "pre-build-gate": {
-                "result": "success",
-                "outputs": {"plan": serialize_typed_plan(pre_build)},
-            },
-            "build-linux-x64": {"result": "success"},
-        }
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "pre-build-gate": {
+                    "result": "success",
+                    "outputs": {"plan": serialize_typed_plan(pre_build)},
+                },
+                "build-linux-x64": {"result": "success"},
+            }
+        )
     )
     assert post_linux_hosted.allow_unit is True
     assert post_linux_hosted.unit_shards == ("rust", "py1of3", "py2of3", "py3of3")
 
     post_macos = evaluate_post_macos_arm_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": plan_json}},
-            "build-macos-arm": {"result": "success"},
-        }
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "build-macos-arm": {"result": "success"},
+            }
+        )
     )
     assert post_macos.allow_test_macos_arm is True
 
     gate_plan = compute_ci_ok_gate_plan(
-        {
-            "static": {"result": "success", "outputs": {"plan": plan_json}},
-            "pre-build-gate": {
-                "result": "success",
-                "outputs": {"plan": serialize_typed_plan(pre_build_dell)},
-            },
-        }
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "pre-build-gate": {
+                    "result": "success",
+                    "outputs": {"plan": serialize_typed_plan(pre_build_dell)},
+                },
+            }
+        )
     )
     req = set(gate_plan["required_jobs"])
     assert "test-linux-x64-unit" in req
@@ -434,14 +462,16 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
         )
     )
     pre_build_dell_reused = evaluate_pre_build_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": reused_plan_json}},
-            "cache-maint": {"result": "skipped"},
-            "pool-builds": {
-                "result": "success",
-                "outputs": {"linux_x64": '["self-hosted","forge-pool"]'},
-            },
-        },
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": reused_plan_json}},
+                "cache-maint": {"result": "skipped"},
+                "pool-builds": {
+                    "result": "success",
+                    "outputs": {"linux_x64": '["self-hosted","forge-pool"]'},
+                },
+            }
+        ),
         forge_pool_labels='["self-hosted","forge-pool"]',
     )
     assert pre_build_dell_reused.run_inline_unit_tests is False
@@ -468,13 +498,15 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
         ],
     }
     reused_gate_plan = compute_ci_ok_gate_plan(
-        {
-            "static": {"result": "success", "outputs": {"plan": reused_plan_json}},
-            "pre-build-gate": {
-                "result": "success",
-                "outputs": {"plan": serialize_typed_plan(pre_build_dell_reused)},
-            },
-        },
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": reused_plan_json}},
+                "pre-build-gate": {
+                    "result": "success",
+                    "outputs": {"plan": serialize_typed_plan(pre_build_dell_reused)},
+                },
+            }
+        ),
         reuse_proof=parse_reuse_proof(reuse_doc),
         push_sha="a" * 40,
     )
@@ -482,7 +514,8 @@ def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
     assert "test-linux-x64-unit" not in set(reused_required)
 
     ci_ok = compute_ci_ok_plan(
-        {"static": {"result": "success", "outputs": {"plan": plan_json}}}, verified=True
+        parse_needs({"static": {"result": "success", "outputs": {"plan": plan_json}}}),
+        verified=True,
     )
     assert ci_ok.verified is True
     assert ci_ok.allow_auto_tag is False
@@ -637,17 +670,19 @@ def test_linux_x64_integration_and_harness_route_to_hosted_ubuntu_not_dell_pool(
     )
     plan_json = serialize_typed_plan(plan)
     pre_build = evaluate_pre_build_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": plan_json}},
-            "cache-maint": {"result": "skipped"},
-            "pool-builds": {
-                "result": "success",
-                "outputs": {
-                    "linux_x64": '["self-hosted","forge-pool"]',
-                    "windows_x64": '["self-hosted","forge-pool"]',
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "cache-maint": {"result": "skipped"},
+                "pool-builds": {
+                    "result": "success",
+                    "outputs": {
+                        "linux_x64": '["self-hosted","forge-pool"]',
+                        "windows_x64": '["self-hosted","forge-pool"]',
+                    },
                 },
-            },
-        },
+            }
+        ),
         forge_pool_labels='["self-hosted","forge-pool"]',
     )
     assert pre_build.linux_x64 == '["self-hosted","forge-pool"]'
@@ -656,14 +691,16 @@ def test_linux_x64_integration_and_harness_route_to_hosted_ubuntu_not_dell_pool(
     assert pre_build.linux_x64_harness == '"ubuntu-24.04"'
 
     post_linux = evaluate_post_linux_build_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": plan_json}},
-            "pre-build-gate": {
-                "result": "success",
-                "outputs": {"plan": serialize_typed_plan(pre_build)},
-            },
-            "build-linux-x64": {"result": "success"},
-        }
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "pre-build-gate": {
+                    "result": "success",
+                    "outputs": {"plan": serialize_typed_plan(pre_build)},
+                },
+                "build-linux-x64": {"result": "success"},
+            }
+        )
     )
     assert post_linux.allow_integration is True
     assert post_linux.allow_harness is True
@@ -734,7 +771,7 @@ def test_verified_queue_needs_both_unit_suites_without_packaging() -> None:
     assert not plan.run_windows_x64
     assert not plan.run_test_linux_x64_harness
     static = {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}}
-    assert compute_ci_ok_gate_plan({"static": static})["required_jobs"] == [
+    assert compute_ci_ok_gate_plan(parse_needs({"static": static}))["required_jobs"] == [
         "static",
         "lint",
         "queue-rust",
@@ -770,20 +807,20 @@ def test_verified_queue_keeps_selected_coverage_without_duplicate_units(
         "cache-maint": {"result": "skipped"},
     }
     needs["lint-pool"] = {"result": "skipped"}
-    assert not evaluate_pre_lint_gate(needs).allow_lint
-    pre = evaluate_pre_build_gate(needs, forge_pool_labels="")
+    assert not evaluate_pre_lint_gate(parse_needs(needs)).allow_lint
+    pre = evaluate_pre_build_gate(parse_needs(needs), forge_pool_labels="")
     assert pre.linux_x64_pool
     assert pre.allow_build_linux_x64
     assert not pre.run_inline_unit_tests
     assert not pre.run_hosted_linux_x64_unit
     needs["pre-build-gate"] = {"result": "success", "outputs": {"plan": serialize_typed_plan(pre)}}
     needs["build-linux-x64"] = {"result": "success"}
-    post = evaluate_post_linux_build_gate(needs)
+    post = evaluate_post_linux_build_gate(parse_needs(needs))
     assert not post.allow_unit
     assert post.allow_harness == inp.run_linux_harness
     assert post.allow_integration == inp.run_linux_integration
     assert pre.publish_linux_x64_bundle == (inp.run_linux_harness or inp.run_linux_integration)
-    required = compute_ci_ok_gate_plan(needs)["required_jobs"]
+    required = compute_ci_ok_gate_plan(parse_needs(needs))["required_jobs"]
     assert isinstance(required, list)
     assert expected in required
     assert "test-linux-x64-unit" not in required
@@ -812,16 +849,18 @@ def test_main_reuses_only_an_exact_verified_queue_run() -> None:
     needs = {"static": {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}}}
     sha = "a" * 40
     doc = {"reuse": True, "event_name": "push", "ref": inp.ref, "sha": sha, "proving_sha": sha}
-    assert compute_ci_ok_gate_plan(needs, reuse_proof=parse_reuse_proof(doc), push_sha=sha)[
-        "required_jobs"
-    ] == [
+    assert compute_ci_ok_gate_plan(
+        parse_needs(needs), reuse_proof=parse_reuse_proof(doc), push_sha=sha
+    )["required_jobs"] == [
         "static",
         "queue-rust",
         "queue-python",
         "queue-policy",
     ]
     with pytest.raises(ValueError, match="exact main commit"):
-        compute_ci_ok_gate_plan(needs, reuse_proof=parse_reuse_proof(doc), push_sha="b" * 40)
+        compute_ci_ok_gate_plan(
+            parse_needs(needs), reuse_proof=parse_reuse_proof(doc), push_sha="b" * 40
+        )
     for candidate in (replace(inp, candidate_sha=sha), replace(inp, mode=CiMode.FULL)):
         assert compute_ci_plan(candidate).run_build_linux_x64
 
@@ -854,10 +893,10 @@ def test_changed_dylints_require_queue_ui_tests_without_product_build() -> None:
         "pool-builds": {"result": "skipped"},
         "cache-maint": {"result": "skipped"},
     }
-    gate = evaluate_pre_build_gate(needs, forge_pool_labels="")
+    gate = evaluate_pre_build_gate(parse_needs(needs), forge_pool_labels="")
     assert gate.allow_dylint_crates
     assert not gate.allow_build_linux_x64
-    required = compute_ci_ok_gate_plan(needs)["required_jobs"]
+    required = compute_ci_ok_gate_plan(parse_needs(needs))["required_jobs"]
     assert isinstance(required, list)
     assert "dylint-crates" in required
     workflow = Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -942,9 +981,12 @@ def test_ordinary_push_never_builds_windows_or_macos() -> None:
 
 
 def test_gate_reads_the_selectors_that_ran_in_its_own_job() -> None:
-    needs = PlanObject(static={"result": "success"})
+    needs = parse_needs({"static": {"result": "success"}})
     merged = with_selected_runners(CiGateStage.PRE_LINT, needs, '{"runner-labels": "[1]"}')
-    assert merged["lint-pool"] == {"result": "success", "outputs": {"runner-labels": "[1]"}}
+    selected = merged.of(CiJob.LINT_POOL)
+    assert selected.result is NeedResult.SUCCESS
+    assert selected.outputs.text("runner-labels") == "[1]"
+    assert merged.of(CiJob.STATIC).result is NeedResult.SUCCESS
     assert with_selected_runners(CiGateStage.POST_LINUX_BUILD, needs, "") is needs
     with pytest.raises(ValueError, match="--selected-runners"):
         with_selected_runners(CiGateStage.PRE_BUILD, needs, "")
@@ -956,3 +998,31 @@ def test_each_gate_job_selects_its_runners_without_a_selector_job() -> None:
     )
     assert "\n  lint-pool:\n" not in text
     assert "\n  pool-builds:\n" not in text
+
+
+def test_a_plan_decodes_back_to_what_was_serialized() -> None:
+    plan = compute_ci_plan(_plan_input())
+    assert (
+        parse_plan(serialize_typed_plan(plan), replace(plan, source_ref="", run_lint=False)) == plan
+    )
+
+
+def test_fields_a_plan_lacks_take_the_stated_defaults() -> None:
+    plan = compute_ci_plan(_plan_input())
+    decoded = parse_plan('{"run_lint":null,"timeout_macos_arm":7,"unknown":1}', plan)
+    assert decoded == replace(plan, timeout_macos_arm=7)
+
+
+@pytest.mark.parametrize("value", ['"true"', "1", "[]"])
+def test_a_flag_that_is_not_a_boolean_fails_the_gate(value: str) -> None:
+    needs = parse_needs(
+        {"static": {"result": "success", "outputs": {"plan": f'{{"skip_lint":{value}}}'}}}
+    )
+    with pytest.raises(TypeError, match="must be a boolean"):
+        compute_ci_ok_gate_plan(needs)
+
+
+def test_a_corrupt_pre_build_plan_fails_the_gate() -> None:
+    needs = parse_needs({"pre-build-gate": {"result": "success", "outputs": {"plan": "{bad"}}})
+    with pytest.raises(json.JSONDecodeError):
+        compute_ci_ok_gate_plan(needs)

@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import NamedTuple, NewType, Protocol, TypedDict, cast
+from typing import NamedTuple, Protocol, TypedDict, cast
 
 import tomllib
 
@@ -679,13 +679,9 @@ def probe_stop_the_line_fast(
     return evaluate_snapshot(snapshot, now=clock())
 
 
-#: An enum member as the `--json` document spells it.
-WireTag = NewType("WireTag", str)
-
-
 class SignalWire(TypedDict):
-    code: WireTag
-    level: WireTag
+    code: str
+    level: str
     summary: str
 
 
@@ -693,7 +689,7 @@ class ReportWire(TypedDict):
     """The `--json` document."""
 
     repo: str
-    verdict: WireTag
+    verdict: str
     summary: str
     failing_urls: list[str]
     signals: list[SignalWire]
@@ -702,13 +698,13 @@ class ReportWire(TypedDict):
 def report_to_wire(report: PipelineHealthReport) -> ReportWire:
     return {
         "repo": report.repo,
-        "verdict": WireTag(report.verdict.value),
+        "verdict": report.verdict.value,
         "summary": report.summary,
         "failing_urls": list(report.failing_urls),
         "signals": [
             {
-                "code": WireTag(s.code.value),
-                "level": WireTag(s.level.value),
+                "code": s.code.value,
+                "level": s.level.value,
                 "summary": s.summary,
             }
             for s in report.signals

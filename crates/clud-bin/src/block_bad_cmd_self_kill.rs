@@ -660,7 +660,29 @@ fn pkill_pattern_matches_protected(
     None
 }
 
-fn check_pkill_pid_list(value: &str, kind: &str, protected: &ProtectedSet) -> Option<Violation> {
+/// The `pkill` options that select by a list of process group or session ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PkillIdList {
+    ProcessGroup,
+    Session,
+}
+
+impl PkillIdList {
+    /// The long option's name, as the refusal spells it.
+    const fn flag(self) -> &'static str {
+        match self {
+            Self::ProcessGroup => "pgroup",
+            Self::Session => "session",
+        }
+    }
+}
+
+fn check_pkill_pid_list(
+    value: &str,
+    list: PkillIdList,
+    protected: &ProtectedSet,
+) -> Option<Violation> {
+    let flag = list.flag();
     for part in value.split(',') {
         let Ok(pid) = part.trim().parse::<u32>() else {
             continue;
@@ -668,7 +690,7 @@ fn check_pkill_pid_list(value: &str, kind: &str, protected: &ProtectedSet) -> Op
         if let Some(name) = protected.pids.get(&pid) {
             return Some(Violation {
                 program: "pkill".into(),
-                detail: format!("{kind} `{pid}` belongs to protected ancestor `{name}`"),
+                detail: format!("{flag} `{pid}` belongs to protected ancestor `{name}`"),
                 target_pid: Some(pid),
             });
         }
@@ -683,6 +705,18 @@ struct PkillParse<'a> {
     signal_is_zero: bool,
     patterns: Vec<&'a str>,
     group_violation: Option<Violation>,
+}
+
+impl PkillParse<'_> {
+    /// Keep the first protected id any group or session list names.
+    fn check_id_list(&mut self, value: Option<&str>, list: PkillIdList, protected: &ProtectedSet) {
+        if let Some(value) = value {
+            self.group_violation = self
+                .group_violation
+                .take()
+                .or_else(|| check_pkill_pid_list(value, list, protected));
+        }
+    }
 }
 
 fn parse_pkill_long<'a>(
@@ -721,14 +755,10 @@ fn parse_pkill_long<'a>(
         "full" => state.full_cmdline = true,
         "exact" => state.exact = true,
         "signal" => state.signal_is_zero = take_value(index).is_some_and(is_zero_signal),
-        "pgroup" | "session" => {
-            if let Some(v) = take_value(index) {
-                state.group_violation = state
-                    .group_violation
-                    .take()
-                    .or_else(|| check_pkill_pid_list(v, name, protected));
-            }
+        "pgroup" => {
+            state.check_id_list(take_value(index), PkillIdList::ProcessGroup, protected);
         }
+        "session" => state.check_id_list(take_value(index), PkillIdList::Session, protected),
         _ if inline.is_none() && VALUE_LONG.contains(&format!("--{name}").as_str()) => {
             *index += 1;
         }
@@ -761,14 +791,12 @@ fn parse_pkill_short<'a>(
                 } else {
                     Some(tail)
                 };
-                if matches!(c, 'g' | 's') {
-                    if let Some(v) = val.as_deref() {
-                        let kind = if c == 'g' { "pgroup" } else { "session" };
-                        state.group_violation = state
-                            .group_violation
-                            .take()
-                            .or_else(|| check_pkill_pid_list(v, kind, protected));
+                match c {
+                    'g' => {
+                        state.check_id_list(val.as_deref(), PkillIdList::ProcessGroup, protected)
                     }
+                    's' => state.check_id_list(val.as_deref(), PkillIdList::Session, protected),
+                    _ => {}
                 }
                 break;
             }

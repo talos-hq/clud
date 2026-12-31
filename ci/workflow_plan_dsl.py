@@ -12,11 +12,13 @@ import dataclasses
 import json
 import re
 import typing
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Generic, Protocol, TypeAlias, TypeVar, cast
+
+from ci.ci_types import JsonObject, parse_object
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -192,91 +194,94 @@ def parse_bool_flag(raw: str) -> bool:
     return raw.strip().lower() == "true"
 
 
-@dataclass(frozen=True)
-class WireField:
-    """One member of a decoded JSON object: a scalar or a nested object."""
+class JobId(Protocol):
+    """A job of one workflow, as the workflow's own enum names it."""
 
-    value: JsonScalar = None
-    child: PlanObject | None = None
+    def to_wire(self) -> str: ...
 
 
 @dataclass(frozen=True)
-class PlanObject:
-    """Decoded JSON object from `needs` or a Stage-1 plan payload.
+class Need:
+    """One entry of `toJSON(needs)`: the job's result and its raw outputs."""
 
-    Plans carry only scalars and nested objects; a member of any other shape
-    reads as null.
+    result: NeedResult = NeedResult.EMPTY
+    outputs: JsonObject = field(default_factory=JsonObject)
+
+
+@dataclass(frozen=True)
+class Needs:
+    """Decoded `toJSON(needs)`, indexed by job id."""
+
+    jobs: dict[str, Need] = field(default_factory=dict[str, Need])
+
+    def of(self, job: JobId) -> Need:
+        """The entry for `job`; a job missing from `needs` reads as an empty one."""
+        return self.jobs.get(job.to_wire(), Need())
+
+
+def parse_need(raw: object) -> Need:
+    entry = parse_object(raw)
+    return Need(
+        result=NeedResult.from_wire(entry.members.get("result")), outputs=entry.child("outputs")
+    )
+
+
+def parse_needs(raw: object) -> Needs:
+    members = parse_object(raw).members
+    return Needs({str(job_id): parse_need(entry) for job_id, entry in members.items()})
+
+
+def parse_needs_json(raw: str) -> Needs:
+    """Decode `NEEDS_JSON` (no jobs on non-mapping payloads)."""
+    return parse_needs(json.loads(raw or "{}"))
+
+
+def need_result(needs: Needs, job: JobId) -> NeedResult:
+    return needs.of(job).result
+
+
+def parse_plan_scalar(raw: object, absent: PlanValue) -> PlanValue:
+    """Coerce one present plan member to the type of its field."""
+    if isinstance(absent, Enum):
+        return next((member for member in type(absent) if member.value == raw), absent)
+    if isinstance(absent, bool):
+        # A flag of any other type is a malformed plan: fail the gate, never guess.
+        if raw is not None and not isinstance(raw, bool):
+            raise TypeError(f"plan flag must be a boolean, got {type(raw).__name__}")
+        return absent if raw is None else raw
+    if isinstance(absent, int):
+        if not isinstance(raw, (int, float, str)):
+            raise TypeError(f"plan number must be numeric, got {type(raw).__name__}")
+        return int(raw)
+    if isinstance(absent, str):
+        return str(raw or absent)
+    raise TypeError(f"plan field of type {type(absent).__name__!r} cannot be decoded")
+
+
+def parse_plan(raw: str, absent: TPlan) -> TPlan:
+    """Decode plan JSON into the type of `absent`, the inverse of `serialize_typed_plan`.
+
+    `absent` supplies the value of every field the document lacks. Members are
+    looked up by the dataclass's own field names, so reader and writer cannot
+    disagree about a key.
     """
-
-    fields: dict[str, WireField] = field(default_factory=dict)
-
-    def get(self, key: str, default: JsonScalar = None) -> JsonScalar:
-        """The scalar at `key`, or `default` when the member is absent."""
-        field = self.fields.get(key)
-        return default if field is None else field.value
-
-    def __getitem__(self, key: str, /) -> JsonScalar | PlanObject:
-        field = self.fields[key]
-        return field.value if field.child is None else field.child
-
-    def __contains__(self, key: object, /) -> bool:
-        return key in self.fields
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self.fields)
+    members = parse_object(json.loads(raw)).members
+    return dataclasses.replace(
+        absent,
+        **{
+            item.name: parse_plan_scalar(members[item.name], getattr(absent, item.name))
+            for item in dataclasses.fields(absent)
+            if item.name in members
+        },
+    )
 
 
-def parse_wire_field(raw: object) -> WireField:
-    if isinstance(raw, PlanObject):
-        return WireField(child=raw)
-    if isinstance(raw, Mapping):
-        members = cast(Mapping[object, object], raw).items()
-        fields = {str(key): parse_wire_field(value) for key, value in members}
-        return WireField(child=PlanObject(fields))
-    if raw is None or isinstance(raw, (bool, int, float, str)):
-        return WireField(value=raw)
-    return WireField()
-
-
-class NeedsMap(Protocol):
-    """Read-only structural protocol for `toJSON(needs)` mappings."""
-
-    def __getitem__(self, key: str, /) -> object: ...
-
-    def __contains__(self, key: object, /) -> bool: ...
-
-    def __iter__(self) -> Iterator[str]: ...
-
-
-def parse_plan_object(raw: str) -> PlanObject:
-    """Decode a JSON object; any other payload reads as an empty object."""
-    return parse_wire_field(json.loads(raw)).child or PlanObject()
-
-
-def parse_needs_json(raw: str) -> PlanObject:
-    """Decode `NEEDS_JSON` into a `PlanObject` (empty on non-mapping payloads)."""
-    return parse_plan_object(raw or "{}")
-
-
-def need_entry(needs: NeedsMap, job_id: str) -> PlanObject:
-    raw = needs[job_id] if job_id in needs else None
-    return parse_wire_field(raw).child or PlanObject()
-
-
-def need_result(needs: NeedsMap, job_id: str) -> NeedResult:
-    return NeedResult.from_wire(need_entry(needs, job_id).get("result"))
-
-
-def need_outputs(needs: NeedsMap, job_id: str) -> PlanObject:
-    outputs = need_entry(needs, job_id).fields.get("outputs", WireField())
-    return outputs.child or PlanObject()
-
-
-def need_plan(needs: NeedsMap, job_id: str) -> PlanObject:
-    raw = need_outputs(needs, job_id).get("plan")
-    if not isinstance(raw, str) or not raw.strip():
-        return PlanObject()
-    return parse_plan_object(raw)
+def parse_need_plan(need: Need, absent: TPlan) -> TPlan:
+    """The `plan` output of an upstream job; `absent` when it published none."""
+    raw = need.outputs.text("plan")
+    if raw is None or not raw.strip():
+        return absent
+    return parse_plan(raw, absent)
 
 
 @dataclass(frozen=True)
@@ -290,6 +295,7 @@ class GithubFileEntry:
 T = TypeVar("T", bound=Enum | JsonScalar)
 TSchema = TypeVar("TSchema")
 TVal = TypeVar("TVal", bound=Enum | JsonScalar)
+TPlan = TypeVar("TPlan", bound="DataclassInstance")
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _FLAT_PLAN_BOOL_RE = re.compile(

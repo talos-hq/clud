@@ -9,11 +9,14 @@ from models import preserve as installer_preserve
 from models import publish, refresh_openrouter, refresh_server_settings
 from models.manifest import (
     CodexDefault,
+    CodexEffort,
+    CodexFamily,
     FamilyMap,
     PublishedManifest,
     PublishTrigger,
     build_manifest,
     merge_manifest,
+    parse_codex_effort,
     parse_manifest,
     parse_manifest_text,
     should_publish,
@@ -54,8 +57,8 @@ def test_developer_can_override_default_family_model_and_effort() -> None:
     low_astra = build_manifest(
         ids,
         checked_at="2026-12-15T00:00:00Z",
-        default_family="astra",
-        default_effort="low",
+        default_family=CodexFamily.ASTRA,
+        default_effort=CodexEffort.LOW,
     )
     assert low_astra["defaults"] == {"codex": {"model": "gpt-6.3-astra", "effort": "low"}}
     validate_manifest(low_astra)
@@ -64,18 +67,18 @@ def test_developer_can_override_default_family_model_and_effort() -> None:
         ids,
         checked_at="2026-12-15T00:00:00Z",
         default_model="gpt-6.2-sol",
-        default_effort="high",
+        default_effort=CodexEffort.HIGH,
     )
     assert pinned_sol["defaults"] == {"codex": {"model": "gpt-6.2-sol", "effort": "high"}}
     validate_manifest(pinned_sol)
 
-    # Empty effort with explicit default_family="astra" keeps Astra's medium default,
+    # Empty effort with explicit default_family=CodexFamily.ASTRA keeps Astra's medium default,
     # and pinning an older stable checkpoint (gpt-6.2-astra) validates cleanly.
     astra_default_effort = build_manifest(
         ids,
         checked_at="2026-12-15T00:00:00Z",
-        default_family="astra",
-        default_effort="",
+        default_family=CodexFamily.ASTRA,
+        default_effort=parse_codex_effort(""),
     )
     assert astra_default_effort["defaults"] == {
         "codex": {
@@ -87,7 +90,7 @@ def test_developer_can_override_default_family_model_and_effort() -> None:
         ids,
         checked_at="2026-12-15T00:00:00Z",
         default_model="gpt-6.2-astra",
-        default_effort="low",
+        default_effort=CodexEffort.LOW,
     )
     assert older_pin["defaults"] == {"codex": {"model": "gpt-6.2-astra", "effort": "low"}}
     validate_manifest(older_pin)
@@ -123,7 +126,7 @@ def test_recent_manual_publication_skips_nightly_only() -> None:
         checked_at=datetime(2026, 9, 26, 18, tzinfo=timezone.utc),
         trigger=PublishTrigger.MANUAL,
         families=FamilyMap({"sol": "gpt-6-sol", "luna": "gpt-6-luna"}),
-        codex_default=CodexDefault(model="gpt-6-sol", effort="low"),
+        codex_default=CodexDefault(model="gpt-6-sol", effort=CodexEffort.LOW),
         has_unknown_entries=False,
     )
     assert not should_publish(previous, now=now, trigger=PublishTrigger.NIGHTLY)
@@ -240,8 +243,8 @@ def test_blocked_chatgpt_model_rolls_back_even_when_catalogs_and_previous_list_i
         checked_at="2026-10-03T21:00:00Z",
         trigger=PublishTrigger.MANUAL,
         blocked_ids=["gpt-6.2-sol", "gpt-6.1-sol"],
-        default_family="sol",
-        default_effort="low",
+        default_family=CodexFamily.SOL,
+        default_effort=CodexEffort.LOW,
     )
     assert document["families"] == {
         "astra": "gpt-6.3-astra",
@@ -258,8 +261,8 @@ def test_model_stage_applies_server_policy_and_publishes_default_only_changes(
     previous = build_manifest(
         ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
         checked_at="2026-09-30T11:13:37Z",
-        default_family="astra",
-        default_effort="medium",
+        default_family=CodexFamily.ASTRA,
+        default_effort=CodexEffort.MEDIUM,
     )
     policy = tmp_path / "policy.json"
     policy.write_text(
@@ -397,8 +400,8 @@ def test_recent_manual_and_unchanged_do_not_stage(
     previous = build_manifest(
         ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-6.1-terra"],
         checked_at="2026-09-26T20:00:00Z",
-        default_family="astra",
-        default_effort="medium",
+        default_family=CodexFamily.ASTRA,
+        default_effort=CodexEffort.MEDIUM,
     )
     monkeypatch.setattr(publish, "_previous_document", lambda: parse_manifest(previous))
     monkeypatch.setattr(publish, "observed_model_ids", lambda: set())
@@ -660,9 +663,9 @@ def test_explicit_default_family_clears_pinned_policy_model_in_refresh_and_publi
         "load_policy",
         lambda: publish.SelectionPolicy(
             blocked_chatgpt_backend_models=(),
-            default_codex_family="astra",
+            default_codex_family=CodexFamily.ASTRA,
             default_codex_model="gpt-6.3-astra",
-            default_codex_effort="medium",
+            default_codex_effort=CodexEffort.MEDIUM,
         ),
     )
     original = {f"{publish.PAGES}/{name}": b"existing" for name in publish.published_paths()}
@@ -672,8 +675,8 @@ def test_explicit_default_family_clears_pinned_policy_model_in_refresh_and_publi
         site_dir,
         trigger=PublishTrigger.MANUAL,
         now=datetime(2026, 12, 20, 12, tzinfo=timezone.utc),
-        default_family="sol",
-        default_effort="low",
+        default_family=CodexFamily.SOL,
+        default_effort=CodexEffort.LOW,
     )
     assert status == "publish"
     staged = json.loads((site_dir / "models" / "manifest.json").read_text(encoding="utf-8"))

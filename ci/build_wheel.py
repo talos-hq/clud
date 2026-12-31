@@ -23,6 +23,7 @@ from ci.kitty_wheel import (
     KITTY_TARGET,
     add_kitty_bundle,
     check_kitty_wheel,
+    is_kitty_target,
     read_kitty_paste_helper,
     resolve_kitty_bundle,
 )
@@ -54,8 +55,15 @@ SOLDR_PORCELAIN_KEY = "SOLDR_PORCELAIN"
 #: What a PreToolUse hook prints when it refuses a command.
 _DENY_REPLY_WORDS = ("permissionDecision", "deny")
 _WEZTERM_NAME = "wezterm"
-_WINDOWS_X64_TAG = "win_amd64"
-_WINDOWS_ARM64_TAG = "win_arm64"
+
+
+class WindowsWheelTag(Enum):
+    X64 = "win_amd64"
+    ARM64 = "win_arm64"
+
+
+def parse_windows_wheel_tag(platform_tag: str) -> WindowsWheelTag | None:
+    return next((known for known in WindowsWheelTag if known.value == platform_tag), None)
 
 
 # Every executable a shipped wheel carries: exactly one (#1551). `clud` is
@@ -378,7 +386,7 @@ def build_wheel_from_binaries(
         raise ValueError(f"unsupported wheel target: {target}")
     # Resolve before writing a wheel, so an absent fork artifact cannot leave
     # behind a plausible but incomplete distributable in dist/.
-    kitty_bundle = resolve_kitty_bundle() if target == KITTY_TARGET else None
+    kitty_bundle = resolve_kitty_bundle() if is_kitty_target(target) else None
     exe_suffix = ".exe" if platform_tag.startswith("win") else ""
     profile_dir = {"dev": "debug", "release": "release"}.get(profile, profile)
     distribution = f"clud-{version}"
@@ -726,7 +734,8 @@ def verify_wheel_scripts(wheel: Path) -> int:  # noqa: C901
         if ".data/scripts/clud-" in member
         and Path(member).name.removesuffix(".exe") not in required
     ]
-    if platform_tag == _WINDOWS_X64_TAG:
+    windows_tag = parse_windows_wheel_tag(platform_tag)
+    if windows_tag is WindowsWheelTag.X64:
         prefix = next(
             (
                 name.removesuffix(".dist-info/WHEEL") + ".data/data/clud-kittyterm/"
@@ -743,7 +752,7 @@ def verify_wheel_scripts(wheel: Path) -> int:  # noqa: C901
         if errors:
             print("\n".join(errors), file=sys.stderr)
             return 1
-    elif platform_tag == _WINDOWS_ARM64_TAG:
+    elif windows_tag is WindowsWheelTag.ARM64:
         errors = check_kitty_wheel(wheel)
         if errors:
             print("\n".join(errors), file=sys.stderr)
@@ -764,7 +773,7 @@ def run_build(mode: BuildMode) -> int:
     env = build_env()
     target = local_webterm_target()
     # Fail before maturin creates a plausible but incomplete Windows wheel.
-    kitty_bundle = resolve_kitty_bundle() if target == KITTY_TARGET else None
+    kitty_bundle = resolve_kitty_bundle() if is_kitty_target(target) else None
     paste_helper = (
         build_local_kitty_paste_helper(mode=mode, env=env) if kitty_bundle is not None else None
     )

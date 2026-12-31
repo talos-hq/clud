@@ -41,14 +41,14 @@ def test_a_failed_job_fails_fast_while_others_still_run() -> None:
         "status": "in_progress",
         "jobs": [_job("build", "completed", "failure"), _job("test", "in_progress")],
     }
-    state, failed = run_watch.evaluate(run)
+    state, failed = run_watch.evaluate(run_watch.parse_run(run))
     assert state is run_watch.EvalState.FAILED
-    assert [job["name"] for job in failed] == ["build"]
+    assert [job.name for job in failed] == ["build"]
 
 
 def test_an_in_progress_run_without_failures_is_pending() -> None:
     run = {"status": "in_progress", "jobs": [_job("build", "completed", "success")]}
-    assert run_watch.evaluate(run) == (run_watch.EvalState.PENDING, [])
+    assert run_watch.evaluate(run_watch.parse_run(run)) == (run_watch.EvalState.PENDING, [])
 
 
 def test_a_clean_completed_run_is_success_and_skipped_jobs_do_not_fail_it() -> None:
@@ -57,12 +57,12 @@ def test_a_clean_completed_run_is_success_and_skipped_jobs_do_not_fail_it() -> N
         "conclusion": "success",
         "jobs": [_job("build", "completed", "success"), _job("mac", "completed", "skipped")],
     }
-    assert run_watch.evaluate(run) == (run_watch.EvalState.SUCCESS, [])
+    assert run_watch.evaluate(run_watch.parse_run(run)) == (run_watch.EvalState.SUCCESS, [])
 
 
 def test_a_run_that_concluded_badly_with_no_failed_job_still_fails() -> None:
     run = {"status": "completed", "conclusion": "cancelled", "jobs": []}
-    assert run_watch.evaluate(run) == (run_watch.EvalState.FAILED, [])
+    assert run_watch.evaluate(run_watch.parse_run(run)) == (run_watch.EvalState.FAILED, [])
 
 
 def test_fetch_paginates_current_attempt_and_finds_failure_on_later_page(monkeypatch) -> None:
@@ -92,7 +92,7 @@ def test_fetch_paginates_current_attempt_and_finds_failure_on_later_page(monkeyp
     monkeypatch.setattr(run_watch, "gh", fake_gh)
     run = run_watch.fetch(123, "owner/repo")
     assert run is not None
-    assert run_watch.evaluate(run)[1][0]["name"] == "later-failure"
+    assert run_watch.evaluate(run)[1][0].name == "later-failure"
     assert sum("/attempts/2/jobs" in call[2] for call in seen if call[0] == "api") == 4
 
 
@@ -122,14 +122,14 @@ def test_fetch_rejects_attempt_changed_during_pagination(monkeypatch) -> None:
             {"status": "completed", "conclusion": "success", "attempt": 3},
         ]
     )
-    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: next(snapshots))
+    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: run_watch.parse_run(next(snapshots)))
     monkeypatch.setattr(run_watch, "api_get", lambda *_: {"total_count": 0, "jobs": []})
     assert run_watch.fetch(123, "owner/repo") is None
 
 
 def test_fetch_rejects_duplicate_job_ids(monkeypatch) -> None:
     run = {"status": "completed", "conclusion": "success", "attempt": 2}
-    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: run.copy())
+    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: run_watch.parse_run(run))
     jobs = [dict(_job("same", "completed", "success"), id=1)] * 2
     monkeypatch.setattr(run_watch, "api_get", lambda *_: {"total_count": 2, "jobs": jobs})
     assert run_watch.fetch(123, "owner/repo") is None
@@ -137,16 +137,16 @@ def test_fetch_rejects_duplicate_job_ids(monkeypatch) -> None:
 
 def test_unknown_run_conclusion_is_not_success() -> None:
     run = {"status": "completed", "conclusion": "", "jobs": []}
-    assert run_watch.evaluate(run) == (run_watch.EvalState.PENDING, [])
+    assert run_watch.evaluate(run_watch.parse_run(run)) == (run_watch.EvalState.PENDING, [])
 
 
 def test_malformed_conclusions_do_not_crash_or_claim_success(monkeypatch) -> None:
     for conclusion in ([], {"invalid": True}):
         run = {"status": "completed", "conclusion": conclusion, "jobs": []}
-        assert run_watch.evaluate(run) == (run_watch.EvalState.PENDING, [])
+        assert run_watch.evaluate(run_watch.parse_run(run)) == (run_watch.EvalState.PENDING, [])
         metadata = {"status": "completed", "conclusion": "success", "attempt": 2}
         monkeypatch.setattr(
-            run_watch, "run_metadata", lambda *_, metadata=metadata: metadata.copy()
+            run_watch, "run_metadata", lambda *_, metadata=metadata: run_watch.parse_run(metadata)
         )
         job = {"id": 1, "name": "bad", "status": "completed", "conclusion": conclusion}
         monkeypatch.setattr(
@@ -157,7 +157,7 @@ def test_malformed_conclusions_do_not_crash_or_claim_success(monkeypatch) -> Non
 
 def test_fetch_rejects_completed_job_with_unknown_conclusion(monkeypatch) -> None:
     run = {"status": "completed", "conclusion": "success", "attempt": 2}
-    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: run.copy())
+    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: run_watch.parse_run(run))
     jobs = [dict(_job("incomplete", "completed"), id=1)]
     monkeypatch.setattr(run_watch, "api_get", lambda *_: {"total_count": 1, "jobs": jobs})
     assert run_watch.fetch(123, "owner/repo") is None
@@ -177,13 +177,13 @@ def test_transient_page_failure_recovers_and_cancel_is_opt_in(monkeypatch, capsy
 
     monkeypatch.setattr(run_watch, "gh", fake_gh)
     monkeypatch.setattr(run_watch.time, "sleep", lambda _: None)
-    samples = iter([None, failure])
+    samples = iter([None, run_watch.parse_run(failure)])
     monkeypatch.setattr(run_watch, "fetch", lambda *_: next(samples))
     assert run_watch.main(["123", "--repo", "owner/repo"]) == run_watch.EXIT_FAILED
     assert not calls
     assert "bad" in capsys.readouterr().out
 
-    samples = iter([None, failure])
+    samples = iter([None, run_watch.parse_run(failure)])
     assert run_watch.main(["123", "--repo", "owner/repo", "--cancel"]) == run_watch.EXIT_FAILED
     assert calls == [("run", "cancel", "123", "--repo", "owner/repo")]
 
@@ -198,7 +198,7 @@ def test_expired_watch_does_not_start_an_api_call(monkeypatch, capsys) -> None:
 
 def test_failed_cancel_is_not_reported_as_success(monkeypatch, capsys) -> None:
     failure = {"status": "in_progress", "jobs": [_job("bad", "completed", "failure")]}
-    monkeypatch.setattr(run_watch, "fetch", lambda *_: failure)
+    monkeypatch.setattr(run_watch, "fetch", lambda *_: run_watch.parse_run(failure))
     monkeypatch.setattr(run_watch, "gh", lambda *_: (1, "", "permission denied"))
     assert run_watch.main(["123", "--cancel"]) == run_watch.EXIT_FAILED
     out, err = capsys.readouterr()
@@ -262,7 +262,7 @@ def test_repeated_unavailable_observations_exit_resumably(monkeypatch, capsys) -
 def test_render_jobs_bounds_noise_and_keeps_failed_job() -> None:
     jobs = [_job(f"passing-{i}", "completed", "success") for i in range(500)]
     jobs.append(_job("failing-build", "completed", "failure"))
-    rendered = run_watch.render_jobs(jobs)
+    rendered = run_watch.render_jobs([run_watch.parse_job(job) for job in jobs])
     assert "501 jobs observed; 1 failed" in rendered
     assert "failing-build" in rendered
     assert "passing-" not in rendered
@@ -272,7 +272,7 @@ def test_render_jobs_bounds_noise_and_keeps_failed_job() -> None:
 def test_complete_snapshot_can_report_success(monkeypatch) -> None:
     run = {"status": "completed", "conclusion": "success", "attempt": 2}
     jobs = [dict(_job("passed", "completed", "success"), id=1)]
-    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: run.copy())
+    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: run_watch.parse_run(run))
     monkeypatch.setattr(run_watch, "api_get", lambda *_: {"total_count": 1, "jobs": jobs})
     result = run_watch.fetch(123, "owner/repo")
     assert result is not None
@@ -292,14 +292,14 @@ def test_missing_gh_returns_resumable_error(monkeypatch) -> None:
 
 def test_render_many_long_failed_jobs_is_bounded() -> None:
     jobs = [_job("x" * 5000, "completed", "failure") for _ in range(100)]
-    result = run_watch.render_jobs(jobs)
+    result = run_watch.render_jobs([run_watch.parse_job(job) for job in jobs])
     assert "92 additional failed jobs omitted" in result
     assert len(result.encode()) < 2000
 
 
 def test_fetch_rejects_a_page_larger_than_requested(monkeypatch) -> None:
     run = {"status": "completed", "conclusion": "success", "attempt": 2}
-    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: run.copy())
+    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: run_watch.parse_run(run))
     jobs = [dict(_job(f"job-{i}", "completed", "success"), id=i + 1) for i in range(31)]
     monkeypatch.setattr(run_watch, "api_get", lambda *_: {"total_count": 31, "jobs": jobs})
     assert run_watch.fetch(123, "owner/repo") is None
@@ -311,7 +311,7 @@ def test_stale_job_does_not_produce_green() -> None:
         "conclusion": "success",
         "jobs": [_job("stale", "completed", "stale")],
     }
-    assert run_watch.evaluate(run)[0] is run_watch.EvalState.FAILED
+    assert run_watch.evaluate(run_watch.parse_run(run))[0] is run_watch.EvalState.FAILED
 
 
 def test_confirmed_failure_does_not_wait_for_later_unavailable_pages(monkeypatch) -> None:
@@ -324,7 +324,7 @@ def test_confirmed_failure_does_not_wait_for_later_unavailable_pages(monkeypatch
         pages.append(path)
         return {"total_count": 117, "jobs": jobs} if len(pages) == 1 else None
 
-    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: run.copy())
+    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: run_watch.parse_run(run))
     monkeypatch.setattr(run_watch, "api_get", page)
     result = run_watch.fetch(123, "owner/repo")
     assert result is not None
@@ -335,7 +335,7 @@ def test_confirmed_failure_does_not_wait_for_later_unavailable_pages(monkeypatch
 def test_render_rejects_terminal_controls_and_bounds_unicode() -> None:
     name = "\x1b[31m" + "🚀" * 5000 + "\n"
     jobs = [_job(name, "completed", "failure") for _ in range(100)]
-    result = run_watch.render_jobs(jobs)
+    result = run_watch.render_jobs([run_watch.parse_job(job) for job in jobs])
     assert "\x1b" not in result
     assert "92 additional failed jobs omitted" in result
     assert len(result.encode()) < 6000
@@ -352,11 +352,11 @@ def test_confirmed_failure_survives_run_completing_during_read(monkeypatch) -> N
         dict(_job("failed", "completed", "failure"), id=1),
         dict(_job("still-updating", "in_progress"), id=2),
     ]
-    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: next(snapshots))
+    monkeypatch.setattr(run_watch, "run_metadata", lambda *_: run_watch.parse_run(next(snapshots)))
     monkeypatch.setattr(run_watch, "api_get", lambda *_: {"total_count": 2, "jobs": jobs})
     result = run_watch.fetch(123, "owner/repo")
     assert result is not None
-    assert result["status"] == "completed"
+    assert result.status is run_watch.RunStatus.COMPLETED
     assert run_watch.evaluate(result)[0] is run_watch.EvalState.FAILED
 
 
@@ -408,7 +408,7 @@ def test_inferred_enterprise_host_preserves_port(monkeypatch) -> None:
 def test_fetch_rejects_malformed_status(monkeypatch) -> None:
     for status in ([], {"bad": True}):
         run = {"status": status, "conclusion": "success", "attempt": 2}
-        monkeypatch.setattr(run_watch, "run_metadata", lambda *_, run=run: run)
+        monkeypatch.setattr(run_watch, "run_metadata", lambda *_, run=run: run_watch.parse_run(run))
         assert run_watch.fetch(123, "o/r") is None
 
 
@@ -421,8 +421,8 @@ def test_failed_steps_names_only_the_steps_that_concluded_badly() -> None:
             {"name": "upload", "conclusion": "skipped"},
         ],
     }
-    assert run_watch.failed_steps(job) == ["compile"]
-    assert run_watch.failed_steps({"name": "x"}) == []
+    assert run_watch.parse_job(job).failed_steps == ("compile",)
+    assert run_watch.parse_job({"name": "x"}).failed_steps == ()
 
 
 def test_log_tail_keeps_the_last_non_empty_lines() -> None:
@@ -449,7 +449,7 @@ def test_a_failed_job_report_prints_step_and_log_tail(monkeypatch, capsys) -> No
         "databaseId": 42,
         "steps": [{"name": "compile", "conclusion": "failure"}],
     }
-    run_watch.report_failed_job(job, "o/r")
+    run_watch.report_failed_job(run_watch.parse_job(job), "o/r")
     out = capsys.readouterr().out
     assert "FAILED job: build" in out
     assert "failed step(s): compile" in out
@@ -465,7 +465,7 @@ def test_a_rest_job_report_uses_its_id_and_bounds_each_log_line(monkeypatch, cap
         return 0, "x" * 5000 + "\n", ""
 
     monkeypatch.setattr(run_watch, "gh", fake_gh)
-    run_watch.report_failed_job({"name": "build", "id": 7, "steps": []}, None)
+    run_watch.report_failed_job(run_watch.parse_job({"name": "build", "id": 7, "steps": []}), None)
     out = capsys.readouterr().out
     assert calls == [("run", "view", "--job", "7", "--log-failed")]
     assert max(len(line) for line in out.splitlines()) <= run_watch.LOG_LINE_CHARS
@@ -476,7 +476,10 @@ def test_a_red_run_reports_at_most_three_failed_jobs(monkeypatch, capsys) -> Non
     monkeypatch.setattr(run_watch, "report_failed_job", lambda job, repo: reported.append(job))
     jobs = [dict(_job(f"job-{i}", "completed", "failure"), id=i + 1) for i in range(5)]
     run = {"status": "completed", "conclusion": "failure", "jobs": jobs}
-    assert run_watch.report_terminal(1, "o/r", False, run) == run_watch.EXIT_FAILED
+    assert (
+        run_watch.report_terminal(1, "o/r", False, run_watch.parse_run(run))
+        == run_watch.EXIT_FAILED
+    )
     assert len(reported) == run_watch.MAX_FAILED_REPORTS
 
 
@@ -494,7 +497,7 @@ def test_zero_step_cancelled_job_is_ignored_while_run_is_in_progress() -> None:
             _job("Cache Budget", "in_progress"),
         ],
     }
-    assert run_watch.evaluate(run) == (run_watch.EvalState.PENDING, [])
+    assert run_watch.evaluate(run_watch.parse_run(run)) == (run_watch.EvalState.PENDING, [])
 
 
 def test_zero_step_cancelled_job_with_only_queued_steps_is_ignored() -> None:
@@ -513,7 +516,7 @@ def test_zero_step_cancelled_job_with_only_queued_steps_is_ignored() -> None:
             _job("Cache Budget", "in_progress"),
         ],
     }
-    assert run_watch.evaluate(run) == (run_watch.EvalState.PENDING, [])
+    assert run_watch.evaluate(run_watch.parse_run(run)) == (run_watch.EvalState.PENDING, [])
 
 
 def test_wait_complete_keeps_waiting_past_cancelled_and_failed_jobs_until_completed(
@@ -550,17 +553,26 @@ def test_wait_complete_keeps_waiting_past_cancelled_and_failed_jobs_until_comple
             _job("slow-sibling", "completed", "success"),
         ],
     }
-    assert run_watch.evaluate(in_progress_cancelled)[0] is run_watch.EvalState.FAILED
-    assert run_watch.evaluate(in_progress_cancelled, wait_complete=True) == (
+    assert (
+        run_watch.evaluate(run_watch.parse_run(in_progress_cancelled))[0]
+        is run_watch.EvalState.FAILED
+    )
+    assert run_watch.evaluate(run_watch.parse_run(in_progress_cancelled), wait_complete=True) == (
         run_watch.EvalState.PENDING,
         [],
     )
     assert (
-        run_watch.evaluate(completed_cancelled, wait_complete=True)[0] is run_watch.EvalState.FAILED
+        run_watch.evaluate(run_watch.parse_run(completed_cancelled), wait_complete=True)[0]
+        is run_watch.EvalState.FAILED
     )
 
     for flag in ("--wait-complete", "--until-completed"):
-        samples = iter([in_progress_cancelled, in_progress_cancelled, completed_cancelled])
+        samples = iter(
+            map(
+                run_watch.parse_run,
+                [in_progress_cancelled, in_progress_cancelled, completed_cancelled],
+            )
+        )
         seen_wait_complete: list[object] = []
 
         def fake_fetch(*args, _samples=samples, _seen=seen_wait_complete, **kwargs):
@@ -587,7 +599,7 @@ def test_wait_complete_fetch_waits_for_completed_status_before_reading_jobs(monk
 
     def fake_meta(*_args):
         metadata_calls.append(True)
-        return {"status": "in_progress", "conclusion": "", "attempt": 1}
+        return run_watch.parse_run({"status": "in_progress", "conclusion": "", "attempt": 1})
 
     monkeypatch.setattr(run_watch, "run_metadata", fake_meta)
     monkeypatch.setattr(
@@ -595,7 +607,7 @@ def test_wait_complete_fetch_waits_for_completed_status_before_reading_jobs(monk
     )
     result = run_watch.fetch(123, "o/r", wait_complete=True)
     assert result is not None
-    assert result["status"] == "in_progress"
+    assert result.status is run_watch.RunStatus.IN_PROGRESS
     assert run_watch.evaluate(result, wait_complete=True) == (run_watch.EvalState.PENDING, [])
     assert api_calls == []
 
@@ -623,7 +635,7 @@ def test_wait_complete_returns_ok_when_run_finishes_success_despite_zero_step_ca
             },
         ]
     )
-    monkeypatch.setattr(run_watch, "fetch", lambda *_a, **_k: next(samples))
+    monkeypatch.setattr(run_watch, "fetch", lambda *_a, **_k: run_watch.parse_run(next(samples)))
     monkeypatch.setattr(run_watch.time, "sleep", lambda _: None)
     assert run_watch.main(["123", "--repo", "o/r", "--wait-complete"]) == run_watch.EXIT_OK
     assert "GREEN" in capsys.readouterr().out
@@ -662,20 +674,17 @@ def test_run_metadata_uses_etag_revalidation_and_caches_terminal_runs(monkeypatc
     monkeypatch.setattr(run_watch, "gh", fake_gh)
 
     first = run_watch.run_metadata(99, "o/r")
-    assert first == {
-        "status": "in_progress",
-        "conclusion": "",
-        "attempt": 2,
-        "url": "https://github.com/o/r/actions/runs/99",
-        "event": "push",
-    }
+    assert first is not None
+    assert (first.status_text, first.conclusion_text) == ("in_progress", "")
+    assert (first.attempt, first.event) == (2, "push")
+    assert first.url == "https://github.com/o/r/actions/runs/99"
     second = run_watch.run_metadata(99, "o/r")
     assert second == first
     assert calls[1][-1] == 'If-None-Match: "meta-1"'
 
     done = run_watch.run_metadata(99, "o/r")
     assert done is not None
-    assert done["status"] == "completed"
+    assert done.status is run_watch.RunStatus.COMPLETED
     # Subsequent read hits bounded terminal cache with zero additional gh calls.
     cached = run_watch.run_metadata(99, "o/r")
     assert cached == done

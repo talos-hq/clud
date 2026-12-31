@@ -35,7 +35,9 @@ from ci import process
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# stringly-ok: directory names on disk, an open vocabulary
 EXCLUDED_DIR_NAMES = frozenset({"vendor", "target", ".venv", ".clud", ".git", "worktrees"})
+# stringly-ok: file names at the repository root, an open vocabulary
 SHELL_ROOT_NAMES = frozenset({"build", "install", "lint", "push", "test"})
 SHEBANG_RE = re.compile(r"^#!.*\b(?:ba|z|da)?sh\b")
 
@@ -145,8 +147,11 @@ def classify(path: str, source: str) -> HitLang | None:
 
 
 # Python spellings of the null device: `subprocess.DEVNULL`, `open(os.devnull)`.
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 _DEVNULL_CONSTANT = "DEVNULL"
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 _DEVNULL_PATH = "devnull"
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 _OPEN_FUNCTION = "open"
 
 

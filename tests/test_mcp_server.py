@@ -22,6 +22,7 @@ import pytest
 
 from ci.platforms import IS_WINDOWS
 from clud._json_node import parse_json_tree
+from clud.backend_protocol import Backend
 
 pytest.importorskip("mcp")
 
@@ -73,19 +74,19 @@ def _extract(bridge, events) -> str:
 
 def test_build_argv_assembles_backend_model_and_flags(bridge, monkeypatch) -> None:
     monkeypatch.delenv("CLUD_BIN", raising=False)
-    assert bridge._build_argv("hi", "claude", "", "") == [
+    assert bridge._build_argv("hi", Backend.CLAUDE, "", "") == [
         "clud",
         "-p",
         "hi",
         "--claude",
     ]
-    assert bridge._build_argv("hi", "codex", "", "") == [
+    assert bridge._build_argv("hi", Backend.CODEX, "", "") == [
         "clud",
         "-p",
         "hi",
         "--codex",
     ]
-    assert bridge._build_argv("hi", "claude", "terra", "--safe") == [
+    assert bridge._build_argv("hi", Backend.CLAUDE, "terra", "--safe") == [
         "clud",
         "-p",
         "hi",
@@ -95,7 +96,7 @@ def test_build_argv_assembles_backend_model_and_flags(bridge, monkeypatch) -> No
         "--safe",
     ]
     monkeypatch.setenv("CLUD_BIN", "/opt/clud")
-    assert bridge._build_argv("hi", "claude", "", "")[0] == "/opt/clud"
+    assert bridge._build_argv("hi", Backend.CLAUDE, "", "")[0] == "/opt/clud"
 
 
 def test_resolve_cwd_expands_and_absolutizes(bridge, monkeypatch, tmp_path: Path) -> None:
@@ -111,7 +112,7 @@ def test_resolve_cwd_expands_and_absolutizes(bridge, monkeypatch, tmp_path: Path
 
 
 def test_managed_antigravity_uses_direct_flags_and_extracts_one_final_answer(bridge) -> None:
-    assert bridge._build_argv("hi", "antigravity", "gemini", "--mode plan")[1:] == [
+    assert bridge._build_argv("hi", Backend.ANTIGRAVITY, "gemini", "--mode plan")[1:] == [
         "-p",
         "hi",
         "--antigravity",

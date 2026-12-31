@@ -213,7 +213,8 @@ pub(super) enum Attempt {
 fn ended(base: &url::Url, session: &transport::Session) -> Option<&'static str> {
     transport::terminal_status(base, session)
         .as_deref()
-        .and_then(super::end_message)
+        .and_then(super::SessionEnd::from_wire)
+        .map(super::SessionEnd::message)
 }
 
 /// Reconnects in the background, so the caller keeps draining the shell and

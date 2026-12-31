@@ -9,7 +9,7 @@ from typing import NamedTuple
 import pytest
 
 from ci import auto_release_workflow_spec, ci_plan, ci_workflow_spec, installer_plan, release_plan
-from ci.workflow_plan_dsl import PoolMode, serialize_typed_plan
+from ci.workflow_plan_dsl import PoolMode, parse_needs, serialize_typed_plan
 
 ROOT = Path(__file__).resolve().parent.parent
 PUBLICATION = (
@@ -165,28 +165,32 @@ def test_only_a_proof_run_builds_after_a_skipped_ci_gate() -> None:
         )
         pf = {"result": "success", "outputs": {"plan": plan_json}}
         pre_matrix = release_plan.evaluate_pre_matrix_gate(
-            {"preflight": pf, "full-ci-gate": {"result": "skipped"}}
+            parse_needs({"preflight": pf, "full-ci-gate": {"result": "skipped"}})
         )
         assert pre_matrix.allow_release_matrix is expected
         pre_build = release_plan.evaluate_pre_build_gate(
-            {
-                "preflight": pf,
-                "full-ci-gate": {"result": "skipped"},
-                "release-matrix": {"result": "success"},
-                "pool-release": {"result": "skipped"},
-            }
+            parse_needs(
+                {
+                    "preflight": pf,
+                    "full-ci-gate": {"result": "skipped"},
+                    "release-matrix": {"result": "success"},
+                    "pool-release": {"result": "skipped"},
+                }
+            )
         )
         assert pre_build.allow_build is expected
         # Failed or cancelled full-ci-gate is ALWAYS denied, even for notarize_only.
         for bad_state in ("failure", "cancelled"):
             assert (
                 release_plan.evaluate_pre_build_gate(
-                    {
-                        "preflight": pf,
-                        "full-ci-gate": {"result": bad_state},
-                        "release-matrix": {"result": "success"},
-                        "pool-release": {"result": "skipped"},
-                    }
+                    parse_needs(
+                        {
+                            "preflight": pf,
+                            "full-ci-gate": {"result": bad_state},
+                            "release-matrix": {"result": "success"},
+                            "pool-release": {"result": "skipped"},
+                        }
+                    )
                 ).allow_build
                 is False
             )
@@ -240,11 +244,13 @@ def test_ci_cross_builds_survive_skipped_pool_builds(name: str) -> None:
         )
     )
     gate = ci_plan.evaluate_pre_build_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": plan_json}},
-            "cache-maint": {"result": "skipped"},
-            "pool-builds": {"result": "skipped", "outputs": {}},
-        },
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": plan_json}},
+                "cache-maint": {"result": "skipped"},
+                "pool-builds": {"result": "skipped", "outputs": {}},
+            }
+        ),
         forge_pool_labels='["self-hosted","forge-pool"]',
     )
     assert getattr(gate, f"allow_{name.replace('-', '_')}") is True

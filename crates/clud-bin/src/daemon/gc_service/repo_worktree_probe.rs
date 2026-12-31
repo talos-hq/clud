@@ -23,7 +23,7 @@ use crate::worktrees::{parse_worktree_porcelain, WorktreeEntry};
 use super::extern_repo::{git_discovery_env_is_poisoned, log_probe_stderr, probe_cmd_streams};
 use super::repo_worktree::{
     repo_worktree_verdict, reserved_dir_verdict, PrFact, RepoWorktreeFacts, RepoWorktreeVerdict,
-    ReservedDirFacts,
+    ReservedDirFacts, VerdictReason,
 };
 use super::repo_worktree_reclaim::{own_git_helpers, process_inside, ProcessCwdSnapshot};
 
@@ -635,16 +635,16 @@ fn probe_entries_each<'p>(
             let is_main = main_path.as_deref() == Some(canonical(&entry.path).as_path());
             let (facts, tip) = facts_for(entry, is_main, &live_cwds, procs, prs, wt_root);
             let mut verdict = repo_worktree_verdict(&facts);
-            if verdict.reason == "grace" {
+            if verdict.reason == VerdictReason::Grace {
                 verdict.reason = match facts.age_secs {
                     Some(age) => {
                         let remaining = crate::gc::worktree_root::ABANDONED_EMPTY_GRACE_SECS
                             .saturating_sub(age);
                         let deadline =
                             crate::gc::worktree_size_cache::now_unix() + remaining as i64;
-                        format!("grace until unix {deadline}")
+                        format!("grace until unix {deadline}").into()
                     }
-                    None => "checkout activity unavailable".to_owned(),
+                    None => "checkout activity unavailable".into(),
                 };
             }
             sink(RepoWorktreeRow {

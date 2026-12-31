@@ -13,6 +13,7 @@
 //! Expiry is data, not a timer: the file carries `expires_ms`, and a toast
 //! whose writer died is ignored once `updated_ms` goes stale.
 
+use crate::backend::ProviderName;
 use crate::sync::{Deadline, Mutex, MutexGuard, WaitError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -107,7 +108,7 @@ pub struct StatusToast {
 /// field absent instead of estimating from prompt text or status callbacks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusUsage {
-    pub provider: crate::backend::ProviderName,
+    pub provider: ProviderName,
     pub model: String,
     pub request_count: u64,
     pub cached_input_tokens: u64,
@@ -165,10 +166,10 @@ pub struct StatusStateWriter {
 
 impl StatusStateWriter {
     pub fn new(path: PathBuf) -> Self {
-        Self::new_with_provider(path, "claude")
+        Self::new_with_provider(path, &ProviderName::Claude)
     }
 
-    pub fn new_with_provider(path: PathBuf, provider: &str) -> Self {
+    pub fn new_with_provider(path: PathBuf, provider: &ProviderName) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
         let mut random = [0u8; 16];
@@ -765,7 +766,10 @@ pub fn render_into_with_effort_env(
                 &path,
                 &state.launch_nonce,
                 Path::new(transcript),
-                state.provider_label.as_deref().unwrap_or("claude"),
+                &state
+                    .provider_label
+                    .as_deref()
+                    .map_or(ProviderName::Claude, ProviderName::from),
                 &model,
                 now_ms,
             )

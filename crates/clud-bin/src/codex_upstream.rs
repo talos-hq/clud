@@ -83,15 +83,6 @@ const ERROR_BODY_PREFIX_LIMIT: usize = 8 * 1024;
 /// start on a token that dies mid-flight.
 const TOKEN_EXPIRY_SKEW: Duration = Duration::from_secs(60);
 
-/// The one credential failure a user can fix without reading a log.
-///
-/// Shared rather than duplicated because [`crate::codex_pipeline`] matches on
-/// it to decide that this reason — unlike the others, which name environment
-/// variables — is safe and useful to forward to the harness.
-pub const CREDENTIALS_EXPIRED: &str = "the Codex login has expired -- run `codex login`";
-/// Expiry guidance for clud's separately-managed subscription credential.
-pub const CLUD_CREDENTIALS_EXPIRED: &str =
-    "the Codex login has expired -- run `clud auth login codex`";
 /// Transport reason when an HTTP 200 SSE stream closes before emitting a
 /// terminal response event (`response.completed`, `response.incomplete`, or an
 /// in-band failure).
@@ -536,11 +527,39 @@ fn truncate_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect::<String>() + "..."
 }
 
+/// Why the bridge has no usable upstream credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialFailure {
+    #[error("{}", crate::codex_auth::REFRESH_TEMPORARY)]
+    RefreshTemporary,
+    #[error("{}", crate::codex_auth::REFRESH_MALFORMED)]
+    RefreshMalformed,
+    #[error("{}", crate::codex_auth::REFRESH_REJECTED)]
+    RefreshRejected,
+    /// clud's separately-managed subscription login has expired.
+    #[error("the Codex login has expired -- run `clud auth login codex`")]
+    CludLoginExpired,
+    /// The Codex CLI's own login has expired.
+    #[error("the Codex login has expired -- run `codex login`")]
+    CodexLoginExpired,
+    #[error("{}", crate::codex_auth::NO_SUBSCRIPTION_LOGIN)]
+    NoSubscriptionLogin,
+    /// The metered `OPENAI_API_KEY` fallback, refused unless the operator set
+    /// both metered overrides for Codex. A missing subscription never silently
+    /// becomes pay-per-token billing.
+    #[error("no clud ChatGPT subscription login; OPENAI_API_KEY is metered and needs CLUD_ALLOW_METERED=1 and CLUD_METERED_PROVIDER=codex")]
+    MeteredApiKeyRefused,
+    /// Operator-log detail no caller branches on. It may name an environment
+    /// variable, so it never reaches the harness.
+    #[error("{0}")]
+    Other(&'static str),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UpstreamError {
     /// No usable credentials. Deliberately never names the variable's value.
     #[error("upstream credentials unavailable: {0}")]
-    Credentials(&'static str),
+    Credentials(CredentialFailure),
     /// Upstream returned a non-2xx status, reduced to a classified summary.
     /// The raw body is never carried: it can contain account identifiers and
     /// key fragments.
@@ -580,20 +599,23 @@ pub enum CredentialErrorKind {
 }
 
 impl UpstreamError {
-    /// Classify a [`Self::Credentials`] error via structured constants rather
-    /// than prose substring matching (#3553).
+    /// Classify a [`Self::Credentials`] error.
     #[must_use]
     pub fn credential_error_kind(&self) -> Option<CredentialErrorKind> {
         let Self::Credentials(reason) = self else {
             return None;
         };
-        Some(match *reason {
-            crate::codex_auth::REFRESH_TEMPORARY => CredentialErrorKind::TemporaryRefresh,
-            crate::codex_auth::REFRESH_MALFORMED => CredentialErrorKind::MalformedRefresh,
-            crate::codex_auth::REFRESH_REJECTED => CredentialErrorKind::RejectedRefresh,
-            CLUD_CREDENTIALS_EXPIRED | CREDENTIALS_EXPIRED => CredentialErrorKind::Expired,
-            crate::codex_auth::NO_SUBSCRIPTION_LOGIN => CredentialErrorKind::Missing,
-            _ => CredentialErrorKind::Other,
+        Some(match reason {
+            CredentialFailure::RefreshTemporary => CredentialErrorKind::TemporaryRefresh,
+            CredentialFailure::RefreshMalformed => CredentialErrorKind::MalformedRefresh,
+            CredentialFailure::RefreshRejected => CredentialErrorKind::RejectedRefresh,
+            CredentialFailure::CludLoginExpired | CredentialFailure::CodexLoginExpired => {
+                CredentialErrorKind::Expired
+            }
+            CredentialFailure::NoSubscriptionLogin => CredentialErrorKind::Missing,
+            CredentialFailure::MeteredApiKeyRefused | CredentialFailure::Other(_) => {
+                CredentialErrorKind::Other
+            }
         })
     }
 
@@ -840,10 +862,10 @@ pub trait CredentialSource: Send + Sync {
 #[path = "codex_upstream_credentials.rs"]
 mod codex_upstream_credentials;
 #[cfg(test)]
+pub(crate) use codex_upstream_credentials::subscription_upstream_error;
+#[cfg(test)]
 use codex_upstream_credentials::{base64url_decode, resolve_api_key_target};
 use codex_upstream_credentials::{new_session_id, RetryObserver};
-#[cfg(test)]
-pub(crate) use codex_upstream_credentials::{subscription_upstream_error, METERED_API_KEY_REFUSED};
 pub use codex_upstream_credentials::{
     ApiKeyCredentials, CludSubscriptionCredentials, CodexBridgeCredentialError,
     CodexCliCredentials, ResolvedCredentials, StreamOutcome, UpstreamConfig,
@@ -2460,7 +2482,7 @@ mod tests {
                 resolve_api_key_target(missing, None).expect_err("missing key must not resolve");
             assert_eq!(
                 error,
-                UpstreamError::Credentials("OPENAI_API_KEY is not set")
+                UpstreamError::Credentials(CredentialFailure::Other("OPENAI_API_KEY is not set"))
             );
         }
 
@@ -2489,12 +2511,16 @@ mod tests {
     #[test]
     fn expired_subscription_never_falls_back_to_an_api_key() {
         let result = ResolvedCredentials::resolve_with(
-            Err(UpstreamError::Credentials(CLUD_CREDENTIALS_EXPIRED)),
+            Err(UpstreamError::Credentials(
+                CredentialFailure::CludLoginExpired,
+            )),
             || panic!("an expired subscription must not select OPENAI_API_KEY"),
         );
         assert!(matches!(
             result,
-            Err(UpstreamError::Credentials(CLUD_CREDENTIALS_EXPIRED))
+            Err(UpstreamError::Credentials(
+                CredentialFailure::CludLoginExpired
+            ))
         ));
     }
 
@@ -3230,7 +3256,7 @@ mod tests {
         }
         assert!(UpstreamError::Transport("connection failed").is_retryable());
         for error in [
-            UpstreamError::Credentials("x"),
+            UpstreamError::Credentials(CredentialFailure::Other("x")),
             UpstreamError::TooLarge,
             UpstreamError::Cancelled,
             UpstreamError::Downstream("x"),
@@ -3672,7 +3698,7 @@ mod tests {
         let error = CodexCliCredentials::from_auth_json(expired.as_bytes()).unwrap_err();
         assert_eq!(
             error,
-            UpstreamError::Credentials("the Codex login has expired -- run `codex login`")
+            UpstreamError::Credentials(CredentialFailure::CodexLoginExpired)
         );
 
         // A live token still resolves.

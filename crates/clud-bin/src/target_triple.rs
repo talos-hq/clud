@@ -116,8 +116,8 @@ impl TargetTriple {
 
     /// Parse a Rust target triple strictly, rejecting ABI variants such as
     /// `-gnullvm` or `-gnux32` instead of collapsing them onto `-gnu`.
-    pub fn parse(triple: &str) -> Result<Self, TargetTripleError> {
-        let triple = triple.trim();
+    pub fn parse(text: &str) -> Result<Self, TargetTripleError> {
+        let triple = text.trim();
         let (arch, rest) = if let Some(rest) = triple.strip_prefix("x86_64-") {
             (Arch::X86_64, rest)
         } else if let Some(rest) = triple.strip_prefix("aarch64-") {

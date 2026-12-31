@@ -260,6 +260,7 @@ def scan_platform_tree_kills(path: Path) -> list[TreeKillViolation]:
 #: component verbatim, so a leading dot is part of the name -- `extern-repos`
 #: does not match `.extern-repos`, and an entry that never matches is an
 #: exclusion that silently does nothing.
+# stringly-ok: directory names on disk, an open vocabulary
 EXCLUDED_PYTHON_PARTS = frozenset(
     {
         ".git",

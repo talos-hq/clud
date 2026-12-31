@@ -50,7 +50,7 @@ NAMES = [
 
 def test_each_category_is_one_process_and_each_pty_test_its_own_terminal() -> None:
     runs = plan.split_runs(NAMES)
-    assert [(r.category, r.tests, r.terminal) for r in runs] == [
+    assert [(r.module, r.tests, r.terminal) for r in runs] == [
         (
             "api",
             ("api::api_turn_controller::turn_runs", "api::api_session_lifecycle::starts"),
@@ -77,6 +77,6 @@ def test_a_large_category_is_batched_under_the_windows_command_line_limit() -> N
     names = [f"reaper::m::test_{i:04d}_{'x' * 60}" for i in range(400)]
     runs = plan.split_runs(names)
     assert len(runs) > 1
-    assert all(r.category == "reaper" and not r.terminal for r in runs)
+    assert all(r.module == "reaper" and not r.terminal for r in runs)
     assert [n for r in runs for n in r.tests] == names
     assert all(sum(len(n) + 1 for n in r.tests) <= plan.MAX_FILTER_CHARS for r in runs)

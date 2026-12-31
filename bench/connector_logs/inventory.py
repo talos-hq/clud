@@ -58,8 +58,6 @@ CONNECTOR_MODEL_PREFIXES = {
 
 #: A value the bridge wrote to its log; only counted, never interpreted.
 LogLabel = NewType("LogLabel", str)
-#: A validated three-digit HTTP status.
-HttpStatusText = NewType("HttpStatusText", str)
 
 # These labels are control-flow metadata, not provider-authored prose. Keep the
 # list explicit so a future error message cannot accidentally reach stdout.
@@ -251,14 +249,14 @@ def safe_error_labels(value: Any) -> list[str]:
     return sorted(labels)
 
 
-def safe_http_status(value: Any) -> HttpStatusText | None:
+def safe_http_status(value: Any) -> int | None:
     """Return a normalized HTTP status without forwarding arbitrary text."""
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         return None
     text = str(value)
     if not re.fullmatch(r"[1-5]\d{2}", text):
         return None
-    return HttpStatusText(text)
+    return int(text)
 
 
 def _counter_dict(counter: Counter[str]) -> StrIntMap:
@@ -277,7 +275,7 @@ class TranscriptRecord:
     timestamp: datetime | None
     cwd: str | None
     assistant: AssistantTurn | None
-    error_status: HttpStatusText | None
+    error_status: int | None
     error_labels: tuple[str, ...]
 
 
@@ -349,7 +347,7 @@ def inventory_transcript(path: Path, project: Path) -> TranscriptInventory:
                     providers.add(turn.connector.to_wire())
                     models.add(turn.model)
                 stop_reasons.update([turn.stop_reason] if turn.stop_reason else [])
-            statuses.update([record.error_status] if record.error_status else [])
+            statuses.update([str(record.error_status)] if record.error_status else [])
             labels.update(record.error_labels)
 
     return TranscriptInventory(
@@ -384,8 +382,8 @@ class BridgeRecord:
     reason: LogLabel | None
     kind: LogLabel | None
     error_class: LogLabel | None
-    downstream_status: HttpStatusText | None
-    upstream_status: HttpStatusText | None
+    downstream_status: int | None
+    upstream_status: int | None
     codes: tuple[str, ...]
 
 
@@ -439,7 +437,7 @@ def inventory_bridge(path: Path) -> BridgeInventory:
                 (record.upstream_status, upstream),
             ):
                 if value is not None:
-                    counter[value] += 1
+                    counter[str(value)] += 1
             codes.update(record.codes)
 
     contamination_reasons: list[str] = []

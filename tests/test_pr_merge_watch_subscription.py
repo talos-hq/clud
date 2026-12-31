@@ -212,7 +212,9 @@ def gate(watcher, rows: list, *, mergeable: str = "MERGEABLE"):
         human_review_ids=frozenset(),
         coderabbit_probe=watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.NOT_DETECTED, 0),
         coderabbit=watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET),
-        head_checks=watcher.HeadChecks(check_runs, [run]),
+        head_checks=watcher.HeadChecks(
+            watcher.parse_checks(check_runs), watcher.parse_workflow_runs([run])
+        ),
     )
 
 

@@ -116,9 +116,16 @@ def venv_python_name() -> str:
     return "python.exe" if is_windows() else "python"
 
 
-_X64_MACHINES = frozenset({"amd64", "x86_64"})
+class MachineArch(Enum):
+    X64 = "x86_64"
+    OTHER = "other"
+
+
+def parse_machine_arch(raw: str) -> MachineArch:
+    """Parse a `platform.machine()` value; Windows spells x86_64 `AMD64`."""
+    return MachineArch.X64 if raw.lower() in ("amd64", "x86_64") else MachineArch.OTHER
 
 
 def is_windows_x64() -> bool:
     """True when running on a Windows x86_64/AMD64 host."""
-    return host_os() is OsFamily.WINDOWS and host_machine().lower() in _X64_MACHINES
+    return host_os() is OsFamily.WINDOWS and parse_machine_arch(host_machine()) is MachineArch.X64

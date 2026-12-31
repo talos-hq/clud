@@ -16,8 +16,8 @@ class JsonNode:
 
     Exactly one of ``items`` and ``members`` is set for an array or object;
     otherwise the node is the scalar. ``str`` and ``repr`` render the node as
-    the equivalent Python value, which tool error messages embed. Read members
-    only in a ``parse_*`` function that returns a record.
+    the equivalent Python value, which tool error messages embed. Only
+    ``parse_*`` functions read members, through :func:`parse_member`.
     """
 
     scalar: str | int | float | bool | None = None
@@ -31,15 +31,6 @@ class JsonNode:
     @property
     def is_null(self) -> bool:
         return self.scalar is None and self.items is None and self.members is None
-
-    def get(self, key: str) -> JsonNode | None:
-        """The member named ``key``; ``None`` when absent or not an object."""
-        return None if self.members is None else self.members.get(key)
-
-    def text(self, key: str) -> str | None:
-        """The member named ``key`` when it is a string."""
-        node = self.get(key)
-        return node.scalar if node is not None and isinstance(node.scalar, str) else None
 
     def merged(self, extra: JsonNode) -> JsonNode:
         """This object with ``extra``'s members replacing or following its own."""
@@ -89,6 +80,17 @@ def parse_json_tree(value: object) -> JsonNode:
     if isinstance(value, _JsonArray):
         return JsonNode(items=tuple(map(parse_json_tree, value)))
     return JsonNode(str(value))
+
+
+def parse_member(node: JsonNode, key: str) -> JsonNode | None:
+    """The member named ``key``; ``None`` when absent or not an object."""
+    return None if node.members is None else node.members.get(key)
+
+
+def parse_text_member(node: JsonNode, key: str) -> str | None:
+    """The member named ``key`` when it is a string."""
+    member = parse_member(node, key)
+    return member.scalar if member is not None and isinstance(member.scalar, str) else None
 
 
 def parse_json_text(text: str) -> JsonNode:

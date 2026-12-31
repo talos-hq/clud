@@ -37,8 +37,10 @@ so Clippy and Dylint share compiler artifacts
 - `ban_stringly_closed_set_struct_field` rejects a `String`, `&str` or
   `Cow<str>` field, bare or in an `Option`, whose name is a closed-set word
   (`kind`, `mode`, `state`, `status`, `backend`, ...) or ends in `_` plus one
-  (#3553). It covers structs and struct-like enum variants in production
-  `crates/*/src/**`. Use a domain enum; where text from another clud version
+  (#3553). It covers structs, struct-like enum variants, and function and
+  method parameters in production `crates/*/src/**`. The decoding edge is
+  exempt: functions named `parse_*` or `from_*`, trait-impl methods, and
+  closures. Use a domain enum; where text from another clud version
   or an upstream must survive, declare it with `wire_enum!`
   (`crates/clud-bin/src/wire_enum.rs`), which keeps unknown text in
   `Other(String)`. Text that really is free gets a name that says so.

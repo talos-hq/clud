@@ -388,7 +388,7 @@ fn merge_conversation_update(
     token: &str,
     conversation_id: &str,
     cwd: Option<&str>,
-    harness: Option<&str>,
+    harness: Option<&HarnessName>,
     title: Option<&str>,
     now_unix: i64,
 ) -> (bool, TerminalSessionBinding) {
@@ -404,8 +404,8 @@ fn merge_conversation_update(
                 prev.title = Some(new_title.to_string());
             }
             if prev.harness.wire().is_empty() {
-                if let Some(h) = harness.filter(|h| !h.trim().is_empty()) {
-                    prev.harness = HarnessName::from(h);
+                if let Some(h) = harness.filter(|h| !h.wire().trim().is_empty()) {
+                    prev.harness = h.clone();
                 }
             }
             prev.updated_unix = prev.updated_unix.max(now_unix);
@@ -415,7 +415,7 @@ fn merge_conversation_update(
             true,
             TerminalSessionBinding {
                 token: token.to_string(),
-                harness: harness.map_or(HarnessName::Antigravity, HarnessName::from),
+                harness: harness.cloned().unwrap_or(HarnessName::Antigravity),
                 provider: None,
                 model: None,
                 effort: None,
@@ -670,7 +670,7 @@ impl Registry {
         token: &str,
         conversation_id: &str,
         cwd: Option<&str>,
-        harness: Option<&str>,
+        harness: Option<&HarnessName>,
         title: Option<&str>,
         now_unix: i64,
     ) -> Result<bool, GcError> {

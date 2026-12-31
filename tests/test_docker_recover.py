@@ -180,7 +180,7 @@ def test_junction_resolution_scores_configured_parent(dr):
     assert resolution.chosen is not None
     assert resolution.chosen.path == active
     assert "configured-parent-match" in resolution.chosen.signals
-    assert resolution.chosen.confidence == "high"
+    assert resolution.chosen.confidence is dr.Confidence.HIGH
 
 
 def test_user_selection_clears_ambiguity(dr):
@@ -235,7 +235,7 @@ def test_healthy_daemon_is_a_noop(dr):
     )
     report = dr.assess_health(snap)
     assert report.healthy is True
-    assert report.category == dr.CAT_HEALTHY
+    assert report.category == dr.FailureCategory.HEALTHY
     assert report.failures == []
     assert report.advisories == []
 
@@ -251,7 +251,7 @@ def test_low_disk_is_advisory_not_failure(dr):
     assert report.healthy is True  # a reachable daemon stays healthy
     assert report.failures == []
     assert any("low free disk" in a for a in report.advisories)
-    assert report.category == dr.CAT_HEALTHY
+    assert report.category == dr.FailureCategory.HEALTHY
 
 
 def test_missing_pipe_engine_down_classifies_as_engine_unavailable(dr):
@@ -264,7 +264,7 @@ def test_missing_pipe_engine_down_classifies_as_engine_unavailable(dr):
         free_mem_bytes=8 * 1024**3,
         wsl_docker_distro_state=dr.WslDistroState.STOPPED,
     )
-    assert dr.classify_failure(snap) == dr.CAT_ENGINE_UNAVAILABLE
+    assert dr.classify_failure(snap) == dr.FailureCategory.ENGINE_UNAVAILABLE
     report = dr.assess_health(snap)
     assert report.healthy is False
     assert any("unreachable" in f for f in report.failures)
@@ -277,7 +277,7 @@ def test_classify_distinguishes_storage_and_resource_pressure(dr):
         free_disk_bytes=1 * 1024**3,
         free_mem_bytes=8 * 1024**3,
     )
-    assert dr.classify_failure(storage) == dr.CAT_STORAGE_PRESSURE
+    assert dr.classify_failure(storage) == dr.FailureCategory.STORAGE_PRESSURE
 
     resource = dr.HealthSnapshot(
         client_present=True,
@@ -285,7 +285,7 @@ def test_classify_distinguishes_storage_and_resource_pressure(dr):
         free_disk_bytes=100 * 1024**3,
         free_mem_bytes=256 * 1024**2,
     )
-    assert dr.classify_failure(resource) == dr.CAT_RESOURCE_PRESSURE
+    assert dr.classify_failure(resource) == dr.FailureCategory.RESOURCE_PRESSURE
 
     # A reachable daemon is healthy even with low disk (advisory only).
     healthy_low = dr.HealthSnapshot(
@@ -294,7 +294,7 @@ def test_classify_distinguishes_storage_and_resource_pressure(dr):
         free_disk_bytes=1 * 1024**3,
         free_mem_bytes=8 * 1024**3,
     )
-    assert dr.classify_failure(healthy_low) == dr.CAT_HEALTHY
+    assert dr.classify_failure(healthy_low) == dr.FailureCategory.HEALTHY
 
 
 # --------------------------------------------------------------------------
@@ -894,8 +894,8 @@ def test_gc_never_touches_running_or_in_use_images(dr):
 
 
 def test_low_disk_recommends_gc_before_restart(dr):
-    report = dr.HealthReport(healthy=False, category=dr.CAT_STORAGE_PRESSURE)
-    steps = dr.recommended_remedy(report, disk_low=True)
+    report = dr.HealthReport(healthy=False, category=dr.FailureCategory.STORAGE_PRESSURE)
+    steps = [s.to_wire() for s in dr.recommended_remedy(report, disk_low=True)]
     assert "gc" in steps
     assert "restart" in steps
     assert steps.index("gc") < steps.index("restart")  # lightest rung first
@@ -988,10 +988,10 @@ def test_engine_wedged_classification_and_ladder(dr):
         free_disk_bytes=55 * 1024**3,
         wsl_docker_distro_state=dr.WslDistroState.RUNNING,
     )
-    assert dr.classify_failure(wedged) == dr.CAT_ENGINE_WEDGED
+    assert dr.classify_failure(wedged) == dr.FailureCategory.ENGINE_WEDGED
 
     report = dr.assess_health(wedged)
-    ladder = dr.recommended_remedy(report, disk_low=False)
+    ladder = [s.to_wire() for s in dr.recommended_remedy(report, disk_low=False)]
     assert ladder[0] == "restart"
     assert "reset" in ladder
     # The ladder has to reach the gated data-disk reset; restart/reset alone
@@ -1039,17 +1039,17 @@ def test_engine_wedged_is_conservative(dr):
         engine_state=dr.ENGINE_SERVER_ERROR,
         wsl_docker_distro_state=dr.WslDistroState.STOPPED,
     )
-    assert dr.classify_failure(stopped) == dr.CAT_ENGINE_UNAVAILABLE
+    assert dr.classify_failure(stopped) == dr.FailureCategory.ENGINE_UNAVAILABLE
     # Server unreachable (pipe absent) -> also not this one.
     unreachable = dr.HealthSnapshot(
         **base,
         engine_state=dr.ENGINE_UNREACHABLE,
         wsl_docker_distro_state=dr.WslDistroState.RUNNING,
     )
-    assert dr.classify_failure(unreachable) == dr.CAT_ENGINE_UNAVAILABLE
+    assert dr.classify_failure(unreachable) == dr.FailureCategory.ENGINE_UNAVAILABLE
     # Unknown engine state (older snapshot) -> unchanged behaviour.
     unknown = dr.HealthSnapshot(**base, wsl_docker_distro_state=dr.WslDistroState.RUNNING)
-    assert dr.classify_failure(unknown) == dr.CAT_ENGINE_UNAVAILABLE
+    assert dr.classify_failure(unknown) == dr.FailureCategory.ENGINE_UNAVAILABLE
     # Resource pressure still wins - it is checked first.
     starved = dr.HealthSnapshot(
         client_present=True,
@@ -1059,7 +1059,7 @@ def test_engine_wedged_is_conservative(dr):
         free_disk_bytes=1,
         wsl_docker_distro_state=dr.WslDistroState.RUNNING,
     )
-    assert dr.classify_failure(starved) == dr.CAT_STORAGE_PRESSURE
+    assert dr.classify_failure(starved) == dr.FailureCategory.STORAGE_PRESSURE
 
 
 def test_disk_plan_dismounts_the_surface_attached_vhd(dr):
@@ -1207,7 +1207,7 @@ def test_recovery_uses_the_cold_start_budget(dr, monkeypatch):
     monkeypatch.setattr(dr.platform, "system", lambda: "Windows")
 
     args = argparse.Namespace(yes=True, force=False, json=False)
-    dr._run_recovery(args, label="reset")
+    dr._run_recovery(args, mode=dr.RecoveryMode.RESET)
 
     assert seen.get("attempts") == dr.READY_ATTEMPTS_COLD, (
         "a cold Docker Desktop start needs the long budget; the 20s default "
@@ -1232,8 +1232,10 @@ def test_engine_timeout_alone_never_recommends_deleting_the_disk(dr):
         free_disk_bytes=55 * 1024**3,
         wsl_docker_distro_state=dr.WslDistroState.RUNNING,
     )
-    assert dr.classify_failure(starting) != dr.CAT_ENGINE_WEDGED
-    ladder = dr.recommended_remedy(dr.assess_health(starting), disk_low=False)
+    assert dr.classify_failure(starting) != dr.FailureCategory.ENGINE_WEDGED
+    ladder = [
+        s.to_wire() for s in dr.recommended_remedy(dr.assess_health(starting), disk_low=False)
+    ]
     assert "disk" not in ladder
     # And it must not claim the server was reachable.
     text = " ".join(dr.assess_health(starting).failures)
@@ -1246,7 +1248,7 @@ def test_engine_wedged_does_not_steal_healthy_or_resource_pressure(dr):
     healthy = dr.HealthSnapshot(
         client_present=True, server_ok=True, engine_state=dr.ENGINE_SERVER_ERROR
     )
-    assert dr.classify_failure(healthy) == dr.CAT_HEALTHY
+    assert dr.classify_failure(healthy) == dr.FailureCategory.HEALTHY
     # Low memory (disk fine) is resource-pressure, checked before the wedge.
     mem = dr.HealthSnapshot(
         client_present=True,
@@ -1256,7 +1258,7 @@ def test_engine_wedged_does_not_steal_healthy_or_resource_pressure(dr):
         free_disk_bytes=55 * 1024**3,
         wsl_docker_distro_state=dr.WslDistroState.RUNNING,
     )
-    assert dr.classify_failure(mem) == dr.CAT_RESOURCE_PRESSURE
+    assert dr.classify_failure(mem) == dr.FailureCategory.RESOURCE_PRESSURE
     # No WSL distro state at all (macOS/Linux) never wedges.
     posix = dr.HealthSnapshot(
         client_present=True,
@@ -1265,7 +1267,7 @@ def test_engine_wedged_does_not_steal_healthy_or_resource_pressure(dr):
         free_mem_bytes=86 * 1024**3,
         free_disk_bytes=55 * 1024**3,
     )
-    assert dr.classify_failure(posix) == dr.CAT_ENGINE_UNAVAILABLE
+    assert dr.classify_failure(posix) == dr.FailureCategory.ENGINE_UNAVAILABLE
 
 
 def test_guard_launch_failure_is_reported_not_raised(dr, monkeypatch):

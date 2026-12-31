@@ -1040,11 +1040,12 @@ fn resolve_do_target(args: &mut args::Args) {
         target: Some(target),
     }) = &args.command
     {
-        let kind = command::do_kind::classify(
-            target,
-            clud::env::EnvKey::CludDoKind.var().ok().as_deref(),
-            command::do_kind::query_sub_issues,
-        );
+        let kind =
+            command::do_kind::parse_override(clud::env::EnvKey::CludDoKind.var().ok().as_deref())
+                .map_err(|error| error.to_string())
+                .and_then(|kind| {
+                    command::do_kind::classify(target, kind, command::do_kind::query_sub_issues)
+                });
         match kind {
             Ok(kind) => {
                 args.do_meta = kind == command::do_kind::DoKind::Meta;
@@ -2950,7 +2951,7 @@ fn run_antigravity_direct(
                 &token,
                 conv_id,
                 Some(&canonical),
-                Some("antigravity"),
+                Some(&clud::backend::HarnessName::Antigravity),
                 None,
             );
         }

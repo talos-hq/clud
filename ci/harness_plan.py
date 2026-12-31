@@ -31,9 +31,9 @@ MAX_FILTER_CHARS = 8000
 
 @dataclass(frozen=True)
 class HarnessRun:
-    """One process: a category's tests selected by exact name."""
+    """One process: tests of one top-level test module, selected by exact name."""
 
-    category: str
+    module: str
     tests: tuple[str, ...]
     terminal: bool
 
@@ -103,7 +103,7 @@ def partition_runs(runs: list[HarnessRun]) -> PartitionedRuns:
     Categories in `SERIAL_CATEGORIES` (`reaper`) stay isolated in their own
     serial phase after the concurrent pool finishes.
     """
-    concurrent = [run for run in runs if run.category not in SERIAL_CATEGORIES]
-    serial = [run for run in runs if run.category in SERIAL_CATEGORIES]
+    concurrent = [run for run in runs if run.module not in SERIAL_CATEGORIES]
+    serial = [run for run in runs if run.module in SERIAL_CATEGORIES]
     concurrent.sort(key=lambda run: (run.terminal, -len(run.tests)))
     return PartitionedRuns(concurrent=tuple(concurrent), serial=tuple(serial))

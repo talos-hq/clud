@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::super::block_bad_cmd_grind_caps::{GATE, WORKER};
+use super::super::block_bad_cmd_grind_caps::GrindRole;
 use super::super::HookPayloadView;
 use super::reason_in;
 use crate::grind_directives::{append, MARKER};
@@ -52,7 +52,7 @@ fn payload(agent_id: Option<&str>, agent_type: Option<&str>, session: &str) -> H
 }
 
 fn worker(agent_id: &str) -> HookPayloadView {
-    payload(Some(agent_id), Some(WORKER), RUN)
+    payload(Some(agent_id), Some(GrindRole::Worker.agent_type()), RUN)
 }
 
 #[test]
@@ -112,10 +112,10 @@ fn the_main_session_non_grind_agents_and_the_gate_are_never_refused() {
     world.directive(RUN, "a rule");
     for exempt in [
         payload(None, None, RUN),
-        payload(None, Some(WORKER), RUN),
+        payload(None, Some(GrindRole::Worker.agent_type()), RUN),
         payload(Some("a1"), None, RUN),
         payload(Some("a1"), Some("general-purpose"), RUN),
-        payload(Some("g1"), Some(GATE), RUN),
+        payload(Some("g1"), Some(GrindRole::Gate.agent_type()), RUN),
     ] {
         assert_eq!(world.call(&exempt), None, "{exempt:?}");
     }
@@ -132,6 +132,10 @@ fn another_sessions_directives_are_not_delivered() {
     world.directive(OTHER_RUN, "the other run's rule");
     assert_eq!(world.call(&worker("w1")), None);
     assert!(world
-        .call(&payload(Some("w1"), Some(WORKER), OTHER_RUN))
+        .call(&payload(
+            Some("w1"),
+            Some(GrindRole::Worker.agent_type()),
+            OTHER_RUN
+        ))
         .is_some());
 }

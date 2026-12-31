@@ -163,3 +163,10 @@ def test_poll_enqueues_only_when_flag_set(monkeypatch) -> None:
     assert watcher._poll_queue("o/r", 7, seen, None) is None
     assert calls
     assert seen.enqueued
+
+
+def test_a_merge_state_github_added_later_is_not_clean(monkeypatch, capsys) -> None:
+    _run(monkeypatch, _ready(status="NEW_STATE"))
+    out = capsys.readouterr().out
+    assert "NOT-READY not-clean" in out
+    assert "mergeStateStatus=NEW_STATE" in out

@@ -6,7 +6,13 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import NewType, TypedDict, TypeVar
 
-from clud._json_node import JsonNode, parse_json_text, parse_json_tree
+from clud._json_node import (
+    JsonNode,
+    parse_json_text,
+    parse_json_tree,
+    parse_member,
+    parse_text_member,
+)
 
 _T = TypeVar("_T", str, int, bool)
 _R = TypeVar("_R")
@@ -37,8 +43,8 @@ class DaemonEndpoint:
     @classmethod
     def parse_discovery(cls, payload: JsonNode) -> "DaemonEndpoint":
         fields = _fields(payload, "an API discovery")
-        base_url = fields.text("base_url")
-        token = fields.text("token")
+        base_url = parse_text_member(fields, "base_url")
+        token = parse_text_member(fields, "token")
         if not base_url:
             raise ValueError("API discovery requires a nonempty base_url")
         if not token:
@@ -49,16 +55,16 @@ class DaemonEndpoint:
     def parse_daemon_info(cls, payload: JsonNode) -> DaemonInfo:
         """Parse ``daemon.json`` into ``DaemonInfo(endpoint, version)``."""
         fields = _fields(payload, "a daemon.json")
-        port_node = fields.get("dashboard_port")
+        port_node = parse_member(fields, "dashboard_port")
         port = port_node.scalar if port_node is not None else None
-        token = fields.text("api_token")
+        token = parse_text_member(fields, "api_token")
         if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
             raise ValueError("daemon.json requires a valid dashboard_port")
         if not token:
             raise ValueError("daemon.json requires a nonempty api_token")
         return DaemonInfo(
             endpoint=cls(f"http://127.0.0.1:{port}", token),
-            version=fields.text("version") or None,
+            version=parse_text_member(fields, "version") or None,
         )
 
     def __repr__(self) -> str:
@@ -170,7 +176,7 @@ class SubmittedTurn:
 
 
 def parse_required_text(payload: JsonNode, key: str) -> str:
-    value = payload.text(key)
+    value = parse_text_member(payload, key)
     if not value:
         raise ValueError(f"expected nonempty {key}")
     return value
@@ -256,10 +262,6 @@ class TurnRecord:
         return wire
 
 
-#: A caller's ``session_inject`` ``kind`` before :class:`InjectionKind` validates it.
-RequestedInjectionKind = NewType("RequestedInjectionKind", str)
-
-
 class InjectionKind(Enum):
     DIRECTIVE = "directive"
     NOTE = "note"
@@ -304,7 +306,7 @@ class InjectionRecord:
     @classmethod
     def parse_wire(cls, payload: JsonNode) -> "InjectionRecord":
         fields = _fields(payload, "injection")
-        kind = fields.get("kind")
+        kind = parse_member(fields, "kind")
         return cls(
             kind=InjectionKind.DIRECTIVE if kind is None else InjectionKind(kind.scalar),
             state=InjectionState(parse_required_text(fields, "state")),
@@ -376,7 +378,7 @@ def _fields(payload: JsonNode, subject: str) -> JsonNode:
 
 
 def parse_records(fields: JsonNode, key: str, parse: Callable[[JsonNode], _R]) -> tuple[_R, ...]:
-    values = fields.get(key)
+    values = parse_member(fields, key)
     if values is None:
         return ()
     if values.items is None:
@@ -385,7 +387,7 @@ def parse_records(fields: JsonNode, key: str, parse: Callable[[JsonNode], _R]) -
 
 
 def parse_optional(fields: JsonNode, key: str, kind: type[_T]) -> _T | None:
-    node = fields.get(key)
+    node = parse_member(fields, key)
     if node is None or node.is_null:
         return None
     value = node.scalar
@@ -421,11 +423,11 @@ class BackendResult:
     def parse_wire(cls, payload: JsonNode) -> "BackendResult":
         fields = _fields(payload, "backend result")
         return cls(
-            response=fields.text("response"),
-            conversation_id=fields.text("conversation_id"),
-            has_conversation_id=fields.get("conversation_id") is not None,
-            error=fields.get("error"),
-            usage=fields.get("usage"),
+            response=parse_text_member(fields, "response"),
+            conversation_id=parse_text_member(fields, "conversation_id"),
+            has_conversation_id=parse_member(fields, "conversation_id") is not None,
+            error=parse_member(fields, "error"),
+            usage=parse_member(fields, "usage"),
         )
 
 
@@ -441,7 +443,7 @@ class SessionEvent:
     def parse_wire(cls, payload: JsonNode) -> "SessionEvent":
         fields = _fields(payload, "event")
         kind = EventKind.from_wire(parse_required_text(fields, "kind"))
-        data = fields.get("data")
+        data = parse_member(fields, "data")
         raw_line = None
         result = None
         if data is not None and data.is_object:
@@ -449,7 +451,7 @@ class SessionEvent:
                 raw_line = parse_optional(data, "line", str)
             elif kind is EventKind.BACKEND_RESULT:
                 result = BackendResult.parse_wire(data)
-        seq_node = fields.get("seq")
+        seq_node = parse_member(fields, "seq")
         seq = seq_node.scalar if seq_node is not None else None
         return cls(
             turn_id=parse_optional(fields, "turn_id", str),
@@ -485,28 +487,32 @@ class ProviderText:
 
     @classmethod
     def parse_result(cls, payload: JsonNode) -> "ProviderText":
-        result = payload.get("result")
+        result = parse_member(payload, "result")
         if result is not None and result.is_object:
-            result = result.get("result") or result.get("text")
+            result = parse_member(result, "result") or parse_member(result, "text")
         if result is None or not isinstance(result.scalar, str):
             return cls()
         return cls((result.scalar,))
 
     @classmethod
     def parse_item_completed(cls, payload: JsonNode) -> "ProviderText":
-        item = payload.get("item")
-        if item is None or item.text("type") != "agent_message":
+        item = parse_member(payload, "item")
+        if item is None or parse_text_member(item, "type") != "agent_message":
             return cls()
-        text = item.text("text")
+        text = parse_text_member(item, "text")
         return cls() if text is None else cls((text,))
 
     @classmethod
     def parse_content(cls, payload: JsonNode) -> "ProviderText":
-        message = payload.get("message")
-        content = message.get("content") if message is not None else None
+        message = parse_member(payload, "message")
+        content = parse_member(message, "content") if message is not None else None
         if content is None or content.items is None:
             return cls()
-        texts = (block.text("text") for block in content.items if block.text("type") == "text")
+        texts = (
+            parse_text_member(block, "text")
+            for block in content.items
+            if parse_text_member(block, "type") == "text"
+        )
         return cls(tuple(text for text in texts if text is not None))
 
     @classmethod
@@ -515,19 +521,19 @@ class ProviderText:
             payload = _fields(parse_json_text(line), "provider event")
         except ValueError:
             return cls()
-        update = payload.get("step_update")
-        if payload.text("event") != "step_update" or update is None:
+        update = parse_member(payload, "step_update")
+        if parse_text_member(payload, "event") != "step_update" or update is None:
             return cls()
-        if update.text("step_type") != "agent_response":
+        if parse_text_member(update, "step_type") != "agent_response":
             return cls()
-        text = update.text("text_delta")
+        text = parse_text_member(update, "text_delta")
         return cls() if text is None else cls((text,))
 
     @classmethod
     def parse_line(cls, line: str) -> "ProviderText":
         try:
             payload = _fields(parse_json_text(line), "provider event")
-            kind = ProviderEventKind(payload.text("type"))
+            kind = ProviderEventKind(parse_text_member(payload, "type"))
         except ValueError:
             return cls()
         if kind is ProviderEventKind.RESULT:
@@ -664,8 +670,8 @@ class ApiError:
 
     @classmethod
     def parse_wire(cls, payload: JsonNode) -> "ApiError":
-        code = payload.text("code")
-        message = payload.get("message")
+        code = parse_text_member(payload, "code")
+        message = parse_member(payload, "message")
         return cls("error" if code is None else code, payload if message is None else message)
 
 

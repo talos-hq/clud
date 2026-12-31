@@ -281,6 +281,7 @@ _TEST_HARNESS_CLUD_PREFIXES = (
     "CLUD_CANDIDATE_",
     "CLUD_INSTALLER_CI_",
 )
+# stringly-ok: environment variable names, an open vocabulary
 _TEST_HARNESS_CLUD_NAMES = frozenset(
     {
         "CLUD_INTEGRATION_TESTS",

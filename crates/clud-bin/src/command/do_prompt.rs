@@ -513,11 +513,9 @@ pub fn run(words: &[String]) -> i32 {
     let kind = if target.trim().is_empty() {
         Ok(DoKind::Single)
     } else {
-        do_kind::classify(
-            &target,
-            std::env::var(do_kind::DO_KIND_ENV).ok().as_deref(),
-            do_kind::query_sub_issues,
-        )
+        do_kind::parse_override(std::env::var(do_kind::DO_KIND_ENV).ok().as_deref())
+            .map_err(|error| error.to_string())
+            .and_then(|kind| do_kind::classify(&target, kind, do_kind::query_sub_issues))
     };
     print!("{}", render_current(&target, &kind, false));
     0

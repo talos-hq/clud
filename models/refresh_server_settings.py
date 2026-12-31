@@ -16,13 +16,15 @@ from pathlib import Path
 from typing import TypedDict
 
 from models.manifest import (
-    FAMILIES,
-    VALID_EFFORTS,
+    CodexEffort,
+    CodexFamily,
     CodexSnapshotWire,
     FamilyMap,
     PublishTrigger,
     is_valid_codex_model_id,
     merge_manifest,
+    parse_codex_effort,
+    parse_codex_family,
     parse_codex_snapshot,
     validate_manifest,
 )
@@ -34,6 +36,7 @@ from models.publish import (
     observed_model_ids,
     parse_policy,
 )
+from models.refresh_openrouter import BUNDLED_ORDER
 
 
 class CodexSectionWire(TypedDict):
@@ -63,18 +66,17 @@ def build_codex_section(
     policy: SelectionPolicy,
     previous_families: FamilyMap | None = None,
     checked_at: str,
-    default_family: str | None = None,
+    default_family: CodexFamily | None = None,
     default_model: str | None = None,
-    default_effort: str | None = None,
+    default_effort: CodexEffort | None = None,
 ) -> CodexSectionWire:
     """Compute the updated ``sections.codex`` object."""
-    explicit_family = (default_family or "").strip()
     explicit_model = (default_model or "").strip()
-    effective_family = explicit_family or policy.default_codex_family
+    effective_family = default_family or policy.default_codex_family
     effective_model = explicit_model or (
-        None if explicit_family else policy.default_codex_model
+        None if default_family else policy.default_codex_model
     )
-    effective_effort = (default_effort or "").strip() or policy.default_codex_effort
+    effective_effort = default_effort or policy.default_codex_effort
     document = merge_manifest(
         previous_families,
         observed_ids,
@@ -93,9 +95,9 @@ def build_codex_section(
         "default_effort": codex_default["effort"],
         "families": FamilyMap(
             {
-                family: families[family]
-                for family in ("astra", "sol", "terra", "luna")
-                if family in families
+                name: families[name]
+                for name in (family.to_wire() for family in BUNDLED_ORDER)
+                if name in families
             }
         ),
     }
@@ -114,8 +116,9 @@ def parse_previous_families(document_text: str) -> FamilyMap:
     families = codex.get("families") if isinstance(codex, dict) else None
     if not isinstance(families, dict):
         return FamilyMap()
+    known = {family.to_wire() for family in CodexFamily}
     return FamilyMap(
-        {k: v for k, v in families.items() if k in FAMILIES and isinstance(v, str)}
+        {k: v for k, v in families.items() if k in known and isinstance(v, str)}
     )
 
 
@@ -129,18 +132,15 @@ def rewrite_server_settings(document_text: str, codex_section: CodexSectionWire)
 def update_policy_file(
     policy_path: Path,
     *,
-    default_family: str | None = None,
+    default_family: CodexFamily | None = None,
     default_model: str | None = None,
-    default_effort: str | None = None,
+    default_effort: CodexEffort | None = None,
 ) -> bool:
     """Persist validated developer overrides into ``models/selection-policy.json``."""
     raw = parse_policy(policy_path.read_text(encoding="utf-8"))
     updated = raw.copy()
     if default_family:
-        family = default_family.strip().lower()
-        if family not in FAMILIES:
-            raise ValueError(f"unknown Codex default family: {family!r}")
-        updated["default_codex_family"] = family
+        updated["default_codex_family"] = default_family.to_wire()
         updated.pop("default_codex_model", None)
     if default_model:
         pinned = default_model.strip()
@@ -148,10 +148,7 @@ def update_policy_file(
             raise ValueError(f"invalid Codex default model: {pinned!r}")
         updated["default_codex_model"] = pinned
     if default_effort:
-        effort = default_effort.strip().lower()
-        if effort not in VALID_EFFORTS:
-            raise ValueError(f"invalid Codex default effort: {effort!r}")
-        updated["default_codex_effort"] = effort
+        updated["default_codex_effort"] = default_effort.to_wire()
     if updated == raw:
         return False
     policy_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
@@ -172,12 +169,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    default_family = args.default_family.strip() or None
     default_model = args.default_model.strip() or None
-    default_effort = args.default_effort.strip() or None
 
     try:
         policy = load_policy(POLICY_PATH)
+        default_family = parse_codex_family(args.default_family)
+        default_effort = parse_codex_effort(args.default_effort)
         observed = observed_model_ids()
         original_settings = SERVER_SETTINGS_PATH.read_text(encoding="utf-8")
         checked_at = (

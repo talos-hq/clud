@@ -49,8 +49,7 @@ from typing import NewType, TypedDict
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
-# A serialized enum member, and prose, as they appear in the printed JSON.
-WireTag = NewType("WireTag", str)
+# Prose for a person, never compared.
 FreeText = NewType("FreeText", str)
 
 
@@ -60,8 +59,8 @@ class GateKind(Enum):
     SCRIPTS = "scripts"
     NONE = "none"
 
-    def to_wire(self) -> WireTag:
-        return WireTag(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 class LandMode(Enum):
@@ -69,8 +68,8 @@ class LandMode(Enum):
     MERGE = "merge"
     AUTO = "auto"
 
-    def to_wire(self) -> WireTag:
-        return WireTag(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 class AttestationMode(Enum):
@@ -78,8 +77,8 @@ class AttestationMode(Enum):
     SHADOW = "shadow"
     NONE = "none"
 
-    def to_wire(self) -> WireTag:
-        return WireTag(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 class Binding(Enum):
@@ -87,8 +86,8 @@ class Binding(Enum):
     EXACT = "exact"
     NONE = "none"
 
-    def to_wire(self) -> WireTag:
-        return WireTag(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 class HoldingMode(Enum):
@@ -96,8 +95,8 @@ class HoldingMode(Enum):
     BRANCH_ONLY = "branch_only"
     LOCAL_BRANCH = "local_branch"
 
-    def to_wire(self) -> WireTag:
-        return WireTag(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
 
 class GateWire(TypedDict):
@@ -106,9 +105,9 @@ class GateWire(TypedDict):
 
 
 class AttestationWire(TypedDict):
-    mode: WireTag
+    mode: str
     fast_path_pr: bool
-    binding: WireTag
+    binding: str
     push_supports_draft: bool
     push_supports_no_pr: bool
     push_supports_replace_head: bool
@@ -125,14 +124,14 @@ class CiSurfaceWire(TypedDict):
 class StackingWire(TypedDict):
     recommended: bool
     default_size: int
-    holding_mode: WireTag
+    holding_mode: str
     reason: FreeText
 
 
 class DetectionWire(TypedDict):
     gate: GateWire
-    kind: WireTag
-    land: WireTag
+    kind: str
+    land: str
     attestation: AttestationWire
     ci_surface: CiSurfaceWire
     stacking: StackingWire

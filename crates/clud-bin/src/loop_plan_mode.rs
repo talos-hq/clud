@@ -9,9 +9,10 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::hook_event::HookEvent;
+
 pub const ALLOW_ENV: &str = "CLUD_ALLOW_PLAN_MODE";
 pub const FLAG_KEY: &str = "loop_plan_mode";
-pub const POST_TOOL_USE: &str = "PostToolUse";
 pub const DENIAL: &str = "[loop-plan-mode] Automatic plan mode is disabled while /loop or scheduled work is active. Implement the authorized task directly; do not wait for plan approval. --allow-plan-mode explicitly restores it.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,10 +109,13 @@ fn tool_event(payload: &Value) -> Option<Event> {
 
 /// Record native prompt/scheduler events. Never blocks a prompt or tool result.
 /// The caller still runs any repository-declared hooks for the same event.
-pub fn observe(event: &str, stdin: &str) {
+pub fn observe(event: &HookEvent, stdin: &str) {
     if !matches!(
         event,
-        "UserPromptSubmit" | POST_TOOL_USE | "Stop" | "SessionEnd"
+        HookEvent::UserPromptSubmit
+            | HookEvent::PostToolUse
+            | HookEvent::Stop
+            | HookEvent::SessionEnd
     ) {
         return;
     }
@@ -137,19 +141,19 @@ pub fn observe(event: &str, stdin: &str) {
     recovery_context(event, &payload, &state_dir, &session);
 }
 
-fn observed_event(event: &str, payload: &Value) -> Option<Event> {
+fn observed_event(event: &HookEvent, payload: &Value) -> Option<Event> {
     match event {
-        "UserPromptSubmit" if loop_prompt(payload["prompt"].as_str().unwrap_or("")) => {
+        HookEvent::UserPromptSubmit if loop_prompt(payload["prompt"].as_str().unwrap_or("")) => {
             Some(Event::Prompt)
         }
-        POST_TOOL_USE => tool_event(payload),
-        "Stop" => payload
+        HookEvent::PostToolUse => tool_event(payload),
+        HookEvent::Stop => payload
             .get("session_crons")
             .and_then(Value::as_array)
             .map(|jobs| {
                 Event::Inventory(jobs.iter().filter_map(|job| id(job.get("id"))).collect())
             }),
-        "SessionEnd" => Some(Event::End),
+        HookEvent::SessionEnd => Some(Event::End),
         _ => None,
     }
 }
@@ -157,15 +161,29 @@ fn observed_event(event: &str, payload: &Value) -> Option<Event> {
 /// The harness's permission mode (`default`, `plan`, `bypassPermissions`, ...)
 /// as the hook payload names it; `None` when absent.
 #[must_use]
-pub(crate) fn permission_mode(payload: &Value) -> Option<&str> {
-    payload.get("permission_mode").and_then(Value::as_str)
+pub(crate) fn permission_mode(payload: &Value) -> Option<PermissionMode> {
+    payload
+        .get("permission_mode")
+        .and_then(Value::as_str)
+        .map(PermissionMode::from)
 }
 
-fn recovery_context(event: &str, payload: &Value, state_dir: &Path, session: &str) {
+crate::wire_enum::wire_enum! {
+    /// The harness permission mode a hook payload reports.
+    pub(crate) enum PermissionMode {
+        Default = "default",
+        AcceptEdits = "acceptEdits",
+        BypassPermissions = "bypassPermissions",
+        DontAsk = "dontAsk",
+        Plan = "plan",
+    }
+}
+
+fn recovery_context(event: &HookEvent, payload: &Value, state_dir: &Path, session: &str) {
     // A hook cannot change Claude's permission mode. Give a loop already
     // started in manual plan mode an actionable recovery, without blocking it.
-    if event == "UserPromptSubmit"
-        && permission_mode(payload) == Some("plan")
+    if *event == HookEvent::UserPromptSubmit
+        && permission_mode(payload) == Some(PermissionMode::Plan)
         && refusal_in(state_dir, Some(session), false).is_some()
     {
         println!(

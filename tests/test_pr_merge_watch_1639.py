@@ -71,14 +71,26 @@ SKIPPED_LANES = ["build (windows)", "test (macos)", "dylint"]
 def test_only_skipped_checks_on_head_is_not_green(watcher, required) -> None:
     runs = [_run(2, HEAD, "queued")]
     checks = [_check(10 + i, n, HEAD, 2, "skipped") for i, n in enumerate(SKIPPED_LANES)]
-    verdict = watcher.judge_check_runs(checks, runs, HEAD, required, head_branch="fix")
+    verdict = watcher.judge_check_runs(
+        watcher.parse_checks(checks),
+        watcher.parse_workflow_runs(runs),
+        HEAD,
+        required,
+        head_branch="fix",
+    )
     assert verdict.state is watcher.VerdictState.PENDING
 
 
 def test_only_skipped_checks_on_head_with_completed_run_is_not_green(watcher) -> None:
     runs = [_run(2, HEAD, "completed", "success")]
     checks = [_check(10 + i, n, HEAD, 2, "skipped") for i, n in enumerate(SKIPPED_LANES)]
-    verdict = watcher.judge_check_runs(checks, runs, HEAD, set(), head_branch="fix")
+    verdict = watcher.judge_check_runs(
+        watcher.parse_checks(checks),
+        watcher.parse_workflow_runs(runs),
+        HEAD,
+        set(),
+        head_branch="fix",
+    )
     assert verdict.state is not watcher.VerdictState.PASS
 
 
@@ -89,7 +101,13 @@ def test_green_checks_on_older_sha_and_nothing_on_head_is_not_green(watcher, req
         _check(1, "CI OK", OLD, 1, "success"),
         _check(2, "build (linux)", OLD, 1, "success"),
     ]
-    verdict = watcher.judge_check_runs(checks, runs, HEAD, required, head_branch="fix")
+    verdict = watcher.judge_check_runs(
+        watcher.parse_checks(checks),
+        watcher.parse_workflow_runs(runs),
+        HEAD,
+        required,
+        head_branch="fix",
+    )
     assert verdict.state is watcher.VerdictState.PENDING
 
 
@@ -99,7 +117,13 @@ def test_ci_ok_success_on_head_with_skipped_lanes_is_green(watcher, required) ->
     checks = [_check(10 + i, n, HEAD, 2, "skipped") for i, n in enumerate(SKIPPED_LANES)]
     checks.append(_check(20, "build (linux)", HEAD, 2, "success"))
     checks.append(_check(21, "CI OK", HEAD, 2, "success"))
-    verdict = watcher.judge_check_runs(checks, runs, HEAD, required, head_branch="fix")
+    verdict = watcher.judge_check_runs(
+        watcher.parse_checks(checks),
+        watcher.parse_workflow_runs(runs),
+        HEAD,
+        required,
+        head_branch="fix",
+    )
     assert verdict.state is watcher.VerdictState.PASS
 
 
@@ -109,7 +133,13 @@ def test_required_ci_ok_skipped_on_head_is_not_green(watcher) -> None:
         _check(20, "build (linux)", HEAD, 2, "success"),
         _check(21, "CI OK", HEAD, 2, "skipped"),
     ]
-    verdict = watcher.judge_check_runs(checks, runs, HEAD, {"CI OK"}, head_branch="fix")
+    verdict = watcher.judge_check_runs(
+        watcher.parse_checks(checks),
+        watcher.parse_workflow_runs(runs),
+        HEAD,
+        {"CI OK"},
+        head_branch="fix",
+    )
     assert verdict.state is not watcher.VerdictState.PASS
 
 
@@ -119,5 +149,11 @@ def test_failure_detection_unchanged(watcher) -> None:
         _check(10, "dylint", HEAD, 2, "skipped"),
         _check(11, "build (linux)", HEAD, 2, "failure"),
     ]
-    verdict = watcher.judge_check_runs(checks, runs, HEAD, set(), head_branch="fix")
+    verdict = watcher.judge_check_runs(
+        watcher.parse_checks(checks),
+        watcher.parse_workflow_runs(runs),
+        HEAD,
+        set(),
+        head_branch="fix",
+    )
     assert verdict.state is watcher.VerdictState.FAIL

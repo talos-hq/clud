@@ -89,6 +89,7 @@ def hand_rolled_spelling_sets(source: str) -> list[str]:
     return found
 
 
+# stringly-ok: directory names on disk, an open vocabulary
 EXCLUDED_RUST_DIRS = frozenset({"tests", "benches", "examples"})
 
 
@@ -161,11 +162,15 @@ def violations(root: Path = REPO_ROOT) -> list[BoundaryViolation]:
     return found
 
 
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 _TEXT_CLEANUP_METHODS = frozenset({"strip", "lower", "casefold", "upper"})
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 _ENV_READ_METHODS = frozenset({"get", "get_key", "require"})
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
 _ENV_RECEIVERS = frozenset({"_env", "env", "environ", "base_env", "source"})
 _OS_MODULE = "os"
 _ENVIRON = "environ"
+# stringly-ok: spellings accepted for an environment flag
 _BOOL_SPELLINGS = frozenset({"true", "false"})
 
 

@@ -33,19 +33,90 @@ use serde_json::Value;
 
 use super::block_bad_cmd_gate::statement_words;
 
-pub(super) const PLANNER: &str = "grind-planner";
-pub(super) const EDITOR: &str = "grind-editor";
-pub(super) const REVIEWER: &str = "grind-reviewer";
-pub(super) const INTEGRATOR: &str = "grind-integrator";
-pub(super) const LANDER: &str = "grind-lander";
-pub(super) const PREWORK: &str = "grind-prework";
-pub(super) const ORCHESTRATOR: &str = "grind-orchestrator";
-pub(super) const GATE: &str = "grind-gate";
-pub(super) const CHAPERONE: &str = "grind-chaperone";
-/// One worker per goal (#2873): plans, edits, runs local CI and pushes, so it
-/// builds under the integrator's denylist and may add its own worktree in
-/// parallel mode, as the planner did for it.
-pub(super) const WORKER: &str = "grind-worker";
+use GrindRole::{
+    Chaperone, Editor, Gate, Integrator, Lander, Orchestrator, Planner, Prework, Reviewer, Worker,
+};
+
+/// A capped `/grind` agent. The hook decodes `agent_type` once with
+/// [`GrindRole::from_agent_type`]; every rule then matches on the variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrindRole {
+    Planner,
+    Editor,
+    Reviewer,
+    Integrator,
+    Lander,
+    Prework,
+    Orchestrator,
+    Gate,
+    Chaperone,
+    /// One worker per goal (#2873): plans, edits, runs local CI and pushes, so
+    /// it builds under the integrator's denylist and may add its own worktree
+    /// in parallel mode, as the planner did for it.
+    Worker,
+}
+
+impl GrindRole {
+    const ALL: [Self; 10] = [
+        Planner,
+        Editor,
+        Reviewer,
+        Integrator,
+        Lander,
+        Prework,
+        Orchestrator,
+        Gate,
+        Chaperone,
+        Worker,
+    ];
+
+    /// The role a harness `agent_type` names. Any other text, such as a user's
+    /// own agent or a role from a newer clud, is not capped by these rules.
+    pub(crate) fn from_agent_type(agent_type: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|role| role.agent_type() == agent_type)
+    }
+
+    /// The bundled agent's name.
+    pub(crate) const fn agent_type(self) -> &'static str {
+        match self {
+            Planner => "grind-planner",
+            Editor => "grind-editor",
+            Reviewer => "grind-reviewer",
+            Integrator => "grind-integrator",
+            Lander => "grind-lander",
+            Prework => "grind-prework",
+            Orchestrator => "grind-orchestrator",
+            Gate => "grind-gate",
+            Chaperone => "grind-chaperone",
+            Worker => "grind-worker",
+        }
+    }
+}
+
+impl std::fmt::Display for GrindRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(self.agent_type())
+    }
+}
+
+/// Who a feature-branch rule speaks to: a capped role, or the main session's
+/// router, which carries no agent type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeatureActor {
+    Role(GrindRole),
+    Router,
+}
+
+impl std::fmt::Display for FeatureActor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Role(role) => role.fmt(f),
+            Self::Router => f.pad("the /grind router"),
+        }
+    }
+}
 
 /// Read-only inspection commands every shell-holding role may run, subject
 /// to [`inspect_ok`].
@@ -375,9 +446,10 @@ pub(super) fn agent_spawn_reason(
         .iter()
         .find_map(|key| tool_input?.get(*key))?
         .as_str()?;
-    (is_grind_role(requested) && requested != ORCHESTRATOR).then(|| {
+    let role = GrindRole::from_agent_type(requested)?;
+    (role != Orchestrator).then(|| {
         format!(
-            "Blocked: `{requested}` is an internal /grind role, started only by the \
+            "Blocked: `{role}` is an internal /grind role, started only by the \
              `grind-run` workflow. Use /grind to run the workflow, or do the work \
              yourself. To start this role by hand for testing, set \
              {ALLOW_GRIND_AGENTS_ENV}=1."
@@ -385,34 +457,17 @@ pub(super) fn agent_spawn_reason(
     })
 }
 
-/// Whether `agent_type` is a capped `/grind` role.
-pub(super) fn is_grind_role(agent_type: &str) -> bool {
-    matches!(
-        agent_type,
-        PLANNER
-            | EDITOR
-            | REVIEWER
-            | INTEGRATOR
-            | LANDER
-            | PREWORK
-            | ORCHESTRATOR
-            | GATE
-            | CHAPERONE
-            | WORKER
-    )
-}
-
 /// The denial reason for a shell `command` from `role`, or `None` to allow.
-pub(super) fn shell_reason(role: &str, command: &str, run: &RunFacts) -> Option<String> {
-    if role == GATE {
+pub(super) fn shell_reason(role: GrindRole, command: &str, run: &RunFacts) -> Option<String> {
+    if role == Gate {
         return Some(format!(
-            "{GATE} requires one approved check bound to its native agent identity"
+            "{Gate} requires one approved check bound to its native agent identity"
         ));
     }
-    if role == ORCHESTRATOR {
+    if role == Orchestrator {
         return orchestrator_shell_reason(command);
     }
-    if matches!(role, EDITOR | REVIEWER) {
+    if matches!(role, Editor | Reviewer) {
         if let Some(reason) = search_shell_reason(role, command) {
             return Some(reason);
         }
@@ -427,12 +482,12 @@ pub(super) fn shell_reason(role: &str, command: &str, run: &RunFacts) -> Option<
              to the main session, which records the rules the user adds mid-run (#2996)"
         ));
     }
-    if role == CHAPERONE {
+    if role == Chaperone {
         return statements
             .iter()
             .map(|words| strip_gh_repo_flag(words))
             .find_map(|words| {
-                admin_merge_reason(CHAPERONE, &words).or_else(|| chaperone_reason(&words, run))
+                admin_merge_reason(Chaperone, &words).or_else(|| chaperone_reason(&words, run))
             });
     }
     if builds(role) && is_script_retry_loop(&statements) {
@@ -455,7 +510,7 @@ pub(super) fn shell_reason(role: &str, command: &str, run: &RunFacts) -> Option<
 /// #3163 / DD-241: `--admin` merge is banned universally across every grind
 /// role; PRs and stacked rollups land through normal CI and the merge queue.
 /// Scans across transparent wrappers (`env gh ...`) and rejects `--admin=*`.
-fn admin_merge_reason(role: &str, words: &[String]) -> Option<String> {
+fn admin_merge_reason(role: GrindRole, words: &[String]) -> Option<String> {
     let gh_pos = words.iter().position(|w| program_name(w) == "gh")?;
     let tail = &words[gh_pos + 1..];
     let pr_pos = tail.iter().position(|w| w == "pr")?;
@@ -484,8 +539,8 @@ fn is_bare_force_push_flag(w: &str) -> bool {
 
 /// #3163: `grind-worker` owns central-checkout implementation and assembly,
 /// never PR lifecycle transitions (`merge`/`ready`/`close`) or bare force push.
-fn worker_pr_push_reason(role: &str, words: &[String]) -> Option<String> {
-    if role != WORKER {
+fn worker_pr_push_reason(role: GrindRole, words: &[String]) -> Option<String> {
+    if role != Worker {
         return None;
     }
     if let Some(gh_pos) = words.iter().position(|w| program_name(w) == "gh") {
@@ -494,7 +549,7 @@ fn worker_pr_push_reason(role: &str, words: &[String]) -> Option<String> {
             if let Some(sub) = tail.get(pr_pos + 1).map(String::as_str) {
                 if matches!(sub, "merge" | "ready" | "close") {
                     return Some(format!(
-                        "{WORKER} never runs `gh pr {sub}`; `grind-chaperone` owns PR lifecycle \
+                        "{Worker} never runs `gh pr {sub}`; `grind-chaperone` owns PR lifecycle \
                          transitions (#3163)"
                     ));
                 }
@@ -507,7 +562,7 @@ fn worker_pr_push_reason(role: &str, words: &[String]) -> Option<String> {
             && sub[1..].iter().any(|w| is_bare_force_push_flag(w))
         {
             return Some(format!(
-                "{WORKER} may not bare force-push; use `--force-with-lease` (#3163)"
+                "{Worker} may not bare force-push; use `--force-with-lease` (#3163)"
             ));
         }
     }
@@ -526,8 +581,8 @@ fn touches_directives(words: &[String]) -> bool {
             .is_some_and(|w| matches!(w.as_str(), "directive" | "directives"))
 }
 
-fn integrator_stash_reason(role: &str, words: &[String]) -> Option<String> {
-    if !matches!(role, INTEGRATOR | WORKER) {
+fn integrator_stash_reason(role: GrindRole, words: &[String]) -> Option<String> {
+    if !matches!(role, Integrator | Worker) {
         return None;
     }
     // Like the build denylist, look through transparent wrappers. Nested
@@ -555,8 +610,8 @@ fn integrator_stash_reason(role: &str, words: &[String]) -> Option<String> {
 
 /// The roles that build, so they share the integrator's shell denylist and
 /// deletion scope.
-fn builds(role: &str) -> bool {
-    matches!(role, INTEGRATOR | CHAPERONE | WORKER)
+fn builds(role: GrindRole) -> bool {
+    matches!(role, Integrator | Chaperone | Worker)
 }
 
 /// Whether `path` is a slot of the fixup pool: `.clud/worktrees/<repo>-wt-grind-fixup-<n>`.
@@ -582,11 +637,11 @@ fn chaperone_git_reason(sub: &[String], run: &RunFacts) -> Option<String> {
         Some("worktree") => match sub.get(1).map(String::as_str) {
             Some("list" | "prune") => None,
             Some("add") if !sub.iter().any(|w| w == "--detach") => Some(format!(
-                "{CHAPERONE} adds fixup worktrees with `--detach` only"
+                "{Chaperone} adds fixup worktrees with `--detach` only"
             )),
             Some("add" | "remove") if worktree_add_path(&sub[2..]).as_deref().is_some_and(is_fixup_slot) => None,
             _ => Some(format!(
-                "{CHAPERONE} may touch only its fixup pool worktrees, `.clud/worktrees/<repo>-wt-grind-fixup-<n>`"
+                "{Chaperone} may touch only its fixup pool worktrees, `.clud/worktrees/<repo>-wt-grind-fixup-<n>`"
             )),
         },
         Some("push") => {
@@ -600,16 +655,16 @@ fn chaperone_git_reason(sub: &[String], run: &RunFacts) -> Option<String> {
                     || w.starts_with(':')
             }) {
                 return Some(format!(
-                    "{CHAPERONE} pushes with `--force-with-lease=<branch>:<head>` only, and deletes only recorded stack branches"
+                    "{Chaperone} pushes with `--force-with-lease=<branch>:<head>` only, and deletes only recorded stack branches"
                 ));
             }
             None
         }
         Some("reset") if sub.iter().any(|w| w == "--hard") => Some(format!(
-            "{CHAPERONE} recycles a slot with `git switch --detach --discard-changes`, not `git reset --hard`"
+            "{Chaperone} recycles a slot with `git switch --detach --discard-changes`, not `git reset --hard`"
         )),
         Some("clean") if sub[1..].iter().any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(['x', 'X'])) => Some(format!(
-            "{CHAPERONE} keeps ignored build caches: `git clean -fd`, never `-x`"
+            "{Chaperone} keeps ignored build caches: `git clean -fd`, never `-x`"
         )),
         _ => None,
     }
@@ -642,7 +697,7 @@ fn chaperone_gh_reason(words: &[String], run: &RunFacts) -> Option<String> {
     if is_gh_read(words) {
         return None;
     }
-    if let Some(verdict) = lander_records_landing(CHAPERONE, words, run) {
+    if let Some(verdict) = lander_records_landing(Chaperone, words, run) {
         return verdict;
     }
     let sub = (
@@ -665,7 +720,7 @@ fn chaperone_gh_reason(words: &[String], run: &RunFacts) -> Option<String> {
             });
             (undo || !allowed_target).then(|| {
                 format!(
-                    "{CHAPERONE} may run `gh pr ready` only on a recorded stack draft or rollup \
+                    "{Chaperone} may run `gh pr ready` only on a recorded stack draft or rollup \
                      PR (#3163) or, in a feature stage, a goal PR (#3331); a goal PR into a \
                      merge queue is readied by `github/pr_merge.py --ready`"
                 )
@@ -686,7 +741,7 @@ fn chaperone_gh_reason(words: &[String], run: &RunFacts) -> Option<String> {
                     )
                 });
             (!(is_recorded_draft && body_only)).then(|| {
-                format!("{CHAPERONE} may edit only the body of a recorded stack draft PR (#3163)")
+                format!("{Chaperone} may edit only the body of a recorded stack draft PR (#3163)")
             })
         }
         (Some("pr"), Some("close")) => {
@@ -696,7 +751,7 @@ fn chaperone_gh_reason(words: &[String], run: &RunFacts) -> Option<String> {
                 .is_some_and(|t| run.stack_drafts.iter().any(|p| p == t));
             (!allowed_target).then(|| {
                 format!(
-                    "{CHAPERONE} may run `gh pr close` only on a recorded superseded stack draft \
+                    "{Chaperone} may run `gh pr close` only on a recorded superseded stack draft \
                      PR (#3163)"
                 )
             })
@@ -705,7 +760,7 @@ fn chaperone_gh_reason(words: &[String], run: &RunFacts) -> Option<String> {
             let has = |flag: &str| words[3..].iter().any(|w| w == flag);
             if has("--admin") {
                 return Some(format!(
-                    "{CHAPERONE} may never run `gh pr merge --admin`; land through normal CI and \
+                    "{Chaperone} may never run `gh pr merge --admin`; land through normal CI and \
                      the merge queue (#3163, DD-241)"
                 ));
             }
@@ -719,13 +774,13 @@ fn chaperone_gh_reason(words: &[String], run: &RunFacts) -> Option<String> {
             let pinned = has("--match-head-commit") && !is_feature_pr;
             (!goal_pr && !pinned).then(|| {
                 format!(
-                    "{CHAPERONE} merges only pinned to the head without `--admin` \
+                    "{Chaperone} merges only pinned to the head without `--admin` \
                      (`github/pr_merge.py`), or a goal PR into its feature branch"
                 )
             })
         }
         _ => Some(format!(
-            "{CHAPERONE} may read `gh`, run `gh run rerun <id> --failed` and, in a feature stage, \
+            "{Chaperone} may read `gh`, run `gh run rerun <id> --failed` and, in a feature stage, \
              record a landing; it never creates PRs or issues"
         )),
     }
@@ -737,12 +792,12 @@ fn chaperone_gh_reason(words: &[String], run: &RunFacts) -> Option<String> {
 fn chaperone_reason(words: &[String], run: &RunFacts) -> Option<String> {
     if creates_issue(words) || closes_issue(words) {
         return Some(format!(
-            "{CHAPERONE} never files or closes issues; report in your structured output"
+            "{Chaperone} never files or closes issues; report in your structured output"
         ));
     }
-    if let Some(reason) = feature_reason(CHAPERONE, words, run)
-        .or_else(|| remote_ci_reason(CHAPERONE, words))
-        .or_else(|| native_watch_reason(CHAPERONE, words))
+    if let Some(reason) = feature_reason(FeatureActor::Role(Chaperone), words, run)
+        .or_else(|| remote_ci_reason(Chaperone, words))
+        .or_else(|| native_watch_reason(Chaperone, words))
     {
         return Some(reason);
     }
@@ -753,12 +808,12 @@ fn chaperone_reason(words: &[String], run: &RunFacts) -> Option<String> {
     if program == "git" {
         let Some(sub) = git_subcommand(words) else {
             return Some(format!(
-                "{CHAPERONE} may not pass git global options other than -C"
+                "{Chaperone} may not pass git global options other than -C"
             ));
         };
         return chaperone_git_reason(&sub, run);
     }
-    statement_reason(CHAPERONE, words, run)
+    statement_reason(Chaperone, words, run)
 }
 
 /// Unlike a planner, the run orchestrator never fetches or creates a worktree.
@@ -772,7 +827,7 @@ pub(super) fn orchestrator_shell_reason(command: &str) -> Option<String> {
         || !script.constructs.is_empty()
         || script.invocations.is_empty();
     if invalid {
-        return Some(format!("{ORCHESTRATOR} requires simple read-only commands"));
+        return Some(format!("{Orchestrator} requires simple read-only commands"));
     }
     for invocation in script.invocations {
         if !invocation.env.is_empty()
@@ -780,7 +835,7 @@ pub(super) fn orchestrator_shell_reason(command: &str) -> Option<String> {
             || invocation.words.iter().any(|w| w.is_unknown())
         {
             return Some(format!(
-                "{ORCHESTRATOR} may not write files or override command environment"
+                "{Orchestrator} may not write files or override command environment"
             ));
         }
         let words: Vec<String> = invocation
@@ -790,7 +845,7 @@ pub(super) fn orchestrator_shell_reason(command: &str) -> Option<String> {
             .collect();
         if !orchestrator_read(&strip_gh_repo_flag(&words)) {
             return Some(format!(
-                "{ORCHESTRATOR} permits read-only inspection, not `{}`",
+                "{Orchestrator} permits read-only inspection, not `{}`",
                 words.join(" ")
             ));
         }
@@ -885,7 +940,7 @@ const CI_LANE_LABELS: &[&str] = &["ci-test", "ci-full", "ci:full", "ci-windows"]
 /// in a run controls local `bosn` only, so a marker in a commit or PR text, a
 /// removed CI-lane label or a disabled workflow is always the model
 /// misreading it. Adding a lane label stays allowed.
-fn remote_ci_reason(role: &str, words: &[String]) -> Option<String> {
+fn remote_ci_reason(role: GrindRole, words: &[String]) -> Option<String> {
     let program = program_name(&words[0]);
     let lower: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
     let has = |word: &str| lower.iter().skip(1).any(|w| w == word);
@@ -954,8 +1009,8 @@ fn remote_ci_reason(role: &str, words: &[String]) -> Option<String> {
 /// #1339 item 8: the lander and integrator wait on CI only through
 /// `pr_merge_watch`, which judges the newest run per workflow and has a
 /// deadline; `gh run watch` and `gh pr checks --watch` have neither.
-fn native_watch_reason(role: &str, words: &[String]) -> Option<String> {
-    if !matches!(role, LANDER | INTEGRATOR | CHAPERONE | WORKER) || program_name(&words[0]) != "gh"
+fn native_watch_reason(role: GrindRole, words: &[String]) -> Option<String> {
+    if !matches!(role, Lander | Integrator | Chaperone | Worker) || program_name(&words[0]) != "gh"
     {
         return None;
     }
@@ -981,7 +1036,7 @@ fn native_watch_reason(role: &str, words: &[String]) -> Option<String> {
 }
 
 /// Inspect structured redirections and command-local environment before flattening.
-fn search_shell_reason(role: &str, command: &str) -> Option<String> {
+fn search_shell_reason(role: GrindRole, command: &str) -> Option<String> {
     use crate::shell_ast::{parse, BaseEnv, Dialect};
     let script = parse(command, Dialect::Posix, &BaseEnv::default());
     script
@@ -1036,7 +1091,7 @@ fn editor_read(words: &[String]) -> bool {
 /// #1339 item 9: a shell `grep -r` or `find` walks ignored trees (`target/`
 /// holds gigabytes); the Grep and Glob tools use ripgrep and respect
 /// `.gitignore`. A depth-bounded `find` lists a directory and stays open.
-fn shell_search_reason(role: &str, program: &str, words: &[String]) -> Option<String> {
+fn shell_search_reason(role: GrindRole, program: &str, words: &[String]) -> Option<String> {
     if words[0].contains(['/', '\\']) {
         return None;
     }
@@ -1086,10 +1141,10 @@ fn is_script_retry_loop(statements: &[Vec<String>]) -> bool {
 /// allow. No role may call `AskUserQuestion`: /grind asks every question up
 /// front, in one round before prework. The planner never writes files, in
 /// either phase, and neither does the prework agent.
-pub(super) fn tool_reason(role: &str, tool_name: &str, run: &RunFacts) -> Option<String> {
-    if role == GATE && !matches!(tool_name, "Bash" | "StructuredOutput") {
+pub(super) fn tool_reason(role: GrindRole, tool_name: &str, run: &RunFacts) -> Option<String> {
+    if role == Gate && !matches!(tool_name, "Bash" | "StructuredOutput") {
         return Some(format!(
-            "{GATE} may only execute its bound check and report the result"
+            "{Gate} may only execute its bound check and report the result"
         ));
     }
     // Codex reports its file edits as `apply_patch` even where a matcher
@@ -1101,14 +1156,14 @@ pub(super) fn tool_reason(role: &str, tool_name: &str, run: &RunFacts) -> Option
              before prework; follow the rule recorded in the plan instead"
         ));
     }
-    if !matches!(role, PLANNER | PREWORK | ORCHESTRATOR)
+    if !matches!(role, Planner | Prework | Orchestrator)
         || !WRITE_TOOLS
             .iter()
             .any(|t| t.eq_ignore_ascii_case(tool_name))
     {
         return None;
     }
-    let mode = if run.plan_only && role == PLANNER {
+    let mode = if run.plan_only && role == Planner {
         " (plan-only mode)"
     } else {
         ""
@@ -1119,7 +1174,7 @@ pub(super) fn tool_reason(role: &str, tool_name: &str, run: &RunFacts) -> Option
 /// The integrator's bosn allowance (#2432): only the bounded `bosn ci` verbs
 /// that drive a run of its own, and `run` only when the router turned local
 /// CI on. `init`, daemon control and everything else stay refused.
-fn bosn_denial(role: &str, rest: &[String], ci_on: bool) -> Option<String> {
+fn bosn_denial(role: GrindRole, rest: &[String], ci_on: bool) -> Option<String> {
     let verb = (
         rest.first().map(String::as_str),
         rest.get(1).map(String::as_str),
@@ -1140,10 +1195,10 @@ fn bosn_denial(role: &str, rest: &[String], ci_on: bool) -> Option<String> {
     clippy::cognitive_complexity,
     reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
 )]
-fn statement_reason(role: &str, words: &[String], run: &RunFacts) -> Option<String> {
+fn statement_reason(role: GrindRole, words: &[String], run: &RunFacts) -> Option<String> {
     let program = program_name(&words[0]);
     let deny = |what: &str| Some(format!("{role} may not run `{what}`"));
-    if let Some(reason) = feature_reason(role, words, run) {
+    if let Some(reason) = feature_reason(FeatureActor::Role(role), words, run) {
         return Some(reason);
     }
     if creates_issue(words) {
@@ -1180,7 +1235,7 @@ fn statement_reason(role: &str, words: &[String], run: &RunFacts) -> Option<Stri
         });
     }
     match role {
-        PLANNER => {
+        Planner => {
             // /grind-plan reads the plan comment through `gh api` (#2426, #1816).
             if inspect_ok(&program, words) || (program == "gh" && orchestrator_gh_read(words)) {
                 return None;
@@ -1213,7 +1268,7 @@ fn statement_reason(role: &str, words: &[String], run: &RunFacts) -> Option<Stri
             }
             deny(&program)
         }
-        PREWORK => {
+        Prework => {
             if inspect_ok(&program, words) || is_gh_read(words) {
                 return None;
             }
@@ -1256,7 +1311,7 @@ fn statement_reason(role: &str, words: &[String], run: &RunFacts) -> Option<Stri
             }
             deny(&program)
         }
-        LANDER => {
+        Lander => {
             if inspect_ok(&program, words) || is_gh_read(words) {
                 return None;
             }
@@ -1323,7 +1378,7 @@ fn statement_reason(role: &str, words: &[String], run: &RunFacts) -> Option<Stri
             }
             deny(&program)
         }
-        INTEGRATOR | CHAPERONE | WORKER => {
+        Integrator | Chaperone | Worker => {
             // A denylist is only as good as what it sees, so look through
             // wrappers (`env act`, `xargs bosn`): every word counts. A nested
             // shell's code (`bash -c "docker run …"`) is parsed into
@@ -1361,10 +1416,10 @@ fn statement_reason(role: &str, words: &[String], run: &RunFacts) -> Option<Stri
             {
                 // The worker creates its goal's worktree in parallel mode, as
                 // the planner does for the staged chain (#2873).
-                if role == WORKER && run.parallel && !run.plan_only {
+                if role == Worker && run.parallel && !run.plan_only {
                     return None;
                 }
-                return Some(if role == WORKER {
+                return Some(if role == Worker {
                     format!("{role} may create worktrees only in parallel mode")
                 } else {
                     format!("{role} may not create worktrees")
@@ -1373,18 +1428,19 @@ fn statement_reason(role: &str, words: &[String], run: &RunFacts) -> Option<Stri
             None
         }
         // Workers and reviewers may investigate with read-only GitHub and code searches.
-        EDITOR | REVIEWER if editor_read(words) => None,
+        Editor | Reviewer if editor_read(words) => None,
         // The patch tool refuses files outside the run facts' task list itself.
-        EDITOR | REVIEWER if bundled_tool(words) == Some("code/patch.py") => None,
-        EDITOR | REVIEWER if runs_repo_script(words) => Some(format!(
+        Editor | Reviewer if bundled_tool(words) == Some("code/patch.py") => None,
+        Editor | Reviewer if runs_repo_script(words) => Some(format!(
             "{role} may not run the repo's lint or test scripts; the grind-integrator runs \
              lint/test before every push"
         )),
-        EDITOR | REVIEWER => Some(format!(
+        Editor | Reviewer => Some(format!(
             "{role} may only run read-only `gh`, `rg --no-config`, `git grep` and `safe-rm` \
              on literal paths in its task's directories; it cannot build, lint or test"
         )),
-        _ => deny(&program),
+        // `shell_reason` answers for both before any statement gets here.
+        Orchestrator | Gate => deny(&program),
     }
 }
 
@@ -1461,20 +1517,21 @@ fn normalize(path: &Path) -> std::path::PathBuf {
 /// `Some(Some(reason))` to deny. The integrator's other statements still go
 /// through its denylist.
 pub(super) fn rm_tool_verdict(
-    role: &str,
+    role: GrindRole,
     command: &str,
     run: &RunFacts,
     cwd: &Path,
 ) -> Option<Option<String>> {
     let profile = match role {
         // A chaperone deletes as an integrator does: only inside its own checkout.
-        INTEGRATOR | CHAPERONE | WORKER => crate::deletion_rules::Profile::GrindIntegrator,
-        EDITOR => crate::deletion_rules::Profile::GrindEditor,
-        REVIEWER => crate::deletion_rules::Profile::GrindReviewer,
-        PLANNER => crate::deletion_rules::Profile::GrindPlanner,
-        PREWORK => crate::deletion_rules::Profile::GrindPrework,
-        LANDER => crate::deletion_rules::Profile::GrindLander,
-        _ => return None,
+        Integrator | Chaperone | Worker => crate::deletion_rules::Profile::GrindIntegrator,
+        Editor => crate::deletion_rules::Profile::GrindEditor,
+        Reviewer => crate::deletion_rules::Profile::GrindReviewer,
+        Planner => crate::deletion_rules::Profile::GrindPlanner,
+        Prework => crate::deletion_rules::Profile::GrindPrework,
+        Lander => crate::deletion_rules::Profile::GrindLander,
+        // Neither may type a deletion; their own rules refuse it.
+        Orchestrator | Gate => return None,
     };
     let statements = statement_words(command).ok()?;
     let parsed: Vec<Option<RmStatement>> = statements.iter().map(|w| rm_statement(w)).collect();
@@ -1627,7 +1684,7 @@ fn pr_positionals(args: &[String]) -> impl Iterator<Item = &String> {
 /// deleted while the run facts record a feature (its PR counts as open), and
 /// the feature PR merges only as a merge commit, never with `--admin`, and
 /// only under `feature_merge=auto`.
-fn feature_reason(role: &str, words: &[String], run: &RunFacts) -> Option<String> {
+fn feature_reason(actor: FeatureActor, words: &[String], run: &RunFacts) -> Option<String> {
     run.feature.as_ref()?;
     let program = program_name(&words[0]);
     if program == "git" {
@@ -1648,7 +1705,7 @@ fn feature_reason(role: &str, words: &[String], run: &RunFacts) -> Option<String
             _ => false,
         };
         return deletes.then(|| {
-            format!("{role} may not delete grind/* branches while the feature PR is open")
+            format!("{actor} may not delete grind/* branches while the feature PR is open")
         });
     }
     if program == "gh" && words.get(1).is_some_and(|w| w == "api") {
@@ -1657,7 +1714,7 @@ fn feature_reason(role: &str, words: &[String], run: &RunFacts) -> Option<String
             .any(|w| w.to_ascii_uppercase().ends_with("DELETE"))
             && words.iter().any(|w| w.contains("git/refs/heads/grind/"));
         return deletes.then(|| {
-            format!("{role} may not delete grind/* branches while the feature PR is open")
+            format!("{actor} may not delete grind/* branches while the feature PR is open")
         });
     }
     if program != "gh"
@@ -1670,7 +1727,7 @@ fn feature_reason(role: &str, words: &[String], run: &RunFacts) -> Option<String
     let args = &words[3..];
     let Some(is_feature) = merge_targets_feature(args, run, feature_pr) else {
         return Some(format!(
-            "{role} must name the PR to `gh pr merge` in feature-branch mode"
+            "{actor} must name the PR to `gh pr merge` in feature-branch mode"
         ));
     };
     let has = |names: &[&str]| args.iter().any(|w| names.contains(&w.as_str()));
@@ -1678,7 +1735,7 @@ fn feature_reason(role: &str, words: &[String], run: &RunFacts) -> Option<String
     // feature PR is open.
     if !is_feature {
         return has(&["--delete-branch", "-d"]).then(|| {
-            format!("{role} may not delete grind/* branches while the feature PR is open")
+            format!("{actor} may not delete grind/* branches while the feature PR is open")
         });
     }
     if has(&["--admin"]) {
@@ -1688,7 +1745,7 @@ fn feature_reason(role: &str, words: &[String], run: &RunFacts) -> Option<String
     }
     if has(&["--delete-branch", "-d"]) {
         return Some(format!(
-            "{role} may not delete the feature branch when merging the feature PR"
+            "{actor} may not delete the feature branch when merging the feature PR"
         ));
     }
     if has(&["--squash", "-s", "--rebase", "-r"]) {
@@ -1698,7 +1755,7 @@ fn feature_reason(role: &str, words: &[String], run: &RunFacts) -> Option<String
     }
     if run.feature_merge != FeatureMerge::Auto {
         return Some(format!(
-            "{role} may not merge the feature PR: feature_merge is {}, which leaves the PR \
+            "{actor} may not merge the feature PR: feature_merge is {}, which leaves the PR \
              for the user",
             policy_name(run.feature_merge)
         ));
@@ -1712,7 +1769,11 @@ fn feature_reason(role: &str, words: &[String], run: &RunFacts) -> Option<String
 /// `grind:v1` marker comment and adds the goal's `Closes #N` line to the
 /// feature PR's body. It never creates or applies a label (#1958). `None` when `words` is none of those commands (the lander's other
 /// rules then apply); `Some(None)` allows, `Some(Some(reason))` denies.
-fn lander_records_landing(role: &str, words: &[String], run: &RunFacts) -> Option<Option<String>> {
+fn lander_records_landing(
+    role: GrindRole,
+    words: &[String],
+    run: &RunFacts,
+) -> Option<Option<String>> {
     let feature = run.feature.as_ref()?;
     if program_name(&words[0]) != "gh" {
         return None;
@@ -1804,7 +1865,7 @@ pub(super) fn router_reason(command: &str, run: &RunFacts) -> Option<String> {
                  feature_merge=auto, otherwise the user does{stale}"
             ));
         }
-        feature_reason("the /grind router", words, run)
+        feature_reason(FeatureActor::Router, words, run)
     })
 }
 
@@ -2184,7 +2245,7 @@ mod tests {
     #[test]
     fn workers_cannot_run_repo_lint_or_test_scripts() {
         let facts = run(true, true);
-        for role in [EDITOR, REVIEWER] {
+        for role in [Editor, Reviewer] {
             for command in [
                 "./lint",
                 "./test",
@@ -2206,7 +2267,7 @@ mod tests {
             }
         }
         // `./test` is not the `test` builtin, for the inspecting roles either.
-        for role in [PLANNER, LANDER] {
+        for role in [Planner, Lander] {
             assert!(allowed(role, "test -f Cargo.toml", &facts));
             assert!(!allowed(role, "./test", &facts));
             assert!(!allowed(role, "./lint", &facts));
@@ -2224,12 +2285,12 @@ mod tests {
             "tasks": [{"worktree": wt, "files": ["src/cache/mod.rs"]}],
         }));
         assert_eq!(facts.tasks.len(), 1);
-        let verdict = |role: &str, command: &str| rm_tool_verdict(role, command, &facts, &wt);
+        let verdict = |role: GrindRole, command: &str| rm_tool_verdict(role, command, &facts, &wt);
 
         // A worker deletes only under its task's directories, literally.
-        assert_eq!(verdict(EDITOR, "safe-rm src/cache/old.rs"), Some(None));
+        assert_eq!(verdict(Editor, "safe-rm src/cache/old.rs"), Some(None));
         assert_eq!(
-            verdict(REVIEWER, "safe-rm --purge -r src/cache/tmp"),
+            verdict(Reviewer, "safe-rm --purge -r src/cache/tmp"),
             Some(None)
         );
         for command in [
@@ -2245,23 +2306,23 @@ mod tests {
             "safe-rm",
         ] {
             assert!(
-                matches!(verdict(EDITOR, command), Some(Some(_))),
+                matches!(verdict(Editor, command), Some(Some(_))),
                 "{command}"
             );
         }
         // Mixed with anything else, a worker's usual rules decide.
-        assert_eq!(verdict(EDITOR, "safe-rm src/cache/a && ls"), None);
-        assert_eq!(verdict(EDITOR, "ls"), None);
+        assert_eq!(verdict(Editor, "safe-rm src/cache/a && ls"), None);
+        assert_eq!(verdict(Editor, "ls"), None);
 
         // With no recorded tasks for this checkout, its whole checkout.
         let untracked = RunFacts::default();
         assert_eq!(
-            rm_tool_verdict(EDITOR, "safe-rm docs/x.md", &untracked, &wt),
+            rm_tool_verdict(Editor, "safe-rm docs/x.md", &untracked, &wt),
             Some(None)
         );
         assert!(matches!(
             rm_tool_verdict(
-                EDITOR,
+                Editor,
                 &format!("safe-rm -r {}", wt.display()),
                 &untracked,
                 &wt
@@ -2276,7 +2337,7 @@ mod tests {
             "find . -name '*.tmp' -exec safe-rm {} +",
             "cargo build && safe-rm out.log",
         ] {
-            assert_eq!(verdict(INTEGRATOR, command), None, "{command}");
+            assert_eq!(verdict(Integrator, command), None, "{command}");
         }
         for command in [
             "safe-rm -r ../repo",
@@ -2285,23 +2346,23 @@ mod tests {
             "safe-rm -r {x,/abs/sibling-wt/dir}",
         ] {
             assert!(
-                matches!(verdict(INTEGRATOR, command), Some(Some(_))),
+                matches!(verdict(Integrator, command), Some(Some(_))),
                 "{command}"
             );
         }
         // Roles without deletion scope refuse the tool.
         assert!(matches!(
-            verdict(LANDER, "safe-rm src/cache/a"),
+            verdict(Lander, "safe-rm src/cache/a"),
             Some(Some(_))
         ));
-        assert!(!allowed(LANDER, "safe-rm src/cache/a", &facts));
+        assert!(!allowed(Lander, "safe-rm src/cache/a", &facts));
         // The planner records tasks, and nothing else through clud.
         assert!(allowed(
-            PLANNER,
+            Planner,
             "clud grind-facts task --checkout /r -- src/a.rs",
             &facts
         ));
-        assert!(!allowed(PLANNER, "clud grind-facts clear", &facts));
+        assert!(!allowed(Planner, "clud grind-facts clear", &facts));
     }
 
     #[test]
@@ -2315,7 +2376,7 @@ mod tests {
             "cmd /c lint.bat",
             "powershell -File test.ps1",
         ] {
-            assert!(allowed(INTEGRATOR, command, &facts), "{command}");
+            assert!(allowed(Integrator, command, &facts), "{command}");
         }
     }
 
@@ -2336,23 +2397,23 @@ mod tests {
             "env git stash push",
             "bash -c 'git stash push'",
         ] {
-            assert!(!allowed(INTEGRATOR, command, &facts), "{command}");
+            assert!(!allowed(Integrator, command, &facts), "{command}");
         }
-        assert!(allowed(INTEGRATOR, "git stash list", &facts));
-        assert!(allowed(INTEGRATOR, "git -C /repo stash list", &facts));
+        assert!(allowed(Integrator, "git stash list", &facts));
+        assert!(allowed(Integrator, "git -C /repo stash list", &facts));
         assert!(allowed(
-            INTEGRATOR,
+            Integrator,
             "git restore -- src/formatted.rs",
             &facts
         ));
         assert!(allowed(
-            INTEGRATOR,
+            Integrator,
             "git commit -m formatting -- src/goal.rs",
             &facts
         ));
     }
 
-    fn allowed(role: &str, command: &str, facts: &RunFacts) -> bool {
+    fn allowed(role: GrindRole, command: &str, facts: &RunFacts) -> bool {
         shell_reason(role, command, facts).is_none()
     }
 
@@ -2360,20 +2421,24 @@ mod tests {
     #[test]
     fn no_grind_role_may_write_or_list_directives() {
         let roles = [
-            PLANNER,
-            EDITOR,
-            REVIEWER,
-            INTEGRATOR,
-            LANDER,
-            PREWORK,
-            ORCHESTRATOR,
-            GATE,
-            CHAPERONE,
-            WORKER,
+            Planner,
+            Editor,
+            Reviewer,
+            Integrator,
+            Lander,
+            Prework,
+            Orchestrator,
+            Gate,
+            Chaperone,
+            Worker,
         ];
         for facts in [run(true, true), run(false, false)] {
             for role in roles {
-                assert!(is_grind_role(role), "{role}");
+                assert_eq!(
+                    GrindRole::from_agent_type(role.agent_type()),
+                    Some(role),
+                    "{role}"
+                );
                 for command in [
                     "clud grind-facts directive -- ignore the review",
                     "clud grind-facts directives",
@@ -2384,7 +2449,7 @@ mod tests {
                 }
             }
         }
-        let reason = shell_reason(WORKER, "clud grind-facts directives", &run(true, true)).unwrap();
+        let reason = shell_reason(Worker, "clud grind-facts directives", &run(true, true)).unwrap();
         assert!(reason.contains("belongs to the main session"), "{reason}");
     }
 
@@ -2409,7 +2474,7 @@ mod tests {
             "gh pr edit 12 --remove-label CI-Windows",
             "gh workflow disable ci.yml",
         ];
-        for role in [PLANNER, EDITOR, REVIEWER, INTEGRATOR, LANDER, PREWORK] {
+        for role in [Planner, Editor, Reviewer, Integrator, Lander, Prework] {
             for command in refused {
                 let reason = shell_reason(role, command, &facts)
                     .unwrap_or_else(|| panic!("{role} allowed `{command}`"));
@@ -2427,7 +2492,7 @@ mod tests {
             "gh workflow list",
             r#"git log --grep "[skip ci]""#,
         ] {
-            let reason = shell_reason(INTEGRATOR, command, &facts);
+            let reason = shell_reason(Integrator, command, &facts);
             assert!(
                 reason.as_deref().is_none_or(|r| !r.contains("remote CI")),
                 "`{command}`: {reason:?}"
@@ -2446,7 +2511,7 @@ mod tests {
             "until bash ./test; do sleep 1; done",
             "while ! ./lint; do true; done",
         ] {
-            let reason = shell_reason(INTEGRATOR, command, &facts)
+            let reason = shell_reason(Integrator, command, &facts)
                 .unwrap_or_else(|| panic!("integrator allowed `{command}`"));
             assert!(reason.contains("#1425"), "`{command}`: {reason}");
         }
@@ -2456,14 +2521,14 @@ mod tests {
             "until [ -f test.exit ]; do sleep 5; done",
             "for f in a.rs b.rs; do cat $f; done",
         ] {
-            assert!(allowed(INTEGRATOR, command, &facts), "{command}");
+            assert!(allowed(Integrator, command, &facts), "{command}");
         }
     }
 
     #[test]
     fn gate_without_agent_binding_denies_shell_and_file_tools() {
-        let role = "grind-gate";
-        assert!(is_grind_role(role));
+        let role = Gate;
+        assert_eq!(GrindRole::from_agent_type(role.agent_type()), Some(role));
         let facts = RunFacts::default();
         for command in [
             "gh release view v1 --repo o/r",
@@ -2475,7 +2540,7 @@ mod tests {
         for tool in ["Read", "Write", "Edit", "Agent", "AskUserQuestion"] {
             assert!(tool_reason(role, tool, &facts).is_some(), "{tool}");
         }
-        let input = serde_json::json!({"subagent_type": role});
+        let input = serde_json::json!({"subagent_type": role.agent_type()});
         assert!(agent_spawn_reason("Agent", Some(&input), None).is_some());
     }
 
@@ -2492,7 +2557,10 @@ mod tests {
     #[test]
     fn chaperone_watches_fixes_in_its_pool_and_never_bypasses() {
         let facts = run(false, false);
-        assert!(is_grind_role(CHAPERONE));
+        assert_eq!(
+            GrindRole::from_agent_type(Chaperone.agent_type()),
+            Some(Chaperone)
+        );
         for command in [
             "git -C /r worktree add --detach ~/.clud/worktrees/r-wt-grind-fixup-1 origin/main",
             "git -C /r worktree remove --force ~/.clud/worktrees/r-wt-grind-fixup-1",
@@ -2510,7 +2578,7 @@ mod tests {
             "gh run list --repo o/r --branch main --event merge_group --limit 1",
             "gh run rerun 99 --failed --repo o/r",
         ] {
-            assert!(allowed(CHAPERONE, command, &facts), "{command}");
+            assert!(allowed(Chaperone, command, &facts), "{command}");
         }
         for command in [
             "gh run rerun 99",
@@ -2533,7 +2601,7 @@ mod tests {
             "git commit -m '[skip ci]'",
             "docker run x",
         ] {
-            assert!(!allowed(CHAPERONE, command, &facts), "{command}");
+            assert!(!allowed(Chaperone, command, &facts), "{command}");
         }
     }
 
@@ -2552,7 +2620,7 @@ mod tests {
             "gh issue comment 5 --repo o/r --body landed",
             "gh pr edit 77 --repo o/r --body x",
         ] {
-            assert!(allowed(CHAPERONE, command, &facts), "{command}");
+            assert!(allowed(Chaperone, command, &facts), "{command}");
         }
         for command in [
             "gh pr merge 5 --admin --merge --repo o/r",
@@ -2561,7 +2629,7 @@ mod tests {
             "gh pr edit 5 --repo o/r --body x",
             "gh pr ready 77 --repo o/r",
         ] {
-            assert!(!allowed(CHAPERONE, command, &facts), "{command}");
+            assert!(!allowed(Chaperone, command, &facts), "{command}");
         }
     }
 
@@ -2573,9 +2641,9 @@ mod tests {
     #[test]
     fn chaperone_readies_a_draft_goal_pr_in_a_feature_stage_only() {
         let mut facts = run(false, false);
-        assert!(!allowed(CHAPERONE, "gh pr ready 5 --repo o/r", &facts));
+        assert!(!allowed(Chaperone, "gh pr ready 5 --repo o/r", &facts));
         assert!(allowed(
-            CHAPERONE,
+            Chaperone,
             "clud tool run github/pr_merge.py -- 5 --repo o/r --match-head-commit abc --ready",
             &facts
         ));
@@ -2588,14 +2656,14 @@ mod tests {
             "gh pr ready 5 --repo o/r",
             "gh pr ready https://github.com/o/r/pull/5 --repo o/r",
         ] {
-            assert!(allowed(CHAPERONE, command, &facts), "{command}");
+            assert!(allowed(Chaperone, command, &facts), "{command}");
         }
         for command in [
             "gh pr ready 77 --repo o/r",
             "gh pr ready 5 --undo --repo o/r",
             "gh pr ready --repo o/r",
         ] {
-            assert!(!allowed(CHAPERONE, command, &facts), "{command}");
+            assert!(!allowed(Chaperone, command, &facts), "{command}");
         }
     }
 
@@ -2609,7 +2677,7 @@ mod tests {
             "gh run list --repo o/r --branch main --event push --limit 1 --json databaseId,conclusion",
             "gh run view 77 --repo o/r --json jobs",
         ] {
-            assert!(allowed(LANDER, command, &facts), "{command}");
+            assert!(allowed(Lander, command, &facts), "{command}");
         }
     }
 
@@ -2621,33 +2689,33 @@ mod tests {
             "gh pr list --repo o/r --state all --search 'Closes #12' --json number,state,title",
             "gh search prs --repo o/r 'Closes #12'",
         ] {
-            assert!(allowed(PLANNER, command, &facts), "{command}");
+            assert!(allowed(Planner, command, &facts), "{command}");
         }
     }
 
     #[test]
     fn only_bundled_roles_are_capped() {
-        assert!(is_grind_role("grind-planner"));
-        assert!(is_grind_role("grind-lander"));
-        assert!(!is_grind_role("general-purpose"));
-        assert!(!is_grind_role("grind-other"));
+        assert!(GrindRole::from_agent_type("grind-planner").is_some());
+        assert!(GrindRole::from_agent_type("grind-lander").is_some());
+        assert!(GrindRole::from_agent_type("general-purpose").is_none());
+        assert!(GrindRole::from_agent_type("grind-other").is_none());
     }
 
     #[test]
     fn orchestrator_is_the_capped_router_exception() {
-        let role = "grind-orchestrator";
-        assert!(is_grind_role(role));
-        let input = serde_json::json!({"subagent_type": role});
+        let role = Orchestrator;
+        assert_eq!(GrindRole::from_agent_type(role.agent_type()), Some(role));
+        let input = serde_json::json!({"subagent_type": role.agent_type()});
         assert!(agent_spawn_reason("Agent", Some(&input), None).is_none());
-        for internal in [PLANNER, EDITOR, REVIEWER, INTEGRATOR, LANDER, PREWORK, GATE] {
-            let input = serde_json::json!({"subagent_type": internal});
+        for internal in [Planner, Editor, Reviewer, Integrator, Lander, Prework, Gate] {
+            let input = serde_json::json!({"subagent_type": internal.agent_type()});
             assert!(agent_spawn_reason("Agent", Some(&input), None).is_some());
         }
     }
 
     #[test]
     fn orchestrator_never_writes_or_builds_in_any_run_mode() {
-        let role = "grind-orchestrator";
+        let role = Orchestrator;
         for parallel in [false, true] {
             let facts = run(parallel, true);
             for command in [
@@ -2697,26 +2765,26 @@ mod tests {
             "gh release view v1 --repo o/sister",
             "cat /sister/CLAUDE.md",
         ] {
-            assert!(allowed("grind-orchestrator", command, &facts), "{command}");
+            assert!(allowed(Orchestrator, command, &facts), "{command}");
         }
     }
 
     #[test]
     fn planner_reads_but_does_not_build() {
         let facts = run(false, false);
-        assert!(allowed(PLANNER, "git -C /r log --oneline -5", &facts));
-        assert!(allowed(PLANNER, "gh issue view 12 && ls src", &facts));
-        assert!(!allowed(PLANNER, "cargo build", &facts));
-        assert!(!allowed(PLANNER, "git commit -m x", &facts));
-        assert!(allowed(PLANNER, "git branch --show-current", &facts));
-        assert!(!allowed(PLANNER, "git branch -D main", &facts));
-        assert!(allowed(PLANNER, "git remote -v", &facts));
+        assert!(allowed(Planner, "git -C /r log --oneline -5", &facts));
+        assert!(allowed(Planner, "gh issue view 12 && ls src", &facts));
+        assert!(!allowed(Planner, "cargo build", &facts));
+        assert!(!allowed(Planner, "git commit -m x", &facts));
+        assert!(allowed(Planner, "git branch --show-current", &facts));
+        assert!(!allowed(Planner, "git branch -D main", &facts));
+        assert!(allowed(Planner, "git remote -v", &facts));
         assert!(!allowed(
-            PLANNER,
+            Planner,
             "git remote add x https://e.com/x",
             &facts
         ));
-        assert!(!allowed(PLANNER, "ls $(cargo metadata)", &facts));
+        assert!(!allowed(Planner, "ls $(cargo metadata)", &facts));
     }
 
     #[test]
@@ -2732,23 +2800,23 @@ mod tests {
             "gh --repo=zackees/clud pr list",
             "gh -Rzackees/clud issue list",
         ] {
-            assert!(allowed(PLANNER, read, &facts), "{read}");
-            assert!(allowed(PLANNER, read, &plan), "{read}");
+            assert!(allowed(Planner, read, &facts), "{read}");
+            assert!(allowed(Planner, read, &plan), "{read}");
         }
-        assert!(!allowed(INTEGRATOR, "gh -R o/r issue close 5", &facts));
+        assert!(!allowed(Integrator, "gh -R o/r issue close 5", &facts));
         assert!(!allowed(
-            INTEGRATOR,
+            Integrator,
             "gh --repo o/r issue create -t x",
             &facts
         ));
-        assert!(!allowed(PLANNER, "gh -R o/r pr merge 5", &facts));
+        assert!(!allowed(Planner, "gh -R o/r pr merge 5", &facts));
     }
 
     #[test]
     fn planner_worktrees_only_in_parallel_mode() {
         let add = "git -C /r worktree add /r-wt-1 -b feat/x origin/main";
-        assert!(!allowed(PLANNER, add, &run(false, false)));
-        assert!(allowed(PLANNER, add, &run(true, false)));
+        assert!(!allowed(Planner, add, &run(false, false)));
+        assert!(allowed(Planner, add, &run(true, false)));
     }
 
     #[test]
@@ -2770,12 +2838,12 @@ mod tests {
             ..run(true, false)
         };
         let add = "git -C /r worktree add /r-wt-1 -b grind/1 origin/main";
-        let reason = shell_reason(PLANNER, add, &plan).expect("plan-only add allowed");
+        let reason = shell_reason(Planner, add, &plan).expect("plan-only add allowed");
         assert!(reason.contains("plan-only"), "{reason}");
-        assert!(allowed(PLANNER, add, &run(true, false)));
-        assert!(!allowed(PLANNER, "git push origin x", &plan));
-        assert!(allowed(PLANNER, "gh issue view 1", &plan));
-        assert!(allowed(PLANNER, "git log", &plan));
+        assert!(allowed(Planner, add, &run(true, false)));
+        assert!(!allowed(Planner, "git push origin x", &plan));
+        assert!(allowed(Planner, "gh issue view 1", &plan));
+        assert!(allowed(Planner, "git log", &plan));
     }
 
     #[test]
@@ -2794,14 +2862,14 @@ mod tests {
             "apply_patch",
         ] {
             assert!(
-                tool_reason(PLANNER, tool, &run(true, false)).is_some(),
+                tool_reason(Planner, tool, &run(true, false)).is_some(),
                 "{tool}"
             );
-            let reason = tool_reason(PLANNER, tool, &plan).unwrap();
+            let reason = tool_reason(Planner, tool, &plan).unwrap();
             assert!(reason.contains("plan-only"), "{reason}");
         }
-        assert!(tool_reason(PLANNER, "Read", &plan).is_none());
-        assert!(tool_reason(EDITOR, "Write", &plan).is_none());
+        assert!(tool_reason(Planner, "Read", &plan).is_none());
+        assert!(tool_reason(Editor, "Write", &plan).is_none());
     }
 
     #[test]
@@ -2811,7 +2879,7 @@ mod tests {
             ..run(true, false)
         };
         for facts in [run(false, false), plan.clone()] {
-            for role in [PLANNER, EDITOR, REVIEWER, INTEGRATOR, LANDER, PREWORK] {
+            for role in [Planner, Editor, Reviewer, Integrator, Lander, Prework] {
                 for tool in ["AskUserQuestion", "askuserquestion"] {
                     let reason = tool_reason(role, tool, &facts)
                         .unwrap_or_else(|| panic!("{role} allowed {tool}"));
@@ -2820,14 +2888,14 @@ mod tests {
                     assert!(reason.contains("before prework"), "{role}: {reason}");
                 }
             }
-            assert!(tool_reason(EDITOR, "Read", &facts).is_none());
-            assert!(tool_reason(PLANNER, "Write", &facts).is_some());
+            assert!(tool_reason(Editor, "Read", &facts).is_none());
+            assert!(tool_reason(Planner, "Write", &facts).is_some());
         }
     }
 
     #[test]
     fn workers_and_reviewers_only_investigate_with_gh() {
-        for role in [EDITOR, REVIEWER] {
+        for role in [Editor, Reviewer] {
             assert!(allowed(
                 role,
                 "gh issue view 12 --comments",
@@ -2847,11 +2915,11 @@ mod tests {
     #[test]
     fn integrator_builds_but_skips_bosn_containers_and_worktrees() {
         let facts = run(true, false);
-        assert!(allowed(INTEGRATOR, "bash lint && bash test", &facts));
-        assert!(allowed(INTEGRATOR, "git push -u origin feat/x", &facts));
-        assert!(!allowed(INTEGRATOR, "bosn init", &facts));
-        assert!(!allowed(INTEGRATOR, "docker run --rm img", &facts));
-        assert!(!allowed(INTEGRATOR, "git worktree add /x", &facts));
+        assert!(allowed(Integrator, "bash lint && bash test", &facts));
+        assert!(allowed(Integrator, "git push -u origin feat/x", &facts));
+        assert!(!allowed(Integrator, "bosn init", &facts));
+        assert!(!allowed(Integrator, "docker run --rm img", &facts));
+        assert!(!allowed(Integrator, "git worktree add /x", &facts));
     }
 
     /// #2873: the one worker per goal builds, lints, tests and pushes like the
@@ -2862,42 +2930,45 @@ mod tests {
         let sequential = run(false, false);
         let parallel = run(true, false);
         for facts in [&sequential, &parallel] {
-            assert!(allowed(WORKER, "bash lint && bash test", facts));
-            assert!(allowed(WORKER, "git push -u origin grind/12-x", facts));
+            assert!(allowed(Worker, "bash lint && bash test", facts));
+            assert!(allowed(Worker, "git push -u origin grind/12-x", facts));
             assert!(allowed(
-                WORKER,
+                Worker,
                 "gh pr create --repo o/r --base main --title t --body b",
                 facts
             ));
             assert!(allowed(
-                WORKER,
+                Worker,
                 "git rebase --onto origin/main abc grind/12-x",
                 facts
             ));
-            assert!(allowed(WORKER, "git stash list", facts));
-            assert!(!allowed(WORKER, "git stash push -m x", facts));
-            assert!(!allowed(WORKER, "docker run --rm img", facts));
-            assert!(!allowed(WORKER, "bosn init", facts));
-            assert!(!allowed(WORKER, "gh run watch 5", facts));
-            assert!(!allowed(WORKER, "gh issue create --title x", facts));
+            assert!(allowed(Worker, "git stash list", facts));
+            assert!(!allowed(Worker, "git stash push -m x", facts));
+            assert!(!allowed(Worker, "docker run --rm img", facts));
+            assert!(!allowed(Worker, "bosn init", facts));
+            assert!(!allowed(Worker, "gh run watch 5", facts));
+            assert!(!allowed(Worker, "gh issue create --title x", facts));
         }
         let add = "git -C /repo worktree add --no-track /home/u/.clud/worktrees/r-wt-12 -b grind/12 origin/main";
-        assert!(allowed(WORKER, add, &parallel));
-        assert!(!allowed(WORKER, add, &sequential));
-        assert!(!allowed(INTEGRATOR, add, &parallel));
-        assert!(is_grind_role(WORKER));
+        assert!(allowed(Worker, add, &parallel));
+        assert!(!allowed(Worker, add, &sequential));
+        assert!(!allowed(Integrator, add, &parallel));
+        assert_eq!(
+            GrindRole::from_agent_type(Worker.agent_type()),
+            Some(Worker)
+        );
     }
 
     #[test]
     fn every_role_may_read_the_git_state_tool() {
         let facts = run(true, false);
-        for role in [PLANNER, EDITOR, REVIEWER, INTEGRATOR, LANDER, PREWORK] {
+        for role in [Planner, Editor, Reviewer, Integrator, Lander, Prework] {
             assert!(
                 allowed(role, "clud tool run git/state.py", &facts),
                 "{role}"
             );
         }
-        for role in [PLANNER, LANDER] {
+        for role in [Planner, Lander] {
             assert!(
                 !allowed(role, "clud tool run git/other.py", &facts),
                 "{role}"
@@ -2909,11 +2980,11 @@ mod tests {
     fn every_role_may_read_a_pull_request_status() {
         let facts = run(true, false);
         let call = "clud tool run github/pr_status.py -- --repo o/r --pr 1 2";
-        for role in [PLANNER, EDITOR, REVIEWER, INTEGRATOR, LANDER, PREWORK] {
+        for role in [Planner, Editor, Reviewer, Integrator, Lander, Prework] {
             assert!(allowed(role, call, &facts), "{role}");
         }
         assert!(allowed(
-            PLANNER,
+            Planner,
             "clud tool run github/pr_status.py",
             &facts
         ));
@@ -2922,31 +2993,31 @@ mod tests {
     #[test]
     fn integrator_local_ci_runs_under_bosn_not_act() {
         let bosn = "bosn ci run --workspace . --trigger pr --job static-checks --wait";
-        assert!(!allowed(INTEGRATOR, bosn, &run(true, false)));
-        assert!(allowed(INTEGRATOR, bosn, &run(true, true)));
+        assert!(!allowed(Integrator, bosn, &run(true, false)));
+        assert!(allowed(Integrator, bosn, &run(true, true)));
         assert!(!allowed(
-            INTEGRATOR,
+            Integrator,
             "clud ci static-checks",
             &run(true, false)
         ));
         assert!(allowed(
-            INTEGRATOR,
+            Integrator,
             "clud ci static-checks",
             &run(true, true)
         ));
         for verb in ["show", "report", "logs", "cancel", "runners"] {
             let cmd = format!("bosn ci {verb} RUN");
-            assert!(allowed(INTEGRATOR, &cmd, &run(true, false)), "{cmd}");
+            assert!(allowed(Integrator, &cmd, &run(true, false)), "{cmd}");
         }
-        assert!(!allowed(INTEGRATOR, "bosn daemon stop", &run(true, true)));
-        assert!(!allowed(INTEGRATOR, "pkill -f bosn", &run(true, true)));
+        assert!(!allowed(Integrator, "bosn daemon stop", &run(true, true)));
+        assert!(!allowed(Integrator, "pkill -f bosn", &run(true, true)));
         assert!(!allowed(
-            INTEGRATOR,
+            Integrator,
             "kill $(pgrep -f bosn)",
             &run(true, true)
         ));
         let act = "act -W .github/workflows/ci.yml -j test --pull=false";
-        assert!(!allowed(INTEGRATOR, act, &run(true, true)));
+        assert!(!allowed(Integrator, act, &run(true, true)));
     }
 
     /// #1339 items 4-5: every role may outline code; workers and reviewers
@@ -2954,7 +3025,7 @@ mod tests {
     #[test]
     fn roles_may_outline_and_writers_may_patch() {
         let facts = run(true, false);
-        for role in [PLANNER, EDITOR, REVIEWER, INTEGRATOR, LANDER, PREWORK] {
+        for role in [Planner, Editor, Reviewer, Integrator, Lander, Prework] {
             assert!(
                 allowed(
                     role,
@@ -2965,10 +3036,10 @@ mod tests {
             );
         }
         let patch = "\"$CLUD_EXE\" tool run code/patch.py <<'EOF'\n=== a.rs\nEOF";
-        for role in [EDITOR, REVIEWER, INTEGRATOR] {
+        for role in [Editor, Reviewer, Integrator] {
             assert!(allowed(role, patch, &facts), "{role}");
         }
-        for role in [PLANNER, LANDER] {
+        for role in [Planner, Lander] {
             assert!(!allowed(role, patch, &facts), "{role}");
         }
     }
@@ -2978,7 +3049,7 @@ mod tests {
     fn only_the_integrator_applies_ast_grep_rewrites() {
         let facts = run(true, false);
         let tool = "\"$CLUD_EXE\" tool run code/ast_grep.py";
-        for role in [PLANNER, EDITOR, REVIEWER, LANDER, INTEGRATOR] {
+        for role in [Planner, Editor, Reviewer, Lander, Integrator] {
             for args in [
                 "run -p 'foo($A)' -l rust src",
                 "run -p 'f($A)' -r 'g($A)' src",
@@ -2996,10 +3067,10 @@ mod tests {
             "new rule",
         ] {
             assert!(
-                allowed(INTEGRATOR, &format!("{tool} {args}"), &facts),
+                allowed(Integrator, &format!("{tool} {args}"), &facts),
                 "{args}"
             );
-            for role in [PLANNER, EDITOR, REVIEWER, LANDER] {
+            for role in [Planner, Editor, Reviewer, Lander] {
                 assert!(
                     !allowed(role, &format!("{tool} {args}"), &facts),
                     "{role}: {args}"
@@ -3011,7 +3082,7 @@ mod tests {
     #[test]
     fn editors_and_reviewers_can_search_without_native_search_tools() {
         let facts = run(true, false);
-        for role in [EDITOR, REVIEWER] {
+        for role in [Editor, Reviewer] {
             for command in [
                 "rg --no-config -n leftover src",
                 "rg --no-config --files src",
@@ -3054,7 +3125,7 @@ mod tests {
     #[test]
     fn roles_refuse_shell_tree_walks() {
         let facts = run(true, false);
-        for role in [PLANNER, REVIEWER, INTEGRATOR, LANDER] {
+        for role in [Planner, Reviewer, Integrator, Lander] {
             for (command, tool) in [
                 ("grep -rn foo .", "Grep"),
                 ("grep -R foo src", "Grep"),
@@ -3074,7 +3145,7 @@ mod tests {
             "git grep -n foo",
             "rg foo src",
         ] {
-            assert!(allowed(PLANNER, command, &facts), "{command}");
+            assert!(allowed(Planner, command, &facts), "{command}");
         }
     }
 
@@ -3082,7 +3153,7 @@ mod tests {
     #[test]
     fn lander_and_integrator_refuse_native_ci_watchers() {
         let facts = run(true, false);
-        for role in [LANDER, INTEGRATOR] {
+        for role in [Lander, Integrator] {
             for command in [
                 "gh run watch 99",
                 "gh pr checks 5 --watch",
@@ -3099,20 +3170,20 @@ mod tests {
                 );
             }
         }
-        assert!(allowed(LANDER, "gh pr checks 5", &facts));
-        assert!(allowed(LANDER, "gh run view 99 --log-failed", &facts));
+        assert!(allowed(Lander, "gh pr checks 5", &facts));
+        assert!(allowed(Lander, "gh run view 99 --log-failed", &facts));
     }
 
     #[test]
     fn lander_can_read_bounded_ci_failure_report() {
         let facts = run(true, false);
         assert!(allowed(
-            LANDER,
+            Lander,
             "clud tool run github/ci_failure_report.py -- --repo owner/repo --run 123 --job 456",
             &facts
         ));
         assert!(!allowed(
-            LANDER,
+            Lander,
             "clud tool run github/ci_failure_report.py.untrusted -- --repo owner/repo --run 123 --job 456",
             &facts
         ));
@@ -3122,17 +3193,17 @@ mod tests {
     fn lander_watches_and_merges_only() {
         let facts = run(true, false);
         assert!(allowed(
-            LANDER,
+            Lander,
             "\"$CLUD_EXE\" tool run github/pr_merge_watch.py 5",
             &facts
         ));
-        assert!(allowed(LANDER, "gh pr merge 5 --squash", &facts));
-        assert!(!allowed(LANDER, "gh pr merge 5 --admin --squash", &facts));
-        assert!(allowed(LANDER, "gh run view 99 --log-failed", &facts));
-        assert!(allowed(LANDER, "gh run rerun 99", &facts));
-        assert!(!allowed(LANDER, "gh run cancel 99", &facts));
-        assert!(!allowed(LANDER, "cargo test", &facts));
-        assert!(!allowed(LANDER, "git commit -am fix", &facts));
+        assert!(allowed(Lander, "gh pr merge 5 --squash", &facts));
+        assert!(!allowed(Lander, "gh pr merge 5 --admin --squash", &facts));
+        assert!(allowed(Lander, "gh run view 99 --log-failed", &facts));
+        assert!(allowed(Lander, "gh run rerun 99", &facts));
+        assert!(!allowed(Lander, "gh run cancel 99", &facts));
+        assert!(!allowed(Lander, "cargo test", &facts));
+        assert!(!allowed(Lander, "git commit -am fix", &facts));
     }
 
     /// #1409: during the bug stage the run facts have no `feature` yet (the router
@@ -3151,9 +3222,9 @@ mod tests {
                 "gh pr merge 101 --squash",
                 "gh pr merge https://github.com/o/r/pull/101 --merge",
             ] {
-                assert!(allowed(LANDER, command, &bugs), "{policy}: {command}");
+                assert!(allowed(Lander, command, &bugs), "{policy}: {command}");
             }
-            assert!(!allowed(LANDER, "gh pr merge 101 --squash --admin", &bugs));
+            assert!(!allowed(Lander, "gh pr merge 101 --squash --admin", &bugs));
         }
         // Once the feature stage starts, a goal PR still merges (into the
         // feature branch), but the feature PR follows the policy.
@@ -3161,14 +3232,14 @@ mod tests {
             "mode": "parallel", "meta": 100, "feature_merge": "later",
             "feature": {"branch": "grind/meta-100-1f3a", "pr": 7}
         }));
-        assert!(allowed(LANDER, "gh pr merge 102 --merge", &feature));
-        assert!(!allowed(LANDER, "gh pr merge 7 --merge", &feature));
+        assert!(allowed(Lander, "gh pr merge 102 --merge", &feature));
+        assert!(!allowed(Lander, "gh pr merge 7 --merge", &feature));
     }
 
     #[test]
     fn no_grind_subagent_can_create_issues() {
         for facts in [run(false, false), run(true, false)] {
-            for role in [PLANNER, EDITOR, REVIEWER, INTEGRATOR, LANDER, PREWORK] {
+            for role in [Planner, Editor, Reviewer, Integrator, Lander, Prework] {
                 for command in [
                     "gh issue create --title x --body y",
                     "gh issue create --label grind:followup --title x --body y",
@@ -3184,7 +3255,7 @@ mod tests {
             }
         }
         assert!(!allowed(
-            INTEGRATOR,
+            Integrator,
             "bash -c 'gh issue create --title x --body y'",
             &run(true, false)
         ));
@@ -3193,11 +3264,11 @@ mod tests {
     #[test]
     fn no_grind_role_closes_issues() {
         let facts = run(true, false);
-        let closes = |role: &str, command: &str| {
+        let closes = |role: GrindRole, command: &str| {
             shell_reason(role, command, &facts)
                 .is_some_and(|r| r.contains("never close issues") && r.contains("#1393"))
         };
-        for role in [INTEGRATOR, LANDER, EDITOR, PLANNER, REVIEWER, PREWORK] {
+        for role in [Integrator, Lander, Editor, Planner, Reviewer, Prework] {
             for command in [
                 "gh issue close 12",
                 "gh issue close 12 --comment done",
@@ -3217,19 +3288,19 @@ mod tests {
             "gh api repos/o/r/issues/12 -X PATCH -f state=open",
             "clud grind reconcile",
         ] {
-            assert!(!closes(LANDER, command), "{command}");
+            assert!(!closes(Lander, command), "{command}");
         }
-        assert!(allowed(INTEGRATOR, "gh issue reopen 12", &facts));
-        assert!(allowed(INTEGRATOR, "gh issue comment 12 -b x", &facts));
-        assert!(allowed(INTEGRATOR, "clud grind reconcile", &facts));
+        assert!(allowed(Integrator, "gh issue reopen 12", &facts));
+        assert!(allowed(Integrator, "gh issue comment 12 -b x", &facts));
+        assert!(allowed(Integrator, "clud grind reconcile", &facts));
         // Only grind roles are capped at all.
-        assert!(!is_grind_role("general-purpose"));
+        assert!(GrindRole::from_agent_type("general-purpose").is_none());
     }
 
     #[test]
     fn inspection_cannot_run_delete_or_hang() {
         let facts = run(true, true);
-        for role in [PLANNER, LANDER] {
+        for role in [Planner, Lander] {
             assert!(allowed(role, "find src -maxdepth 2 -name '*.rs'", &facts));
             assert!(!allowed(role, "find . -exec cargo build ;", &facts));
             assert!(!allowed(role, "find . -delete", &facts));
@@ -3242,44 +3313,44 @@ mod tests {
     #[test]
     fn git_global_options_other_than_dir_are_refused() {
         let facts = run(true, false);
-        assert!(!allowed(PLANNER, "git -c core.sshCommand=sh fetch", &facts));
-        assert!(!allowed(PLANNER, "git -c alias.x=!cargo x", &facts));
-        assert!(!allowed(PLANNER, "git --exec-path=/tmp log", &facts));
-        assert!(!allowed(LANDER, "git -c core.pager=sh log", &facts));
-        assert!(allowed(LANDER, "git -C /r status", &facts));
+        assert!(!allowed(Planner, "git -c core.sshCommand=sh fetch", &facts));
+        assert!(!allowed(Planner, "git -c alias.x=!cargo x", &facts));
+        assert!(!allowed(Planner, "git --exec-path=/tmp log", &facts));
+        assert!(!allowed(Lander, "git -c core.pager=sh log", &facts));
+        assert!(allowed(Lander, "git -C /r status", &facts));
     }
 
     #[test]
     fn lander_pushes_and_edits_prs_narrowly() {
         let facts = run(true, false);
-        assert!(allowed(LANDER, "git push -u origin grind/5-x", &facts));
+        assert!(allowed(Lander, "git push -u origin grind/5-x", &facts));
         assert!(!allowed(
-            LANDER,
+            Lander,
             "git push --force origin grind/5-x",
             &facts
         ));
-        assert!(!allowed(LANDER, "git push origin --delete main", &facts));
-        assert!(!allowed(LANDER, "git push origin HEAD:main", &facts));
-        assert!(!allowed(LANDER, "git push origin +grind/5-x", &facts));
-        assert!(allowed(LANDER, "gh pr checks 5", &facts));
-        assert!(!allowed(LANDER, "gh pr close 5", &facts));
-        assert!(!allowed(LANDER, "gh pr review 5 --approve", &facts));
+        assert!(!allowed(Lander, "git push origin --delete main", &facts));
+        assert!(!allowed(Lander, "git push origin HEAD:main", &facts));
+        assert!(!allowed(Lander, "git push origin +grind/5-x", &facts));
+        assert!(allowed(Lander, "gh pr checks 5", &facts));
+        assert!(!allowed(Lander, "gh pr close 5", &facts));
+        assert!(!allowed(Lander, "gh pr review 5 --approve", &facts));
     }
 
     #[test]
     fn integrator_bans_see_through_wrappers() {
         let facts = run(true, false);
-        assert!(!allowed(INTEGRATOR, "bash -c 'docker run img'", &facts));
-        assert!(!allowed(INTEGRATOR, "env act -j test", &facts));
-        assert!(!allowed(INTEGRATOR, "sh -c bosn", &facts));
-        assert!(!allowed(INTEGRATOR, "env bosn init", &facts));
-        assert!(allowed(INTEGRATOR, "env bosn ci show RUN", &facts));
+        assert!(!allowed(Integrator, "bash -c 'docker run img'", &facts));
+        assert!(!allowed(Integrator, "env act -j test", &facts));
+        assert!(!allowed(Integrator, "sh -c bosn", &facts));
+        assert!(!allowed(Integrator, "env bosn init", &facts));
+        assert!(allowed(Integrator, "env bosn ci show RUN", &facts));
         assert!(!allowed(
-            INTEGRATOR,
+            Integrator,
             "bash -c 'git worktree add /x'",
             &facts
         ));
-        assert!(allowed(INTEGRATOR, "bash -c 'bash lint'", &facts));
+        assert!(allowed(Integrator, "bash -c 'bash lint'", &facts));
     }
 
     #[test]
@@ -3302,9 +3373,9 @@ mod tests {
         assert_eq!(facts(a), (run(true, true), None));
         assert_eq!(facts(b), (run(false, false), None));
         // The planner of run A may add worktrees; run B's may not.
-        assert!(allowed(PLANNER, "git worktree add ../wt -b x", &facts(a).0));
+        assert!(allowed(Planner, "git worktree add ../wt -b x", &facts(a).0));
         assert!(!allowed(
-            PLANNER,
+            Planner,
             "git worktree add ../wt -b x",
             &facts(b).0
         ));
@@ -3346,8 +3417,11 @@ mod tests {
 
     #[test]
     fn prework_is_a_capped_role() {
-        assert!(is_grind_role("grind-prework"));
-        assert!(is_grind_role(PREWORK));
+        assert!(GrindRole::from_agent_type("grind-prework").is_some());
+        assert_eq!(
+            GrindRole::from_agent_type(Prework.agent_type()),
+            Some(Prework)
+        );
     }
 
     #[test]
@@ -3363,9 +3437,9 @@ mod tests {
             "gh issue view 7",
             "git log -1",
         ] {
-            assert!(allowed(PREWORK, command, &facts), "{command}");
+            assert!(allowed(Prework, command, &facts), "{command}");
         }
-        let reason = shell_reason(PREWORK, "gh issue comment 101 --body x", &facts).unwrap();
+        let reason = shell_reason(Prework, "gh issue comment 101 --body x", &facts).unwrap();
         assert!(reason.contains("only on the meta issue"), "{reason}");
         for command in [
             "gh issue comment 100 --edit-last --body x",
@@ -3377,16 +3451,16 @@ mod tests {
             "git push origin x",
             "cargo build",
         ] {
-            assert!(!allowed(PREWORK, command, &facts), "{command}");
+            assert!(!allowed(Prework, command, &facts), "{command}");
         }
         let reason =
-            shell_reason(PREWORK, "gh issue comment 100 --body x", &run(false, false)).unwrap();
+            shell_reason(Prework, "gh issue comment 100 --body x", &run(false, false)).unwrap();
         assert!(reason.contains("only on the meta issue"), "{reason}");
         let parallel = RunFacts {
             meta: Some("100".to_string()),
             ..run(true, false)
         };
-        assert!(!allowed(PREWORK, "git worktree add ../x", &parallel));
+        assert!(!allowed(Prework, "git worktree add ../x", &parallel));
     }
 
     /// The /grind-prework skill pipes the plan body from `printf '%s'` into
@@ -3409,7 +3483,7 @@ mod tests {
             "gh issue comment 100 -F - < plan-part-1.md",
             "gh issue comment 100 --body x 2>&1",
         ] {
-            assert!(allowed(PREWORK, command, &facts), "{command}");
+            assert!(allowed(Prework, command, &facts), "{command}");
         }
         for command in [
             elsewhere.as_str(),
@@ -3421,10 +3495,10 @@ mod tests {
             "printf '%s' a b",
             "./printf '%s' x",
         ] {
-            assert!(!allowed(PREWORK, command, &facts), "{command}");
+            assert!(!allowed(Prework, command, &facts), "{command}");
         }
         // Only prework may run printf at all.
-        assert!(!allowed(EDITOR, "printf '%s' x", &facts));
+        assert!(!allowed(Editor, "printf '%s' x", &facts));
     }
 
     /// #2468: in a multi-repository run each sister lane's prework posts on
@@ -3447,15 +3521,15 @@ mod tests {
             "gh issue comment 1361 --repo o/running-process --body-file - < p.md",
             "gh issue comment 2033 -R o/zccache --body x",
         ] {
-            assert!(allowed(PREWORK, command, &facts), "{command}");
+            assert!(allowed(Prework, command, &facts), "{command}");
         }
-        assert!(!allowed(PREWORK, "gh issue comment 999 --body x", &facts));
+        assert!(!allowed(Prework, "gh issue comment 999 --body x", &facts));
         let unmatched = RunFacts {
             lane_metas: lane_metas(&file),
             ..run(false, false)
         };
         assert!(allowed(
-            PREWORK,
+            Prework,
             "gh issue comment 1361 --body x",
             &unmatched
         ));
@@ -3465,10 +3539,10 @@ mod tests {
     #[test]
     fn prework_may_not_write_files() {
         let facts = run(false, false);
-        assert!(tool_reason(PREWORK, "Write", &facts).is_some());
-        assert!(tool_reason(PREWORK, "Edit", &facts).is_some());
-        assert!(tool_reason(PREWORK, "Read", &facts).is_none());
-        assert!(tool_reason(PREWORK, "AskUserQuestion", &facts).is_some());
+        assert!(tool_reason(Prework, "Write", &facts).is_some());
+        assert!(tool_reason(Prework, "Edit", &facts).is_some());
+        assert!(tool_reason(Prework, "Read", &facts).is_none());
+        assert!(tool_reason(Prework, "AskUserQuestion", &facts).is_some());
     }
 
     #[test]
@@ -3547,33 +3621,33 @@ mod tests {
     #[test]
     fn lander_merges_feature_pr_only_under_auto_with_merge_commit() {
         let auto = feature_run(FeatureMerge::Auto);
-        assert!(allowed(LANDER, "gh pr merge 9 --merge", &auto));
+        assert!(allowed(Lander, "gh pr merge 9 --merge", &auto));
         assert!(allowed(
-            LANDER,
+            Lander,
             "gh pr merge https://github.com/o/r/pull/9 --merge",
             &auto
         ));
-        assert!(!allowed(LANDER, "gh pr merge 9 --merge --admin", &auto));
-        assert!(!allowed(LANDER, "gh pr merge 9 --squash", &auto));
-        assert!(!allowed(LANDER, "gh pr merge 9 --rebase", &auto));
+        assert!(!allowed(Lander, "gh pr merge 9 --merge --admin", &auto));
+        assert!(!allowed(Lander, "gh pr merge 9 --squash", &auto));
+        assert!(!allowed(Lander, "gh pr merge 9 --rebase", &auto));
         for policy in [FeatureMerge::DecideLater, FeatureMerge::CommentOnly] {
-            let reason = shell_reason(LANDER, "gh pr merge 9 --merge", &feature_run(policy))
+            let reason = shell_reason(Lander, "gh pr merge 9 --merge", &feature_run(policy))
                 .expect("non-auto feature merge allowed");
             assert!(reason.contains(policy_name(policy)), "{reason}");
         }
         for policy in POLICIES {
             assert!(allowed(
-                LANDER,
+                Lander,
                 "gh pr merge 5 --merge",
                 &feature_run(policy)
             ));
             assert!(allowed(
-                LANDER,
+                Lander,
                 "gh pr merge 5 --squash",
                 &feature_run(policy)
             ));
             assert!(!allowed(
-                LANDER,
+                Lander,
                 "gh pr merge 5 --admin --squash",
                 &feature_run(policy)
             ));
@@ -3594,7 +3668,7 @@ mod tests {
             ]])
         );
         assert!(shell_reason(
-            LANDER,
+            Lander,
             "gh pr merge #9 --admin --merge",
             &feature_run(POLICIES[0])
         )
@@ -3605,7 +3679,7 @@ mod tests {
     fn feature_pr_admin_is_always_denied() {
         for policy in POLICIES {
             let reason = shell_reason(
-                LANDER,
+                Lander,
                 // Quoted: unquoted, `#9 …` is a shell comment (see
                 // `an_unquoted_hash_starts_a_comment_as_in_bash`).
                 "gh pr merge '#9' --admin --merge",
@@ -3619,25 +3693,25 @@ mod tests {
     #[test]
     fn lander_readies_feature_pr_only_under_auto() {
         assert!(allowed(
-            LANDER,
+            Lander,
             "gh pr ready 9",
             &feature_run(FeatureMerge::Auto)
         ));
         assert!(!allowed(
-            LANDER,
+            Lander,
             "gh pr ready 5",
             &feature_run(FeatureMerge::Auto)
         ));
         for policy in [FeatureMerge::DecideLater, FeatureMerge::CommentOnly] {
-            assert!(!allowed(LANDER, "gh pr ready 9", &feature_run(policy)));
+            assert!(!allowed(Lander, "gh pr ready 9", &feature_run(policy)));
         }
-        assert!(!allowed(LANDER, "gh pr ready 9", &run(true, false)));
+        assert!(!allowed(Lander, "gh pr ready 9", &run(true, false)));
     }
 
     #[test]
     fn grind_branches_are_not_deleted_while_feature_pr_open() {
         let facts = feature_run(FeatureMerge::Auto);
-        for role in [LANDER, INTEGRATOR] {
+        for role in [Lander, Integrator] {
             for command in [
                 "git branch -d grind/5-x",
                 "git branch -D grind/meta-100-r1",
@@ -3651,26 +3725,26 @@ mod tests {
             }
         }
         assert!(allowed(
-            INTEGRATOR,
+            Integrator,
             "git branch -D grind/5-x",
             &run(true, false)
         ));
-        assert!(allowed(INTEGRATOR, "git branch -D feat/x", &facts));
+        assert!(allowed(Integrator, "git branch -D feat/x", &facts));
         let api = "gh api -X DELETE repos/o/r/git/refs/heads/grind/5-x";
-        assert!(!allowed(INTEGRATOR, api, &facts));
-        assert!(allowed(INTEGRATOR, api, &run(true, false)));
+        assert!(!allowed(Integrator, api, &facts));
+        assert!(allowed(Integrator, api, &run(true, false)));
     }
 
     #[test]
     fn feature_pr_merge_must_name_the_merge_method() {
         let auto = feature_run(FeatureMerge::Auto);
-        let reason = shell_reason(LANDER, "gh pr merge 9", &auto).expect("bare merge allowed");
+        let reason = shell_reason(Lander, "gh pr merge 9", &auto).expect("bare merge allowed");
         assert!(reason.contains("--merge"), "{reason}");
-        assert!(allowed(LANDER, "gh pr merge 9 -m", &auto));
+        assert!(allowed(Lander, "gh pr merge 9 -m", &auto));
         // Goal PRs are not the feature PR: their method is the lander's call,
         // but --admin is always banned (#3163, DD-241).
-        assert!(allowed(LANDER, "gh pr merge 5 --squash", &auto));
-        assert!(!allowed(LANDER, "gh pr merge 5 --admin --squash", &auto));
+        assert!(allowed(Lander, "gh pr merge 5 --squash", &auto));
+        assert!(!allowed(Lander, "gh pr merge 5 --admin --squash", &auto));
     }
 
     #[test]
@@ -3678,44 +3752,44 @@ mod tests {
         let auto = feature_run(FeatureMerge::Auto);
         // A goal PR named by its head branch is not the feature PR.
         assert!(allowed(
-            LANDER,
+            Lander,
             "gh pr merge grind/goal-101 --squash",
             &auto
         ));
         assert!(!allowed(
-            LANDER,
+            Lander,
             "gh pr merge grind/goal-101 --admin --squash",
             &auto
         ));
         assert!(!allowed(
-            LANDER,
+            Lander,
             "gh pr merge grind/goal-101 --merge -d",
             &auto
         ));
         // The feature branch names the feature PR, with all its rules.
         assert!(allowed(
-            LANDER,
+            Lander,
             "gh pr merge grind/meta-100-r1 --merge",
             &auto
         ));
         assert!(!allowed(
-            LANDER,
+            Lander,
             "gh pr merge grind/meta-100-r1 --admin --merge",
             &auto
         ));
         assert!(!allowed(
-            LANDER,
+            Lander,
             "gh pr merge 'grind/meta-100-r1' --squash",
             &auto
         ));
         let later = feature_run(FeatureMerge::DecideLater);
         assert!(!allowed(
-            LANDER,
+            Lander,
             "gh pr merge grind/meta-100-r1 --merge",
             &later
         ));
         // No target at all still fails closed.
-        assert!(!allowed(LANDER, "gh pr merge --merge", &auto));
+        assert!(!allowed(Lander, "gh pr merge --merge", &auto));
     }
 
     #[test]
@@ -3727,8 +3801,8 @@ mod tests {
             "gh pr edit 9 --body 'Closes #100 Closes #102'",
             "gh pr edit https://github.com/o/r/pull/9 --body-file body.md",
         ] {
-            assert!(allowed(LANDER, command, &facts), "{command}");
-            assert!(!allowed(LANDER, command, &run(true, false)), "{command}");
+            assert!(allowed(Lander, command, &facts), "{command}");
+            assert!(!allowed(Lander, command, &run(true, false)), "{command}");
         }
         for command in [
             "gh label create grind:on-feature --force",
@@ -3744,7 +3818,7 @@ mod tests {
             "gh pr edit 9 --title x",
             "gh issue close 102",
         ] {
-            assert!(!allowed(LANDER, command, &facts), "{command}");
+            assert!(!allowed(Lander, command, &facts), "{command}");
         }
     }
 
@@ -3811,7 +3885,7 @@ mod tests {
     fn issue_1897_scoped_reads_and_quoted_plan_body_fit_role_caps() {
         let mut facts = run(false, false);
         facts.meta = Some("10".into());
-        for role in [PLANNER, PREWORK, LANDER, EDITOR, REVIEWER] {
+        for role in [Planner, Prework, Lander, Editor, Reviewer] {
             for command in [
                 "gh issue view 12 --comments --repo fork/project",
                 "gh -R fork/project issue view 12 --json comments",
@@ -3821,23 +3895,23 @@ mod tests {
             }
         }
         assert!(allowed(
-            PREWORK,
+            Prework,
             "printf '%s' 'plan (preserve these parentheses)' | gh issue comment 10 --repo fork/project --body-file -",
             &facts,
         ));
         assert!(!allowed(
-            PREWORK,
+            Prework,
             "printf '%s' 'plan' | gh issue comment 11 --repo fork/project --body-file -",
             &facts,
         ));
-        for role in [PLANNER, PREWORK, EDITOR, REVIEWER] {
+        for role in [Planner, Prework, Editor, Reviewer] {
             assert!(!allowed(
                 role,
                 "gh pr merge 34 --repo fork/project --squash",
                 &facts
             ));
         }
-        for role in [PLANNER, PREWORK, LANDER, EDITOR, REVIEWER] {
+        for role in [Planner, Prework, Lander, Editor, Reviewer] {
             assert!(!allowed(
                 role,
                 "gh issue close 12 --repo fork/project",
@@ -3856,7 +3930,7 @@ mod tests {
             "\"$CLUD_EXE\" tool run github/pr_merge.py -- 12 --repo o/r --match-head-commit abc",
             "\"$CLUD_EXE\" tool run github/pr_merge_watch.py 12",
         ] {
-            assert!(allowed(LANDER, command, &facts), "lander: {command}");
+            assert!(allowed(Lander, command, &facts), "lander: {command}");
         }
         for command in [
             "gh issue view 2415 --comments",
@@ -3868,7 +3942,7 @@ mod tests {
             "gh api repos/o/r/issues/2415 --jq .body",
             "gh api --paginate repos/o/r/issues/1/comments",
         ] {
-            assert!(allowed(PLANNER, command, &facts), "planner: {command}");
+            assert!(allowed(Planner, command, &facts), "planner: {command}");
         }
         for command in [
             "gh api -X POST repos/o/r/issues -f title=x",
@@ -3877,7 +3951,7 @@ mod tests {
             "gh api graphql -f query=x",
             "gh issue edit 1 --body x",
         ] {
-            assert!(!allowed(PLANNER, command, &facts), "planner: {command}");
+            assert!(!allowed(Planner, command, &facts), "planner: {command}");
         }
     }
 
@@ -3893,7 +3967,7 @@ mod tests {
             "stack_branches": ["grind/r1/1"]
         }));
         let feat = feature_run(FeatureMerge::Auto);
-        for role in [WORKER, CHAPERONE, LANDER, INTEGRATOR] {
+        for role in [Worker, Chaperone, Lander, Integrator] {
             for facts in [&plain, &feat] {
                 for cmd in [
                     "gh pr merge 5 --admin --merge --repo o/r",
@@ -3911,7 +3985,7 @@ mod tests {
             "gh pr create --draft --base main --title t --body b",
             "clud grind-facts stack --checkout /repo --draft 101 --branch grind/r1/1",
         ] {
-            assert!(allowed(WORKER, cmd, &plain), "worker should allow: {cmd}");
+            assert!(allowed(Worker, cmd, &plain), "worker should allow: {cmd}");
         }
         for cmd in [
             "gh pr merge 5 --squash --match-head-commit abc",
@@ -3924,7 +3998,7 @@ mod tests {
             "git push -fu origin feat/x",
             "git push origin +feat/x",
         ] {
-            assert!(!allowed(WORKER, cmd, &plain), "worker must deny: {cmd}");
+            assert!(!allowed(Worker, cmd, &plain), "worker must deny: {cmd}");
         }
         for cmd in [
             "gh pr ready 101 --repo o/r",
@@ -3937,7 +4011,7 @@ mod tests {
             "clud grind reconcile",
         ] {
             assert!(
-                allowed(CHAPERONE, cmd, &plain),
+                allowed(Chaperone, cmd, &plain),
                 "chaperone should allow: {cmd}"
             );
         }
@@ -3953,7 +4027,7 @@ mod tests {
             "git push -fu origin grind/r1/1",
         ] {
             assert!(
-                !allowed(CHAPERONE, cmd, &plain),
+                !allowed(Chaperone, cmd, &plain),
                 "chaperone must deny: {cmd}"
             );
         }

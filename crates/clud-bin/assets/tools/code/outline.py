@@ -57,9 +57,6 @@ if TYPE_CHECKING:
     from tree_sitter import Language, Node
 
 
-KindTag = NewType("KindTag", str)
-
-
 class OutlineKind(Enum):
     FN = "fn"
     TEST = "test"
@@ -87,8 +84,8 @@ class OutlineKind(Enum):
     H6 = "h6"
 
     # stringly: edge
-    def to_wire(self) -> KindTag:
-        return KindTag(self.value)
+    def to_wire(self) -> str:
+        return self.value
 
     # stringly: edge
     @classmethod
@@ -99,7 +96,7 @@ class OutlineKind(Enum):
 class ItemWire(TypedDict):
     """One item of the ``outline --json`` output."""
 
-    kind: KindTag
+    kind: str
     name: str
     start: int
     end: int

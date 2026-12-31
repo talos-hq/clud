@@ -62,17 +62,6 @@ class ToolError(Exception):
         }
 
 
-def check_backend(backend: str, tool: str) -> ToolError | None:
-    if backend in BACKENDS:
-        return None
-    return ToolError(
-        "invalid_backend",
-        f"unknown backend '{backend}' (expected claude, codex, or antigravity)",
-        f'Call {tool} again with backend="claude", backend="codex", or backend="antigravity".',
-        list(BACKENDS),
-    )
-
-
 def check_prompt(prompt: str, tool: str) -> ToolError | None:
     if prompt and prompt.strip():
         return None
@@ -81,6 +70,23 @@ def check_prompt(prompt: str, tool: str) -> ToolError | None:
         "prompt must not be empty: `prompt` is required",
         f'Pass the task text, e.g. {tool}(prompt="Summarize README.md", backend="claude").',
     )
+
+
+def parse_launch_backend(backend: str, prompt: str, tool: str) -> Backend:
+    """The harness a tool call names; raises :class:`ToolError` when the call names none.
+
+    A missing prompt is reported first: it is the more basic mistake.
+    """
+    raise_first(check_prompt(prompt, tool))
+    try:
+        return Backend.from_wire(backend)
+    except ValueError:
+        raise ToolError(
+            "invalid_backend",
+            f"unknown backend '{backend}' (expected claude, codex, or antigravity)",
+            f'Call {tool} again with backend="claude", backend="codex", or backend="antigravity".',
+            list(BACKENDS),
+        ) from None
 
 
 def check_goal_length(prompt: str) -> ToolError | None:
@@ -232,3 +238,9 @@ def first_error(*checks: ToolError | None) -> ToolError | None:
         if check is not None:
             return check
     return None
+
+
+def raise_first(*checks: ToolError | None) -> None:
+    rejected = first_error(*checks)
+    if rejected is not None:
+        raise rejected

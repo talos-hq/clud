@@ -19,10 +19,10 @@ def test_partition_runs_isolates_reaper_and_schedules_largest_non_terminal_first
     runs = plan.split_runs(names)
     partitioned = plan.partition_runs(runs)
     concurrent, serial = partitioned.concurrent, partitioned.serial
-    assert [r.category for r in serial] == ["reaper"]
-    assert all(r.category != "reaper" for r in concurrent)
+    assert [r.module for r in serial] == ["reaper"]
+    assert all(r.module != "reaper" for r in concurrent)
     # Non-terminal batches (largest first: cli with 3 tests) precede per-test PTY runs.
-    assert concurrent[0].category == "cli"
+    assert concurrent[0].module == "cli"
     assert not concurrent[0].terminal
     first_pty = next(i for i, r in enumerate(concurrent) if r.terminal)
     assert all(not r.terminal for r in concurrent[:first_pty])
@@ -63,7 +63,7 @@ def test_run_split_harness_partitions_concurrent_then_serial_on_posix(
         *,
         buffered: bool,
     ) -> str | None:
-        events.append(_DispatchEvent(category=run.category, buffered=buffered))
+        events.append(_DispatchEvent(category=run.module, buffered=buffered))
         return None
 
     monkeypatch.setattr(run_bundle, "_run_split_entry", fake_entry)

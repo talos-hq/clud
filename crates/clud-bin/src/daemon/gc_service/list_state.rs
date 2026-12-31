@@ -100,7 +100,7 @@ impl SpareReasons {
     pub(super) fn repo_reclaim_spared(&mut self, path: &str, reason: String) {
         if let Some(row) = self.repo_worktrees.iter_mut().find(|row| row.path == path) {
             row.verdict.state = super::repo_worktree::RepoWorktreeState::Pinned;
-            row.verdict.reason = reason;
+            row.verdict.reason = reason.into();
         }
     }
 

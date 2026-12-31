@@ -19,11 +19,12 @@ use serde_json::Value;
 
 use crate::args::{Args, Command, ResurrectSubcommand};
 use crate::backend::{
-    Backend, HarnessSelection, ModelProvider, ProviderName, ResolvedLaunchTarget,
+    Backend, HarnessName, HarnessSelection, ModelProvider, ProviderName, ResolvedLaunchTarget,
 };
 use crate::gc::{
     default_data_db_path, GcError, Registry, TerminalHint, TerminalSessionBinding, ENV_DATA_DB,
 };
+use crate::hook_event::HookEvent;
 use crate::session_history::index::canonical_cwd;
 
 /// Environment variable carrying the active terminal's resurrect token into
@@ -143,7 +144,7 @@ pub fn update_conversation(
     token: &str,
     conversation_id: &str,
     cwd: Option<&str>,
-    harness: Option<&str>,
+    harness: Option<&HarnessName>,
     title: Option<&str>,
 ) -> Result<bool, GcError> {
     update_conversation_with_timeouts(
@@ -166,7 +167,7 @@ fn update_conversation_with_timeouts(
     token: &str,
     conversation_id: &str,
     cwd: Option<&str>,
-    harness: Option<&str>,
+    harness: Option<&HarnessName>,
     title: Option<&str>,
     ipc_timeout: Duration,
     lock_timeout: Duration,
@@ -336,7 +337,7 @@ fn args_has_explicit_harness_or_provider(args: &Args) -> bool {
 /// unrecognized install layout never drops a valid resume), and `false` only
 /// when the harness's known store root exists and does not contain `conv_id`.
 #[must_use]
-pub fn default_conversation_exists(harness: &str, conv_id: &str, cwd: &Path) -> bool {
+pub fn default_conversation_exists(harness: &HarnessName, conv_id: &str, cwd: &Path) -> bool {
     let Some(home) = crate::home::user_home() else {
         return true;
     };
@@ -415,7 +416,7 @@ fn codex_session_file_exists(dir: &Path, conv_id: &str, depth: usize) -> bool {
 #[cfg(test)]
 pub(crate) fn conversation_exists_under(
     home: &Path,
-    harness: &str,
+    harness: &HarnessName,
     conv_id: &str,
     cwd: &Path,
 ) -> bool {
@@ -425,22 +426,22 @@ pub(crate) fn conversation_exists_under(
 pub(crate) fn conversation_exists_under_with_codex_home(
     home: &Path,
     codex_home_env: Option<&std::ffi::OsStr>,
-    harness: &str,
+    harness: &HarnessName,
     conv_id: &str,
     cwd: &Path,
 ) -> bool {
     if !is_safe_conversation_id(conv_id) {
         return false;
     }
-    match harness.trim().to_ascii_lowercase().as_str() {
-        "antigravity" | "agy" => {
+    match HarnessName::from(harness.wire().trim().to_ascii_lowercase()) {
+        HarnessName::Antigravity | HarnessName::Agy => {
             let brain = home.join(".gemini").join("antigravity-cli").join("brain");
             if !brain.is_dir() {
                 return true;
             }
             brain.join(conv_id).is_dir()
         }
-        "claude" => {
+        HarnessName::Claude => {
             // Check session-history index first if present, then Claude's project dirs.
             let claude_dir = crate::session_history::import::claude_config_dir(home);
             let projects = claude_dir.join("projects");
@@ -459,7 +460,7 @@ pub(crate) fn conversation_exists_under_with_codex_home(
             }
             false
         }
-        "codex" => {
+        HarnessName::Codex => {
             let sessions = crate::home::codex_home_dir_with(home, codex_home_env).join("sessions");
             if !sessions.is_dir() {
                 return true;
@@ -475,7 +476,7 @@ pub(crate) fn conversation_exists_under_with_codex_home(
 pub fn apply_binding_to_args(
     args: &mut Args,
     binding: &TerminalSessionBinding,
-    conversation_exists: impl Fn(&str, &str, &Path) -> bool,
+    conversation_exists: impl Fn(&HarnessName, &str, &Path) -> bool,
 ) -> AppliedResurrect {
     let parsed_harness = parse_harness(binding.harness.wire());
     let caller_harness = explicit_harness_from_args(args);
@@ -526,7 +527,7 @@ pub fn apply_binding_to_args(
             .map(str::trim)
             .filter(|id| !id.is_empty())
         {
-            if conversation_exists(binding.harness.wire(), cid, cwd_path) {
+            if conversation_exists(&binding.harness, cid, cwd_path) {
                 args.resume = Some(Some(cid.to_string()));
                 restored_conversation_id = Some(cid.to_string());
             } else {
@@ -726,7 +727,9 @@ fn looks_like_codex_transcript_path(path: &str) -> bool {
 /// Extract `(conversation_id, cwd, harness)` from a raw JSON hook payload
 /// emitted by Antigravity, Claude, or Codex.
 #[must_use]
-pub fn extract_hook_binding(raw_json: &str) -> Option<(String, Option<String>, Option<String>)> {
+pub fn extract_hook_binding(
+    raw_json: &str,
+) -> Option<(String, Option<String>, Option<HarnessName>)> {
     extract_hook_binding_with_env(raw_json, None)
 }
 
@@ -736,7 +739,7 @@ pub fn extract_hook_binding(raw_json: &str) -> Option<(String, Option<String>, O
 pub fn extract_hook_binding_with_env(
     raw_json: &str,
     codex_thread_env: Option<&str>,
-) -> Option<(String, Option<String>, Option<String>)> {
+) -> Option<(String, Option<String>, Option<HarnessName>)> {
     let value: Value = serde_json::from_str(raw_json).ok()?;
     let object = value.as_object()?;
     let codex_env_id = codex_thread_env.map(str::trim).filter(|id| !id.is_empty());
@@ -781,14 +784,14 @@ pub fn extract_hook_binding_with_env(
     let harness = if crate::antigravity_cli::hooks::is_antigravity_payload(&value)
         || object.contains_key("conversationId")
     {
-        Some("antigravity".to_string())
+        Some(HarnessName::Antigravity)
     } else if object.contains_key("thread_id")
         || object.contains_key("threadId")
         || has_codex_turn_id
         || has_codex_transcript
         || codex_env_id == Some(conversation_id.as_str())
     {
-        Some("codex".to_string())
+        Some(HarnessName::Codex)
     } else {
         None
     };
@@ -799,7 +802,7 @@ pub fn extract_hook_binding_with_env(
 /// Best-effort hook observer called by `clud-cmd-scan` (`PreInvocation`,
 /// `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`). Never blocks or
 /// fails the hook.
-pub fn observe_hook(_event: &str, raw_json: &str) {
+pub fn observe_hook(_event: &HookEvent, raw_json: &str) {
     let Some(token) = non_empty_env(ENV_RESURRECT_TOKEN) else {
         return;
     };
@@ -816,7 +819,7 @@ pub fn observe_hook(_event: &str, raw_json: &str) {
         &token,
         &conversation_id,
         cwd.as_deref(),
-        harness.as_deref(),
+        harness.as_ref(),
         None,
         crate::daemon::RESURRECT_HOOK_IPC_TIMEOUT,
         HOOK_DIRECT_LOCK_TIMEOUT,
@@ -848,7 +851,7 @@ pub fn observe_codex_thread(
         token,
         thread_id,
         canonical.as_deref(),
-        Some("codex"),
+        Some(&HarnessName::Codex),
         None,
         crate::daemon::RESURRECT_HOOK_IPC_TIMEOUT,
         HOOK_DIRECT_LOCK_TIMEOUT,
@@ -871,7 +874,7 @@ pub fn observe_session_hook(state_dir: &Path, cwd: &str, session_id: &str, title
         &token,
         session_id,
         Some(&canonical),
-        Some("claude"),
+        Some(&HarnessName::Claude),
         title,
         crate::daemon::RESURRECT_HOOK_IPC_TIMEOUT,
         HOOK_DIRECT_LOCK_TIMEOUT,

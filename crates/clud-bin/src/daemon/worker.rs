@@ -291,7 +291,7 @@ fn start_worker_session_with_board(
         state_dir,
         &board_identity,
         spec.plan.cwd.as_deref(),
-        spec.plan.backend.executable_name(),
+        &crate::backend::HarnessName::from(spec.plan.backend.executable_name()),
     );
     let board_lease = board_presence.handle();
     let launch_runtime = start_worker_runtime(
