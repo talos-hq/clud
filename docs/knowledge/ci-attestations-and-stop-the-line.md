@@ -53,6 +53,15 @@ testing the packages we distribute.
   before stapling. For the install gate require an unrelated, hash-pinned
   binary to be rejected offline and accepted online. The hosted rehearsal
   deliberately primes the candidate ticket between those checks.
+- [2.8.96](https://github.com/talos-hq/clud/actions/runs/52947842521/job/163970440978)
+  passed both Mac controls after a targeted zero-step provisioning retry.
+  The installer catalog job then failed at collection because the clean
+  Python 3.11 runner lacked PyYAML. The project environment had hidden the
+  dependency. Before release, copy the `catalog-unit` test paths from
+  `installer-check.yml` and run them with only its dependencies in
+  `uv run --isolated --no-project --python 3.11 --with pytest==9.0.3 --with running-process==4.10.1 --with PyYAML==6.0.3 python -m pytest -q`.
+  After public asset verification, use [immutable recovery](../architecture/ci.md)
+  for acceptance-only fixes. Keep the tag, original run and artifact identities.
 - Checking only the job that failed first left later packaging gates untested.
   A second blind spot was checking DWARF alone. The macOS ARM wheel still
   held 209,072 local symbols alongside its separate dSYM.
