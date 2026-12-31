@@ -22,7 +22,7 @@ immutable-tag recovery belong to `clud-tag-release`.
    run the inexpensive release tests first.
 
    ```bash
-   .venv/bin/python -m pytest -q tests/test_check_wheel_size.py tests/test_symbols.py tests/test_sign_macos_release.py tests/test_check_windows_wheel.py tests/test_rel_009_pkg_007_rel_002_004.py tests/test_ci_xbuild.py tests/test_run_bundle_exit.py tests/test_unit_shards.py
+   .venv/bin/python -m pytest -q tests/test_check_wheel_size.py tests/test_symbols.py tests/test_macos_package.py tests/test_sign_macos_release.py tests/test_check_windows_wheel.py tests/test_rel_009_pkg_007_rel_002_004.py tests/test_ci_xbuild.py tests/test_run_bundle_exit.py tests/test_unit_shards.py
    ```
 
 3. Run `.venv/bin/python -m ci.release_payload` once on that candidate.
@@ -54,6 +54,10 @@ run. Never use one as a diagnostic probe.
   Preserve signed bytes. Strip before signing.
 - **Test collection** — Inspect failure XML and reproduce the filesystem
   boundary with fixtures. Run sibling tests that use the same mechanism.
+- **Offline Gatekeeper** — For changes to the macOS installer gate, check
+  the hosted macOS unit job's rehearsal of the pinned reference DMG before
+  merging. It must reject the bare control and install the stapled helper.
+  Never run the ticket service block on a workstation.
 - **External gate** — Record the exact job URL and missing evidence. If an
   external prerequisite blocks verification, report it and stop before
   another dispatch. Never bypass a publication or acceptance gate.

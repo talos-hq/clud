@@ -40,6 +40,12 @@ testing the packages we distribute.
   same bytes. The host regression `attach_during_log_write_receives_each_chunk_once`
   forces that interleaving without timing assumptions. Keep the single-record
   assertion in the native integration test.
+- [2.8.94](https://github.com/talos-hq/clud/actions/runs/52911331235/job/163831663355)
+  passed notarization but the bare binary also passed offline. The same Mac
+  had already assessed the DMG online. The log cannot distinguish a warm
+  ticket from a network lookup. Run the negative control first, disable
+  assessment caching, then test the stapled image and app offline before
+  checking online. Rehearse on a hosted Mac using pinned 2.8.86 assets.
 - Checking only the job that failed first left later packaging gates untested.
   A second blind spot was checking DWARF alone. The macOS ARM wheel still
   held 209,072 local symbols alongside its separate dSYM.
