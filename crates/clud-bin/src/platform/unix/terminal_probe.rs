@@ -94,15 +94,15 @@ impl QuietTerminal {
 
 impl Drop for QuietTerminal {
     fn drop(&mut self) {
-        let action = if self.answered {
-            libc::TCSANOW
-        } else {
-            libc::TCSAFLUSH
-        };
+        // Not `TCSAFLUSH`: it first waits for our output to be read, which on
+        // macOS never ends when the far end of the terminal has stalled.
         // SAFETY: `ask_on` keeps the terminal open for longer than this guard,
         // and `original` came from a successful `tcgetattr` on it.
         unsafe {
-            libc::tcsetattr(self.fd, action, &self.original);
+            if !self.answered {
+                libc::tcflush(self.fd, libc::TCIFLUSH);
+            }
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
         }
     }
 }
@@ -163,13 +163,19 @@ mod tests {
         assert_eq!(&shown, b"next", "the reply was echoed");
     }
 
+    /// The far end reads nothing until the probe is over, so this hangs on
+    /// macOS if restoring the mode waits for the query to be read.
     #[test]
     fn a_silent_terminal_is_given_up_on_and_restored() {
-        let (_master, slave) = open_pty();
+        let (mut master, slave) = open_pty();
         let tty = slave.try_clone().unwrap();
         let answer = ask_on(tty, b"\x1b[c", Duration::from_millis(50), |_| true);
         assert_eq!(answer.as_deref(), Some(&b""[..]));
         assert!(echoes(&slave));
+        // Closing a terminal with unread output can wait too.
+        let mut query = [0_u8; 3];
+        master.read_exact(&mut query).unwrap();
+        assert_eq!(&query, b"\x1b[c");
     }
 
     #[test]
