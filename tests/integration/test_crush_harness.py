@@ -85,25 +85,19 @@ def test_headless_prompt_runs_crush_run_with_the_prompt_after_double_dash(
     assert record["argv"] == ["run", "--yolo", "--", "-hello"]
 
 
-def test_native_passthrough_sits_before_the_prompt_separator(
-    clud_binary: Path, crush_env
-) -> None:
+def test_native_passthrough_sits_before_the_prompt_separator(clud_binary: Path, crush_env) -> None:
     result = _run(clud_binary, crush_env, "-p", "hi", "--", "--native-flag")
     assert result.returncode == 0, result.stdout + result.stderr
     record = json.loads(Path(crush_env["CRUSH_RECORD"]).read_text(encoding="utf-8"))
     assert record["argv"] == ["run", "--yolo", "--native-flag", "--", "hi"]
 
 
-def test_dry_run_without_crush_on_path_downloads_nothing(
-    clud_binary: Path, crush_env
-) -> None:
+def test_dry_run_without_crush_on_path_downloads_nothing(clud_binary: Path, crush_env) -> None:
     # Keep the fake out of PATH: a dry run must name the bare `crush` and
     # must not fetch, unpack or create anything under the managed harness dir.
     env = dict(crush_env)
     env["PATH"] = os.pathsep.join(
-        entry
-        for entry in env["PATH"].split(os.pathsep)
-        if Path(entry, "crush").exists() is False
+        entry for entry in env["PATH"].split(os.pathsep) if Path(entry, "crush").exists() is False
     )
     result = _run(clud_binary, env, "--dry-run", "-p", "hi")
     assert result.returncode == 0, result.stdout + result.stderr
