@@ -396,6 +396,9 @@ class MergeFollow:
     required: set[str] | None = None
     required_read: bool = False
     api_failures: int = 0
+    # A run of transient read failures: when it began and how many so far.
+    outage_started: float | None = None
+    outage_polls: int = 0
     last_queue: QueuePosition | None = None
     unmergeable_polls: int = 0
     removal_candidate: RemovalCandidate | None = None
@@ -966,17 +969,99 @@ _UNTIL_MERGED_LABELS = {
     EXIT_UNMERGEABLE: "UNMERGEABLE",
 }
 
+# The 2026-12-31 outage failed every read for over ten minutes, so the watch
+# must outlast that; a poll count cannot say how long GitHub has been away.
+TRANSIENT_OUTAGE_LIMIT_SEC = 1800.0
+
+TRANSIENT_BACKOFF_BASE_SEC = 5.0
+
+TRANSIENT_BACKOFF_MAX_SEC = 120.0
+
+class ReadFailure(Enum):
+    TRANSIENT = "transient"
+    PERMANENT = "permanent"
+    UNKNOWN = "unknown"
+
+_TRANSIENT_ERROR = re.compile(
+    r"timed out after|timeout|timed out|error connecting to|dial tcp|no such host"
+    r"|could not resolve host|connection (?:reset|refused|closed)|network is unreachable"
+    r"|no route to host|unexpected eof|broken pipe|rate limit|abuse detection"
+    r"|http 5\d\d|http 429",
+    re.I,
+)
+
+_PERMANENT_ERROR = re.compile(
+    r"bad credentials|gh auth login|could not resolve to an? |not accessible by"
+    r"|required scopes|http 40[134]",
+    re.I,
+)
+
+def classify_read_failure(error: str) -> ReadFailure:
+    """Whether a failed gh read can heal by waiting. Transient is judged
+    first: GitHub sends its rate limits as HTTP 403."""
+    if _TRANSIENT_ERROR.search(error):
+        return ReadFailure.TRANSIENT
+    if _PERMANENT_ERROR.search(error):
+        return ReadFailure.PERMANENT
+    return ReadFailure.UNKNOWN
+
+def _last_line(error: str) -> str:
+    """The end of gh's error; a timeout message starts with the whole query."""
+    return error.strip().rpartition("\n")[2][-200:]
+
+def _transient_delay(error: str, polls: int) -> float:
+    if _w().is_secondary_rate_limit(error):
+        return _w().rate_limit_delay(error, polls)
+    return min(TRANSIENT_BACKOFF_BASE_SEC * 2 ** min(polls - 1, 10), TRANSIENT_BACKOFF_MAX_SEC)
+
+def _note_outage(error: str, seen: MergeFollow, started: float, log: WatchLog | None) -> None:
+    """Count one transient failure; exits once the outage has lasted too long."""
+    if seen.outage_started is None:
+        seen.outage_started = started
+    seen.outage_polls += 1
+    outage = time.monotonic() - seen.outage_started
+    if outage >= TRANSIENT_OUTAGE_LIMIT_SEC:
+        _w()._exit_unreachable(f"merge queue state unreadable for {outage:.0f}s", log)
+    print(
+        f"NOTE  merge queue state unreadable for {outage:.0f}s "
+        f"({_last_line(error)}); retrying",
+        file=sys.stderr,
+        flush=True,
+    )
+    if log:
+        log.emit(
+            "api_degraded",
+            source="merge_queue",
+            reason="fetch_failed",
+            detail=error[-200:],
+            consecutive=seen.outage_polls,
+        )
+
 def _read_queue(repo: str, pr: int, seen: MergeFollow, log: WatchLog | None) -> QueueState | None:
-    """One queue read; None on an unreadable poll (exits after too many)."""
+    """One queue read; None on an unreadable poll. Exits at once on a permanent
+    error, and on any other once it has lasted too long."""
+    started = time.monotonic()
+    # Judge this read by its own error, never by an older call's.
+    _w().LAST_GH_ERROR = ""
     q = _w().fetch_queue_state(repo, pr)
     if q is None:
-        seen.api_failures += 1
         seen.unmergeable_polls = 0
         seen.removal_candidate = None
-        if seen.api_failures >= _w().MAX_CONSECUTIVE_API_FAILURES:
+        error = _w().LAST_GH_ERROR
+        failure = classify_read_failure(error)
+        if failure is ReadFailure.TRANSIENT:
+            _note_outage(error, seen, started, log)
+            return None
+        seen.outage_started, seen.outage_polls = None, 0
+        seen.api_failures += 1
+        if (
+            failure is ReadFailure.PERMANENT
+            or seen.api_failures >= _w().MAX_CONSECUTIVE_API_FAILURES
+        ):
             _w()._exit_unreachable("merge queue state unreadable", log)
         return None
     seen.api_failures = 0
+    seen.outage_started, seen.outage_polls = None, 0
     seen.polls += 1
     return q
 
@@ -1029,9 +1114,20 @@ def follow_merge(pr: int, repo: str | None, log: WatchLog | None) -> int:
                 print(f"MERGED-AT  #{pr} {_w().fetch_merged_at(repo, pr) or 'unknown'}")
                 after_merge_branch(repo, pr)
             _w()._finish_exit(code, why.split(":")[0], log)
+        if seen.outage_polls:
+            # From now, not from the poll's start: a 30 s timeout has already
+            # used up the interval, and retrying at once is no backoff.
+            delay = _transient_delay(_w().LAST_GH_ERROR, seen.outage_polls)
+            time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+            continue
         wait_interval = min(interval, max(0.0, deadline - started))
         _w()._sleep_remaining_interval(started, wait_interval)
-    if seen.enqueued and seen.last_queue is None:
+    if seen.outage_polls:
+        print(
+            f"TIMEOUT  #{pr} merge state unknown; GitHub unreadable for the last "
+            f"{seen.outage_polls} polls: {_last_line(_w().LAST_GH_ERROR)}"
+        )
+    elif seen.enqueued and seen.last_queue is None:
         print(f"TIMEOUT  #{pr} queue state unconfirmed; merge or removal not established")
     else:
         print(f"TIMEOUT  #{pr} not merged yet (queued={seen.enqueued})")
