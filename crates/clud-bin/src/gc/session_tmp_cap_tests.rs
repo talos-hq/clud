@@ -363,3 +363,132 @@ fn foreign_uid_only_skips_report_warning_and_exit_zero() {
     report.liveness_unavailable = Some("signals unavailable");
     assert_eq!(report.exit_code(), 1);
 }
+
+#[test]
+fn an_idle_unit_holding_a_mode_000_directory_is_reclaimed() {
+    if !crate::platform::host::UNIX {
+        return;
+    }
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let now = SystemTime::now();
+    let unit = session(tmp.path(), "claude-1/p/sess", 2 * KIB, hours(30), now);
+    let sealed = unit.join("work");
+    fs::create_dir_all(&sealed).unwrap();
+    for path in [&sealed, &unit] {
+        set_mtime(path, now - hours(30));
+    }
+    crate::platform::gc_test_fs::set_mode(&sealed, 0o000).unwrap();
+    let report = enforce_cap_at(tmp.path(), KIB, now, false, LiveSignals::nothing_live);
+    let _ = crate::platform::gc_test_fs::set_mode(&sealed, 0o700);
+    assert_eq!(report.evicted, 1, "{report:?}");
+    assert!(!unit.exists());
+}
+
+#[test]
+fn a_fresh_file_hidden_in_a_mode_000_directory_keeps_the_unit() {
+    if !crate::platform::host::UNIX {
+        return;
+    }
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let now = SystemTime::now();
+    let unit = session(tmp.path(), "claude-1/p/sess", 2 * KIB, hours(30), now);
+    let sealed = unit.join("work");
+    fs::create_dir_all(&sealed).unwrap();
+    fs::write(sealed.join("fresh"), "just written").unwrap();
+    for path in [&sealed, &unit] {
+        set_mtime(path, now - hours(30));
+    }
+    crate::platform::gc_test_fs::set_mode(&sealed, 0o000).unwrap();
+    let report = enforce_cap_at(tmp.path(), KIB, now, false, LiveSignals::nothing_live);
+    let _ = crate::platform::gc_test_fs::set_mode(&sealed, 0o700);
+    assert_eq!(report.evicted, 0, "{report:?}");
+    assert!(sealed.join("fresh").exists());
+}
+
+#[test]
+fn a_live_or_tracked_unit_with_a_mode_000_directory_is_never_touched() {
+    if !crate::platform::host::UNIX {
+        return;
+    }
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let now = SystemTime::now();
+    let unit = session(tmp.path(), "claude-1/p/sess-9", 2 * KIB, hours(30), now);
+    let sealed = unit.join("work");
+    fs::create_dir_all(&sealed).unwrap();
+    for path in [&sealed, &unit] {
+        set_mtime(path, now - hours(30));
+    }
+    crate::platform::gc_test_fs::set_mode(&sealed, 0o000).unwrap();
+    for live in [
+        LiveSignals::new(Some(vec![unit.clone()]), Some(Default::default())),
+        LiveSignals::new(
+            Some(Vec::new()),
+            Some(["sess-9".to_string()].into_iter().collect()),
+        ),
+    ] {
+        let report = enforce_cap_at(tmp.path(), KIB, now, false, || live);
+        assert_eq!(report.evicted, 0, "{report:?}");
+        assert!(unit.join("data").exists());
+        assert!(fs::read_dir(&sealed).is_err(), "live unit was chmodded");
+    }
+    crate::platform::gc_test_fs::set_mode(&sealed, 0o700).unwrap();
+}
+
+#[test]
+fn an_uninspectable_sudo_process_does_not_block_eviction() {
+    use super::super::session_tmp_live::{paths_from_facts, ProcFacts};
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let now = SystemTime::now();
+    let unit = session(tmp.path(), "claude-1/p/sess", 2 * KIB, hours(30), now);
+    let shell = ProcFacts {
+        cwd: Some(PathBuf::from("/somewhere/else")),
+        environ: vec!["A=b".into()],
+        same_user: true,
+        ..Default::default()
+    };
+    // Real uid ours, effective uid root: cwd and environ are unreadable.
+    let sudo = ProcFacts {
+        cmd: vec!["sudo".into(), "true".into()],
+        same_user: true,
+        setuid_root_child: true,
+        ..Default::default()
+    };
+    let paths = paths_from_facts(&shell, &[shell.clone(), sudo]);
+    let live = LiveSignals::new(paths, Some(Default::default()));
+    let report = enforce_cap_at(tmp.path(), KIB, now, false, || live);
+    assert_eq!(report.evicted, 1, "{report:?}");
+    assert!(!unit.exists());
+}
+
+#[test]
+fn opening_sealed_directories_never_follows_a_symlink() {
+    if !crate::platform::host::UNIX {
+        return;
+    }
+    let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let root = tmp.path().join("managed");
+    let outside = tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let now = SystemTime::now();
+    let unit = session(&root, "claude-1/p/sess", 2 * KIB, hours(30), now);
+    let sealed = unit.join("work");
+    fs::create_dir_all(&sealed).unwrap();
+    let link = unit.join("link");
+    crate::platform::gc_test_fs::symlink(&outside, &link).unwrap();
+    filetime::set_symlink_file_times(
+        &link,
+        filetime::FileTime::from_system_time(now - hours(30)),
+        filetime::FileTime::from_system_time(now - hours(30)),
+    )
+    .unwrap();
+    for path in [&sealed, &unit] {
+        set_mtime(path, now - hours(30));
+    }
+    crate::platform::gc_test_fs::set_mode(&sealed, 0o000).unwrap();
+    crate::platform::gc_test_fs::set_mode(&outside, 0o000).unwrap();
+    let report = enforce_cap_at(&root, KIB, now, false, LiveSignals::nothing_live);
+    let still_sealed = fs::read_dir(&outside).is_err();
+    crate::platform::gc_test_fs::set_mode(&outside, 0o700).unwrap();
+    assert_eq!(report.evicted, 1, "{report:?}");
+    assert!(still_sealed, "the link target was chmodded");
+}

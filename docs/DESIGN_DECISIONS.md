@@ -9725,3 +9725,32 @@ full CI run the native suites, and publication requires the latter.
 **Cost:** A Windows-only runtime regression can now reach `main`. It is found
 by the next nightly run (reported on the `ci-nightly-failure` issue) and blocks
 the next release.
+
+## DD-262: a permission refusal is neither proof of use nor a reason to retry
+
+**Context:** DD-194 counts an unreadable walk as live, so one mode-000
+directory (overlayfs `work`) kept a session unit forever, reported as "written
+within 6 h". A `sudo` running during the census has our real uid but a hidden
+cwd and environ, so with `ptrace_scope` 0 it blocked every eviction. Trees
+holding another user's files were retried and audited on every tick.
+
+**Decision:** amends DD-194.
+
+- Eviction only: a permission-denied entry *below* a unit contributes its
+  parent directory's mtime instead of voiding the walk. Once no process and no
+  session points at the unit, directories we own are opened (links are never
+  followed) and it is measured again. Budget exhaustion and other errors still
+  count as live, as does every unreadable path for live-unit trimming (DD-249).
+- A setuid-root process with our real uid, reached from a readable process of
+  ours through only such processes, does not void the census. Its command
+  line stays readable and is still a reference. Every other unreadable
+  same-user process still fails it closed, after one rescan.
+- A refused removal waits one hour, doubling to a day
+  (`gc-delete-backoff.json`). `gc list` names the tree and the `chown` that
+  fixes it. A manual `gc purge` retries at once.
+
+**Residual risk:** a file written inside a directory another user owns and we
+cannot read is not seen, and neither is a cwd that only the `sudo` process
+holds. Root processes were already invisible to the census.
+
+**Not changed:** the age sweep still skips such subtrees (DD-196).

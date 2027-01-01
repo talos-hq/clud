@@ -16,6 +16,10 @@ impl ScanContext {
         false
     }
 
+    pub fn is_setuid_root_child(&self, _pid: u32) -> bool {
+        false
+    }
+
     pub fn is_foreign_namespace(&self, _pid: u32) -> bool {
         false
     }

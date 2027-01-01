@@ -21,8 +21,8 @@
 //! mtime alone is not liveness: a session idle through a long CI wait or
 //! overnight writes nothing yet expects its scratch. A unit is therefore
 //! evicted only when *all* of these hold: its newest mtime anywhere beneath it
-//! is at least [`MIN_IDLE`] old (an unreadable or oversized walk counts as
-//! live), no running process has a cwd or scratch-env path inside it, and no
+//! is at least [`MIN_IDLE`] old (a failed or oversized walk counts as
+//! live; a permission-denied subdirectory counts by its own mtime, DD-262), no running process has a cwd or scratch-env path inside it, and no
 //! session id the daemon tracks matches a component of its path
 //! ([`super::session_tmp_live`]; an unconsultable source counts everything as
 //! live). Idleness is re-measured immediately before removal. The cost of
@@ -120,6 +120,8 @@ pub enum UnitState {
     LiveRecentWrite,
     /// A process or tracked session points at it.
     LiveReferenced,
+    /// The walk ran out of budget or failed, so its age is unknown.
+    Unmeasured,
     /// Idle, but a liveness source was unavailable.
     Unknown,
 }
@@ -135,6 +137,7 @@ impl UnitState {
             Self::LiveRecentWrite => "live: written within 6 h",
             Self::LiveReferenced => "live: process or session reference",
             Self::Unknown => "kept: liveness unavailable",
+            Self::Unmeasured => "kept: could not be fully measured",
         }
     }
 }
@@ -243,6 +246,10 @@ struct Tally {
     bytes: u64,
     /// `None` once anything could not be established.
     newest: Option<SystemTime>,
+    /// Eviction only (DD-262): permission denied beneath the top does not
+    /// void `newest`.
+    tolerate_denied: bool,
+    denied: bool,
 }
 
 impl Tally {
@@ -251,6 +258,15 @@ impl Tally {
             (Some(a), Some(b)) => Some(a.max(b)),
             _ => None,
         };
+    }
+
+    /// `path` could not be read. Returns whether that voids the walk.
+    fn unreadable(&mut self, error: &std::io::Error, top: bool) {
+        if !top && self.tolerate_denied && error.kind() == std::io::ErrorKind::PermissionDenied {
+            self.denied = true;
+        } else {
+            self.newest = None;
+        }
     }
 
     fn raised_by(&self, mtime: Option<SystemTime>) -> bool {
@@ -266,10 +282,10 @@ fn shared_inode(path: &Path, meta: &fs::Metadata) -> bool {
         && crate::platform::session_tmp_live::hard_link_count(path, meta).is_some_and(|n| n > 1)
 }
 
-fn walk(path: &Path, budget: &mut usize, tally: &mut Tally) {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        tally.newest = None;
-        return;
+fn walk(path: &Path, budget: &mut usize, tally: &mut Tally, top: bool) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => return tally.unreadable(&error, top),
     };
     let mtime = meta.modified().ok();
     if !meta.is_dir() {
@@ -280,9 +296,11 @@ fn walk(path: &Path, budget: &mut usize, tally: &mut Tally) {
         return;
     }
     tally.saw(mtime);
-    let Ok(entries) = fs::read_dir(path) else {
-        tally.newest = None;
-        return;
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        // The directory's own mtime was counted above. A denied *top*
+        // directory still contributes it, so it is not "the top" here.
+        Err(error) => return tally.unreadable(&error, false),
     };
     for entry in entries {
         if *budget == 0 {
@@ -294,7 +312,7 @@ fn walk(path: &Path, budget: &mut usize, tally: &mut Tally) {
             tally.newest = None;
             return;
         };
-        walk(&entry.path(), budget, tally);
+        walk(&entry.path(), budget, tally, false);
     }
 }
 
@@ -302,12 +320,19 @@ fn walk(path: &Path, budget: &mut usize, tally: &mut Tally) {
 /// symlinks and ignoring hard-linked files' mtimes. `None` newest means
 /// "could not establish", i.e. treat as live.
 pub(super) fn measure(path: &Path, budget: &mut usize) -> (u64, Option<SystemTime>) {
+    let tally = tally(path, budget, false);
+    (tally.bytes, tally.newest)
+}
+
+fn tally(path: &Path, budget: &mut usize, tolerate_denied: bool) -> Tally {
     let mut tally = Tally {
         bytes: 0,
         newest: Some(SystemTime::UNIX_EPOCH),
+        tolerate_denied,
+        denied: false,
     };
-    walk(path, budget, &mut tally);
-    (tally.bytes, tally.newest)
+    walk(path, budget, &mut tally, true);
+    tally
 }
 
 fn collect_units(dir: &Path, depth: usize, units: &mut Vec<Unit>) {
@@ -324,7 +349,7 @@ fn collect_units(dir: &Path, depth: usize, units: &mut Vec<Unit>) {
             continue;
         }
         let mut budget = WALK_BUDGET;
-        let (bytes, newest) = measure(&path, &mut budget);
+        let Tally { bytes, newest, .. } = tally(&path, &mut budget, true);
         units.push(Unit {
             path,
             is_dir: meta.is_dir(),
@@ -378,6 +403,9 @@ fn evict_one(
     live: &LiveSignals,
     report: &mut CapReport,
 ) -> UnitState {
+    if unit.newest.is_none() {
+        return UnitState::Unmeasured;
+    }
     if !is_idle(unit.newest, now) {
         return UnitState::LiveRecentWrite;
     }
@@ -389,8 +417,16 @@ fn evict_one(
     }
     // Re-measure right before acting: a session may have woken up.
     let mut budget = WALK_BUDGET;
-    let (_, newest_now) = measure(&unit.path, &mut budget);
-    if !is_idle(newest_now, now) {
+    let mut now_tally = tally(&unit.path, &mut budget, true);
+    if now_tally.denied && !report.dry_run {
+        // Nothing points at this unit. Open the directories we own (links
+        // are never followed) and look again, so a fresh file hidden in one
+        // still keeps the unit.
+        crate::rm_tool::make_writable(&unit.path);
+        budget = WALK_BUDGET;
+        now_tally = tally(&unit.path, &mut budget, true);
+    }
+    if !is_idle(now_tally.newest, now) {
         return UnitState::LiveRecentWrite;
     }
     if !report.dry_run {
@@ -480,7 +516,9 @@ pub fn enforce_limits_at(
             UnitState::Failed => report.failed += 1,
             UnitState::UnremovableForeign => report.unremovable_foreign += 1,
             UnitState::Unknown => report.kept_unknown += 1,
-            UnitState::LiveRecentWrite | UnitState::LiveReferenced => report.kept_live += 1,
+            UnitState::LiveRecentWrite | UnitState::LiveReferenced | UnitState::Unmeasured => {
+                report.kept_live += 1;
+            }
             UnitState::NotNeeded => {}
         }
     }

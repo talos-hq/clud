@@ -669,6 +669,10 @@ fn warn_if_session_tmp_foreign_owned() {
     for line in crate::gc::session_tmp::foreign_owned_lines(&paths) {
         eprintln!("{line}");
     }
+    let blocked = crate::gc::deletion_backoff::load(&state_dir);
+    for line in crate::gc::deletion_backoff::lines(&blocked) {
+        eprintln!("{line}");
+    }
 }
 
 /// #1691: warn (stderr) when `~/.clud/cache` exceeds `cache.warn_bytes`.

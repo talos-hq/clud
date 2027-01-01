@@ -86,6 +86,7 @@ where
 fn remove_tree_summarized(path: &Path) -> Result<(), String> {
     let mut undeletable = crate::gc::undeletable::Undeletable::default();
     crate::rm_tool::remove_dir_tree_collecting(path, &mut |p, e| undeletable.record(p, e));
+    crate::gc::deletion_backoff::note(path, &undeletable, std::time::SystemTime::now());
     undeletable.summary_line().map_or(Ok(()), Err)
 }
 
@@ -163,9 +164,12 @@ pub(super) fn reap_trash_entries_at(
             removed += 1;
             continue;
         }
+        if crate::gc::deletion_backoff::is_waiting(path, now) {
+            continue;
+        }
         // Audit before acting (#893).
         crate::gc::delete_audit::record("gc.trash-reap", path, "trash");
-        if remove_trash_dir(path, &mut undeletable) {
+        if remove_trash_dir(path, now, &mut undeletable) {
             registry.delete(entry.id).map_err(|err| err.to_string())?;
             eprintln!("[gc] trash: reaped {}", entry.path);
             removed += 1;
@@ -186,10 +190,16 @@ pub(super) fn reap_trash_entries_at(
 /// does (#1573): sealed build output is read-only. Files owned by another user
 /// (root, from a Docker bind mount) still fail; each failure is recorded in
 /// `undeletable` for one summary line (#2397). `true` when the tree is gone.
-fn remove_trash_dir(path: &Path, undeletable: &mut crate::gc::undeletable::Undeletable) -> bool {
-    let before = undeletable.count();
-    crate::rm_tool::remove_dir_tree_collecting(path, &mut |p, e| undeletable.record(p, e));
-    undeletable.count() == before
+fn remove_trash_dir(
+    path: &Path,
+    now: std::time::SystemTime,
+    undeletable: &mut crate::gc::undeletable::Undeletable,
+) -> bool {
+    let mut own = crate::gc::undeletable::Undeletable::default();
+    crate::rm_tool::remove_dir_tree_collecting(path, &mut |p, e| own.record(p, e));
+    crate::gc::deletion_backoff::note(path, &own, now);
+    undeletable.merge(&own);
+    own.is_empty()
 }
 
 /// Remove expired `safe-rm` trash entries under `trash_root` that
@@ -199,9 +209,12 @@ pub(super) fn reap_unregistered_rm_trash(trash_root: &Path, now: std::time::Syst
     let mut removed = 0usize;
     let mut undeletable = crate::gc::undeletable::Undeletable::default();
     for dir in crate::rm_tool::expired_trash_entries(trash_root, now) {
+        if crate::gc::deletion_backoff::is_waiting(&dir, now) {
+            continue;
+        }
         // Audit before acting (#893).
         crate::gc::delete_audit::record("gc.rm-trash-reap", &dir, "rm-trash expired");
-        if remove_trash_dir(&dir, &mut undeletable) {
+        if remove_trash_dir(&dir, now, &mut undeletable) {
             eprintln!("[gc] trash: reaped {}", dir.display());
             removed += 1;
         }
@@ -272,3 +285,7 @@ mod tests {
         assert_eq!(registry.list(None).unwrap().len(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "filesystem_backoff_tests.rs"]
+mod backoff_tests;

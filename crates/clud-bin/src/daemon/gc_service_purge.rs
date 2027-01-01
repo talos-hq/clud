@@ -14,6 +14,14 @@ pub(super) fn partition_purgeable(
     let mut purgeable = Vec::new();
     let mut skipped = 0usize;
     for candidate in candidates {
+        // DD-262: refused permission recently; `gc list` names it.
+        if crate::gc::deletion_backoff::is_waiting(
+            Path::new(&candidate.path),
+            std::time::SystemTime::now(),
+        ) {
+            skipped += 1;
+            continue;
+        }
         if entry_is_live(&candidate, &live_locks, &live_cwds) {
             // Not recorded: the next probe snapshot replaces the cache
             // wholesale, so a marker written here would not survive. `List`

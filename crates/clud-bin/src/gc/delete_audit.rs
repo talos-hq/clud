@@ -46,6 +46,16 @@ pub fn audit_log_path() -> Option<PathBuf> {
     Some(state_dir.join(AUDIT_LOG_FILE))
 }
 
+/// The state dir deletion bookkeeping lives in. In tests, only the one this
+/// thread's [`StateDirGuard`] holds.
+pub(crate) fn state_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    let log = TEST_AUDIT_LOG.with(|cell| cell.borrow().clone());
+    #[cfg(not(test))]
+    let log = audit_log_path();
+    log?.parent().map(Path::to_path_buf)
+}
+
 /// Record one pending deletion. Best-effort: never panics, never errors.
 ///
 /// Call sites must invoke this *before* the destructive call, per #893.

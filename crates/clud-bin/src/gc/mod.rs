@@ -20,6 +20,7 @@
 pub mod branches;
 mod cli;
 pub mod delete_audit;
+pub mod deletion_backoff;
 pub mod keep_list;
 pub(crate) mod process_use;
 mod reconcile;

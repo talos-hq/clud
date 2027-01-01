@@ -51,6 +51,79 @@ fn read_process(pid: u32) -> Option<Process> {
     })
 }
 
+/// `(real uid, effective uid, parent pid)` from `/proc/<pid>/status`.
+fn read_credentials(pid: u32) -> Option<(u32, u32, u32)> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let field = |key: &str| status.lines().find_map(|line| line.strip_prefix(key));
+    let mut uids = field("Uid:")?.split_whitespace().map(str::parse::<u32>);
+    Some((
+        uids.next()?.ok()?,
+        uids.next()?.ok()?,
+        field("PPid:")?.trim().parse().ok()?,
+    ))
+}
+
+/// `pid` runs as root with our real uid, and climbing through only such
+/// processes reaches one of ours whose cwd is readable.
+fn setuid_root_child(
+    pid: u32,
+    me: u32,
+    credentials: &impl Fn(u32) -> Option<(u32, u32, u32)>,
+    readable: &impl Fn(u32) -> bool,
+) -> bool {
+    let elevated = |real: u32, effective: u32| me != 0 && real == me && effective == 0;
+    let Some((real, effective, mut parent)) = credentials(pid) else {
+        return false;
+    };
+    if !elevated(real, effective) {
+        return false;
+    }
+    // sudo with a pty puts a second sudo between the command and the shell.
+    for _ in 0..4 {
+        if parent <= 1 {
+            return false;
+        }
+        let Some((real, effective, next)) = credentials(parent) else {
+            return false;
+        };
+        if real == me && effective == me {
+            return readable(parent);
+        }
+        if !elevated(real, effective) {
+            return false;
+        }
+        parent = next;
+    }
+    false
+}
+
+#[cfg(test)]
+mod setuid_tests {
+    use super::setuid_root_child;
+
+    #[test]
+    fn only_root_elevation_under_a_readable_parent_of_ours_is_explained() {
+        // 10 shell, 11 sudo, 12 sudo monitor; 20 ssh-agent-like (not root);
+        // 30 sudo under init; 40 another user's setuid process.
+        let table = |pid: u32| match pid {
+            10 => Some((1000, 1000, 1)),
+            11 => Some((1000, 0, 10)),
+            12 => Some((1000, 0, 11)),
+            20 => Some((1000, 1000, 10)),
+            30 => Some((1000, 0, 1)),
+            40 => Some((1001, 0, 10)),
+            _ => None,
+        };
+        let readable = |pid: u32| pid == 10;
+        assert!(setuid_root_child(11, 1000, &table, &readable));
+        assert!(setuid_root_child(12, 1000, &table, &readable));
+        for pid in [10, 20, 30, 40, 99] {
+            assert!(!setuid_root_child(pid, 1000, &table, &readable), "{pid}");
+        }
+        assert!(!setuid_root_child(11, 1000, &table, &|_| false));
+    }
+}
+
 fn trusted_program(command: &str) -> bool {
     let path = Path::new(command);
     path.is_absolute()
@@ -425,6 +498,18 @@ impl ScanContext {
             return true;
         }
         pid_or_tgid_in_ancestors(pid, read_tgid(pid), &self.ancestors)
+    }
+
+    /// A setuid-root program (`sudo`) started by a readable process of ours
+    /// (DD-262). Its cwd and environ are hidden from us; its command line is
+    /// not, and its parent's are readable.
+    pub fn is_setuid_root_child(&self, pid: u32) -> bool {
+        let Some(me) = crate::platform::rm_tool::effective_uid() else {
+            return false;
+        };
+        setuid_root_child(pid, me, &read_credentials, &|pid| {
+            fs::read_link(format!("/proc/{pid}/cwd")).is_ok()
+        })
     }
 
     pub fn is_foreign_namespace(&self, pid: u32) -> bool {

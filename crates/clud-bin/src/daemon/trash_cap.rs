@@ -141,7 +141,9 @@ pub fn enforce_at(trash_root: &Path, max_bytes: u64, now: SystemTime) -> CapRepo
     cache.retain(|path, _| seen.contains(path));
     report.total_bytes = facts.iter().map(|fact| fact.bytes).sum();
     for path in plan_eviction(&facts, max_bytes, now) {
-        if !strictly_inside(&canonical_root, &path) {
+        if !strictly_inside(&canonical_root, &path)
+            || crate::gc::deletion_backoff::is_waiting(&path, now)
+        {
             continue;
         }
         let bytes = facts
@@ -151,7 +153,13 @@ pub fn enforce_at(trash_root: &Path, max_bytes: u64, now: SystemTime) -> CapRepo
         // Audit before acting (#893).
         crate::gc::delete_audit::record("gc.trash-cap", &path, "trash.max_bytes");
         crate::rm_tool::make_writable(&path);
-        match std::fs::remove_dir_all(&path) {
+        let mut refused = crate::gc::undeletable::Undeletable::default();
+        let removed = std::fs::remove_dir_all(&path);
+        if let Err(err) = &removed {
+            refused.record(&path, err);
+        }
+        crate::gc::deletion_backoff::note(&path, &refused, now);
+        match removed {
             Ok(()) => {
                 cache.remove(&path);
                 report.evicted += 1;

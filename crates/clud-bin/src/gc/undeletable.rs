@@ -41,6 +41,11 @@ impl Undeletable {
         self.count
     }
 
+    /// Count of permission-denied failures.
+    pub fn denied(&self) -> usize {
+        self.denied
+    }
+
     /// Count of permission-denied paths owned by a foreign non-root uid (#3246).
     pub fn foreign_denied(&self) -> usize {
         self.foreign_denied

@@ -706,6 +706,8 @@ for size; the 72 h age sweep stays the only deleter of session temp
 **Session temp size cap (#2397).** `tmp.max_bytes` (seeded 10 GiB, `0` disables) adds a size
 trigger, superseding DD-141's warn-only stance for the over-cap case
 ([DD-194](../DESIGN_DECISIONS.md#dd-194-session-temp-is-capped-by-size-evicting-only-idle-units-oldest-first)).
+Permission refusals neither mark a unit live nor get retried every tick
+([DD-262](../DESIGN_DECISIONS.md#dd-262-a-permission-refusal-is-neither-proof-of-use-nor-a-reason-to-retry)).
 `gc::session_tmp_cap::enforce_cap_at` splits the tree into eviction units with the age sweep's depth
 rule (a depth-3 directory, i.e. `claude-<uid>/<project>/<session>/`, or a loose file; shallower
 directories are recursed into, never removed whole) and evicts oldest-first until the tree fits.

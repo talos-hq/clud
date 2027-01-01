@@ -201,6 +201,8 @@ pub struct ProcFacts {
     pub same_user: bool,
     /// Verified protected desktop infrastructure in its OS service lineage.
     pub desktop_service: bool,
+    /// Verified setuid-root process started by a readable process of ours.
+    pub setuid_root_child: bool,
     /// Kernel-confirmed disappearance since the process table was captured.
     pub gone: bool,
     /// Ancestor of the process running this scan (e.g. `systemd --user`).
@@ -232,6 +234,7 @@ fn is_unexplained_unreadable(process: &ProcFacts) -> bool {
         && !process.zombie
         && !process.gone
         && !process.desktop_service
+        && !process.setuid_root_child
         && !process.ancestor
         && !process.foreign_namespace
         && !cwd_available(process.cwd.as_deref())
@@ -302,6 +305,16 @@ pub fn env_path_refs(procs: &[ProcFacts]) -> Vec<PathBuf> {
 /// [`paths_from_facts_with_policy`] for when this is `None`), plus every
 /// environment path reference ([`env_path_refs`]).
 fn process_paths() -> (Option<Vec<PathBuf>>, Vec<PathBuf>) {
+    // A process that blocked the census may already have exited: look twice.
+    let first = scan_processes();
+    if first.0.is_some() {
+        first
+    } else {
+        scan_processes()
+    }
+}
+
+fn scan_processes() -> (Option<Vec<PathBuf>>, Vec<PathBuf>) {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
     let scan_ctx = crate::platform::session_tmp_live::ScanContext::capture();
     let policy = if scan_ctx.ptrace_scope_restricted() {
@@ -347,6 +360,7 @@ fn process_paths() -> (Option<Vec<PathBuf>>, Vec<PathBuf>) {
             zombie,
             same_user,
             desktop_service,
+            setuid_root_child: needs_check && !ancestor && scan_ctx.is_setuid_root_child(pid),
             gone,
             ancestor,
             foreign_namespace,

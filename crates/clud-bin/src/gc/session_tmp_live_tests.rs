@@ -83,6 +83,7 @@ fn facts(cwd: Option<&str>, env: &[&str]) -> ProcFacts {
         zombie: false,
         same_user: true,
         desktop_service: false,
+        setuid_root_child: false,
         gone: false,
         ancestor: false,
         foreign_namespace: false,

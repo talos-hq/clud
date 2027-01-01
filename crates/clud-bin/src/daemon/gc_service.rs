@@ -650,14 +650,20 @@ fn handle_registry_msg(
                     });
                     GcReply::WatchOk
                 }
-                op => process_op(
-                    registry,
-                    pool_tx,
-                    completion_tx,
-                    op,
-                    live_cwds_provider(),
-                    spare_reasons,
-                ),
+                op => {
+                    // A purge the user asked for retries refused trees too.
+                    if matches!(op, GcOp::Purge { dry_run: false, .. }) {
+                        crate::gc::deletion_backoff::clear();
+                    }
+                    process_op(
+                        registry,
+                        pool_tx,
+                        completion_tx,
+                        op,
+                        live_cwds_provider(),
+                        spare_reasons,
+                    )
+                }
             };
             // Hung-up callers are fine — the worker keeps serving the rest.
             let _ = req.reply_tx.send(reply);
