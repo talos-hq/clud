@@ -67,6 +67,8 @@ runs:
         image_id="${distro}-${ImageOS:-selfhosted}-${ImageVersion:-unknown}"
         echo "distro=${distro}" >> "$GITHUB_OUTPUT"
         echo "id=${image_id}" >> "$GITHUB_OUTPUT"
+        # A saved cache is immutable: a new key each day lets a repaired set replace it.
+        echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
     - name: Restore Linux native window runtime packages
       id: gui-debs
@@ -75,7 +77,7 @@ runs:
       with:
         mode: restore
         path: ~/gui-runtime-debs
-        key: gui-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.id }}-v3-${{ github.run_id }}-${{ github.run_attempt }}
+        key: gui-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.id }}-v3-${{ steps.runner-image.outputs.day }}
         restore-keys: |
           gui-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.id }}-v3-
           gui-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.distro }}-

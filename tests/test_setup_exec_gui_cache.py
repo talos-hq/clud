@@ -73,8 +73,7 @@ def _render_cache_expr(
         "${{ runner.arch }}": runner_arch,
         "${{ steps.runner-image.outputs.id }}": image_id,
         "${{ steps.runner-image.outputs.distro }}": distro,
-        "${{ github.run_id }}": "1",
-        "${{ github.run_attempt }}": "1",
+        "${{ steps.runner-image.outputs.day }}": "20261231",
     }
     rendered = template
     for needle, value in replacements.items():
@@ -194,7 +193,10 @@ def test_gui_debs_cache_keys_are_scoped_to_distro_release() -> None:
     assert "github.ref == 'refs/heads/main'" in str(save_step["if"])
     # The restored entry is immutable, so a repaired set needs a new key.
     assert "cache-hit" not in str(save_step["if"])
-    assert "${{ github.run_id }}" in str(_step_by_id("gui-debs")["with"])
+    # Not a run id: that would save one entry per run (ci-lint CACHE-002).
+    restore_with = str(_step_by_id("gui-debs")["with"])
+    assert "-v3-${{ steps.runner-image.outputs.day }}" in restore_with
+    assert "github.run_id" not in restore_with
 
     inline_action = ROOT / ".github" / "actions" / "setup-linux-gui-runtime" / "action.yml"
     inline_steps = yaml.safe_load(inline_action.read_text(encoding="utf-8"))["runs"]["steps"]
@@ -237,6 +239,8 @@ def test_resolve_runner_image_emits_distinct_distro_and_id(tmp_path: Path) -> No
     )
 
     assert u24["distro"] == "ubuntu24.04"
+    assert len(u24["day"]) == 8
+    assert u24["day"].isdigit()
     assert u24["id"].startswith("ubuntu24.04-")
     assert "20261115.1.0" in u24["id"]
 
