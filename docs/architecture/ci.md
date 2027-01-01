@@ -916,7 +916,8 @@ admins can bypass the queue. So:
   reuse is computed only for main pushes, and the `Nightly runs skip nothing`
   step in `CI mode` fails if it is ever set on a schedule. The `nightly-report` job, the only one with
   `issues: write`, opens or comments on a `ci-nightly-failure` issue when
-  `CI OK` is anything but `success` (cancelled counts as red), and closes
+  `CI OK` is anything but `success` (cancelled counts as red), assigns that
+  issue to the repository owner so a person is notified, and closes
   it on the next green night. Cost: about 200 runner-minutes per night.
 
 #### `ci-windows` keeps the routine Linux lanes (#1652, decided)
