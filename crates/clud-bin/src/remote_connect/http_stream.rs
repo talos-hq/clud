@@ -21,8 +21,8 @@ use tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
 use tungstenite::Message;
 use url::Url;
 
-const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
-const MAX_OPEN_PREAMBLE_LINES: usize = 32;
+const MAX_SSE_EVENT_BYTES: usize = 256 * 1024;
+const MAX_OPEN_PREAMBLE_STEPS: usize = 32;
 const MAX_STREAM_ID_LEN: usize = 128;
 const INBOUND_CHANNEL_CAPACITY: usize = 256;
 const MAX_BATCH_FRAMES: usize = 32;
@@ -188,21 +188,20 @@ pub(super) fn classify_stream_open_error(error: ureq::Error) -> ConnectError {
     }
 }
 
+/// One complete line without its ending, or `None` at EOF.
 fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            break;
+            // EOF without a newline: the line was cut, so there is no line.
+            return Ok(None);
         }
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             if buf.len() + pos > max_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "SSE line exceeded size limit",
+                    "SSE event exceeded size limit",
                 ));
             }
             buf.extend_from_slice(&available[..pos]);
@@ -212,7 +211,7 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
         if buf.len() + available.len() > max_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "SSE line exceeded size limit",
+                "SSE event exceeded size limit",
             ));
         }
         let len = available.len();
@@ -227,6 +226,50 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in SSE stream"))
 }
 
+/// What the next step of an SSE stream produced.
+enum SseStep {
+    /// A blank line ended an event that carried data.
+    Event { name: String, data: String },
+    /// A heartbeat, or an event without data. Callers can check for shutdown.
+    Idle,
+    /// The stream ended. Anything after the last blank line is discarded.
+    Eof,
+}
+
+/// Read one SSE event. Only the blank line that ends it releases it, so a
+/// connection cut mid-event never yields a fragment (`c:1012` read as `c:101`).
+fn read_sse_step<R: BufRead>(reader: &mut R) -> io::Result<SseStep> {
+    let mut name = String::new();
+    let mut data: Option<String> = None;
+    let mut size = 0;
+    loop {
+        // Ending the line costs a byte, so endless short lines hit the cap too.
+        let Some(line) = read_line_bounded(reader, MAX_SSE_EVENT_BYTES - size)? else {
+            return Ok(SseStep::Eof);
+        };
+        if line.is_empty() {
+            return Ok(data.map_or(SseStep::Idle, |data| SseStep::Event { name, data }));
+        }
+        if size == 0 && line.starts_with(':') {
+            return Ok(SseStep::Idle);
+        }
+        size = (size + line.len() + 1).min(MAX_SSE_EVENT_BYTES);
+        let (field, value) = line.split_once(':').unwrap_or((&line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => value.clone_into(&mut name),
+            "data" => match &mut data {
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
+                None => data = Some(value.to_owned()),
+            },
+            _ => {}
+        }
+    }
+}
+
 fn valid_stream_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_STREAM_ID_LEN && id.bytes().all(|b| b.is_ascii_graphic())
 }
@@ -235,45 +278,33 @@ fn read_open_stream_id<R: BufRead>(
     reader: &mut R,
     header_stream_id: Option<&str>,
 ) -> Result<String, ConnectError> {
-    let mut event_name = String::new();
-    for _ in 0..MAX_OPEN_PREAMBLE_LINES {
-        let Some(line) = read_line_bounded(reader, MAX_SSE_LINE_BYTES).map_err(|err| {
+    for _ in 0..MAX_OPEN_PREAMBLE_STEPS {
+        let step = read_sse_step(reader).map_err(|err| {
             ConnectError::Unreachable(format!(
                 "HTTPS stream handshake failed ({})",
                 sanitize_diagnostic(&err.to_string())
             ))
-        })?
-        else {
-            break;
+        })?;
+        let (name, data) = match step {
+            SseStep::Event { name, data } => (name, data),
+            SseStep::Idle => continue,
+            SseStep::Eof => break,
         };
-        if line.is_empty() {
-            event_name.clear();
-            continue;
+        if name != "open" {
+            return Err(ConnectError::Unreachable(
+                "HTTPS stream sent data before open event".into(),
+            ));
         }
-        if line.starts_with(':') {
-            continue;
+        let parsed: Value = serde_json::from_str(data.trim())
+            .map_err(|_| ConnectError::Unreachable("invalid HTTPS stream open event".into()))?;
+        let id = parsed["stream_id"]
+            .as_str()
+            .or(header_stream_id)
+            .unwrap_or("");
+        if valid_stream_id(id) {
+            return Ok(id.to_owned());
         }
-        if let Some(ev) = line.strip_prefix("event:") {
-            event_name = ev.trim().to_owned();
-            continue;
-        }
-        if let Some(data) = line.strip_prefix("data:") {
-            if event_name != "open" {
-                return Err(ConnectError::Unreachable(
-                    "HTTPS stream sent data before open event".into(),
-                ));
-            }
-            let parsed: Value = serde_json::from_str(data.trim())
-                .map_err(|_| ConnectError::Unreachable("invalid HTTPS stream open event".into()))?;
-            let id = parsed["stream_id"]
-                .as_str()
-                .or(header_stream_id)
-                .unwrap_or("");
-            if valid_stream_id(id) {
-                return Ok(id.to_owned());
-            }
-            return Err(ConnectError::Unreachable("invalid HTTPS stream id".into()));
-        }
+        return Err(ConnectError::Unreachable("invalid HTTPS stream id".into()));
     }
     Err(ConnectError::Unreachable(
         "HTTPS stream closed before open event".into(),
@@ -335,9 +366,10 @@ fn run_reader<R: Read + Send>(
         if closed.load(Ordering::Acquire) {
             return;
         }
-        let line = match read_line_bounded(&mut reader, MAX_SSE_LINE_BYTES) {
-            Ok(Some(line)) => line,
-            Ok(None) => {
+        let data = match read_sse_step(&mut reader) {
+            Ok(SseStep::Event { data, .. }) => data,
+            Ok(SseStep::Idle) => continue,
+            Ok(SseStep::Eof) => {
                 if !closed.load(Ordering::Acquire) {
                     let _ = send_inbound_bounded(
                         &inbound_tx,
@@ -356,12 +388,6 @@ fn run_reader<R: Read + Send>(
                 }
                 return;
             }
-        };
-        if line.is_empty() || line.starts_with(':') {
-            continue;
-        }
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
         };
         match decode_sse_data(data.trim()) {
             Ok(Some(msg)) => {
@@ -681,3 +707,7 @@ impl HttpStreamWire {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "http_stream_tests.rs"]
+mod tests;
