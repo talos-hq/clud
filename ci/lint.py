@@ -9,6 +9,8 @@ import re
 import shutil
 import sys
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 import tomllib
@@ -114,17 +116,18 @@ def _run_with_env(
     extra_env: Mapping[str, str] | None = None,
     *,
     timeout: int | float = 600,
-) -> int:
+    capture: bool = False,
+) -> process.CompletedProcess[str]:
     from ci.env import clean_env
 
     env = clean_env()
     if extra_env:
         env = {**env, **extra_env}
-    return process.run(cmd, cwd=ROOT, env=env, timeout=timeout).returncode
+    return process.run(cmd, cwd=ROOT, env=env, timeout=timeout, capture_output=capture, text=True)
 
 
 def run(cmd: list[str], *, timeout: int | float = 600) -> int:
-    return _run_with_env(cmd, timeout=timeout)
+    return _run_with_env(cmd, timeout=timeout).returncode
 
 
 def run_py_lint() -> int:
@@ -149,7 +152,7 @@ def run_py_lint() -> int:
                 selected_rules,
             ],
             extra_env={"PYTHONPATH": py_path},
-        )
+        ).returncode
     if shutil.which("ci-lint"):
         return run(["ci-lint", "py", "lint", "--root", ".", "--rules", rules])
     return run(
@@ -263,6 +266,53 @@ def _run_repo_guards() -> int:
     return 0
 
 
+@dataclass(frozen=True)
+class Captured:
+    returncode: int
+    output: str
+
+
+def run_captured(cmd: list[str], *, timeout: int | float = 600) -> Captured:
+    """Run like `run`, but hand back the output instead of streaming it."""
+    done = _run_with_env(cmd, timeout=timeout, capture=True)
+    streams = (str(done.stdout or ""), str(done.stderr or ""))
+    # Each stream arrives without its final newline.
+    return Captured(done.returncode, "".join(f"{text.rstrip()}\n" for text in streams if text))
+
+
+def _run_python_checks() -> bool:
+    """Type check beside the ratchets and repo guards; neither needs the other.
+
+    The type check's output is held back and printed in one block after the
+    guards', so the two never interleave. Either one failing fails the run.
+    """
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # The argv stays a literal inside the call: ci-lint's GEN-004 reads it
+        # there to prove that the lint job runs the type checker.
+        types = pool.submit(
+            lambda: run_captured(
+                [
+                    sys.executable,
+                    "-m",
+                    "pyrighter",  # ci-lint: allow GEN-039 needs .venv
+                    "--threads",
+                    str(basedpyright_threads()),
+                    "--baselinemode",
+                    "lock",
+                ]
+            )
+        )
+        guards_ok = (
+            run([sys.executable, ".github/scripts/lint_stringly.py"]) == 0
+            and run_py_lint() == 0
+            and _run_repo_guards() == 0
+        )
+        checked = types.result()
+    sys.stdout.write(checked.output)
+    sys.stdout.flush()
+    return checked.returncode == 0 and guards_ok
+
+
 def _run_lint_steps(
     argv: list[str],
     soldr: str | None,
@@ -278,26 +328,7 @@ def _run_lint_steps(
         fmt = "--attested-rustfmt" not in argv
         if run_soldr_lint(static_tools_argv(soldr, fmt=fmt)) != 0:
             return 1
-    if (
-        run(
-            [
-                sys.executable,
-                "-m",
-                "pyrighter",  # ci-lint: allow GEN-039 needs .venv
-                "--threads",
-                str(basedpyright_threads()),
-                "--baselinemode",
-                "lock",
-            ]
-        )
-        != 0
-    ):
-        return 1
-    if run([sys.executable, ".github/scripts/lint_stringly.py"]) != 0:
-        return 1
-    if run_py_lint() != 0:
-        return 1
-    if _run_repo_guards() != 0:
+    if not _run_python_checks():
         return 1
     if static_only or soldr is None:
         return 0

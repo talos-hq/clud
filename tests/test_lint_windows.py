@@ -115,13 +115,18 @@ def test_every_mode_runs_the_tools_through_soldr_lint(
     monkeypatch.setattr("ci.env.activate", lambda: None)
     monkeypatch.setattr("ci.env.soldr_path", lambda: "soldr")
     monkeypatch.setattr(lint, "fp_check", lambda *_a, **_kw: None)
+    type_checks: list[list[str]] = []
     monkeypatch.setattr(lint, "run", lambda argv: direct.append(argv[1:]) or 0)
+    monkeypatch.setattr(
+        lint, "run_captured", lambda argv: type_checks.append(argv[1:]) or lint.Captured(0, "")
+    )
     monkeypatch.setattr(lint, "run_py_lint", lambda: py_lint_calls.append(1) or 0)
     monkeypatch.setattr(lint, "_run_repo_guards", lambda: guard_calls.append(1) or 0)
     monkeypatch.setattr(lint, "run_soldr_lint", lambda argv: ran.append(argv[1:]) or 0)
     assert lint.main(args) == 0
     assert ran == expected
-    assert direct == [
+    assert direct == [[".github/scripts/lint_stringly.py"]]
+    assert type_checks == [
         [
             "-m",
             "pyrighter",
@@ -129,8 +134,7 @@ def test_every_mode_runs_the_tools_through_soldr_lint(
             str(lint.basedpyright_threads()),
             "--baselinemode",
             "lock",
-        ],
-        [".github/scripts/lint_stringly.py"],
+        ]
     ]
     assert py_lint_calls == [1]
     assert guard_calls == [1]
@@ -160,6 +164,7 @@ def test_zccache_fp_cache_hit_miss_and_no_cache_bypass(
     monkeypatch.setattr("ci.env.activate", lambda: None)
     monkeypatch.setattr("ci.env.soldr_path", lambda: "soldr")
     monkeypatch.setattr(lint, "run", lambda _argv: 0)
+    monkeypatch.setattr(lint, "run_captured", lambda _argv: lint.Captured(0, ""))
     monkeypatch.setattr(lint, "run_py_lint", lambda: 0)
     monkeypatch.setattr(lint, "_run_repo_guards", lambda: 0)
     monkeypatch.setattr(lint, "run_soldr_lint", lambda argv: ran.append(argv[1:]) or 0)
