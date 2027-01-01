@@ -786,3 +786,39 @@ fn while_read_walks_lines() {
     );
     assert_eq!(only(&script, "sleep").loop_kind, Some(LoopKind::While));
 }
+
+/// The grammar ends a word at the second unbraced `$NAME` when more text
+/// follows (#3724); bash reads one word.
+#[test]
+fn a_word_split_at_a_later_expansion_is_one_word() {
+    let script = posix("S=/s; M=m; cp $S/a/$M/b $S/$M/$M/c d > $S/$M/log");
+    let cp = only(&script, "cp");
+    assert_eq!(argv(cp), ["cp", "/s/a/m/b", "/s/m/m/c", "d"]);
+    assert_eq!(cp.raw, ["cp", "$S/a/$M/b", "$S/$M/$M/c", "d"]);
+    assert_eq!(lit(&cp.redirects[0].target), "/s/m/log");
+
+    let script = posix("S=/s; M=m; X=$S/$M/q; cp $X; for f in $S/$M/q r; do mv $f; done");
+    assert_eq!(argv(only(&script, "cp")), ["cp", "/s/m/q"]);
+    let moved: Vec<_> = calls(&script, "mv").into_iter().map(argv).collect();
+    assert_eq!(moved, [["mv", "/s/m/q"], ["mv", "r"]]);
+
+    // Separate words, and a dollar that is not an expansion, stay apart.
+    let script = posix("S=/s; cp $S/a $S/b; echo a$ b");
+    assert_eq!(argv(only(&script, "cp")), ["cp", "/s/a", "/s/b"]);
+    assert_eq!(argv(only(&script, "echo")).len(), 3);
+}
+
+#[test]
+fn a_rejoined_word_needs_every_variable_proven() {
+    for text in [
+        "S=/s; M=m; c && S=/x; cp $S/$M/b",
+        "S=/s; M=m; source e.sh; cp $S/$M/b",
+        "S=/s; M=m; while c; do cp $S/$M/b; S=/x; done",
+        "S='/s /t'; M=m; cp $S/$M/b",
+    ] {
+        let script = posix(text);
+        let cp = only(&script, "cp");
+        assert_eq!(cp.words.len(), 2, "{text}: {:?}", cp.words);
+        assert!(cp.words[1].is_unknown(), "{text}: {:?}", cp.words);
+    }
+}

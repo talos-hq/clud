@@ -40,6 +40,10 @@ impl BaseEnv {
 struct Var {
     value: Value,
     exported: bool,
+    /// Every path to this point assigned exactly this value. Cleared when a
+    /// conditional, a loop or code the evaluator cannot see may have
+    /// reassigned it.
+    settled: bool,
 }
 
 /// The evaluator's view of one shell: variables, `cd` state and the
@@ -50,6 +54,9 @@ pub(super) struct Env {
     pub(super) cwd: Value,
     dir_stack: Vec<Value>,
     case_insensitive: bool,
+    /// Something installed earlier (a function, a trap, a name reference)
+    /// can reassign variables at any later command.
+    volatile: bool,
 }
 
 impl Env {
@@ -64,6 +71,7 @@ impl Env {
             },
             dir_stack: Vec::new(),
             case_insensitive,
+            volatile: false,
         };
         for (name, value) in &base.vars {
             env.set(name, Value::literal(value.clone()), Some(true));
@@ -92,7 +100,14 @@ impl Env {
         let exported = exported
             .or_else(|| self.vars.get(&key).map(|var| var.exported))
             .unwrap_or(false);
-        self.vars.insert(key, Var { value, exported });
+        self.vars.insert(
+            key,
+            Var {
+                value,
+                exported,
+                settled: true,
+            },
+        );
     }
 
     pub(super) fn export(&mut self, name: &str) {
@@ -105,6 +120,44 @@ impl Env {
     pub(super) fn unset(&mut self, name: &str) {
         let key = self.key(name);
         self.vars.remove(&key);
+    }
+
+    /// Whether `name` is proven to hold its evaluated value. `$PWD` never
+    /// is: the evaluator assumes every `cd` succeeded.
+    pub(super) fn settled(&self, name: &str) -> bool {
+        name != "PWD"
+            && !self.volatile
+            && self
+                .vars
+                .get(&self.key(name))
+                .is_some_and(|var| var.settled)
+    }
+
+    pub(super) fn unsettle(&mut self, name: &str) {
+        let key = self.key(name);
+        if let Some(var) = self.vars.get_mut(&key) {
+            var.settled = false;
+        }
+    }
+
+    pub(super) fn unsettle_all(&mut self) {
+        for var in self.vars.values_mut() {
+            var.settled = false;
+        }
+    }
+
+    pub(super) fn make_volatile(&mut self) {
+        self.volatile = true;
+    }
+
+    /// The commands since `before` may not all have run: whatever they
+    /// changed is no longer proven.
+    pub(super) fn unsettle_changed(&mut self, before: &Env) {
+        for (key, var) in &mut self.vars {
+            if before.vars.get(key) != Some(&*var) {
+                var.settled = false;
+            }
+        }
     }
 
     /// A variable whose value now depends on run-time input (`read`).
@@ -126,6 +179,7 @@ impl Env {
             cwd: self.cwd.clone(),
             dir_stack: Vec::new(),
             case_insensitive: dialect != Dialect::Posix,
+            volatile: self.volatile,
         }
     }
 
@@ -174,14 +228,29 @@ impl Env {
         for name in names {
             let values: Vec<Option<&Var>> = outcomes.iter().map(|o| o.vars.get(name)).collect();
             if let Some(var) = agreed(&values) {
-                merged.insert(name.clone(), var.clone());
+                let settled = values.iter().flatten().all(|var| var.settled);
+                merged.insert(
+                    name.clone(),
+                    Var {
+                        settled,
+                        ..var.clone()
+                    },
+                );
             } else {
                 let exported = values.iter().flatten().any(|var| var.exported);
                 let value = Value::unknown(format!("${name}"), UnknownReason::RuntimeValue);
-                merged.insert(name.clone(), Var { value, exported });
+                merged.insert(
+                    name.clone(),
+                    Var {
+                        value,
+                        exported,
+                        settled: false,
+                    },
+                );
             }
         }
         self.vars = merged;
+        self.volatile = outcomes.iter().any(|outcome| outcome.volatile);
         self.cwd = if outcomes.iter().all(|o| o.cwd == first.cwd) {
             first.cwd.clone()
         } else {

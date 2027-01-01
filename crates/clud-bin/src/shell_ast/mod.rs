@@ -24,6 +24,7 @@ mod cmd;
 mod env;
 mod paths;
 mod powershell;
+mod rejoin;
 mod words;
 
 pub use env::BaseEnv;

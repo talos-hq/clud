@@ -58,6 +58,7 @@ Nothing here spawns a process or reads a file; a unit test enforces it.
   - `$X`, `${X}`, `${X:-d}`, `${X-d}`, `${X:=d}`, `${X:+a}`
   - `~` and quoting (`'…'`, `"…"`, `$'…'`, backslashes)
   - word splitting of an unquoted expansion
+  - `$S/$m/q`, which `tree-sitter-bash` splits into `$S/$` and `m/q` (`rejoin.rs`, #3724). The joined word is a literal only when every variable in it is *settled*: nothing since its assignment could have changed it (a conditional list, loop body, background job, `source`, `eval`, `read`, function, `trap`), and an unquoted value neither splits nor globs. Otherwise the whole word is `RuntimeValue`. Words the grammar keeps whole do not check this.
   - `cd`/`pushd`/`popd` through `&&`, `;` and brace groups (a subshell or pipeline stage gets a copy)
   - `for x in a b c` over up to 16 literal items
   - the text of `bash -c`, `sh -c`, `eval`, `pwsh -Command`, `cmd /c`, and a heredoc or here-string fed to a shell. These are re-parsed in their own dialect; a child shell starts with exported variables only.
@@ -101,7 +102,7 @@ Each rule states what it does with what cannot be known:
 | `bash.block_cd` | unknown target is `Unresolvable`: strict denies, relaxed allows | as parsed |
 | hand-written wait | a `sleep` of non-literal length is refused | as parsed |
 | command gate, `/grind` caps | unknown program is not the prefix: denied | **denied** (fails closed) |
-| `safe_rm.extra_roots` write check | unknown writes count as writes | **denied** |
+| `safe_rm.extra_roots` write check | unknown writes count as writes; a read-only command's operand counts as a mention only when it may be the settings file or its output may reach another command (#3724) | **denied** |
 | checkout claims | unknown cwd or `GIT_DIR`: refused with "run Git in a separate tool call" | as parsed |
 
 Pathological input fails open, as the scanner always has:

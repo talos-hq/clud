@@ -12,7 +12,7 @@ use std::path::Path;
 
 use kernal_api::hash::Sha256Hasher as Sha256;
 
-use crate::shell_ast::{Invocation, Value};
+use crate::shell_ast::{Invocation, Origin, Value};
 
 /// Programs that only read their operands when run without a redirection.
 const READ_ONLY: &[&str] = &[
@@ -343,9 +343,9 @@ fn reason_in(
     home: Option<&Path>,
 ) -> Option<String> {
     let script = super::block_bad_cmd_shell::parse_command_with_home(command, dialect, cwd, home);
-    let names_override = names_override(command, &script);
     let safe_temp_vars = safe_mktemp_variables(command);
     let alts = pre_cd_cwds(command, &script.invocations, cwd);
+    let names_override = names_override(command, &script, home, &alts);
     let mut writes_settings = false;
     let mut unverifiable: Option<String> = None;
     for invocation in &script.invocations {
@@ -504,19 +504,67 @@ fn operands_scrubbable(reader: &Invocation, script: &crate::shell_ast::Script) -
     })
 }
 
+/// Whether nothing a top-level read-only command prints or leaves behind can
+/// reach a command that may write (#3724): no such command is fed by a pipe,
+/// `$_` is never read, and no `exec` or sourced file moves the shell's output.
+fn reads_stay_confined(text: &str, script: &crate::shell_ast::Script) -> bool {
+    !["$_", "${_", "!$", "bash_command"]
+        .iter()
+        .any(|reuse| text.contains(reuse))
+        && script.invocations.iter().all(|invocation| {
+            let moves_output = invocation
+                .words
+                .iter()
+                .take(2)
+                .any(|word| matches!(word.as_literal(), Some("exec" | "source" | ".")));
+            !moves_output && (invocation.pipeline.is_none() || read_only_invocation(invocation))
+        })
+}
+
+/// A read-only command whose output stays on the terminal and whose operands
+/// are all known not to be the protected file, so naming them is no write:
+/// `grep x ~/.claude/settings.json` beside a command that mentions `.clud`.
+fn harmless_read(invocation: &Invocation, home: Option<&Path>, alts: &[String]) -> bool {
+    let (Some(home), Some(cwd)) = (home, invocation.cwd.as_literal()) else {
+        return false;
+    };
+    invocation.origin == Origin::Script
+        && program_in(invocation, READ_ONLY)
+        && !less_writes_log(invocation)
+        && invocation.redirects.iter().all(|redirect| {
+            !redirect.writes_file() || redirect.target.as_literal() == Some("/dev/null")
+        })
+        && invocation.words.iter().skip(1).all(|word| {
+            word.as_literal().is_some_and(|literal| {
+                std::iter::once(cwd)
+                    .chain(alts.iter().map(String::as_str))
+                    .all(|cwd| operand_verdict(literal, cwd, home) == Destination::Safe)
+            })
+        })
+}
+
 /// `text` with the heredoc bodies and read-only operands that cannot name a
 /// write target removed.
-fn scrubbed(text: &str, command: &str, script: &crate::shell_ast::Script) -> String {
+fn scrubbed(
+    text: &str,
+    command: &str,
+    script: &crate::shell_ast::Script,
+    home: Option<&Path>,
+    alts: &[String],
+) -> String {
     let quoted = heredocs_quoted(command);
     let all_inert = script.invocations.iter().all(body_inert);
     let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let confined = reads_stay_confined(text, script);
     for invocation in &script.invocations {
         let body = invocation.heredoc.as_deref();
         let body = body.filter(|body| all_inert && (quoted || !body.contains(['$', '`'])));
         if let Some(body) = body {
             cuts.extend(unique_span(text, &normalize_text(body), 0, text.len()));
         }
-        if content_reader(invocation) && operands_scrubbable(invocation, script) {
+        if (content_reader(invocation) && operands_scrubbable(invocation, script))
+            || (confined && harmless_read(invocation, home, alts))
+        {
             cuts.extend(operand_spans(text, invocation));
         }
     }
@@ -542,10 +590,15 @@ fn scrubbed(text: &str, command: &str, script: &crate::shell_ast::Script) -> Str
 /// position, never by first match. Every other word, including any the
 /// parser could not evaluate, keeps counting, and a parse error scrubs
 /// nothing.
-fn names_override(command: &str, script: &crate::shell_ast::Script) -> bool {
+fn names_override(
+    command: &str,
+    script: &crate::shell_ast::Script,
+    home: Option<&Path>,
+    alts: &[String],
+) -> bool {
     let mut text = normalize_text(command);
     if !script.has_error {
-        text = scrubbed(&text, command, script);
+        text = scrubbed(&text, command, script, home, alts);
     }
     // A repo's own `.clud/settings.json` is never read for the override, so
     // only a spelling that can reach the user's home counts.
@@ -812,6 +865,9 @@ fn protected_operand(
         }
         return names_protected_file(invocation, home);
     };
+    if copies_into_settings(invocation, cwd, alts, home) {
+        return true;
+    }
     let mut suspect = None;
     let argv = invocation.effective_argv();
     let raw_offset = invocation.words.len().saturating_sub(argv.len());
@@ -862,6 +918,54 @@ fn protected_operand(
         });
     }
     false
+}
+
+/// Whether `cp`, `mv` or `install` names a directory where the copy would
+/// become the protected file, or the directory that holds it: the target is
+/// then `DIR/<source name>`, which no single operand spells (#3724).
+fn copies_into_settings(invocation: &Invocation, cwd: &str, alts: &[String], home: &Path) -> bool {
+    if !matches!(
+        invocation.effective_program().as_deref(),
+        Some("cp" | "mv" | "install")
+    ) {
+        return false;
+    }
+    let operands: Vec<&str> = invocation
+        .effective_argv()
+        .iter()
+        .skip(1)
+        .filter_map(Value::as_literal)
+        .collect();
+    let named = operands.iter().enumerate().find_map(|(index, word)| {
+        if matches!(*word, "-t" | "--target-directory") {
+            return operands.get(index + 1).copied();
+        }
+        word.strip_prefix("--target-directory=")
+            .or_else(|| word.strip_prefix("-t"))
+    });
+    let Some(directory) = named.or_else(|| operands.last().copied()) else {
+        return false;
+    };
+    let settings = crate::clud_settings::settings_path_at(home);
+    let Some(holder) = settings.parent() else {
+        return false;
+    };
+    operands
+        .iter()
+        .filter(|source| !source.starts_with('-') && **source != directory)
+        .any(|source| {
+            let name = match source.trim_end_matches('/').rsplit('/').next() {
+                Some("." | "..") | None => "",
+                Some(name) => name,
+            };
+            let target = format!("{directory}/{name}");
+            std::iter::once(cwd)
+                .chain(alts.iter().map(String::as_str))
+                .any(|cwd| {
+                    operand_verdict(&target, cwd, home) != Destination::Safe
+                        || same_file(&target, cwd, home, holder)
+                })
+        })
 }
 
 /// Whether `word` resolves, or as a glob/brace pattern could resolve, to the
@@ -1157,14 +1261,12 @@ fn destination_verdict(
     if target == "/dev/null" {
         return Destination::Safe;
     }
-    if std::iter::once(cwd)
+    // Bash globs a redirect target too, when it matches a single file.
+    std::iter::once(cwd)
         .chain(alts.iter().map(String::as_str))
-        .any(|cwd| protected_file(target, cwd, home))
-    {
-        Destination::Protected
-    } else {
-        Destination::Safe
-    }
+        .map(|cwd| operand_verdict(target, cwd, home))
+        .find(|verdict| *verdict != Destination::Safe)
+        .unwrap_or(Destination::Safe)
 }
 
 /// Never quote command text, paths, substitution bodies, or assigned values.
@@ -1190,6 +1292,16 @@ fn unverifiable_target(target: &str) -> String {
 }
 
 fn protected_file(target: &str, cwd: &str, home: &Path) -> bool {
+    same_file(
+        target,
+        cwd,
+        home,
+        &crate::clud_settings::settings_path_at(home),
+    )
+}
+
+/// Whether `target`, as typed in `cwd`, names `wanted`.
+fn same_file(target: &str, cwd: &str, home: &Path, wanted: &Path) -> bool {
     let expanded = if let Some(relative) = target
         .strip_prefix("~/")
         .or_else(|| target.strip_prefix("~\\"))
@@ -1203,7 +1315,6 @@ fn protected_file(target: &str, cwd: &str, home: &Path) -> bool {
     } else {
         crate::shell_ast::join_path(cwd, &expanded).into()
     };
-    let settings = crate::clud_settings::settings_path_at(home);
     let canonical = |path: &Path| {
         let path = crate::path_norm::win32_file_name(path);
         crate::path_norm::display_slash(&canonical_creation_target(&path)).to_ascii_lowercase()
@@ -1211,8 +1322,8 @@ fn protected_file(target: &str, cwd: &str, home: &Path) -> bool {
     // A `..` after a missing directory cannot be canonicalized on disk, so the
     // lexically collapsed spelling is compared too (#2348).
     let lexical: std::path::PathBuf = crate::shell_ast::join_path(cwd, &expanded).into();
-    let settings = canonical(&settings);
-    canonical(&destination) == settings || canonical(&lexical) == settings
+    let wanted = canonical(wanted);
+    canonical(&destination) == wanted || canonical(&lexical) == wanted
 }
 
 fn canonical_creation_target(path: &Path) -> std::path::PathBuf {
@@ -2374,3 +2485,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "block_bad_cmd_rm_override_static_tests.rs"]
+mod static_tests;
