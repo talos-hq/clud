@@ -458,9 +458,8 @@ jobs:
           set -euo pipefail
           rc=0
           if [ -n "$STARTED_PID" ]; then
-            tail --pid="$STARTED_PID" -f /dev/null
-            cat "$RUNNER_TEMP/bundle-upload.log"
-            rc=$(cat "$RUNNER_TEMP/bundle-upload.rc" 2>/dev/null || echo 1)
+            tail -n +1 --pid="$STARTED_PID" -f "$RUNNER_TEMP/bundle-upload.log"
+            rc=$(cat "$RUNNER_TEMP/bundle-upload.rc" || echo 1)
           else
             bash .github/scripts/bundle_handoff.sh || rc=$?
           fi
