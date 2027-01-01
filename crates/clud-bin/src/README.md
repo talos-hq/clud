@@ -1145,6 +1145,7 @@ Agent deletion (`safe-rm`, trash, roots, the hook redirect): [rm tools](../../..
 
 - `prompt_output.rs` / `prompt_patch.rs` — compact foreground Claude/Codex print activity and exact per-tool line accounting; see [prompt-output.md](../../../docs/architecture/prompt-output.md).
 
+- [`hermes_link/`](hermes_link/mod.rs): one Hermes A2A peer: set up, check, diagnose, remove; see [Hermes A2A links](../../../docs/architecture/hermes-a2a.md).
 - [`remote_connect/`](remote_connect/README.md): native `remote connect` operator assistance; see [remote assistance](../../../docs/architecture/remote-assistance.md).
 
 The diagnostic reporter's outer watchdog is disabled, including filesystem aliases

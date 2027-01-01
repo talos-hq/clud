@@ -9725,3 +9725,26 @@ full CI run the native suites, and publication requires the latter.
 **Cost:** A Windows-only runtime regression can now reach `main`. It is found
 by the next nightly run (reported on the `ci-nightly-failure` issue) and blocks
 the next release.
+
+## DD-262: clud sets up Hermes A2A through the Hermes command line, and both machines judge the result (#3730)
+
+**Decision:** `hermes_link` changes Hermes' A2A settings by editing the `.env` file that
+`hermes config env-path` names, and applies them with `hermes config set` on a key whose
+value does not change. It never restarts the gateway, never puts a token in a command
+argument, and never guesses a Hermes home or profile. A link is judged from two probes,
+one by each machine.
+
+**Why:** In the meeting behind #3725 a correctly configured machine got 401 from its
+peer for an hour. A caller cannot tell a token the peer has not loaded from one that
+differs; the peer can, by asking its own gateway. Against real Hermes v1.1.2, `config set`
+applied new tokens in place and reported it, `config unset` did not, and
+`gateway restart` without an installed service took over the caller's terminal.
+
+**Alternatives:** Speaking Hermes' control socket directly needs a Unix socket and a
+Windows named pipe for what its command already does. Passing tokens to `config set`
+would show them in the process list. Waiting for the gateway's own 30-second look leaves
+a removed token valid meanwhile.
+
+**Consequences:** Each change costs a few slow `hermes` starts. A Hermes that does not
+apply settings on `config set` is given 40 seconds, then reported as `TokenNotLoaded`.
+Details: [hermes-a2a.md](architecture/hermes-a2a.md).
