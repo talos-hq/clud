@@ -95,6 +95,9 @@ pub enum InstallerPlan {
     ManagedDsh,
     /// Google's pinned SHA-256 verified Antigravity CLI installer.
     TrustedAntigravity,
+    /// Charm's pinned, digest-verified Crush archive, downloaded into clud's
+    /// managed harness directory on the first launch that selects Crush.
+    ManagedCrush,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +112,10 @@ pub enum InstallLocation {
     LocalAppDataAgyBin,
     /// The versioned clud-managed dsh prefix (#1829).
     ManagedDsh {
+        windows: bool,
+    },
+    /// The pinned, clud-managed Crush tree (`crush_harness::provision`).
+    ManagedCrush {
         windows: bool,
     },
 }
@@ -142,6 +149,13 @@ impl InstallLocation {
                 || None,
             )
             .map(|home| crate::dsh_harness::managed_executable(&home, *windows)),
+            Self::ManagedCrush { windows } => crate::home::resolve(
+                *windows,
+                env.user_profile.clone().map(Into::into),
+                env.home.clone().map(Into::into),
+                || None,
+            )
+            .and_then(|home| crate::crush_harness::provision::managed_executable(&home)),
         }
     }
 }
@@ -174,6 +188,8 @@ pub enum InstallerKind {
     CludManagedNpmPrefix,
     #[serde(rename = "npm")]
     Npm,
+    #[serde(rename = "clud-managed archive")]
+    CludManagedArchive,
 }
 
 impl InstallerKind {
@@ -184,6 +200,7 @@ impl InstallerKind {
             Self::Standalone => "standalone",
             Self::CludManagedNpmPrefix => "clud-managed npm prefix",
             Self::Npm => "npm",
+            Self::CludManagedArchive => "clud-managed archive",
         }
     }
 }
@@ -284,6 +301,7 @@ impl BackendInstallSpec {
             },
             (Backend::OpenCode, platform) => Self::for_opencode(platform),
             (Backend::Antigravity, platform) => Self::for_antigravity(platform),
+            (Backend::Crush, platform) => Self::for_crush(platform),
             (Backend::DeepSeek, platform) => Self {
                 backend,
                 platform,
@@ -343,6 +361,28 @@ impl BackendInstallSpec {
             installer: InstallerPlan::TrustedAntigravity,
             fallback_location,
         }
+    }
+
+    fn for_crush(platform: InstallPlatform) -> Self {
+        Self {
+            backend: Backend::Crush,
+            platform,
+            product_name: "Crush",
+            vendor_name: "Charm",
+            installer_kind: InstallerKind::CludManagedArchive,
+            prompt_text: "Crush is not installed; clud downloads its pinned release on first use.",
+            manual_install_command: "npm install -g @charmland/crush",
+            installer: InstallerPlan::ManagedCrush,
+            fallback_location: InstallLocation::ManagedCrush {
+                windows: platform == InstallPlatform::Windows,
+            },
+        }
+    }
+
+    /// Whether a missing backend is provisioned without the interactive
+    /// check or the y/N prompt. Only Crush: selecting it is the consent.
+    pub fn installs_without_prompt(&self) -> bool {
+        matches!(self.installer, InstallerPlan::ManagedCrush)
     }
 
     pub fn prompt(&self) -> String {
@@ -733,45 +773,47 @@ where
 
     check_claude_macos_floor(backend, host.macos_version(), host::AARCH64, &spec)?;
 
-    if !interactive {
-        return Err(BackendBootstrapError::BackendMissingNonInteractive {
-            backend,
-            product_name: spec.product_name,
-            install_command: spec.manual_install_command,
-        });
-    }
+    if !spec.installs_without_prompt() {
+        if !interactive {
+            return Err(BackendBootstrapError::BackendMissingNonInteractive {
+                backend,
+                product_name: spec.product_name,
+                install_command: spec.manual_install_command,
+            });
+        }
 
-    // Issue #934: name what was actually checked, so a false "not installed"
-    // is diagnosable from the transcript instead of being a mystery.
-    match host.native_backend_path(&spec) {
-        Some(fallback) => writeln!(
-            err,
-            "[clud] {} not found on PATH, and no binary at {}",
-            backend.executable_name(),
-            fallback.display()
-        ),
-        None => writeln!(
-            err,
-            "[clud] {} not found on PATH",
-            backend.executable_name()
-        ),
-    }
-    .ok();
-    write!(err, "\n{}", spec.prompt()).ok();
-    err.flush().ok();
+        // Issue #934: name what was actually checked, so a false "not installed"
+        // is diagnosable from the transcript instead of being a mystery.
+        match host.native_backend_path(&spec) {
+            Some(fallback) => writeln!(
+                err,
+                "[clud] {} not found on PATH, and no binary at {}",
+                backend.executable_name(),
+                fallback.display()
+            ),
+            None => writeln!(
+                err,
+                "[clud] {} not found on PATH",
+                backend.executable_name()
+            ),
+        }
+        .ok();
+        write!(err, "\n{}", spec.prompt()).ok();
+        err.flush().ok();
 
-    if !read_yes(input) {
-        return Err(BackendBootstrapError::BackendInstallDeclined {
-            product_name: spec.product_name,
-            install_command: spec.manual_install_command,
-        });
-    }
+        if !read_yes(input) {
+            return Err(BackendBootstrapError::BackendInstallDeclined {
+                product_name: spec.product_name,
+                install_command: spec.manual_install_command,
+            });
+        }
 
-    if backend == Backend::Claude {
-        if let Some(reason) =
-            proactive_claude_js_reason(host.macos_version(), host.force_claude_js_fallback())
-        {
-            return install_js_fallback_for(host, &spec, &reason);
+        if backend == Backend::Claude {
+            if let Some(reason) =
+                proactive_claude_js_reason(host.macos_version(), host.force_claude_js_fallback())
+            {
+                return install_js_fallback_for(host, &spec, &reason);
+            }
         }
     }
 
@@ -997,6 +1039,13 @@ fn run_backend_installer(spec: &BackendInstallSpec) -> Result<(), String> {
             crate::dsh_harness::install(&home).map(|_| ())
         }
         InstallerPlan::TrustedAntigravity => crate::antigravity_cli::install_cli().map(|_| ()),
+        InstallerPlan::ManagedCrush => {
+            let home = crate::home::user_home()
+                .ok_or("home directory unavailable for managed Crush install")?;
+            crate::crush_harness::provision::install(&home)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
     }
 }
 
@@ -2695,5 +2744,72 @@ mod tests {
             text.contains(crate::claude_js_fallback::FORCE_ENV),
             "{text}"
         );
+    }
+
+    /// Selecting Crush is the consent: a missing Crush installs without
+    /// reading input, interactive or not, and without the prompt text.
+    #[test]
+    fn missing_crush_installs_without_reading_input_interactive_or_not() {
+        for interactive in [true, false] {
+            let temp = kernal_api::platform::fs::TemporaryDirectory::new().expect("tempdir");
+            let binary = temp.path().join("crush");
+            let mut host = MockHost {
+                find_results: VecDeque::from([None, Some(binary.clone())]),
+                installer_creates: Some(binary.clone()),
+                ..Default::default()
+            };
+            let (path, err) =
+                resolve_with(Backend::Crush, false, interactive, "", &mut host).expect("installs");
+            assert_eq!(path, binary.to_string_lossy());
+            assert_eq!(
+                host.installer_runs,
+                vec![Backend::Crush],
+                "interactive={interactive}"
+            );
+            assert!(!err.contains("Crush is not installed"), "{err}");
+        }
+    }
+
+    #[test]
+    fn crush_dry_run_names_the_bare_executable_and_never_installs() {
+        let mut host = MockHost {
+            find_results: VecDeque::from([None]),
+            ..Default::default()
+        };
+        let (path, _) = resolve_with(Backend::Crush, true, true, "", &mut host).expect("dry run");
+        assert_eq!(path, "crush");
+        assert!(host.installer_runs.is_empty());
+    }
+
+    #[test]
+    fn opencode_still_asks_before_installing() {
+        let mut host = MockHost {
+            find_results: VecDeque::from([None]),
+            ..Default::default()
+        };
+        let error =
+            resolve_with(Backend::OpenCode, false, true, "n\n", &mut host).expect_err("declined");
+        assert!(
+            matches!(error, BackendBootstrapError::BackendInstallDeclined { .. }),
+            "{error:?}"
+        );
+        assert!(host.installer_runs.is_empty());
+    }
+
+    #[test]
+    fn crush_spec_skips_the_prompt_only_for_the_managed_archive() {
+        let platform = InstallPlatform::Linux;
+        assert!(BackendInstallSpec::for_backend(Backend::Crush, platform).installs_without_prompt());
+        for backend in [
+            Backend::Claude,
+            Backend::OpenCode,
+            Backend::Antigravity,
+            Backend::DeepSeek,
+        ] {
+            assert!(
+                !BackendInstallSpec::for_backend(backend, platform).installs_without_prompt(),
+                "{backend:?} keeps its prompt"
+            );
+        }
     }
 }

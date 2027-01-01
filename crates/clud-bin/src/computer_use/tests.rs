@@ -586,3 +586,31 @@ fn manifest_installed_version_is_reused_offline_via_active_record() {
         other => panic!("expected Ready from active.json, got {other:?}"),
     }
 }
+
+/// The shared unpack helper now takes a product label; cua-driver's wording
+/// must not change.
+#[test]
+fn archive_errors_keep_the_cua_driver_wording() {
+    let home = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
+    let archive = fake_tar(&[("cua-driver", b"good")]);
+    let artifact = artifact_for(&archive, ArchiveKind::TarGz, "cua-driver");
+    let inputs = inputs(home.path(), &artifact);
+    let mut flipped = archive.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0xff;
+    let digest = provision::ensure_with_fetch(&inputs, |_| Ok(flipped.clone())).unwrap_err();
+    assert_eq!(
+        digest,
+        "cua-driver archive digest mismatch; refusing to unpack it"
+    );
+    let size =
+        provision::ensure_with_fetch(&inputs, |_| Ok(vec![0; archive.len() + 1])).unwrap_err();
+    assert_eq!(
+        size,
+        format!(
+            "cua-driver archive is {} bytes, expected size is {}",
+            archive.len() + 1,
+            archive.len()
+        )
+    );
+}

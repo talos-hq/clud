@@ -30,6 +30,8 @@ use super::pin::{self, ArchiveKind, Artifact};
 pub const OVERRIDE_ENV: &str = "CLUD_CUA_DRIVER";
 /// Records the archive digest and the unpacked binary's digest.
 const MARKER: &str = ".clud-pin";
+/// The product name used in this module's error messages.
+const PRODUCT: &str = "cua-driver";
 
 /// Where a resolved driver came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -311,6 +313,7 @@ pub fn install_resolved(
         &artifact.sha256,
         artifact.kind,
         &artifact.binary,
+        PRODUCT,
     )?;
     write_active_record(home, artifact)?;
     Ok(path)
@@ -334,68 +337,78 @@ pub fn install(
         artifact.sha256,
         artifact.kind,
         artifact.binary,
+        PRODUCT,
     )
 }
 
-fn install_bytes(
+/// Unpacks and publishes a verified archive at `dir`. `product` names the
+/// tool in every error and in the staging prefix (`.<product>-`), so the
+/// helper serves any pinned archive; cua-driver passes `"cua-driver"`.
+pub(crate) fn install_bytes(
     dir: &Path,
     bytes: &[u8],
     expected_size: u64,
     expected_sha256: &str,
     kind: ArchiveKind,
     binary_rel: &str,
+    product: &str,
 ) -> Result<PathBuf, String> {
     if bytes.len() as u64 != expected_size {
         return Err(format!(
-            "cua-driver archive is {} bytes, expected size is {}",
+            "{product} archive is {} bytes, expected size is {}",
             bytes.len(),
             expected_size
         ));
     }
     if format!("{:x}", Sha256::digest(bytes)) != expected_sha256 {
-        return Err("cua-driver archive digest mismatch; refusing to unpack it".into());
+        return Err(format!(
+            "{product} archive digest mismatch; refusing to unpack it"
+        ));
     }
-    let parent = dir.parent().ok_or("cua-driver install dir has no parent")?;
+    let parent = dir
+        .parent()
+        .ok_or(format!("{product} install dir has no parent"))?;
     crate::platform::self_install::create_install_dir(parent)?;
     if dir.exists() {
         std::fs::remove_dir_all(dir)
             .map_err(|error| format!("remove unverified {}: {error}", dir.display()))?;
     }
-    let stage = kernal_api::platform::fs::TemporaryDirectory::in_directory(parent, ".cua-driver-")
+    let staging_prefix = format!(".{product}-");
+    let stage = kernal_api::platform::fs::TemporaryDirectory::in_directory(parent, &staging_prefix)
         .map_err(|error| format!("create staging dir: {error}"))?;
-    unpack(bytes, kind, stage.path())?;
-    let root = unpacked_root(stage.path(), binary_rel)?;
+    unpack(bytes, kind, stage.path(), product)?;
+    let root = unpacked_root(stage.path(), binary_rel, product)?;
     let binary = root.join(binary_rel);
     crate::platform::self_install::make_executable(&binary)?;
-    let digest = file_sha256(&binary).ok_or("hash the unpacked cua-driver")?;
+    let digest = file_sha256(&binary).ok_or(format!("hash the unpacked {product}"))?;
     std::fs::write(root.join(MARKER), format!("{expected_sha256}\n{digest}\n"))
-        .map_err(|error| format!("write cua-driver marker: {error}"))?;
+        .map_err(|error| format!("write {product} marker: {error}"))?;
     if let Err(error) = std::fs::rename(&root, dir) {
         return verified_managed_spec(dir, expected_sha256, binary_rel)
-            .ok_or_else(|| format!("publish cua-driver at {}: {error}", dir.display()));
+            .ok_or_else(|| format!("publish {product} at {}: {error}", dir.display()));
     }
     verified_managed_spec(dir, expected_sha256, binary_rel)
-        .ok_or_else(|| "installed cua-driver failed verification".into())
+        .ok_or_else(|| format!("installed {product} failed verification"))
 }
 
-fn unpack(bytes: &[u8], kind: ArchiveKind, into: &Path) -> Result<(), String> {
+fn unpack(bytes: &[u8], kind: ArchiveKind, into: &Path, product: &str) -> Result<(), String> {
     match kind {
         ArchiveKind::TarGz => {
             let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
             archive.set_preserve_permissions(true);
             archive
                 .unpack(into)
-                .map_err(|error| format!("unpack cua-driver archive: {error}"))
+                .map_err(|error| format!("unpack {product} archive: {error}"))
         }
         ArchiveKind::Zip => zip::ZipArchive::new(Cursor::new(bytes))
             .and_then(|mut archive| archive.extract(into))
-            .map_err(|error| format!("unpack cua-driver archive: {error}")),
+            .map_err(|error| format!("unpack {product} archive: {error}")),
     }
 }
 
 /// The directory holding the binary: the staging dir itself, or the single
 /// top-level directory some archives wrap their contents in.
-fn unpacked_root(stage: &Path, binary_rel: &str) -> Result<PathBuf, String> {
+fn unpacked_root(stage: &Path, binary_rel: &str, product: &str) -> Result<PathBuf, String> {
     if stage.join(binary_rel).is_file() {
         return Ok(stage.to_path_buf());
     }
@@ -405,7 +418,7 @@ fn unpacked_root(stage: &Path, binary_rel: &str) -> Result<PathBuf, String> {
         .collect();
     match entries.as_slice() {
         [only] if only.is_dir() && only.join(binary_rel).is_file() => Ok(only.clone()),
-        _ => Err(format!("cua-driver archive has no {binary_rel} executable")),
+        _ => Err(format!("{product} archive has no {binary_rel} executable")),
     }
 }
 

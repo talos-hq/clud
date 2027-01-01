@@ -178,6 +178,7 @@ impl LaunchPlan {
             Backend::Codex => first_codex_subcommand(pre_dash) == Some("exec"),
             Backend::DeepSeek => has_deepseek_headless_profile(pre_dash),
             Backend::OpenCode => first_opencode_subcommand(pre_dash) == Some("run"),
+            Backend::Crush => first_crush_subcommand(pre_dash) == Some("run"),
         }
     }
 }
@@ -262,6 +263,31 @@ fn first_opencode_subcommand(args: &[String]) -> Option<&str> {
             continue;
         }
         return Some(arg.as_str());
+    }
+    None
+}
+
+/// The first positional before `--`, skipping the values of Crush's
+/// value-taking flags (`--session`, `--model`, `--cwd`, `--data-dir`, and
+/// their short forms). Crush's `-c` is `--cwd`, never continue.
+fn first_crush_subcommand(args: &[String]) -> Option<&str> {
+    let mut skip_next = false;
+    for arg in args.iter().map(String::as_str) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(
+            arg,
+            "-m" | "--model" | "-c" | "--cwd" | "-s" | "--session" | "-D" | "--data-dir"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        return Some(arg);
     }
     None
 }
@@ -520,5 +546,13 @@ mod tests {
 
         assert!(mk(Backend::OpenCode, &["opencode", "run", "hi"]).is_headless_print());
         assert!(!mk(Backend::OpenCode, &["opencode", "--", "run"]).is_headless_print());
+        assert!(mk(Backend::Crush, &["crush", "run", "--yolo", "--", "hi"]).is_headless_print());
+        assert!(mk(
+            Backend::Crush,
+            &["crush", "--session", "run", "run", "--", "hi"]
+        )
+        .is_headless_print());
+        assert!(!mk(Backend::Crush, &["crush", "--yolo", "--", "run"]).is_headless_print());
+        assert!(!mk(Backend::Crush, &["crush", "--yolo"]).is_headless_print());
     }
 }

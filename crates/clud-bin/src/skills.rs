@@ -76,7 +76,7 @@ impl SkillTarget {
             Backend::Claude => Some(Self::Claude),
             Backend::Codex => Some(Self::Codex),
             Backend::Antigravity => Some(Self::Antigravity),
-            Backend::DeepSeek | Backend::OpenCode => None,
+            Backend::DeepSeek | Backend::OpenCode | Backend::Crush => None,
         }
     }
 

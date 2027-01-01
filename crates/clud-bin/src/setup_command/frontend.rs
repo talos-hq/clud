@@ -25,6 +25,7 @@ pub(super) fn frontend_for_target(target: SetupTarget) -> Backend {
     match target {
         SetupTarget::Provider(provider) => frontend_for(provider),
         SetupTarget::Antigravity => Backend::Antigravity,
+        SetupTarget::Crush => Backend::Crush,
     }
 }
 

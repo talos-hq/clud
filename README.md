@@ -164,6 +164,7 @@ clud --claude                     # Use Claude as the backend (default)
 clud --deepseek                   # Use DeepSeek through the Claude harness
 clud --deepseek sk-...            # Same, storing that API key in the native credential vault first
 clud --kimi                       # Use Kimi through the Claude harness
+clud --crush                      # Use Charm's Crush harness (downloaded on first use)
 clud --openrouter                 # Use Claude through OpenRouter
 clud --pty                        # Force PTY launch mode
 clud --subprocess                 # Force subprocess launch mode

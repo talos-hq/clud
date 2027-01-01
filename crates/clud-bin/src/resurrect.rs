@@ -287,6 +287,7 @@ fn harness_name(backend: Backend) -> &'static str {
         Backend::Codex => "codex",
         Backend::DeepSeek => "deepseek",
         Backend::OpenCode => "opencode",
+        Backend::Crush => "crush",
     }
 }
 
@@ -297,6 +298,7 @@ fn parse_harness(name: &str) -> Option<HarnessSelection> {
         "codex" => Some(HarnessSelection::Codex),
         "deepseek" | "dsh" => Some(HarnessSelection::DeepSeek),
         "opencode" => Some(HarnessSelection::OpenCode),
+        "crush" => Some(HarnessSelection::Crush),
         _ => None,
     }
 }
@@ -678,7 +680,7 @@ pub fn record_launch_binding(
         return;
     };
     let stamp = now_unix();
-    let provider = (target.effective_harness != Backend::Antigravity)
+    let provider = (!target.effective_harness.owns_providers())
         .then(|| target.model_provider.as_str().to_string());
     let binding = TerminalSessionBinding {
         token,

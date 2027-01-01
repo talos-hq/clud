@@ -483,6 +483,7 @@ mod tests {
             Backend::DeepSeek,
             Backend::OpenCode,
             Backend::Antigravity,
+            Backend::Crush,
         ];
         let tiers = [
             ToastTier::Off,
@@ -567,6 +568,7 @@ mod tests {
             Backend::DeepSeek,
             Backend::OpenCode,
             Backend::Antigravity,
+            Backend::Crush,
         ];
         let cfgs = [
             ToastLaunchCfg::disabled(),

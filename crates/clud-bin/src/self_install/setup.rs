@@ -36,6 +36,9 @@ pub const NOT_OFFERED: &[ModelProvider] = &[ModelProvider::DeepSeek, ModelProvid
 pub enum SetupTarget {
     Provider(ModelProvider),
     Antigravity,
+    /// A saved Crush default. Crush brings its own providers, so setup has
+    /// nothing to configure; it is never offered, only recognised as saved.
+    Crush,
 }
 
 impl SetupTarget {
@@ -50,6 +53,7 @@ impl SetupTarget {
         match self {
             Self::Provider(provider) => provider.as_str(),
             Self::Antigravity => "antigravity",
+            Self::Crush => "crush",
         }
     }
 
@@ -66,6 +70,7 @@ impl SetupTarget {
         match self {
             Self::Provider(provider) => OFFERED.contains(&provider),
             Self::Antigravity => true,
+            Self::Crush => false,
         }
     }
 }
@@ -192,6 +197,14 @@ pub fn save_target(home: &Path, target: SetupTarget) -> Result<(), String> {
             home,
             crate::clud_settings::GlobalSettingsPatch {
                 harness: Some(HarnessSelection::Antigravity),
+                ..crate::clud_settings::GlobalSettingsPatch::default()
+            },
+        )
+        .map_err(|error| error.to_string()),
+        SetupTarget::Crush => crate::clud_settings::save_settings_patch_at(
+            home,
+            crate::clud_settings::GlobalSettingsPatch {
+                harness: Some(HarnessSelection::Crush),
                 ..crate::clud_settings::GlobalSettingsPatch::default()
             },
         )

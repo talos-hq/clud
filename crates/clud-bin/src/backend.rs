@@ -116,6 +116,8 @@ pub enum HarnessSelection {
     #[serde(rename = "antigravity")]
     #[value(alias = "agy")]
     Antigravity,
+    #[serde(rename = "crush")]
+    Crush,
 }
 
 impl HarnessSelection {
@@ -126,6 +128,7 @@ impl HarnessSelection {
             Backend::DeepSeek => Self::DeepSeek,
             Backend::OpenCode => Self::OpenCode,
             Backend::Antigravity => Self::Antigravity,
+            Backend::Crush => Self::Crush,
         }
     }
 
@@ -137,6 +140,7 @@ impl HarnessSelection {
             Self::DeepSeek => "deepseek",
             Self::OpenCode => "opencode",
             Self::Antigravity => "antigravity",
+            Self::Crush => "crush",
         }
     }
 
@@ -148,8 +152,15 @@ impl HarnessSelection {
             "deepseek" | "dsh" => Some(Self::DeepSeek),
             "opencode" => Some(Self::OpenCode),
             "antigravity" | "agy" => Some(Self::Antigravity),
+            "crush" => Some(Self::Crush),
             _ => None,
         }
+    }
+
+    /// Whether choosing this harness means clud routes no model provider to
+    /// it (Antigravity, Crush). See [`Backend::owns_providers`].
+    pub fn owns_providers(self) -> bool {
+        self.resolve(ModelProvider::Claude).owns_providers()
     }
 
     pub fn resolve(self, provider: ModelProvider) -> Backend {
@@ -160,6 +171,7 @@ impl HarnessSelection {
             Self::DeepSeek => Backend::DeepSeek,
             Self::OpenCode => Backend::OpenCode,
             Self::Antigravity => Backend::Antigravity,
+            Self::Crush => Backend::Crush,
         }
     }
 }
@@ -224,6 +236,10 @@ pub enum LaunchTargetError {
     UnifiedViaAntigravityUnsupported,
     #[error("unsupported launch target: Antigravity uses its own Google sign-in and cannot run another model provider; pass `--harness default` to use the provider's native harness")]
     ProviderViaAntigravityUnsupported,
+    #[error("unsupported launch target: unified routing requires the Claude harness")]
+    UnifiedViaCrushUnsupported,
+    #[error("unsupported launch target: Crush uses its own providers and credentials and cannot run another model provider; pass `--harness default` to use the provider's native harness")]
+    ProviderViaCrushUnsupported,
 }
 
 /// A harness's argument surface for launch-scoped configuration (#977).
@@ -247,6 +263,9 @@ pub enum SettingsSurface {
     AntigravityAddDirOverlay,
     /// Only a named `--profile` switch; no known hook or settings argument.
     ProfileOnly,
+    /// No launch-scoped settings surface at all; clud passes nothing beyond
+    /// the launch arguments and the harness's own configuration is untouched.
+    None,
 }
 
 impl SettingsSurface {
@@ -267,15 +286,17 @@ pub enum Backend {
     DeepSeek,
     OpenCode,
     Antigravity,
+    Crush,
 }
 
 impl Backend {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Claude,
         Self::Codex,
         Self::DeepSeek,
         Self::OpenCode,
         Self::Antigravity,
+        Self::Crush,
     ];
 
     /// How clud hands this harness launch-scoped configuration (#977).
@@ -287,6 +308,7 @@ impl Backend {
             Backend::DeepSeek => SettingsSurface::ProfileOnly,
             Backend::OpenCode => SettingsSurface::InlineEnvironment,
             Backend::Antigravity => SettingsSurface::AntigravityAddDirOverlay,
+            Backend::Crush => SettingsSurface::None,
         }
     }
 
@@ -298,6 +320,7 @@ impl Backend {
             Backend::DeepSeek => "dsh",
             Backend::OpenCode => "opencode",
             Backend::Antigravity => "agy",
+            Backend::Crush => "crush",
         }
     }
 
@@ -309,7 +332,15 @@ impl Backend {
             Backend::DeepSeek => "deepseek",
             Backend::OpenCode => "opencode",
             Backend::Antigravity => "antigravity",
+            Backend::Crush => "crush",
         }
+    }
+
+    /// Whether this harness brings its own model providers and credentials
+    /// (Antigravity's Google sign-in, Crush's provider config). clud routes
+    /// no model provider to such a harness and refuses provider flags with it.
+    pub const fn owns_providers(self) -> bool {
+        matches!(self, Backend::Antigravity | Backend::Crush)
     }
 
     pub fn from_settings_str(value: &str) -> Option<Self> {
@@ -323,6 +354,8 @@ impl Backend {
             Some(Backend::OpenCode)
         } else if value.eq_ignore_ascii_case("antigravity") || value.eq_ignore_ascii_case("agy") {
             Some(Backend::Antigravity)
+        } else if value.eq_ignore_ascii_case("crush") {
+            Some(Backend::Crush)
         } else {
             None
         }
@@ -333,7 +366,7 @@ impl Backend {
             Self::Claude => ModelProvider::Claude,
             Self::Codex => ModelProvider::Codex,
             Self::DeepSeek => ModelProvider::DeepSeek,
-            Self::OpenCode | Self::Antigravity => ModelProvider::Claude,
+            Self::OpenCode | Self::Antigravity | Self::Crush => ModelProvider::Claude,
         }
     }
 }
@@ -470,6 +503,9 @@ pub fn resolve_routed_launch_target(
         if requested_harness == HarnessSelection::Antigravity {
             return Err(LaunchTargetError::UnifiedViaAntigravityUnsupported);
         }
+        if requested_harness == HarnessSelection::Crush {
+            return Err(LaunchTargetError::UnifiedViaCrushUnsupported);
+        }
         return Ok(ResolvedLaunchTarget {
             routing_mode,
             model_provider: cli_provider.unwrap_or(ModelProvider::Claude),
@@ -495,13 +531,19 @@ pub fn resolve_routed_launch_target(
         (ModelProvider::Claude, PreferenceSource::BuiltInDefault)
     };
 
-    // Antigravity uses its own Google sign-in and cannot host another model
-    // provider, so a saved `harness.default = "antigravity"` only applies to
-    // bare launches — never to an explicit CLI provider like `clud --claude`
-    // (#3183). Explicit `--harness antigravity` / `--antigravity` combined with
-    // a CLI provider still fails loudly below.
+    // Antigravity and Crush bring their own providers and cannot host another
+    // model provider, so a saved `harness.default = "antigravity"` (or
+    // `"crush"`) only applies to bare launches, never to an explicit CLI
+    // provider like `clud --claude` (#3183). Explicit `--harness antigravity`
+    // / `--antigravity` / `--crush` combined with a CLI provider still fails
+    // loudly below.
     let inherited_global_harness = match global_harness {
-        Some(HarnessSelection::Antigravity) if provider_source == PreferenceSource::Cli => None,
+        Some(harness)
+            if provider_source == PreferenceSource::Cli
+                && harness.resolve(ModelProvider::Claude).owns_providers() =>
+        {
+            None
+        }
         other => other,
     };
     let (requested_harness, harness_source) = if let Some(harness) = cli_harness {
@@ -512,8 +554,11 @@ pub fn resolve_routed_launch_target(
         (HarnessSelection::Default, PreferenceSource::BuiltInDefault)
     };
     let effective_harness = requested_harness.resolve(model_provider);
-    if effective_harness == Backend::Antigravity && provider_source == PreferenceSource::Cli {
-        return Err(LaunchTargetError::ProviderViaAntigravityUnsupported);
+    if provider_source == PreferenceSource::Cli && effective_harness.owns_providers() {
+        return Err(match effective_harness {
+            Backend::Crush => LaunchTargetError::ProviderViaCrushUnsupported,
+            _ => LaunchTargetError::ProviderViaAntigravityUnsupported,
+        });
     }
     if effective_harness == Backend::OpenCode && model_provider == ModelProvider::Codex {
         return Err(LaunchTargetError::CodexViaOpenCodeUnsupported);
@@ -580,9 +625,9 @@ pub fn resolve_launch_target_from_context<'a>(
                 .to_string(),
         );
     }
-    let cli_provider = if auto_selected_harness == Some(Backend::Antigravity) {
+    let cli_provider = if auto_selected_harness.is_some_and(Backend::owns_providers) {
         None
-    } else if args.targets_antigravity() {
+    } else if args.targets_antigravity() || args.targets_crush() {
         args.explicit_model_provider()
     } else {
         args.explicit_model_provider()
@@ -598,11 +643,15 @@ pub fn resolve_launch_target_from_context<'a>(
         .harness
         .or_else(|| args.antigravity.then_some(HarnessSelection::Antigravity))
         .or_else(|| auto_selected_harness.map(HarnessSelection::for_backend));
-    let targets_antigravity = cli_harness == Some(HarnessSelection::Antigravity)
+    let owns_providers =
+        |harness: HarnessSelection| harness.resolve(ModelProvider::Claude).owns_providers();
+    let targets_owned_harness = cli_harness.is_some_and(owns_providers)
         || (cli_harness.is_none()
             && cli_provider.is_none()
-            && global_launch_preferences.harness == Some(HarnessSelection::Antigravity));
-    let model_inferred_provider = (!targets_antigravity)
+            && global_launch_preferences
+                .harness
+                .is_some_and(owns_providers));
+    let model_inferred_provider = (!targets_owned_harness)
         .then(|| {
             args.model
                 .as_deref()
@@ -659,6 +708,7 @@ pub fn saved_harness_override_notice(
         Backend::DeepSeek => "DeepSeek",
         Backend::OpenCode => "OpenCode",
         Backend::Antigravity => "Antigravity",
+        Backend::Crush => "Crush",
     };
     Some(format!(
         "\x1b[32m[clud] Harness override: {name} (global setting)\x1b[0m"

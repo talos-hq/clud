@@ -41,6 +41,8 @@ pub const EXIT_NEEDS_SETUP: i32 = 3;
 fn saved_setup_target(prefs: crate::clud_settings::GlobalLaunchPreferences) -> Option<SetupTarget> {
     if prefs.harness == Some(HarnessSelection::Antigravity) {
         Some(SetupTarget::Antigravity)
+    } else if prefs.harness == Some(HarnessSelection::Crush) {
+        Some(SetupTarget::Crush)
     } else {
         prefs.model_provider.map(SetupTarget::Provider)
     }
@@ -74,10 +76,11 @@ pub fn check() -> i32 {
         println!("clud setup: not set up yet; run `clud setup`");
         EXIT_NEEDS_SETUP
     } else if let Some(missing) = target.filter(|target| {
-        !frontend::target_frontend_installed(
-            *target,
-            &mut crate::backend_bootstrap::ProductionBackendBootstrapHost,
-        )
+        target.is_offered()
+            && !frontend::target_frontend_installed(
+                *target,
+                &mut crate::backend_bootstrap::ProductionBackendBootstrapHost,
+            )
     }) {
         println!(
             "clud setup: {} launches need {}, which is not installed; run `clud setup`",
@@ -384,6 +387,12 @@ fn configure_target(
                 "credentials: antigravity signs in through its own Google login; nothing stored by clud"
             );
         }
+        SetupTarget::Crush => {
+            let _ = writeln!(
+                out,
+                "credentials: crush signs in through its own providers; nothing stored by clud"
+            );
+        }
     }
     match save_default_target(home, target, current, options.dry_run, out) {
         0 => Ok(target),
@@ -406,7 +415,7 @@ fn scripted_target(current: Option<SetupTarget>, openrouter_key: bool) -> SetupT
 fn scripted_provider(current: Option<ModelProvider>, openrouter_key: bool) -> ModelProvider {
     match scripted_target(current.map(SetupTarget::Provider), openrouter_key) {
         SetupTarget::Provider(provider) => provider,
-        SetupTarget::Antigravity => ModelProvider::Claude,
+        SetupTarget::Antigravity | SetupTarget::Crush => ModelProvider::Claude,
     }
 }
 
@@ -428,7 +437,7 @@ fn save_default_target(
     let name = target.as_str();
     let label = match target {
         SetupTarget::Provider(_) => "provider",
-        SetupTarget::Antigravity => "harness",
+        SetupTarget::Antigravity | SetupTarget::Crush => "harness",
     };
     if current == Some(target) {
         let _ = writeln!(out, "{label}: already {name}");

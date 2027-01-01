@@ -463,15 +463,26 @@ def test_gc_all_prunes_uv_cache_and_registered_trash() -> None:
             trash_root = home / ".clud" / "trash"
             assert any(trash_root.iterdir())
 
-            result = process.run(
-                [str(launch), "gc", "all"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                env=env,
-            )
+            # The sweep spares every env while any `uv` on the host is still
+            # starting, and says to run again later. Parallel tests start uv,
+            # so do that, within a bound.
+            retry_budget = scaled(60)
+            assert retry_budget is not None
+            retry_deadline = time.monotonic() + retry_budget
+            while True:
+                result = process.run(
+                    [str(launch), "gc", "all"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    env=env,
+                )
+                assert result.returncode == 0, result.stderr
+                spared = "a uv is still preparing" in result.stdout
+                if not spared or time.monotonic() >= retry_deadline:
+                    break
+                time.sleep(0.5)
 
-            assert result.returncode == 0, result.stderr
             budget = scaled(10)
             assert budget is not None
             deadline = time.monotonic() + budget

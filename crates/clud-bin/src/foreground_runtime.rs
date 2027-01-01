@@ -280,6 +280,16 @@ impl ForegroundRuntime {
                 startup_notices: Vec::new(),
             });
         }
+        // Crush owns its providers and credentials and gets no clud bridge,
+        // hooks or overlay: its child environment is the caller's, unchanged.
+        if plan.effective_harness() == Backend::Crush {
+            return Ok(Self {
+                env,
+                bridge: None,
+                claude_settings: None,
+                startup_notices: pin_notices,
+            });
+        }
         // `dsh` owns its provider configuration and credentials. A native
         // DeepSeek Harness launch needs no clud vault or bridge setup at all.
         if plan.effective_harness() == Backend::OpenCode {
@@ -1545,6 +1555,7 @@ fn apply_codex_runtime_env_policy(env: &mut Vec<(String, String)>, plan: &Launch
         Backend::DeepSeek => "deepseek",
         Backend::OpenCode => "opencode",
         Backend::Antigravity => "antigravity",
+        Backend::Crush => "crush",
     };
     set_env(env, crate::block_bad_cmd::HARNESS_ENV, harness_name);
     if harness != Backend::Codex {

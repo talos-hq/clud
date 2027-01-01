@@ -634,3 +634,27 @@ fn applies_for_preferences_respects_global_provider_profiles_and_env_policy_3372
         &codex_env
     ));
 }
+
+/// `clud --crush -c` continues the Crush session natively: the Claude history
+/// picker must never open, whether Crush comes from the flag or a saved default.
+#[test]
+fn crush_continue_never_opens_the_claude_history_picker() {
+    let env = crate::metered_policy::EnvPolicy::default();
+    let saved_crush = crate::clud_settings::LaunchPreferencesSnapshot {
+        global: crate::clud_settings::GlobalLaunchPreferences {
+            model_provider: None,
+            harness: Some(HarnessSelection::Crush),
+        },
+        ..Default::default()
+    };
+    for (raw, preferences) in [
+        (&["clud", "--crush", "-c"][..], Default::default()),
+        (&["clud", "--crush", "--last"][..], Default::default()),
+        (&["clud", "-c"][..], saved_crush),
+    ] {
+        assert!(
+            !applies_for_preferences(&parse(raw), &preferences, &env),
+            "{raw:?} must not open the Claude picker"
+        );
+    }
+}

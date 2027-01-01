@@ -145,7 +145,7 @@ pub fn continuation_launch_error(args: &Args, target: ResolvedLaunchTarget) -> O
     }
     if let Some(index) = args.continue_index.filter(|&index| index > 0) {
         match backend {
-            Backend::Codex | Backend::OpenCode => {
+            Backend::Codex | Backend::OpenCode | Backend::Crush => {
                 return Some(format!(
                     "`-c {index}` is not supported on the {} harness; use `-c` / `--last` for the most recent session or `--resume=<session>`",
                     backend.settings_name()
@@ -246,7 +246,10 @@ pub fn has_noninteractive_prompt(args: &Args, backend: Backend) -> bool {
             target
                 .as_deref()
                 .is_some_and(|value| !value.trim().is_empty())
-                && matches!(backend, Backend::DeepSeek | Backend::OpenCode)
+                && matches!(
+                    backend,
+                    Backend::DeepSeek | Backend::OpenCode | Backend::Crush
+                )
         }
         Some(Command::Up { .. }) | Some(Command::Rebase) | Some(Command::Fix { .. }) => {
             !matches!(backend, Backend::Codex)
@@ -534,7 +537,7 @@ fn build_loop_verifier_command(
     let extra: &[&str] = match plan.backend {
         Backend::Codex => &["--sandbox", "read-only"],
         Backend::DeepSeek => &["--json"],
-        Backend::Claude | Backend::OpenCode | Backend::Antigravity => &[],
+        Backend::Claude | Backend::OpenCode | Backend::Antigravity | Backend::Crush => &[],
     };
     let index = plan.command.len() - 1;
     plan.command
@@ -1297,6 +1300,7 @@ fn build_launch_plan_for_target_at(
     let seed_interactive_builtin = !(codex_uses_resume && matches!(args.resume, Some(None)));
 
     crate::opencode_harness::append_launch_args(args, target, model_selection.as_ref(), &mut cmd);
+    crate::crush_harness::append_launch_args(args, target, &mut cmd);
     if matches!(backend, Backend::DeepSeek) {
         if has_noninteractive_prompt(args, backend) {
             cmd.extend(["--profile".to_string(), "headless".to_string()]);
@@ -1447,7 +1451,7 @@ fn build_launch_plan_for_target_at(
                 cmd.push("--dangerously-skip-permissions".to_string())
             }
             Backend::Codex => cmd.push("--dangerously-bypass-approvals-and-sandbox".to_string()),
-            Backend::DeepSeek | Backend::OpenCode => {}
+            Backend::DeepSeek | Backend::OpenCode | Backend::Crush => {}
         }
     }
 
@@ -1579,7 +1583,7 @@ fn build_launch_plan_for_target_at(
                 cmd.push("-m".to_string());
                 cmd.push(emitted);
             }
-            Backend::DeepSeek | Backend::OpenCode | Backend::Antigravity => {}
+            Backend::DeepSeek | Backend::OpenCode | Backend::Antigravity | Backend::Crush => {}
         }
     }
     // Effort is harness-owned session state and travels independently from
@@ -1695,11 +1699,14 @@ fn build_launch_plan_for_target_at(
                             .as_deref()
                             .is_some_and(|text| !text.trim().is_empty()),
                     ),
-                    (Backend::OpenCode, _, _) => {
+                    (Backend::OpenCode | Backend::Crush, _, _) => {
                         do_procedure(args.do_rendered_prompt.as_deref()).to_string()
                     }
                     _ => build_do_prompt(args.do_rendered_prompt.as_deref()),
                 };
+                if backend == Backend::Crush {
+                    cmd.push("--".to_string());
+                }
                 push_prompt_interactive(&mut cmd, prompt);
             }
         }
@@ -1827,14 +1834,18 @@ fn build_launch_plan_for_target_at(
         }
     }
 
-    cmd.extend(passthrough);
+    // Crush takes its native passthrough in `crush_harness::append_launch_args`,
+    // before the `--` that precedes the prompt.
+    if backend != Backend::Crush {
+        cmd.extend(passthrough);
+    }
 
     let is_loop_cmd = matches!(&args.command, Some(Command::Loop(_)));
     // Headless: Claude print, Codex exec, dsh headless, or OpenCode run.
     let headless = match backend {
         Backend::Claude => cmd.iter().any(|a| a == "-p" || a == "--print"),
         Backend::Codex => codex_uses_exec,
-        Backend::DeepSeek | Backend::OpenCode | Backend::Antigravity => {
+        Backend::DeepSeek | Backend::OpenCode | Backend::Antigravity | Backend::Crush => {
             has_noninteractive_prompt(args, backend)
         }
     };

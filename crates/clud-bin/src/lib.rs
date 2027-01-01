@@ -64,6 +64,7 @@ pub mod console_title;
 pub mod cpu_banner;
 pub mod crash_report;
 pub mod credential_chain;
+pub mod crush_harness;
 pub mod ctrl_c_handler;
 pub mod ctrl_c_track;
 pub mod daemon;
