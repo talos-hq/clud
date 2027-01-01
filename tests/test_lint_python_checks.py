@@ -35,7 +35,8 @@ def test_either_failure_fails_the_lint_command_and_output_stays_whole(
 
     def run_type_check(cmd: list[str]) -> lint.Captured:
         try:
-            return real_run_captured(cmd)
+            assert "pyrighter" in cmd
+            return real_run_captured([sys.executable, "-c", child])
         finally:
             types_done.set()
 
@@ -49,7 +50,6 @@ def test_either_failure_fails_the_lint_command_and_output_stays_whole(
 
     monkeypatch.setattr("ci.env.activate", lambda: None)
     monkeypatch.setattr("ci.env.soldr_path", lambda: None)
-    monkeypatch.setattr(lint, "type_check_argv", lambda: [sys.executable, "-c", child])
     monkeypatch.setattr(lint, "run_captured", run_type_check)
     monkeypatch.setattr(lint, "run", lambda _cmd: 0)
     monkeypatch.setattr(lint, "run_py_lint", lambda: 0)

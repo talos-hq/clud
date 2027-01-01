@@ -266,18 +266,6 @@ def _run_repo_guards() -> int:
     return 0
 
 
-def type_check_argv() -> list[str]:
-    return [
-        sys.executable,
-        "-m",
-        "pyrighter",  # ci-lint: allow GEN-039 needs .venv
-        "--threads",
-        str(basedpyright_threads()),
-        "--baselinemode",
-        "lock",
-    ]
-
-
 @dataclass(frozen=True)
 class Captured:
     returncode: int
@@ -299,7 +287,21 @@ def _run_python_checks() -> bool:
     guards', so the two never interleave. Either one failing fails the run.
     """
     with ThreadPoolExecutor(max_workers=1) as pool:
-        types = pool.submit(run_captured, type_check_argv())
+        # The argv stays a literal inside the call: ci-lint's GEN-004 reads it
+        # there to prove that the lint job runs the type checker.
+        types = pool.submit(
+            lambda: run_captured(
+                [
+                    sys.executable,
+                    "-m",
+                    "pyrighter",  # ci-lint: allow GEN-039 needs .venv
+                    "--threads",
+                    str(basedpyright_threads()),
+                    "--baselinemode",
+                    "lock",
+                ]
+            )
+        )
         guards_ok = (
             run([sys.executable, ".github/scripts/lint_stringly.py"]) == 0
             and run_py_lint() == 0
