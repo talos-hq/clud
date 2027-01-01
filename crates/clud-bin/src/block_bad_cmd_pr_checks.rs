@@ -12,7 +12,8 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{git_invocation_target, parse_command, rule_words, ShellDialect};
+use super::block_bad_cmd_push_gate::statement_dir;
+use super::{parse_command, rule_words, ShellDialect};
 use crate::pr_checks::{self, PrChecksConfig, SKIP_ENV};
 
 /// Everything [`decide`] needs, gathered by [`evaluate`].
@@ -117,23 +118,7 @@ fn push_targets(command: &str, cwd: &Path, dialect: ShellDialect) -> Vec<PathBuf
             if !statement_triggers(&words) {
                 return None;
             }
-            if words
-                .first()
-                .is_some_and(|word| program_name(word) == "git")
-            {
-                return Some(
-                    git_invocation_target(invocation, &words, |verb| verb == "push")
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| cwd.to_path_buf()),
-                );
-            }
-            Some(
-                invocation
-                    .cwd
-                    .as_literal()
-                    .map_or_else(|| cwd.to_path_buf(), PathBuf::from),
-            )
+            statement_dir(invocation, &words)
         })
         .collect()
 }
