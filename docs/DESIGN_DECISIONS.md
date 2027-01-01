@@ -9748,3 +9748,25 @@ a removed token valid meanwhile.
 **Consequences:** Each change costs a few slow `hermes` starts. A Hermes that does not
 apply settings on `config set` is given 40 seconds, then reported as `TokenNotLoaded`.
 Details: [hermes-a2a.md](architecture/hermes-a2a.md).
+
+## DD-263: Crush owns its providers and is downloaded on first use
+
+**Status:** Accepted (2026-12-31).
+
+**Context:** Charm's Crush is a harness with its own providers and credentials.
+clud cannot route a model provider to it, and it cannot offer Crush's headless
+mode as a safe default. Its `crush run` approves every permission.
+
+**Decision:** Crush owns its providers, as Antigravity does. clud writes no Crush
+configuration. The pinned release archive is downloaded only on a real launch that
+selects Crush, checked against its pinned SHA-256 and size, and published with one
+rename. Selecting `--crush` is the consent, so Crush skips the install prompt. Every
+other harness still asks. `--dry-run` never downloads. `--safe` with a headless
+prompt is refused, because `crush run` auto-approves everything. `clud loop` is
+refused, because its verifier needs structured output that Crush does not emit.
+
+**Cost:** The first launch on a new machine downloads about 32 MB without a
+prompt. Crush's permissions are its own, outside clud's hooks. The pins need a
+manual bump. macOS, Windows and arm64 archives are checked only against the
+release digests, and a live model reply has not been tested on any platform. See
+[crush.md](architecture/crush.md).

@@ -4,8 +4,8 @@ clud resolves two independent launch dimensions before harness bootstrap,
 setup, or launch-plan construction:
 
 - `ModelProvider` is the API/model family selected by provider flags.
-- `HarnessSelection` is `default`, `claude`, `codex`, `deepseek`, or `opencode`, selected by
-  `--harness`.
+- `HarnessSelection` is `default`, `claude`, `codex`, `deepseek`, `opencode`, `antigravity`, or
+  `crush`, selected by `--harness`.
 
 `default` maps the provider to its native harness: Claude to Claude and Codex
 to Codex. The resolved `Backend` remains the concrete executable compatibility
@@ -21,6 +21,9 @@ launch maps to `dsh web`; a prompt-bearing launch maps to
 
 OpenCode selection, provider configuration and acceptance tests are specified
 in [opencode.md](opencode.md).
+
+`clud --crush` selects Charm's Crush. Crush owns its providers, so clud routes no
+model provider to it. See [crush.md](crush.md).
 
 `clud --antigravity` and its alias `clud --agy` open Google's installed `agy`
 executable in the current terminal. Antigravity owns Google sign-in, workspace trust, settings, and
