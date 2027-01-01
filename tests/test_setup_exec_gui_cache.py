@@ -130,7 +130,7 @@ def test_gui_debs_cache_keys_are_scoped_to_distro_release() -> None:
     assert "${{ runner.os }}" in primary_key
     assert "${{ runner.arch }}" in primary_key
     assert "${{ steps.runner-image.outputs.id }}" in primary_key
-    assert primary_key.endswith("-v2"), f"expected version bump to -v2, got {primary_key!r}"
+    assert "-v3-" in primary_key, f"expected version bump to -v3, got {primary_key!r}"
 
     assert restore_keys, "restore-keys must not be empty"
     for prefix in restore_keys:
