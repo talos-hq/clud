@@ -73,6 +73,8 @@ def _render_cache_expr(
         "${{ runner.arch }}": runner_arch,
         "${{ steps.runner-image.outputs.id }}": image_id,
         "${{ steps.runner-image.outputs.distro }}": distro,
+        "${{ github.run_id }}": "1",
+        "${{ github.run_attempt }}": "1",
     }
     rendered = template
     for needle, value in replacements.items():
@@ -186,7 +188,11 @@ def test_gui_debs_cache_keys_are_scoped_to_distro_release() -> None:
     assert isinstance(save_with, dict)
     assert save_with["key"] == "${{ steps.gui-debs.outputs.cache-primary-key }}"
     assert "github.event_name == 'merge_group'" in str(save_step["if"])
-    assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in str(save_step["if"])
+    # Any run on main (push, nightly, dispatch) may publish: other refs can read it.
+    assert "github.ref == 'refs/heads/main'" in str(save_step["if"])
+    # The restored entry is immutable, so a repaired set needs a new key.
+    assert "cache-hit" not in str(save_step["if"])
+    assert "${{ github.run_id }}" in str(_step_by_id("gui-debs")["with"])
 
     inline_action = ROOT / ".github" / "actions" / "setup-linux-gui-runtime" / "action.yml"
     inline_steps = yaml.safe_load(inline_action.read_text(encoding="utf-8"))["runs"]["steps"]
@@ -197,7 +203,8 @@ def test_gui_debs_cache_keys_are_scoped_to_distro_release() -> None:
     )
     inline_if = str(inline_save["if"])
     assert "github.event_name == 'merge_group'" in inline_if
-    assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in inline_if
+    assert "github.ref == 'refs/heads/main'" in inline_if
+    assert "cache-hit" not in inline_if
 
     unpack_step = _step_by_name("Unpack bundle")
     unpack_script = str(unpack_step["run"])
@@ -355,10 +362,10 @@ def test_install_gui_runtime_preinstalled_fast_path_skips_apt(tmp_path: Path) ->
 
 
 @pytest.mark.skipif(not IS_LINUX, reason="Linux runner bash contract")
-@pytest.mark.parametrize("repair", [True, False])
+@pytest.mark.parametrize("repair", ["stale-lists-ok", "old-lists", "broken"])
 def test_install_gui_runtime_repairs_partial_cache_before_purging_stale_debs(
     tmp_path: Path,
-    repair: bool,
+    repair: str,
 ) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -387,10 +394,16 @@ def test_install_gui_runtime_repairs_partial_cache_before_purging_stale_debs(
         "    exit 0\n"
         "    ;;\n"
         '  *"--download-only"*)\n'
+        f'    if [ -f "{state_dir}/broken" ] && [ ! -f "{state_dir}/purged" ]; then\n'
+        "      exit 100\n"
+        "    fi\n"
         f'    if [ ! -f "{state_dir}/updated" ]; then\n'
         "      exit 100\n"
         "    fi\n"
         "    exit 0\n"
+        "    ;;\n"
+        '  *"rm -f /var/cache/apt/archives/"*)\n'
+        f'    touch "{state_dir}/purged"\n'
         "    ;;\n"
         "  *)\n"
         "    exit 0\n"
@@ -407,8 +420,10 @@ def test_install_gui_runtime_repairs_partial_cache_before_purging_stale_debs(
     debs_dir.mkdir(parents=True)
     stale_deb = debs_dir / "stale-ubuntu24.deb"
     stale_deb.write_bytes(b"stale")
-    if repair:
+    if repair == "stale-lists-ok":
         (state_dir / "updated").touch()
+    if repair == "broken":
+        (state_dir / "broken").touch()
 
     env = dict(os.environ)
     env["HOME"] = str(home_dir)
@@ -424,10 +439,17 @@ def test_install_gui_runtime_repairs_partial_cache_before_purging_stale_debs(
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    if repair:
+    if repair == "stale-lists-ok":
         assert "gui-apt-phase: offline-install-repaired exit=0" in result.stdout
         assert "apt-index-refresh" not in result.stdout
         assert stale_deb.exists()
+        return
+    if repair == "old-lists":
+        # 404 from old lists: refresh and keep the cached archives, then republish.
+        assert "gui-apt-phase: apt-index-refresh exit=0" in result.stdout
+        assert "gui-apt-phase: offline-install-refreshed exit=0" in result.stdout
+        assert "rm -f /var/cache/apt/archives/" not in sudo_log.read_text(encoding="utf-8")
+        assert "apt-acquire" not in result.stdout
         return
     assert not stale_deb.exists(), "stale cached .deb must be removed after failed offline install"
     assert "rm -f /var/cache/apt/archives/" in sudo_log.read_text(encoding="utf-8")

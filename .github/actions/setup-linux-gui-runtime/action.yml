@@ -48,8 +48,9 @@ runs:
       with:
         mode: restore
         path: ~/gui-runtime-debs
-        key: gui-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.id }}-v2
+        key: gui-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.id }}-v3-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
+          gui-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.id }}-v3-
           gui-debs-${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-image.outputs.distro }}-
 
     - name: Install Linux native window runtime
@@ -107,6 +108,17 @@ runs:
           if install_local offline-install-cached; then
             exit 0
           fi
+          # A repair fails with 404 when the image's package lists are old.
+          # Refresh them and repair again: that keeps every cached archive that
+          # still matches, instead of downloading the whole closure again.
+          if run_phase apt-index-refresh sudo timeout 240 apt-get "${apt_opts[@]}" update -qq \
+            && run_phase apt-repair-refreshed sudo timeout 300 apt-get "${apt_opts[@]}" install -y --no-install-recommends --download-only "${pkgs[@]}" \
+            && install_local offline-install-refreshed; then
+            sudo apt-get autoclean
+            rm -f "$debs"/*.deb
+            save_debs
+            exit 0
+          fi
           echo "::warning::cached GUI runtime packages were incomplete or incompatible; clearing stale .debs and using the mirror"
           sudo rm -f /var/cache/apt/archives/*.deb
           rm -f "$debs"/*.deb
@@ -131,8 +143,7 @@ runs:
     - name: Save Linux native window runtime packages
       if: >-
         runner.os == 'Linux' && runner.environment != 'self-hosted'
-        && steps.gui-debs.outputs.cache-hit != 'true'
-        && (github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        && (github.event_name == 'merge_group' || github.ref == 'refs/heads/main')
         && steps.gui-install.outputs.debs == 'true'
       uses: ./.github/actions/cache
       with:
