@@ -17,7 +17,8 @@ pub(crate) struct Process {
     /// and Windows all report it, but not for every process.
     pub(crate) started: u64,
     pub(crate) name: String,
-    /// `UV_CACHE_DIR`, if the host showed it.
+    /// The cache the environment gives a `uv` ([`env_cache_dir`]); `None` when
+    /// the host did not show the environment.
     pub(crate) cache_dir: Option<PathBuf>,
     /// Executable, working directory, arguments and `VIRTUAL_ENV`.
     pub(crate) paths: Vec<PathBuf>,
@@ -39,28 +40,60 @@ fn is_git(name: &str) -> bool {
     name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe")
 }
 
-/// Whether `uv` works in a cache other than this one. A `--cache-dir` argument
-/// overrides the variable, a relative value depends on the directory, and one
-/// that does not resolve here may be a container's mount of this cache, so
-/// none of these means "elsewhere".
+/// Whether `uv` works in a cache other than this one. It does only if every
+/// cache it may be using is elsewhere: the one its environment gives, and any
+/// `--cache-dir` argument, which overrides that one (or belongs to the command
+/// `uv` runs, hence both). A relative or missing value, or one that does not
+/// resolve here (it may be a container's mount of this cache), is not
+/// "elsewhere". A `cache-dir` set in a uv configuration file is not read.
 fn uses_another_cache(uv: &Process, cache_roots: &[PathBuf]) -> bool {
-    use crate::platform::file_identity::file_identity;
-    let overridden = uv
-        .paths
-        .iter()
-        .any(|path| path.to_string_lossy().starts_with("--cache-dir"));
-    let Some(dir) = uv.cache_dir.as_ref().filter(|dir| dir.is_absolute()) else {
+    let Some(from_env) = uv.cache_dir.as_deref() else {
         return false;
     };
+    let mut candidates = vec![from_env.to_path_buf()];
+    let mut words = uv.paths.iter();
+    while let Some(word) = words.next() {
+        let word = word.to_string_lossy();
+        if word == "--cache-dir" {
+            let Some(value) = words.next() else {
+                return false;
+            };
+            candidates.push(value.clone());
+        } else if let Some(value) = word.strip_prefix("--cache-dir=") {
+            candidates.push(PathBuf::from(value));
+        }
+    }
+    candidates.iter().all(|dir| is_elsewhere(dir, cache_roots))
+}
+
+fn is_elsewhere(dir: &Path, cache_roots: &[PathBuf]) -> bool {
+    use crate::platform::file_identity::file_identity;
+    if !dir.is_absolute() {
+        return false;
+    }
     let Ok(resolved) = std::fs::canonicalize(dir) else {
         return false;
     };
     // The same directory under another path, as a bind mount gives.
     let identity = file_identity(&resolved);
-    !overridden
-        && !cache_roots.iter().any(|root| {
-            root == &resolved || (identity.is_some() && file_identity(root) == identity)
-        })
+    !cache_roots
+        .iter()
+        .any(|root| root == &resolved || (identity.is_some() && file_identity(root) == identity))
+}
+
+/// The cache a `uv` with this environment uses: `UV_CACHE_DIR`, else uv's
+/// default for the host.
+fn env_cache_dir(var: impl Fn(&str) -> Option<PathBuf>, windows: bool) -> Option<PathBuf> {
+    if let Some(dir) = var("UV_CACHE_DIR") {
+        return Some(dir);
+    }
+    if windows {
+        return var("LOCALAPPDATA").map(|dir| dir.join("uv").join("cache"));
+    }
+    var("XDG_CACHE_HOME")
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| var("HOME").map(|home| home.join(".cache")))
+        .map(|dir| dir.join("uv"))
 }
 
 /// Whether `path` is inside a `builds-*` folder of a cache root, where uv
@@ -167,26 +200,28 @@ pub(crate) fn scan() -> Snapshot {
 }
 
 fn reduce(process: &sysinfo::Process) -> Process {
-    let variable = |prefix: &'static str| {
+    let variable = |name: &str| {
         process
             .environ()
             .iter()
-            .filter_map(move |var| var.to_str()?.strip_prefix(prefix))
+            .find_map(|var| var.to_str()?.strip_prefix(name)?.strip_prefix('='))
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     };
+    let windows = crate::platform::host::host_os() == crate::platform::host::HostOs::Windows;
     Process {
         pid: process.pid().as_u32(),
         parent: process.parent().map(sysinfo::Pid::as_u32),
         started: process.start_time(),
         name: process.name().to_string_lossy().into_owned(),
-        cache_dir: variable("UV_CACHE_DIR=").next(),
+        cache_dir: env_cache_dir(variable, windows),
         paths: process
             .exe()
             .into_iter()
             .chain(process.cwd())
             .map(Path::to_path_buf)
             .chain(process.cmd().iter().map(PathBuf::from))
-            .chain(variable("VIRTUAL_ENV="))
+            .chain(variable("VIRTUAL_ENV"))
             .collect(),
     }
 }
@@ -290,10 +325,39 @@ mod tests {
         };
         assert!(!blocks(&other, None));
         assert!(blocks(&cache, None));
+        // An argument without its value, then arguments naming each cache.
         assert!(blocks(&other, Some("--cache-dir")));
+        let flag = |dir: &Path| format!("--cache-dir={}", dir.display());
+        assert!(!blocks(&other, Some(&flag(&other))));
+        assert!(blocks(&other, Some(&flag(&cache))));
+        assert!(blocks(&cache, Some(&flag(&other))));
         assert!(blocks(Path::new("relative"), None));
         // A container's path, which may be a mount of this cache.
         assert!(blocks(&tmp.path().join("not-on-this-host"), None));
+    }
+
+    #[test]
+    fn a_uv_without_the_variable_uses_the_default_cache() {
+        let env = |pairs: &'static [(&str, &str)]| {
+            move |name: &str| {
+                let found = pairs.iter().find(|(key, _)| *key == name);
+                found.map(|(_, value)| PathBuf::from(value))
+            }
+        };
+        assert_eq!(
+            env_cache_dir(env(&[("UV_CACHE_DIR", "/c"), ("HOME", "/h")]), false),
+            Some(PathBuf::from("/c"))
+        );
+        assert_eq!(
+            env_cache_dir(env(&[("HOME", "/h")]), false),
+            Some(Path::new("/h").join(".cache").join("uv"))
+        );
+        assert_eq!(
+            env_cache_dir(env(&[("LOCALAPPDATA", "/l"), ("HOME", "/h")]), true),
+            Some(Path::new("/l").join("uv").join("cache"))
+        );
+        // An environment the host did not show.
+        assert_eq!(env_cache_dir(env(&[]), false), None);
     }
 
     #[test]
