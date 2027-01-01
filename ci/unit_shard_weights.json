@@ -33,6 +33,7 @@
   "tests/integration/test_claude_temp_home.py": 11.0,
   "tests/integration/test_codex_skills.py": 0.8,
   "tests/integration/test_computer_use_xvfb.py": 0.0,
+  "tests/integration/test_crush_harness.py": 6.0,
   "tests/integration/test_daemon_cleanup.py": 91.3,
   "tests/integration/test_daemon_client_leases.py": 14.6,
   "tests/integration/test_daemon_fixture_cleanup.py": 5.7,
