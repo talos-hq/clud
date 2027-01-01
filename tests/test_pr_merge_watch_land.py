@@ -8,6 +8,8 @@ import sys
 from datetime import timedelta
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "crates" / "clud-bin" / "assets" / "tools" / "github" / "pr_merge_watch.py"
 spec = importlib.util.spec_from_file_location("pr_merge_watch_land", SCRIPT)
@@ -82,6 +84,7 @@ class Api:
         ready=None,
         merge_ok=True,
         rulesets_readable=True,
+        probe_readable=True,
     ):
         self.rulesets = list(rulesets)
         self.queue = queue
@@ -94,6 +97,7 @@ class Api:
         self.ready = list(ready or [_pr()])
         self.merge_ok = merge_ok
         self.readable = rulesets_readable
+        self.probe_readable = probe_readable
         self.calls: list[tuple] = []
 
     def __call__(self, *args):
@@ -103,6 +107,8 @@ class Api:
             return {"merged": True, "sha": MERGE_SHA} if self.merge_ok else None
         if "query=" in joined:
             if "mergeQueue(branch" in joined:
+                if not self.probe_readable:
+                    return None
                 return {"data": {"repository": {"mergeQueue": {"id": "Q"} if self.queue else None}}}
             if "enqueuePullRequest" in joined:
                 return {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"position": 1}}}}
@@ -191,6 +197,39 @@ def test_unreadable_rulesets_refuse_never_direct(monkeypatch, capsys) -> None:
     assert api.merges() == []
     assert api.enqueues() == []
     assert "NOT-READY rulesets-unreadable" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        pytest.param(None, None, id="gh-failed"),
+        pytest.param([], None, id="not-an-object"),
+        pytest.param({"errors": [{"message": "boom"}], "data": None}, None, id="errors-no-data"),
+        pytest.param(
+            {
+                "errors": [{"message": "boom"}],
+                "data": {"repository": {"mergeQueue": None}},
+            },
+            None,
+            id="errors-with-partial-data",
+        ),
+        pytest.param({"data": {"repository": None}}, None, id="null-repository"),
+        pytest.param({"data": {"repository": {}}}, None, id="missing-merge-queue-key"),
+        pytest.param({"data": {"repository": {"mergeQueue": None}}}, False, id="no-queue"),
+        pytest.param({"data": {"repository": {"mergeQueue": {"id": "Q"}}}}, True, id="queue"),
+    ],
+)
+def test_queue_probe_tells_unreadable_from_no_queue(monkeypatch, reply, expected) -> None:
+    monkeypatch.setattr(w, "gh_json", lambda *args: reply)
+    assert w._queue_probe("o/r", "main") is expected
+
+
+def test_unreadable_queue_probe_refuses_never_direct(monkeypatch) -> None:
+    api = _install(monkeypatch, Api(rulesets=[PLAIN_RULESET], probe_readable=False))
+    assert w.detect_strategy("o/r", "main") is None
+    assert not w._enqueue_step("o/r", 7, _q(), _seen())
+    assert api.merges() == []
+    assert api.enqueues() == []
 
 
 # ---- queue path ----
