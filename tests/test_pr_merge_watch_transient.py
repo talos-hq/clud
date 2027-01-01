@@ -130,6 +130,9 @@ def test_a_ten_minute_outage_does_not_end_the_watch(watcher, clock, monkeypatch,
         'Post "https://api.github.com/graphql": net/http: TLS handshake timeout',
         "gh: HTTP 502: Bad Gateway (https://api.github.com/graphql)",
         "gh: You have exceeded a secondary rate limit (HTTP 403)",
+        "ghd: provider budget reserve until epoch 1798768079; retry later",
+        "ghd: GitHub changed while reading; retry the read",
+        "ghd: cached reads are fenced",
     ],
 )
 def test_network_errors_are_retried_past_three_polls(

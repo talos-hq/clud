@@ -986,8 +986,10 @@ _TRANSIENT_ERROR = re.compile(
     r"timed out after|timeout|timed out|error connecting to|dial tcp|no such host"
     r"|could not resolve host|connection (?:reset|refused|closed)|network is unreachable"
     r"|no route to host|unexpected eof|broken pipe|rate limit|abuse detection"
-    r"|http 5\d\d|http 429",
-    re.I,
+    r"|http 5\d\d|http 429"
+    # ghd's own refusals: it asks the caller to wait, GitHub may be fine.
+    r"|^ghd: .*(?:retry (?:later|the read)|fenced)",
+    re.I | re.M,
 )
 
 _PERMANENT_ERROR = re.compile(
