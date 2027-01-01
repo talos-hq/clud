@@ -105,7 +105,10 @@ pub(crate) mod low_fd {
         .map(str::to_string)
         .to_vec();
         let mut env = crate::env::snapshot_vars().collect::<Vec<_>>();
-        env.push((EnvKey::CludLowFdTestChild.name().to_string(), "1".to_string()));
+        env.push((
+            EnvKey::CludLowFdTestChild.name().to_string(),
+            "1".to_string(),
+        ));
         let child = ManagedSubprocess::start(argv, None, env, true, None).expect("limited child");
         let mut output = Vec::new();
         loop {
@@ -143,10 +146,7 @@ pub(crate) mod low_fd {
                 }
                 assert!(held.len() < 4096, "the limit is not low");
             };
-            assert!(
-                kernal_api::resources_signals_fd_exhaustion(&full),
-                "{full}"
-            );
+            assert!(kernal_api::resources_signals_fd_exhaustion(&full), "{full}");
             held.pop();
             Self(held)
         }
