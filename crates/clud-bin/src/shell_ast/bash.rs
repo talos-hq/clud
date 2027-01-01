@@ -3,6 +3,7 @@
 use tree_sitter::{Node, Parser};
 
 use super::env::Env;
+use super::rejoin::{unsettle_after, word_run};
 use super::words::{self, Collector, Ctx, Found, Parts};
 use super::{
     paths, Construct, Dialect, LoopKind, Origin, PipelineSlot, Redirect, UnknownReason, Value,
@@ -62,19 +63,22 @@ pub(super) fn walk_text(text: &str, env: &mut Env, ctx: Ctx, out: &mut Collector
         src: text,
         out,
         nesting: 0,
+        list_start: None,
     };
     walker.walk(root, env, ctx);
 }
 
-struct Walker<'s, 'o> {
+pub(super) struct Walker<'s, 'o> {
     src: &'s str,
-    out: &'o mut Collector,
+    pub(super) out: &'o mut Collector,
     nesting: usize,
+    /// State after the first command of the `&&`/`||` list just walked.
+    list_start: Option<Env>,
 }
 
 impl<'s> Walker<'s, '_> {
     /// Source text of `node`, borrowed from the script rather than `self`.
-    fn text(&self, node: Node<'_>) -> &'s str {
+    pub(super) fn text(&self, node: Node<'_>) -> &'s str {
         let src: &'s str = self.src;
         node.utf8_text(src.as_bytes()).unwrap_or_default()
     }
@@ -91,9 +95,10 @@ impl<'s> Walker<'s, '_> {
 
     fn walk_node(&mut self, node: Node<'_>, env: &mut Env, ctx: Ctx) {
         match node.kind() {
-            "program" | "do_group" | "list" | "else_clause" | "elif_clause" => {
+            "program" | "do_group" | "else_clause" | "elif_clause" => {
                 self.walk_sequence(node, env, ctx);
             }
+            "list" => self.list(node, env, ctx),
             "compound_statement" => {
                 self.out.construct(ctx, Construct::BraceGroup);
                 self.walk_sequence(node, env, ctx);
@@ -135,8 +140,42 @@ impl<'s> Walker<'s, '_> {
             } else {
                 ctx
             };
+            // A background job is a subshell: what it assigns stays there.
+            let before = backgrounded.then(|| env.clone());
             self.walk(*child, env, child_ctx);
+            if let Some(before) = before {
+                env.unsettle_changed(&before);
+            }
         }
+    }
+
+    /// `a && b || c`, which the grammar nests to the left. Later commands
+    /// may not run, so what they assign is settled only inside the list, and
+    /// only while every connector is `&&`.
+    fn list(&mut self, node: Node<'_>, env: &mut Env, ctx: Ctx) {
+        let mut cursor = node.walk();
+        let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
+        let mut operands = children.iter().filter(|child| child.is_named());
+        let Some(first) = operands.next() else {
+            return;
+        };
+        self.walk(*first, env, ctx);
+        let start = match self.list_start.take() {
+            Some(start) if first.kind() == "list" => start,
+            _ => env.clone(),
+        };
+        let alternative = children.iter().any(|child| child.kind() == "||");
+        for operand in operands {
+            if alternative {
+                env.unsettle_changed(&start);
+            }
+            self.walk(*operand, env, ctx);
+        }
+        let outermost = node.parent().is_none_or(|parent| parent.kind() != "list");
+        if alternative || outermost {
+            env.unsettle_changed(&start);
+        }
+        self.list_start = Some(start);
     }
 
     /// Text the grammar could not parse. Commands inside it are still walked.
@@ -354,11 +393,16 @@ impl<'s> Walker<'s, '_> {
         let mut target = None;
         let mut cursor = node.walk();
         let children: Vec<Node<'_>> = node.children(&mut cursor).collect();
-        for child in children {
+        for (index, child) in children.iter().enumerate() {
             if child.kind() == "file_descriptor" || !child.is_named() {
-                operator.push_str(self.text(child));
+                operator.push_str(self.text(*child));
             } else if target.is_none() {
-                target = Some(self.eval(child, env, ctx));
+                let run = word_run(&children[index..], self.src);
+                target = Some(if run > 1 {
+                    self.rejoined(&children[index..index + run], env, ctx)
+                } else {
+                    self.eval(*child, env, ctx)
+                });
             }
         }
         Some(Redirect {
@@ -416,6 +460,7 @@ impl<'s> Walker<'s, '_> {
             src: &quoted,
             out: &mut *self.out,
             nesting: self.nesting,
+            list_start: None,
         };
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
@@ -435,11 +480,17 @@ impl<'s> Walker<'s, '_> {
         let mut redirects = Vec::new();
         let mut cursor = node.walk();
         let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
-        for child in children {
+        let mut at = 0;
+        while let Some(&child) = children.get(at) {
+            let run = word_run(&children[at..], self.src);
+            let pieces = &children[at..at + run];
+            at += run;
             let word_node = match child.kind() {
                 "variable_assignment" => {
-                    if let Some((name, value)) = self.assignment_value(child, env, ctx) {
-                        assignments.push((name, value));
+                    if run > 1 {
+                        assignments.extend(self.split_assignment(pieces, env, ctx));
+                    } else if let Some(assigned) = self.assignment_value(child, env, ctx) {
+                        assignments.push(assigned);
                     }
                     continue;
                 }
@@ -457,10 +508,23 @@ impl<'s> Walker<'s, '_> {
                 }
                 _ => child,
             };
+            if run > 1 {
+                words.push(self.rejoined_command_word(word_node, &pieces[1..], env, ctx));
+                raw.push(self.span(pieces).to_string());
+                continue;
+            }
             let values = self.eval_split(word_node, env, ctx);
             let text = self.text(word_node).to_string();
             raw.extend(std::iter::repeat_n(text, values.len()));
             words.extend(values);
+        }
+        if words.is_empty() {
+            // `X=$S/$m/q` is filed as a command; it assigns in this shell.
+            for (name, value) in assignments {
+                self.out.assigned(&name);
+                env.set(&name, value, None);
+            }
+            return;
         }
         let source = self.text(node);
         let found = Found {
@@ -472,7 +536,58 @@ impl<'s> Walker<'s, '_> {
         };
         if self.out.emit(found, env, ctx) {
             self.builtin_effects(&words, env, ctx);
+            unsettle_after(&words, env);
         }
+    }
+
+    /// Source text from the first of `nodes` to the last.
+    fn span(&self, nodes: &[Node<'_>]) -> &'s str {
+        match (nodes.first(), nodes.last()) {
+            (Some(first), Some(last)) => &self.src[first.start_byte()..last.end_byte()],
+            _ => "",
+        }
+    }
+
+    /// A word whose first node is `first` (a `command_name`'s content when
+    /// the word is the program) and which continues in `rest`.
+    fn rejoined_command_word(
+        &mut self,
+        first: Node<'_>,
+        rest: &[Node<'_>],
+        env: &mut Env,
+        ctx: Ctx,
+    ) -> Value {
+        let mut run = vec![first];
+        run.extend_from_slice(rest);
+        self.rejoined(&run, env, ctx)
+    }
+
+    /// `X=$S/$m/q`: the grammar ends the value at the second `$` and files
+    /// the rest as the command's name.
+    fn split_assignment(
+        &mut self,
+        pieces: &[Node<'_>],
+        env: &mut Env,
+        ctx: Ctx,
+    ) -> Option<(String, Value)> {
+        let (assignment, rest) = pieces.split_first()?;
+        let (name, partial) = self.assignment_value(*assignment, env, ctx)?;
+        let appends = assignment
+            .children(&mut assignment.walk())
+            .any(|child| child.kind() == "+=");
+        let Some(value) = assignment.child_by_field_name("value") else {
+            return Some((name, partial));
+        };
+        if appends {
+            return Some((name, partial));
+        }
+        let mut run = vec![value];
+        for piece in rest {
+            let inner = (piece.kind() == "command_name").then(|| piece.named_child(0));
+            run.push(inner.flatten().unwrap_or(*piece));
+        }
+        let value = self.rejoined(&run, env, ctx);
+        Some((name, value))
     }
 
     /// Shell-state effects of the command that just ran.
@@ -562,6 +677,15 @@ impl<'s> Walker<'s, '_> {
                     && self.text(*child).contains('x')
                     && self.text(*child).starts_with('-')
             });
+        if children.iter().any(|child| {
+            let text = self.text(*child);
+            child.kind() == "word"
+                && text.starts_with(['-', '+'])
+                && text[1..].contains(|flag| !matches!(flag, 'g' | 'r' | 'x'))
+        }) {
+            // `-n` makes a reference, `-i`/`-l`/`-u` rewrite later values.
+            env.make_volatile();
+        }
         let flag = exports.then_some(true);
         for child in children {
             match child.kind() {
@@ -610,10 +734,21 @@ impl<'s> Walker<'s, '_> {
         let value_nodes: Vec<Node<'_>> =
             node.children_by_field_name("value", &mut cursor).collect();
         let mut items = Vec::new();
-        for value in &value_nodes {
-            items.extend(self.eval_split(*value, env, ctx));
+        let mut at = 0;
+        while at < value_nodes.len() {
+            let run = word_run(&value_nodes[at..], self.src);
+            if run > 1 {
+                items.push(self.rejoined(&value_nodes[at..at + run], env, ctx));
+            } else {
+                items.extend(self.eval_split(value_nodes[at], env, ctx));
+            }
+            at += run;
         }
         let body = node.child_by_field_name("body");
+        let before = env.clone();
+        if let Some(body) = body {
+            self.unsettle_loop_body(body, env);
+        }
         let loop_ctx = ctx.in_loop(kind);
         let known = !select
             && !value_nodes.is_empty()
@@ -627,9 +762,10 @@ impl<'s> Walker<'s, '_> {
                     self.walk(body, env, loop_ctx);
                 }
             }
+            // `break` and `continue` can skip any of it.
+            env.unsettle_changed(&before);
             return;
         }
-        let before = env.clone();
         env.set_runtime(&name);
         if let Some(body) = body {
             self.walk(body, env, loop_ctx);
@@ -645,6 +781,7 @@ impl<'s> Walker<'s, '_> {
         self.out.loop_seen(kind);
         let loop_ctx = ctx.in_loop(kind);
         let before = env.clone();
+        self.unsettle_loop_body(node, env);
         self.scan_children(node, env, loop_ctx);
         let after = env.clone();
         env.join(&[before, after]);
@@ -666,6 +803,7 @@ impl<'s> Walker<'s, '_> {
         self.out.construct(ctx, Construct::ControlFlow(keyword));
         self.out.loop_seen(kind);
         let before = env.clone();
+        self.unsettle_loop_body(node, env);
         self.walk_sequence(node, env, ctx.in_loop(kind));
         let after = env.clone();
         env.join(&[before, after]);
@@ -730,6 +868,8 @@ impl<'s> Walker<'s, '_> {
         self.out.construct(ctx, Construct::FunctionDefinition);
         if let Some(body) = node.child_by_field_name("body") {
             let mut inner = env.clone();
+            // It may be called after any later reassignment.
+            inner.make_volatile();
             // The body's braces are the function's, not a brace group.
             let body_ctx = ctx.with_origin(Origin::FunctionBody);
             if body.kind() == "compound_statement" {
@@ -738,6 +878,7 @@ impl<'s> Walker<'s, '_> {
                 self.walk(body, &mut inner, body_ctx);
             }
         }
+        env.make_volatile();
     }
 
     fn substitution(&mut self, node: Node<'_>, env: &Env, ctx: Ctx) -> Value {
@@ -770,7 +911,7 @@ impl<'s> Walker<'s, '_> {
         }
     }
 
-    fn eval(&mut self, node: Node<'_>, env: &mut Env, ctx: Ctx) -> Value {
+    pub(super) fn eval(&mut self, node: Node<'_>, env: &mut Env, ctx: Ctx) -> Value {
         match node.kind() {
             "word" => self.word(node, env),
             "number" => Value::literal(self.text(node)),
@@ -977,7 +1118,7 @@ fn reads_lines(node: Node<'_>, src: &str) -> bool {
         == Some("read")
 }
 
-fn lookup(name: &str, raw: &str, env: &Env) -> Value {
+pub(super) fn lookup(name: &str, raw: &str, env: &Env) -> Value {
     if DYNAMIC_VARIABLES.contains(&name) && env.get(name).is_none() {
         return Value::unknown(raw, UnknownReason::SpecialParameter);
     }
@@ -1032,7 +1173,7 @@ fn strip_quotes(text: &str) -> &str {
 /// is kept. Bash would drop it (`C:\tools\x` becomes `C:toolsx`), but that
 /// spelling only ever means a Windows path typed into Git Bash, and the
 /// guards must see the program it names.
-fn unescape_bare(text: &str) -> String {
+pub(super) fn unescape_bare(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {

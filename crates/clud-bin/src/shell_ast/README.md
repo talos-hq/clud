@@ -8,6 +8,7 @@ How it works and how rules use it: [shell-ast.md](../../../../docs/architecture/
 |---|---|
 | `mod.rs` | Public API: `parse(text, Dialect, &BaseEnv) -> Script`; `Script`, `Invocation`, `Value`/`Unknown`/`UnknownReason`, `Redirect`, `Construct`, `SyntaxError`, `LoopKind`, `Origin`, `PipelineSlot` |
 | `bash.rs` | POSIX walker over `tree-sitter-bash`: commands, pipelines, lists, subshells, loops, branches, functions, heredocs and redirects, word evaluation |
+| `rejoin.rs` | Joins a bash word the grammar split at a later `$NAME`, and decides whether every variable in it is proven (#3724) |
 | `powershell.rs` | PowerShell walker over `tree-sitter-powershell`: commands, chains, assignments, `$env:`, script blocks, loops |
 | `cmd.rs` | cmd.exe splitter: `%VAR%` expanded per line, `^` escapes, `&`/`&&`/`||`/`|`, redirects, `set`, `cd /d` |
 | `words.rs` | Shared walk state (`Ctx`, `Collector`), launcher unwrapping (`strip_wrappers`), nested-shell dispatch (`bash -c`, `pwsh -Command`, `cmd /c`, `eval`), syntax-error classification |
