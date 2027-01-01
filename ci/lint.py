@@ -10,6 +10,7 @@ import shutil
 import sys
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 import tomllib
@@ -115,17 +116,18 @@ def _run_with_env(
     extra_env: Mapping[str, str] | None = None,
     *,
     timeout: int | float = 600,
-) -> int:
+    capture: bool = False,
+) -> process.CompletedProcess[str]:
     from ci.env import clean_env
 
     env = clean_env()
     if extra_env:
         env = {**env, **extra_env}
-    return process.run(cmd, cwd=ROOT, env=env, timeout=timeout).returncode
+    return process.run(cmd, cwd=ROOT, env=env, timeout=timeout, capture_output=capture, text=True)
 
 
 def run(cmd: list[str], *, timeout: int | float = 600) -> int:
-    return _run_with_env(cmd, timeout=timeout)
+    return _run_with_env(cmd, timeout=timeout).returncode
 
 
 def run_py_lint() -> int:
@@ -150,7 +152,7 @@ def run_py_lint() -> int:
                 selected_rules,
             ],
             extra_env={"PYTHONPATH": py_path},
-        )
+        ).returncode
     if shutil.which("ci-lint"):
         return run(["ci-lint", "py", "lint", "--root", ".", "--rules", rules])
     return run(
@@ -264,12 +266,8 @@ def _run_repo_guards() -> int:
     return 0
 
 
-def _run_python_checks() -> bool:
-    """Type check beside the ratchets and repo guards; neither needs the other.
-
-    Both always run to the end, so one run reports every failure.
-    """
-    type_check = [
+def type_check_argv() -> list[str]:
+    return [
         sys.executable,
         "-m",
         "pyrighter",  # ci-lint: allow GEN-039 needs .venv
@@ -278,15 +276,39 @@ def _run_python_checks() -> bool:
         "--baselinemode",
         "lock",
     ]
+
+
+@dataclass(frozen=True)
+class Captured:
+    returncode: int
+    output: str
+
+
+def run_captured(cmd: list[str], *, timeout: int | float = 600) -> Captured:
+    """Run like `run`, but hand back the output instead of streaming it."""
+    done = _run_with_env(cmd, timeout=timeout, capture=True)
+    streams = (str(done.stdout or ""), str(done.stderr or ""))
+    # Each stream arrives without its final newline.
+    return Captured(done.returncode, "".join(f"{text.rstrip()}\n" for text in streams if text))
+
+
+def _run_python_checks() -> bool:
+    """Type check beside the ratchets and repo guards; neither needs the other.
+
+    The type check's output is held back and printed in one block after the
+    guards', so the two never interleave. Either one failing fails the run.
+    """
     with ThreadPoolExecutor(max_workers=1) as pool:
-        types = pool.submit(run, type_check)
+        types = pool.submit(run_captured, type_check_argv())
         guards_ok = (
             run([sys.executable, ".github/scripts/lint_stringly.py"]) == 0
             and run_py_lint() == 0
             and _run_repo_guards() == 0
         )
-        types_ok = types.result() == 0
-    return types_ok and guards_ok
+        checked = types.result()
+    sys.stdout.write(checked.output)
+    sys.stdout.flush()
+    return checked.returncode == 0 and guards_ok
 
 
 def _run_lint_steps(
