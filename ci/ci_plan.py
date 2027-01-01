@@ -752,7 +752,7 @@ def _cmd_plan(out_path: str | None) -> int:
     return 0
 
 
-def _with_selected_runners(stage: CiGateStage, needs: NeedsMap, raw: str) -> NeedsMap:
+def with_selected_runners(stage: CiGateStage, needs: NeedsMap, raw: str) -> NeedsMap:
     """Present the runner selector steps of a gate job as its selector `need`.
 
     The selectors run as steps of the gate job itself, so a failed selector
@@ -770,7 +770,7 @@ def _with_selected_runners(stage: CiGateStage, needs: NeedsMap, raw: str) -> Nee
 def _cmd_gate(stage_raw: str, out_path: str | None) -> int:
     stage = parse_gate_stage(stage_raw)
     needs = parse_needs_json(os.environ.get("NEEDS_JSON", "{}"))
-    needs = _with_selected_runners(stage, needs, os.environ.get("SELECTED_RUNNERS_JSON", ""))
+    needs = with_selected_runners(stage, needs, os.environ.get("SELECTED_RUNNERS_JSON", ""))
     if stage is CiGateStage.PRE_LINT:
         res = evaluate_pre_lint_gate(needs)
         encoded = write_typed_plan(res, out_path)
