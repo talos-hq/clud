@@ -226,6 +226,7 @@ env_keys! {
     CludLocalUvCache = "CLUD_LOCAL_UV_CACHE": String, owned, internal, CludSession, "Clud internal variable `CLUD_LOCAL_UV_CACHE`.";
     CludLog = "CLUD_LOG": String, owned, internal, CludSession, "Clud internal variable `CLUD_LOG`.";
     CludLogPostTimeoutMs = "CLUD_LOG_POST_TIMEOUT_MS": DurationMs, owned, internal, CludSession, "Clud internal variable `CLUD_LOG_POST_TIMEOUT_MS`.";
+    CludLowFdTestChild = "CLUD_LOW_FD_TEST_CHILD": String, owned, internal, CludSession, "Clud internal variable `CLUD_LOW_FD_TEST_CHILD`.";
     CludMaxInstances = "CLUD_MAX_INSTANCES": String, owned, internal, CludSession, "Clud internal variable `CLUD_MAX_INSTANCES`.";
     CludMcpBridgePython = "CLUD_MCP_BRIDGE_PYTHON": String, owned, internal, CludSession, "Clud internal variable `CLUD_MCP_BRIDGE_PYTHON`.";
     CludMcpServeDelegated = "CLUD_MCP_SERVE_DELEGATED": Bool, owned, public, CludSession, "Clud configuration variable `CLUD_MCP_SERVE_DELEGATED`.";

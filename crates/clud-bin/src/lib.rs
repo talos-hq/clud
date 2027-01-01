@@ -4,6 +4,7 @@
 //! modules from this library rather than declaring its own `mod ...` copies,
 //! so there is exactly one instance of each module in the build.
 
+pub(crate) mod accept_retry;
 pub mod alias_link;
 pub mod alpha_search_ingress;
 pub mod anthropic_usage;

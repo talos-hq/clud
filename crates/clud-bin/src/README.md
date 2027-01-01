@@ -168,6 +168,8 @@ Entry and orchestration:
   and OpenRouter Messages responses. It observes copied SSE frames or a
   bounded non-streaming JSON body, retains only terminal counters, and leaves
   forwarded bytes unchanged.
+- `accept_retry.rs` - bounded retry for long-running `accept()` loops, so
+  descriptor exhaustion does not end a listener.
 - `codex_bridge.rs` - issue #626's authenticated, loopback-only HTTP shell and
   #898/#899's unified Claude/Codex/DeepSeek multiplexer: ephemeral listener +
   per-launch bearer, deterministic `/v1/models`, provider catalog routing,

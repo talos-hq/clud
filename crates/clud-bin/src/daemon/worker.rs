@@ -32,6 +32,9 @@ mod lifecycle;
 use lifecycle::{detached_query_replies, finish_pty_exit};
 use lifecycle::{start_pty_session, start_subprocess_session};
 
+mod accept;
+use accept::accept_until;
+
 mod tcp;
 use tcp::handle_worker_client;
 
@@ -228,45 +231,45 @@ pub(super) fn run_worker(
         });
     }
 
-    loop {
-        if should_stop_accepting(
-            daemon_gone.load(Ordering::Acquire),
-            shared.stop_accepting.load(Ordering::Acquire),
-            report_worker_state(shared.has_client()).unwrap_or(true),
-            report_worker_state(shared.awaiting_first_client(attach_grace)).unwrap_or(true),
-        ) {
-            break;
-        }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let shared = Arc::clone(&shared);
-                let runtime = runtime.clone();
-                let graphics = spec.plan.graphics.clone();
-                let kind = spec.kind.clone();
-                let dims = (spec.rows, spec.cols);
-                let board_lease = board_lease.clone();
-                thread::spawn(move || {
-                    let _ = handle_worker_client(
-                        stream,
-                        &shared,
-                        &runtime,
-                        &graphics,
-                        kind,
-                        dims,
-                        Some(board_lease),
-                    );
-                });
-            }
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => break,
-        }
-    }
+    let listener_lost = accept_until(
+        &listener,
+        || {
+            should_stop_accepting(
+                daemon_gone.load(Ordering::Acquire),
+                shared.stop_accepting.load(Ordering::Acquire),
+                report_worker_state(shared.has_client()).unwrap_or(true),
+                report_worker_state(shared.awaiting_first_client(attach_grace)).unwrap_or(true),
+            )
+        },
+        |stream| {
+            let shared = Arc::clone(&shared);
+            let runtime = runtime.clone();
+            let graphics = spec.plan.graphics.clone();
+            let kind = spec.kind.clone();
+            let dims = (spec.rows, spec.cols);
+            let board_lease = board_lease.clone();
+            thread::spawn(move || {
+                let _ = handle_worker_client(
+                    stream,
+                    &shared,
+                    &runtime,
+                    &graphics,
+                    kind,
+                    dims,
+                    Some(board_lease),
+                );
+            });
+        },
+    );
     report_worker_state(shared.close_transcript());
     let _ = persist_snapshot(state_dir, session_id, &shared);
     let _ = fs::remove_file(spec_path(state_dir, session_id));
-    0
+    // 71 (EX_OSERR): the session ended because nobody could attach to it.
+    if listener_lost {
+        71
+    } else {
+        0
+    }
 }
 
 type StartedWorkerSession = (
