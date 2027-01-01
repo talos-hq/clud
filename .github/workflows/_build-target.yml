@@ -405,11 +405,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ inputs.target }}
-        run: |
-          set -euo pipefail
-          nohup bash -c 'bash .github/scripts/bundle_handoff.sh; echo "$?" > "$1"' _ \
-            "$RUNNER_TEMP/bundle-upload.rc" > "$RUNNER_TEMP/bundle-upload.log" 2>&1 &
-          echo "pid=$!" >> "$GITHUB_OUTPUT"
+        run: '"$VENV_PY" -m ci.bundle_handoff start'
 
       - name: Run unit suite
         if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}
@@ -454,21 +450,7 @@ jobs:
         env:
           TARGET: ${{ inputs.target }}
           STARTED_PID: ${{ steps.bundle-upload-start.outputs.pid }}
-        run: |
-          set -euo pipefail
-          rc=0
-          if [ -n "$STARTED_PID" ]; then
-            tail -n +1 --pid="$STARTED_PID" -f "$RUNNER_TEMP/bundle-upload.log"
-            rc=$(cat "$RUNNER_TEMP/bundle-upload.rc" || echo 1)
-          else
-            bash .github/scripts/bundle_handoff.sh || rc=$?
-          fi
-          if [ "$rc" -eq 0 ]; then
-            echo "uploaded=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Forge artifact cache upload failed; falling back to actions/upload-artifact"
-            echo "uploaded=false" >> "$GITHUB_OUTPUT"
-          fi
+        run: '"$VENV_PY" -m ci.bundle_handoff finish'
 
       - name: Upload bundle (GitHub Artifacts fallback)
         if: ${{ fromJSON(steps.plan.outputs.plan).publish_test_bundle && steps.forge-bundle-upload.outputs.uploaded != 'true' }}
