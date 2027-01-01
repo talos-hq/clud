@@ -15,10 +15,10 @@ fn the_bridge_still_answers_after_running_out_of_descriptors() {
     let address = bridge.socket_addr();
 
     let exhausted = Exhausted::all_but_one();
+    // The client takes the last descriptor, so the bridge's accept() gets none.
+    let mut client = TcpStream::connect(address).expect("the listener is gone");
     thread::sleep(Duration::from_millis(300));
     drop(exhausted);
-
-    let mut client = TcpStream::connect(address).expect("the listener is gone");
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
