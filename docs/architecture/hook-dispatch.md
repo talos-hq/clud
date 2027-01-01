@@ -741,6 +741,9 @@ and the unchanged-re-read guard all allow it, because it is a *first* read.
 - **Only harness spills count:** the parent directory must be `tool-results`
   *and* an ancestor `.claude`, so a repository that keeps its own
   `tool-results/` directory is never touched. Files under 8 KiB pass.
+- **Images pass:** `Read` shows an image as a picture, so it has no range to ask
+  for. Repeated views fall under the image-view budget below. SVG is text and
+  stays guarded.
 - **Refused once:** the first whole read is refused with `offset`+`limit`,
   `Grep`, and the exact `clud tool run code/slice.py <path> --lines A-B` call
   (8 KiB cap); the identical retry passes, so a session can never be wedged.

@@ -293,7 +293,7 @@ fn path_from(tool_input: Option<&Value>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn is_image(path: &Path) -> bool {
+pub(super) fn is_image(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
