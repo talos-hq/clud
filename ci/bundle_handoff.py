@@ -36,9 +36,7 @@ def archives() -> list[str]:
 
 
 def transfer_argv(env: Mapping[str, str], names: list[str]) -> list[str]:
-    key = (
-        f"clud/{env['GITHUB_RUN_ID']}/{env['GITHUB_RUN_ATTEMPT']}/bundle-{env['TARGET']}.tar"
-    )
+    key = f"clud/{env['GITHUB_RUN_ID']}/{env['GITHUB_RUN_ATTEMPT']}/bundle-{env['TARGET']}.tar"
     return [
         sys.executable,
         str(TRANSFER),
@@ -145,7 +143,9 @@ def finish(env: Mapping[str, str]) -> int:
     started = env.get("STARTED_PID", "")
     rc = _collect(env, int(started)) if started else upload(env)
     if rc != 0:
-        print("::warning::Forge artifact cache upload failed; falling back to actions/upload-artifact")
+        print(
+            "::warning::Forge artifact cache upload failed; falling back to actions/upload-artifact"
+        )
     _append_output(env, f"uploaded={'true' if rc == 0 else 'false'}")
     return 0
 
