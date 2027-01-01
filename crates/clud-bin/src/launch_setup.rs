@@ -903,6 +903,36 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_provider_leaves_a_saved_crush_default() {
+        // A saved Crush default is an owns-providers harness too: `--claude`
+        // and `--codex` leave it (the same #3183 bug, for Crush).
+        for (argv, provider) in [
+            (&["clud", "--claude"][..], ModelProvider::Claude),
+            (&["clud", "--codex"][..], ModelProvider::Codex),
+        ] {
+            let args = parse(argv);
+            assert_eq!(
+                scope_for_launch_selection(
+                    &args,
+                    true,
+                    Some(LaunchSetupScope::Global),
+                    Some(ModelProvider::Claude),
+                    provider,
+                    Some(HarnessSelection::Crush),
+                    HarnessSelection::Default,
+                ),
+                None,
+                "{argv:?}"
+            );
+            assert_eq!(
+                harness_to_persist_for_global_selection(&args, Some(HarnessSelection::Crush)),
+                Some(HarnessSelection::Default),
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
     fn antigravity_interactive_launch_prompts_for_scope_and_skips_native_subcommands() {
         for argv in [
             &["clud", "--antigravity"][..],
@@ -974,33 +1004,6 @@ mod tests {
             assert_eq!(
                 harness_to_persist_for_global_selection(&args, Some(HarnessSelection::Default)),
                 None,
-                "{argv:?}"
-            );
-        }
-
-        // A saved Crush default is an owns-providers harness too: `--claude`
-        // and `--codex` leave it (the same #3183 bug, for Crush).
-        for (argv, provider) in [
-            (&["clud", "--claude"][..], ModelProvider::Claude),
-            (&["clud", "--codex"][..], ModelProvider::Codex),
-        ] {
-            let args = parse(argv);
-            assert_eq!(
-                scope_for_launch_selection(
-                    &args,
-                    true,
-                    Some(LaunchSetupScope::Global),
-                    Some(ModelProvider::Claude),
-                    provider,
-                    Some(HarnessSelection::Crush),
-                    HarnessSelection::Default,
-                ),
-                None,
-                "{argv:?}"
-            );
-            assert_eq!(
-                harness_to_persist_for_global_selection(&args, Some(HarnessSelection::Crush)),
-                Some(HarnessSelection::Default),
                 "{argv:?}"
             );
         }

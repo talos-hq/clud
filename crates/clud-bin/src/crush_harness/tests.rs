@@ -435,9 +435,11 @@ fn saved_crush_default_round_trips_through_global_settings() {
 fn explicit_crush_ignores_env_provider_policy_and_deepseek_credential_fallback() {
     let parsed = args(&["clud", "--crush"]);
     let preferences = crate::clud_settings::LaunchPreferencesSnapshot::default();
-    let mut env = crate::metered_policy::EnvPolicy::default();
-    env.selected = Some(ModelProvider::DeepSeek);
-    env.subscription_default = ModelProvider::Codex;
+    let env = crate::metered_policy::EnvPolicy {
+        selected: Some(ModelProvider::DeepSeek),
+        subscription_default: ModelProvider::Codex,
+        ..Default::default()
+    };
     let with_env = crate::backend::resolve_launch_target_from_context(
         &parsed,
         &preferences,
