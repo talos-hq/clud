@@ -136,3 +136,15 @@ def test_unsupported_files_fail_without_stopping_the_rest(tmp_path: Path, capsys
     captured = capsys.readouterr()
     assert "unsupported file type: .toml" in captured.err
     assert "h1 Only" in captured.out
+
+
+def test_parse_outline_args_defaults() -> None:
+    assert outline.parse_outline_args(["a.rs"]) == outline.OutlineArgs(
+        json=False, files=(Path("a.rs"),)
+    )
+
+
+def test_parse_outline_args_every_option() -> None:
+    assert outline.parse_outline_args(["--json", "a.rs", "b.md"]) == outline.OutlineArgs(
+        json=True, files=(Path("a.rs"), Path("b.md"))
+    )
