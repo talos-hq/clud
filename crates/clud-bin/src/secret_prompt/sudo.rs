@@ -849,6 +849,10 @@ pub(crate) fn failure_message(error: Failure) -> (i32, String) {
                 VALIDATE_TIMEOUT.as_secs()
             ),
         ),
+        Failure::PromptCrashed => (
+            1,
+            "clud sudo: the prompt window crashed before it was answered; nothing was run. Run `clud doctor --prompt` to test the prompt window. Do not ask for the password in chat.".into(),
+        ),
         _ => (
             1,
             "clud sudo: could not acquire the password; nothing was run.".into(),
@@ -1138,6 +1142,14 @@ mod tests {
             message.contains("no masked prompt is available"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn a_crashed_prompt_is_named_and_not_called_a_missing_display() {
+        let (code, message) = failure_message(Failure::PromptCrashed);
+        assert_eq!(code, 1);
+        assert!(message.contains("prompt window crashed"), "{message}");
+        assert!(message.contains("nothing was run"), "{message}");
     }
 
     #[test]

@@ -345,19 +345,64 @@ pub(super) fn request_within(options: &Options, timeout: Duration) -> Result<(),
         address_space_limit_bytes: None,
     });
     process.start().map_err(|_| Failure::Unavailable)?;
-    // lokr reads the controlling terminal, never the agent's stdin.
-    process.write_stdin(b"").map_err(|_| Failure::Sink)?;
+    // lokr reads the controlling terminal, never the agent's stdin. A lokr that
+    // is already gone fails this write; its exit status below says why.
+    let _ = process.write_stdin(b"");
     let started = Instant::now();
-    match process.wait(Some(timeout)) {
-        Ok(0) => Ok(()),
-        Ok(3) => Err(Failure::Cancelled),
-        Ok(_) => Err(Failure::Sink),
+    let result = match process.wait(Some(timeout)) {
+        Ok(code) => exit_result(code),
         Err(_) if started.elapsed() >= timeout => {
             let _ = process.kill();
             Err(Failure::TimedOut)
         }
-        Err(_) => Err(Failure::Sink),
+        Err(_) => Err(Failure::PromptCrashed),
+    };
+    if matches!(result, Err(Failure::Unavailable | Failure::PromptCrashed)) {
+        if let Some(line) = prompt_diagnostic(&process.captured_stderr()) {
+            eprintln!("{line}");
+        }
     }
+    result
+}
+
+/// What a finished `lokr request` means. lokr exits 1 after a failed delivery
+/// (or three format mismatches) and 5 when it could not show any prompt; any
+/// other status, such as a signal or an abort code, is a crashed prompt.
+fn exit_result(code: i32) -> Result<(), Failure> {
+    match code {
+        0 => Ok(()),
+        3 => Err(Failure::Cancelled),
+        1 => Err(Failure::Sink),
+        ::lokr::session::UNAVAILABLE => Err(Failure::Unavailable),
+        _ => Err(Failure::PromptCrashed),
+    }
+}
+
+/// The one line of lokr's stderr that is safe to repeat: why its window did
+/// not open, or the source location of a panic. Everything else, a panic's
+/// message included, could quote typed input and is dropped.
+fn prompt_diagnostic(stderr: &[Vec<u8>]) -> Option<String> {
+    const MAX_CHARS: usize = 300;
+    stderr.iter().find_map(|line| {
+        let line = String::from_utf8_lossy(line);
+        let line = line.trim();
+        if line.starts_with("lokr: the window did not open: ") {
+            let clean = line.chars().filter(|c| !c.is_control());
+            return Some(clean.take(MAX_CHARS).collect());
+        }
+        let location = line
+            .strip_prefix("thread '")?
+            .split_once("panicked at ")?
+            .1
+            .strip_suffix(':')?;
+        let file_line_column = location.rsplitn(3, ':').collect::<Vec<_>>();
+        let [column, row, file] = file_line_column[..] else {
+            return None;
+        };
+        let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        (number(column) && number(row) && file.ends_with(".rs"))
+            .then(|| format!("lokr: the prompt panicked at {location}"))
+    })
 }
 
 /// Delegate the catalog to a test fixture when `CLUD_TEST_LOKR_BINARY` is set,
@@ -390,6 +435,61 @@ pub(crate) fn catalog(command: &str) -> i32 {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn a_failed_sink_is_reported_as_a_sink_failure() {
+        assert_eq!(
+            exit_result(::lokr::request::Status::Failed.code()),
+            Err(Failure::Sink)
+        );
+        assert_eq!(exit_result(::lokr::request::Status::Stored.code()), Ok(()));
+        assert_eq!(
+            exit_result(::lokr::request::Status::Cancelled.code()),
+            Err(Failure::Cancelled)
+        );
+    }
+
+    #[test]
+    fn a_prompt_that_cannot_open_is_not_a_sink_failure() {
+        assert_eq!(
+            exit_result(::lokr::request::Status::Unavailable.code()),
+            Err(Failure::Unavailable)
+        );
+    }
+
+    #[test]
+    fn a_crashed_prompt_is_not_a_sink_failure() {
+        // A Windows fast-fail abort, a Unix signal and a Rust panic.
+        for code in [0xC000_0409_u32 as i32, -6, 134, 101] {
+            assert_eq!(exit_result(code), Err(Failure::PromptCrashed), "{code}");
+        }
+    }
+
+    #[test]
+    fn only_backend_text_from_the_prompt_is_repeated() {
+        let diagnostic = |lines: &[&str]| {
+            let lines: Vec<Vec<u8>> = lines.iter().map(|l| l.as_bytes().to_vec()).collect();
+            prompt_diagnostic(&lines)
+        };
+        assert_eq!(
+            diagnostic(&["noise", "lokr: the window did not open: no display\x07"]),
+            Some("lokr: the window did not open: no display".into())
+        );
+        assert_eq!(
+            diagnostic(&[
+                "thread 'main' (12) panicked at src/platform_win/gfx_window.rs:253:43:",
+                "byte index 9 is out of bounds of `typed-secret`",
+            ]),
+            Some("lokr: the prompt panicked at src/platform_win/gfx_window.rs:253:43".into())
+        );
+        for line in [
+            "typed-secret",
+            "thread 'main' panicked at 'typed-secret', src/lib.rs:1:2",
+            "thread 'main' panicked at typed-secret:",
+        ] {
+            assert_eq!(diagnostic(&[line]), None, "{line}");
+        }
+    }
 
     #[test]
     fn vault_routes_to_stdin_only_internal_writer() {
