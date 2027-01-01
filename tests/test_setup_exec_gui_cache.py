@@ -137,9 +137,11 @@ def test_gui_debs_cache_keys_are_scoped_to_distro_release() -> None:
         assert prefix != "gui-debs-${{ runner.os }}-${{ runner.arch }}-", (
             "overly broad restore-key allows cross-release Ubuntu .deb restores"
         )
-        assert "${{ steps.runner-image.outputs.distro }}" in prefix, (
-            f"restore-key must scope to distro release: {prefix!r}"
-        )
+        # `outputs.id` starts with the distro, so it scopes a prefix at least as narrowly.
+        assert (
+            "${{ steps.runner-image.outputs.distro }}" in prefix
+            or "${{ steps.runner-image.outputs.id }}" in prefix
+        ), f"restore-key must scope to distro release: {prefix!r}"
 
     u24_key = _render_cache_expr(
         primary_key,
