@@ -96,6 +96,50 @@ impl Handshake {
         })
     }
 
+    /// This side's half of an exchange with another clud: key, then nonce.
+    pub(super) fn peer_key(&self) -> [u8; 64] {
+        let mut out = [0_u8; 64];
+        out[..32].copy_from_slice(self.public.as_bytes());
+        out[32..].copy_from_slice(&self.nonce);
+        out
+    }
+
+    /// Derive the keys of a link between two cluds from the other's
+    /// [`Self::peer_key`]. `first` takes the server's place in the
+    /// transcript and the other side the client's; `context` keeps the keys
+    /// apart from every session's and every other link's. `None` if theirs is
+    /// not a valid key.
+    pub(super) fn finish_peer(self, context: &str, first: bool, theirs: &[u8]) -> Option<Channel> {
+        let ours = self.peer_key();
+        let theirs: [u8; 64] = theirs.try_into().ok()?;
+        let half =
+            |both: &[u8; 64], from: usize| -> [u8; 32] { std::array::from_fn(|i| both[from + i]) };
+        let shared = self
+            .secret
+            .diffie_hellman(&PublicKey::from(half(&theirs, 0)));
+        if !shared.was_contributory() {
+            return None;
+        }
+        let (a, b) = if first {
+            (ours, theirs)
+        } else {
+            (theirs, ours)
+        };
+        let salt = transcript(&Transcript {
+            session_id: context,
+            server_key: &half(&a, 0),
+            server_nonce: &half(&a, 32),
+            client_key: &half(&b, 0),
+            client_nonce: &half(&b, 32),
+        });
+        let (from_b, from_a) = derive(shared.as_bytes(), &salt).ok()?;
+        Some(if first {
+            Channel::new(from_a, from_b)
+        } else {
+            Channel::new(from_b, from_a)
+        })
+    }
+
     /// Derive the session's keys. Consumes (and so wipes) the secret.
     pub(super) fn finish(self, session_id: &str, offer: &Offer) -> Result<Channel, String> {
         let shared = self.secret.diffie_hellman(&PublicKey::from(offer.key));

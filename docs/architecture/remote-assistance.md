@@ -334,6 +334,44 @@ refuse pixel input (see the [support table](computer-use.md#platform-support)). 
 operator leg is TLS only ([below](#end-to-end-encryption)), so snapshots are
 readable at clud.bot's edge until that leg is end-to-end encrypted.
 
+## Linking two sessions
+
+An operator with control of two sessions can link them, so that the two
+computers can talk without the operator carrying text between them (#3725).
+Code: `remote_connect/peer.rs`; the server side is clud.bot's SPEC §4.2.7.
+
+**Consent.** The client advertises `peer` only on a terminal, where the question
+can be answered. On `peer_request` each user is asked on their own computer:
+
+```text
+Zach Vorhies is asking to link this computer with box-b.
+The agent on box-b could then send work to the agent here, which may run commands on this computer.
+Link this computer with box-b? [y/N]:
+```
+
+Only this user's own yes opens the link here, whatever the server says. Only one
+question is shown at a time. A request without control, or while linked, is refused.
+
+**Channel.** After both answers the server sends `peer_open {epoch, role}`. The two
+clients exchange X25519 keys through it and derive one key per direction, as in
+[End-to-end encryption](#end-to-end-encryption) but bound to the link and epoch.
+Each then sends a sealed `ready`; opening it proves both hold the same keys. The
+server forwards frames it cannot read. A replayed, reordered, altered or oversized
+frame ends the link with `channel_failed`.
+
+The exchange is not authenticated: a server that actively replaced both keys could
+read the link. Users already trust the server with their shell when they grant
+control, and the link adds no one else to that.
+
+**Reconnects.** A lost socket loses the record counters, so the server opens a new
+epoch and both clients start again with new keys and no new question. On resume
+the client sends again an answer that was lost, and drops a link the server no
+longer has.
+
+**Ending.** Unlink, either user declining, revoked control, or either session
+ending closes the link. The server hears only closed values: stages, verdicts and
+reasons, never text.
+
 ## Session resume
 
 A clud.bot deploy restarts the server with downtime, and networks drop. Neither

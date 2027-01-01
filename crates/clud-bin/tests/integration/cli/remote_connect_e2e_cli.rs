@@ -801,7 +801,7 @@ fn sudo_from_a_terminal_client_is_offered_consented_and_dropped() {
             list.pop();
         }
     }
-    assert_eq!(caps, json!(["pty", "resume", "sudo"]));
+    assert_eq!(caps, json!(["pty", "resume", "sudo", "peer"]));
     operator.send(json!({"type":"state", "state":"accepted"}));
     client.wait_for("Operator accepted the connection.");
     open_shell(&client, &mut operator);
@@ -1812,4 +1812,110 @@ fn multi_operator_session_names_assigned_operator_across_notices_and_consent() {
     operator.send(json!({"type":"disconnect"}));
     client.wait_for("clud.bot has ended a connection");
     assert_eq!(client.wait_exit(), 0);
+}
+
+/// A client on a terminal, with control granted, that offers `peer`.
+fn peer_ready_client() -> (TtyClient, Operator, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let client = TtyClient::start(&origin);
+    serve_session_creation(&listener);
+    let (mut operator, _) = Operator::accept_path(&listener);
+    client.wait_for(KEYWORD);
+    operator.send(json!({"type":"hello", "state":"pending", "resume":{"control":"none"}}));
+    let caps = operator.wait_event("caps")["caps"].clone();
+    assert!(caps.as_array().unwrap().contains(&json!("peer")), "{caps}");
+    operator.send(json!({"type":"state", "state":"accepted"}));
+    client.wait_for("Operator accepted the connection.");
+    assert!(request_control(&client, &mut operator, "grant", "y"));
+    operator.send(json!({"type":"control_granted", "request_id":"grant", "grant_id":"grant"}));
+    client.wait_for("Remote control granted");
+    (client, operator, listener)
+}
+
+/// Ask both users; each client shows the other's host name.
+fn ask_to_link(clients: [&TtyClient; 2], operators: [&mut Operator; 2], link: &str) {
+    for ((client, operator), host) in clients.into_iter().zip(operators).zip(["box-b", "box-a"]) {
+        let question = format!("Link this computer with {host}? [y/N]: ");
+        let shown = client.text().matches(&question).count();
+        operator
+            .send(json!({"type":"peer_request", "link_id":link, "by":"Op", "peer":{"host":host}}));
+        let deadline = Instant::now() + wait();
+        while client.text().matches(&question).count() == shown {
+            assert!(Instant::now() < deadline, "no question: {}", client.text());
+            operator.pump_once();
+        }
+    }
+}
+
+/// Relay frames between two clients, as the server does, until both report
+/// that the channel is sealed. Returns every frame that crossed.
+fn relay_until_sealed(operators: &mut [Operator; 2], link: &str, epoch: u64) -> Vec<String> {
+    for (operator, role) in operators.iter_mut().zip(["a", "b"]) {
+        operator.send(json!({"type":"peer_open", "link_id":link, "epoch":epoch, "role":role}));
+    }
+    let mut frames = Vec::new();
+    let mut sealed = [false; 2];
+    let deadline = Instant::now() + wait();
+    while sealed != [true, true] {
+        assert!(Instant::now() < deadline, "never sealed: {sealed:?}");
+        for side in 0..2 {
+            operators[side].pump_once();
+            for event in std::mem::take(&mut operators[side].events) {
+                if event["type"] == "peer_frame" {
+                    frames.push(event["data"].as_str().unwrap().to_owned());
+                    operators[1 - side].send(event);
+                } else if event["type"] == "peer_status" {
+                    sealed[side] |= event["stage"] == "checking";
+                } else {
+                    operators[side].events.push(event);
+                }
+            }
+        }
+    }
+    frames
+}
+
+/// Two real clients and the server between them: refused, accepted, a lost
+/// connection, and ended by the operator and by revoked control (#3731).
+#[test]
+fn two_clients_link_only_with_both_consents_and_unlink() {
+    let (client_a, operator_a, listener_a) = peer_ready_client();
+    let (client_b, operator_b, _listener_b) = peer_ready_client();
+    let mut operators = [operator_a, operator_b];
+
+    let [a, b] = &mut operators;
+    ask_to_link([&client_a, &client_b], [a, b], "one");
+    client_a.answer("y");
+    assert_eq!(a.wait_event("peer_response")["allow"], true);
+    client_b.answer("n");
+    assert_eq!(b.wait_event("peer_response")["allow"], false);
+    for operator in [&mut *a, &mut *b] {
+        operator.send(json!({"type":"peer_close", "link_id":"one", "reason":"refused"}));
+    }
+    client_a.wait_for("box-b did not accept the link.");
+
+    ask_to_link([&client_a, &client_b], [a, b], "two");
+    for (client, operator) in [(&client_a, &mut *a), (&client_b, &mut *b)] {
+        client.answer("y");
+        assert_eq!(operator.wait_event("peer_response")["allow"], true);
+    }
+    let first = relay_until_sealed(&mut operators, "two", 1);
+    client_a.wait_for("Linked with box-b.");
+    client_b.wait_for("Linked with box-a.");
+
+    // One connection dies: a new epoch, new keys, no new question.
+    let [operator_a, operator_b] = operators;
+    drop_connection(operator_a);
+    let record = json!({"control":"granted", "grant_id":"grant",
+        "peer":{"state":"open", "link_id":"two", "accepted":true}});
+    let mut operators = [resume_with(&listener_a, record), operator_b];
+    let second = relay_until_sealed(&mut operators, "two", 2);
+    assert!(second.iter().all(|frame| !first.contains(frame)));
+
+    let [a, b] = &mut operators;
+    a.send(json!({"type":"peer_close", "link_id":"two", "reason":"operator"}));
+    client_a.wait_for("Op ended the link with box-b.");
+    b.send(json!({"type":"control_revoked"}));
+    client_b.wait_for("The link with box-a has ended.");
 }

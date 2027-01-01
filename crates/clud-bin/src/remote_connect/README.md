@@ -60,6 +60,8 @@ consent boundary, protocol and executable integration check.
   [DD-229](../../../../docs/DESIGN_DECISIONS.md#dd-229-the-consenting-users-terminal-sets-the-remote-sessions-size).
 - `sudo.rs`: "Request sudo" on the client: the `[y/N]` consent, the hidden
   password prompt, and the closed `sudo_state` set the server may hear.
+- `peer.rs`: the sealed link to another clud session: its `[y/N]` consent, the
+  key exchange per epoch and what a resume settles (#3731)
 - `desktop.rs`: "Request Desktop Control": the `[y/N]` consent, the action
   allowlist mapped to cua tools on the primary desktop, the driver's worker
   thread, snapshot JPEG chunking and the closed `desktop_state` set. See
