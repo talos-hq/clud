@@ -264,9 +264,9 @@ platform-code     = [
   "deploy-install-site",
   "deploy-site",
   "full-ci-gate",
-  "lint-pool",
-  "pool-builds",
   "pool-release",
+  "pre-build-gate",
+  "pre-lint-gate",
   "publish-pypi",
   "retry-published-installer",
   "rollback-public",
@@ -334,7 +334,7 @@ expires = "2027-06-23"
 [[exceptions]]
 rule    = "SEC-002"
 path    = ".github/workflows/ci.yml"
-reason  = "Per-job OIDC grants strictly for Signal pool-select (lint-pool, pool-builds) and Forge artifact transfer on build-*/test-* reusable workflow callers; top-level permissions are read-only"
+reason  = "Per-job OIDC grants strictly for Signal pool-select (pre-lint-gate, pre-build-gate) and Forge artifact transfer on build-*/test-* reusable workflow callers; top-level permissions are read-only"
 issue   = "https://github.com/talos-hq/clud/issues/3418"
 expires = "2027-06-23"
 

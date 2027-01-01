@@ -34,7 +34,7 @@ compile too, then formatting, parallel cross-target Clippy, and Dylint across
 every triple in `[workspace.metadata.soldr].targets`, and a last step checks
 `dylints/*` formatting. No build waits for `lint`; `CI OK` requires it. The
 path-filtered `dylint-crates` job tests the lint libraries and is not a lint
-job. `lint-pool` reserves a
+job. The `pre-lint-gate` job reserves a
 Signal-leased Dell runner (`source: lease`, falling back to `clud-linux-x64`)
 so the unified pass benefits from persistent node caches and `soldr-cook`.
 Rust doc-tests are retired; CI lint policy is Clippy + Dylint only.
@@ -463,7 +463,7 @@ tests of the `dylints/*` crates run in the hosted-only `dylint-crates` job when 
 --repo . --trust --github-output` against the base's standalone
 `ci-attestations.yml`. When a same-repo PR head (or single-PR tree-identical
 merge group) carries a valid `Ci-Attestation:` trailer for every gate mapped to
-`ci.yml:lint`, `skip_lint` is set to `true` and both `lint-pool` and `lint` are skipped; `CI OK`
+`ci.yml:lint`, `skip_lint` is set to `true` and no Lint runner is reserved and `lint` is skipped; `CI OK`
 independently re-verifies the trailers via `--attested-workflow ci.yml`.
 
 Before offloading, `./push` checks the local proof ledger. A complete hit
@@ -1789,7 +1789,7 @@ branch. The other four triples would pay a full extra pass for no new coverage.
 **Unified Rust Lint (`soldr lint --check --cross-dylint`) is required in every
 mode.** The retired 4-shard `_dylint.yml` matrix, separate `lint-linux-x64` job,
 and the per-target build Clippy passes are replaced by one `lint` job on
-Signal-leased Dell runners (`lint-pool` -> `clud-linux-x64`). Soldr (>= 0.9.66)
+Signal-leased Dell runners (reserved by `pre-lint-gate`, falling back to `clud-linux-x64`). Soldr (>= 0.9.66)
 runs rustfmt, Clippy, and Dylint in parallel across host and all six shipped
 targets declared in `[workspace.metadata.soldr].targets`, sharing one embedded
 `soldr-daemon` and zccache instance, followed by `dylints/*` formatting. The

@@ -104,17 +104,15 @@ def build_contract() -> CiWorkflowContract:
                 for job in (
                     "pre-lint-gate",
                     "post-linux-build-gate",
-                    "post-macos-arm-gate",
                 )
+            ),
+            JobGateExpectation(
+                "post-macos-arm-gate", when_gated(CI_PLAN.field(lambda p: p.run_macos_arm_build))
             ),
             JobGateExpectation(
                 "cache-maint", when_plan(CI_PLAN.field(lambda p: p.run_cache_maint))
             ),
-            JobGateExpectation("lint-pool", when_plan(CI_PLAN.field(lambda p: p.run_lint_pool))),
             JobGateExpectation("lint", when_gated(PRE_LINT_GATE.field(lambda p: p.allow_lint))),
-            JobGateExpectation(
-                "pool-builds", when_plan(CI_PLAN.field(lambda p: p.run_build_linux_x64))
-            ),
             JobGateExpectation(
                 "dylint-crates",
                 when_gated(PRE_BUILD_GATE.field(lambda p: p.allow_dylint_crates)),

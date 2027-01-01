@@ -656,7 +656,6 @@ def compute_ci_ok_gate_plan(
     elif plan.get("run_build_linux_x64") is not False or plan.get("skip_lint") is not True:
         required.extend(
             [
-                "pool-builds",
                 "pre-lint-gate",
                 "pre-build-gate",
                 "build-linux-x64",
@@ -753,9 +752,29 @@ def _cmd_plan(out_path: str | None) -> int:
     return 0
 
 
-def _cmd_gate(stage_raw: str, out_path: str | None) -> int:
+def with_selected_runners(stage: CiGateStage, needs: PlanObject, raw: str) -> PlanObject:
+    """Present the runner selector steps of a gate job as its selector `need`.
+
+    The selectors run as steps of the gate job itself, so a failed selector
+    fails that job and every lane behind it.
+    """
+    if stage is CiGateStage.PRE_LINT:
+        selector = "lint-pool"
+    elif stage is CiGateStage.PRE_BUILD:
+        selector = "pool-builds"
+    else:
+        return needs
+    if not raw.strip():
+        raise ValueError(f"--selected-runners is required for the {stage} gate")
+    merged = PlanObject(needs)
+    merged[selector] = PlanObject(result="success", outputs=parse_needs_json(raw))
+    return merged
+
+
+def _cmd_gate(stage_raw: str, out_path: str | None, selected: str) -> int:
     stage = parse_gate_stage(stage_raw)
     needs = parse_needs_json(os.environ.get("NEEDS_JSON", "{}"))
+    needs = with_selected_runners(stage, needs, selected)
     if stage is CiGateStage.PRE_LINT:
         res = evaluate_pre_lint_gate(needs)
         encoded = write_typed_plan(res, out_path)
@@ -827,6 +846,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("plan", help="emit CiPlan JSON to GITHUB_OUTPUT")
     gate_cmd = sub.add_parser("gate", help="evaluate a Stage-1 CI gate")
     gate_cmd.add_argument("--stage", required=True, choices=[s.value for s in CiGateStage])
+    gate_cmd.add_argument("--selected-runners", default="", help="JSON of the selector outputs")
     gp_cmd = sub.add_parser("gate-plan", help="write required_jobs plan.json for ci-lint gate")
     gp_cmd.add_argument("--needs", required=True, type=Path)
     gp_cmd.add_argument("--reuse", type=Path, default=None)
@@ -842,7 +862,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "plan":
         return _cmd_plan(out_path)
     if args.command == "gate":
-        return _cmd_gate(args.stage, out_path)
+        return _cmd_gate(args.stage, out_path, args.selected_runners)
     if args.command == "gate-plan":
         return _cmd_gate_plan(args.needs, args.reuse, args.out)
     return _cmd_ci_ok_plan(args.needs, args.verified, out_path)
