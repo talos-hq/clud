@@ -25,7 +25,7 @@ from ci.ci_plan import (
     with_selected_runners,
 )
 from ci.run_tests_plan import compute_run_tests_plan, compute_timeout_minutes
-from ci.workflow_plan_dsl import serialize_typed_plan
+from ci.workflow_plan_dsl import PlanObject, serialize_typed_plan
 
 
 def _plan_input(
@@ -940,11 +940,11 @@ def test_ordinary_push_never_builds_windows_or_macos() -> None:
 
 
 def test_gate_reads_the_selectors_that_ran_in_its_own_job() -> None:
-    needs = {"static": {"result": "success"}}
+    needs = PlanObject(static={"result": "success"})
     merged = with_selected_runners(CiGateStage.PRE_LINT, needs, '{"runner-labels": "[1]"}')
     assert merged["lint-pool"] == {"result": "success", "outputs": {"runner-labels": "[1]"}}
     assert with_selected_runners(CiGateStage.POST_LINUX_BUILD, needs, "") is needs
-    with pytest.raises(ValueError, match="SELECTED_RUNNERS_JSON"):
+    with pytest.raises(ValueError, match="--selected-runners"):
         with_selected_runners(CiGateStage.PRE_BUILD, needs, "")
 
 

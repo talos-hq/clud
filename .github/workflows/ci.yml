@@ -555,7 +555,7 @@ jobs:
             {"runner-labels": ${{ toJSON(steps.select.outputs.runs-on) }}}
         run: |
           py=$(command -v python || command -v python3)  # python-name-lint: allow
-          "$py" -m ci.ci_plan gate --stage pre-lint
+          "$py" -m ci.ci_plan gate --stage pre-lint --selected-runners "$SELECTED_RUNNERS_JSON"
 
   lint:
     name: lint
@@ -795,7 +795,7 @@ jobs:
           FORGE_POOL_LABELS: ${{ vars.FORGE_POOL_LABELS }}
         run: |
           py=$(command -v python || command -v python3)  # python-name-lint: allow
-          "$py" -m ci.ci_plan gate --stage pre-build
+          "$py" -m ci.ci_plan gate --stage pre-build --selected-runners "$SELECTED_RUNNERS_JSON"
 
   dylint-crates:
     name: Test dylint crates
