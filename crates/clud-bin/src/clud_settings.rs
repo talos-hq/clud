@@ -599,13 +599,15 @@ fn provider_profile_from_document(
         })
         .transpose()?;
     let context_window = read_string("context_window")?
-        .map(|value| match value {
-            "auto" | "1m" => Ok(value.to_string()),
-            _ => Err(invalid_provider_profile(
-                provider,
-                format!("context_window '{value}' must be auto or 1m"),
-            )),
-        })
+        .map(
+            |value| match provider_catalog::ContextWindow::parse(value) {
+                Some(window) => Ok(window.label().to_string()),
+                None => Err(invalid_provider_profile(
+                    provider,
+                    format!("context_window '{value}' must be auto or 1m"),
+                )),
+            },
+        )
         .transpose()?;
 
     provider_catalog::resolve(

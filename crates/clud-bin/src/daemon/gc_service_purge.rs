@@ -60,7 +60,8 @@ pub(super) fn split_recoverable(
     let before = candidates.len();
     let now = SystemTime::now();
     candidates.retain(|entry| {
-        entry.kind != "trash" || !crate::rm_tool::keep_trash_entry(Path::new(&entry.path), now)
+        entry.kind != GcKind::Trash
+            || !crate::rm_tool::keep_trash_entry(Path::new(&entry.path), now)
     });
     let kept = before - candidates.len();
     (candidates, kept)
@@ -154,10 +155,10 @@ pub(super) fn entry_is_live(
     live_locks: &HashSet<String>,
     live_cwds: &[PathBuf],
 ) -> bool {
-    if entry.kind == "trash" {
+    if entry.kind == GcKind::Trash {
         return false;
     }
-    if entry.kind == "worktree" && live_locks.contains(&entry.path) {
+    if entry.kind == GcKind::Worktree && live_locks.contains(&entry.path) {
         return true;
     }
     entry_path_contains_live_cwd(entry, live_cwds)
@@ -185,8 +186,8 @@ pub(super) fn entry_path_contains_live_cwd_path(path: &str, live_cwds: &[PathBuf
 /// whether a cache slot applies.
 pub(super) fn entry_is_cacheable(entry: &TrackedEntry) -> bool {
     matches!(
-        entry.kind.as_str(),
-        EXTERN_REPO_KIND | SIBLING_CLONE_KIND | WORKTREE_KIND
+        entry.kind,
+        GcKind::ExternRepo | GcKind::SiblingClone | GcKind::Worktree
     )
 }
 

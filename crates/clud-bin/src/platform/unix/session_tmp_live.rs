@@ -286,12 +286,12 @@ fn parse_status_u32(status: &str, key: &str) -> Option<u32> {
     })
 }
 
-fn thread_group(status: &str) -> Option<u32> {
-    parse_status_u32(status, "Tgid:")
+fn thread_group(status_text: &str) -> Option<u32> {
+    parse_status_u32(status_text, "Tgid:")
 }
 
-fn parent_pid(status: &str) -> Option<u32> {
-    parse_status_u32(status, "PPid:")
+fn parent_pid(status_text: &str) -> Option<u32> {
+    parse_status_u32(status_text, "PPid:")
 }
 
 fn read_status_field(pid: u32, parse: fn(&str) -> Option<u32>) -> Option<u32> {
@@ -362,8 +362,8 @@ fn foreign_uid_map(self_raw: Option<&str>, target_raw: &str) -> bool {
     }
 }
 
-fn nspid_depth(status: &str) -> Option<usize> {
-    status.lines().find_map(|line| {
+fn nspid_depth(status_text: &str) -> Option<usize> {
+    status_text.lines().find_map(|line| {
         let rest = line.strip_prefix("NSpid:")?;
         let tokens: Vec<_> = rest.split_whitespace().collect();
         (!tokens.is_empty() && tokens.iter().all(|token| token.parse::<u32>().is_ok()))
@@ -371,8 +371,8 @@ fn nspid_depth(status: &str) -> Option<usize> {
     })
 }
 
-fn nested_pid_namespace(self_depth: Option<usize>, target_status: &str) -> bool {
-    let Some(target_depth) = nspid_depth(target_status) else {
+fn nested_pid_namespace(self_depth: Option<usize>, target_status_text: &str) -> bool {
+    let Some(target_depth) = nspid_depth(target_status_text) else {
         return false;
     };
     target_depth > self_depth.unwrap_or(1)

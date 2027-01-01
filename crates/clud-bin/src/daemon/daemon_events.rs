@@ -14,6 +14,31 @@ const EVENT_LOG_BACKUP_SUFFIX: &str = "1";
 /// File-write lock budget matching [`crate::toast::statusline::StatusStateWriter`].
 const WRITER_LOCK_BUDGET: Duration = Duration::from_secs(5);
 
+/// `op` of the event `clud daemon orphan-status` reads back from the log.
+pub(super) const ORPHAN_SWEEP_FINISHED: &str = "orphan_sweep_finished";
+
+/// The events of one adopt-and-kill request. Their `reason` is caller text, so
+/// it is redacted as it is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum AdoptKillEvent {
+    #[serde(rename = "adopt_kill_accepted")]
+    Accepted,
+    #[serde(rename = "adopt_kill_started")]
+    Started,
+    #[serde(rename = "adopt_kill_finished")]
+    Finished,
+}
+
+impl AdoptKillEvent {
+    pub(super) const fn op(self) -> &'static str {
+        match self {
+            Self::Accepted => "adopt_kill_accepted",
+            Self::Started => "adopt_kill_started",
+            Self::Finished => "adopt_kill_finished",
+        }
+    }
+}
+
 struct CachedWriter {
     path: PathBuf,
     file: File,
@@ -60,10 +85,10 @@ fn append_event_line(path: &Path, event: &Value) -> io::Result<()> {
         &mut event,
         &["error", "write_error", "wait_error"],
     );
-    if matches!(
-        event.get("op").and_then(Value::as_str),
-        Some("adopt_kill_accepted" | "adopt_kill_started" | "adopt_kill_finished")
-    ) {
+    if event
+        .get("op")
+        .is_some_and(|op| <AdoptKillEvent as serde::Deserialize>::deserialize(op).is_ok())
+    {
         crate::secret_redaction::redact_record_fields(&mut event, &["reason"]);
     }
     let mut buf = serde_json::to_vec(&event)
@@ -146,6 +171,17 @@ fn thread_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adopt_kill_ops_are_the_redacted_ones() {
+        for event in [
+            AdoptKillEvent::Accepted,
+            AdoptKillEvent::Started,
+            AdoptKillEvent::Finished,
+        ] {
+            assert_eq!(json!(event), event.op());
+        }
+    }
 
     #[test]
     fn record_redaction_preserves_daemon_behavior() {

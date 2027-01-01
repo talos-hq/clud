@@ -18,6 +18,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use crate::openrouter_catalog::Catalog;
+use crate::provider_catalog::SelectionSource;
 
 /// The suffix OpenRouter uses for a model's free variant.
 pub const FREE_SUFFIX: &str = ":free";
@@ -108,7 +109,11 @@ pub fn paid_alternative(wire_id: &str, catalog: &Catalog) -> String {
 /// The one launch line naming what an OpenRouter launch will bill, from the
 /// offline catalog; `source` is the selection's `model_source`. `None` when
 /// the catalog has no row (an arbitrary pass-through id).
-pub fn price_notice(wire_id: &str, catalog: &Catalog, source: &str) -> Option<String> {
+pub fn price_notice(
+    wire_id: &str,
+    catalog: &Catalog,
+    source: Option<SelectionSource>,
+) -> Option<String> {
     let model = catalog.model_by_id(wire_id)?;
     let input = model.input_price_per_token.unwrap_or(0.0) * 1_000_000.0;
     let output = model.output_price_per_token.unwrap_or(0.0) * 1_000_000.0;
@@ -118,9 +123,14 @@ pub fn price_notice(wire_id: &str, catalog: &Catalog, source: &str) -> Option<St
         format!("${input:.2}/${output:.2} per million input/output tokens")
     };
     let origin = match source {
-        "cli" => "named on the command line".to_string(),
-        "provider_setting" => "saved default; change it with --model or clud setup".to_string(),
-        other => other.replace('_', " "),
+        Some(SelectionSource::Cli) => "named on the command line",
+        Some(SelectionSource::ProviderSetting) => {
+            "saved default; change it with --model or clud setup"
+        }
+        Some(SelectionSource::LegacyModelSuffix) => "legacy model suffix",
+        Some(SelectionSource::ServerDefault) => "server default",
+        Some(SelectionSource::CatalogDefault) => "catalog default",
+        None => "unknown",
     };
     Some(format!(
         "[clud] OpenRouter model {wire_id}: {price} ({origin})"
@@ -637,7 +647,7 @@ mod notice_tests {
         let paid = price_notice(
             "nvidia/nemotron-3-ultra-550b-a55b",
             &catalog,
-            "provider_setting",
+            Some(SelectionSource::ProviderSetting),
         )
         .expect("catalogued");
         assert!(paid.contains("$0.50/$2.20"), "{paid}");
@@ -648,13 +658,33 @@ mod notice_tests {
             "{paid}"
         );
         assert!(!paid.contains("earlier --model"), "{paid}");
-        let free = price_notice("nvidia/nemotron-3-ultra-550b-a55b:free", &catalog, "cli")
-            .expect("catalogued");
+        let free = price_notice(
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            &catalog,
+            Some(SelectionSource::Cli),
+        )
+        .expect("catalogued");
         assert!(
             free.contains(": free (named on the command line)"),
             "{free}"
         );
-        assert_eq!(price_notice("not/in-catalog", &catalog, "cli"), None);
+        for (source, origin) in [
+            (
+                Some(SelectionSource::LegacyModelSuffix),
+                "legacy model suffix",
+            ),
+            (Some(SelectionSource::ServerDefault), "server default"),
+            (Some(SelectionSource::CatalogDefault), "catalog default"),
+            (None, "unknown"),
+        ] {
+            let notice = price_notice("nvidia/nemotron-3-ultra-550b-a55b", &catalog, source)
+                .expect("catalogued");
+            assert!(notice.ends_with(&format!("({origin})")), "{notice}");
+        }
+        assert_eq!(
+            price_notice("not/in-catalog", &catalog, Some(SelectionSource::Cli)),
+            None
+        );
     }
 
     #[test]

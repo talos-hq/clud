@@ -28,15 +28,83 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from enum import Enum
+from http import HTTPMethod
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from ci.ci_types import JsonObject, parse_object
+
 QUEUE_RE = re.compile(r"(?:^|/)gh-readonly-queue/[^/]+/pr-(\d+)-[0-9a-f]+$")
 QUEUE_PREFIX = "gh-readonly-queue/"
-LIVE = ("queued", "in_progress", "waiting", "pending", "requested")
+
+
+class RunStatus(Enum):
+    """The in-flight statuses of a workflow run; every finished one is OTHER."""
+
+    QUEUED = "queued"
+    IN_PROGRESS = "in_progress"
+    WAITING = "waiting"
+    PENDING = "pending"
+    REQUESTED = "requested"
+    OTHER = "other"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+LIVE = tuple(status for status in RunStatus if status is not RunStatus.OTHER)
+_MERGE_GROUP_EVENT = "merge_group"
+
+
+@dataclass(frozen=True)
+class QueueRun:
+    """One row of GitHub's workflow-run list."""
+
+    run_id: int
+    head_branch: str
+    created_at: str
+    progress: RunStatus
+    merge_group: bool
+
+
+def parse_run_status(raw: str | None) -> RunStatus:
+    return next((status for status in LIVE if status.value == raw), RunStatus.OTHER)
+
+
+def parse_run(raw: JsonObject) -> QueueRun:
+    run_id, created_at = raw.integer("id"), raw.text("created_at")
+    if run_id is None or created_at is None:
+        raise ValueError("workflow run without an id or created_at")
+    return QueueRun(
+        run_id=run_id,
+        head_branch=raw.text("head_branch") or "",
+        created_at=created_at,
+        progress=parse_run_status(raw.text("status")),
+        merge_group=raw.members.get("event", _MERGE_GROUP_EVENT) == _MERGE_GROUP_EVENT,
+    )
+
+
+def parse_run_list(raw: JsonObject) -> list[QueueRun]:
+    rows = raw.rows("workflow_runs")
+    if rows is None:
+        raise ValueError("workflow run listing without workflow_runs")
+    return [parse_run(row) for row in rows]
+
+
+def parse_workflow_id(raw: JsonObject) -> int:
+    workflow_id = raw.integer("workflow_id")
+    if workflow_id is None:
+        raise ValueError("workflow run without a workflow_id")
+    return workflow_id
+
+
+def parse_reply(body: bytes) -> JsonObject:
+    return parse_object(json.loads(body)) if body else JsonObject()
 
 
 def queue_pr(ref: str) -> int | None:
@@ -53,19 +121,19 @@ def queue_branch(ref: str) -> str | None:
     return None
 
 
-def superseded(runs: list[dict], current: dict) -> list[int]:
+def superseded(runs: Sequence[QueueRun], current: QueueRun) -> list[int]:
     """Ids of in-flight queue runs for current's PR that started before it."""
-    pr = queue_pr(current.get("head_branch") or "")
+    pr = queue_pr(current.head_branch)
     if pr is None:
         return []
     return sorted(
         {
-            run["id"]
+            run.run_id
             for run in runs
-            if run["id"] != current["id"]
-            and run.get("status") in LIVE
-            and queue_pr(run.get("head_branch") or "") == pr
-            and run["created_at"] < current["created_at"]
+            if run.run_id != current.run_id
+            and run.progress in LIVE
+            and queue_pr(run.head_branch) == pr
+            and run.created_at < current.created_at
         }
     )
 
@@ -93,34 +161,33 @@ def ref_missing(repo: str, branch: str) -> bool:
 
 
 def evicted(
-    runs: list[dict],
-    current: dict,
+    runs: Sequence[QueueRun],
+    current: QueueRun,
     is_ref_missing: Callable[[str], bool],
     *,
     skip: set[int] | None = None,
 ) -> list[int]:
     """Ids of live `merge_group` runs whose `gh-readonly-queue/...` ref is gone."""
     excluded = set(skip or ())
-    excluded.add(current["id"])
+    excluded.add(current.run_id)
     missing_by_branch: dict[str, bool] = {}
     found: set[int] = set()
     for run in runs:
-        run_id = run["id"]
-        if run_id in excluded or run.get("status") not in LIVE:
+        if run.run_id in excluded or run.progress not in LIVE:
             continue
-        if run.get("event", "merge_group") != "merge_group":
+        if not run.merge_group:
             continue
-        branch = queue_branch(run.get("head_branch") or "")
+        branch = queue_branch(run.head_branch)
         if branch is None:
             continue
         if branch not in missing_by_branch:
             missing_by_branch[branch] = is_ref_missing(branch)
         if missing_by_branch[branch]:
-            found.add(run_id)
+            found.add(run.run_id)
     return sorted(found)
 
 
-def api(path: str, method: str = "GET") -> dict:
+def api(path: str, method: HTTPMethod = HTTPMethod.GET) -> JsonObject:
     request = Request(
         f"https://api.github.com/{path}",
         method=method,
@@ -130,8 +197,7 @@ def api(path: str, method: str = "GET") -> dict:
         },
     )
     with urlopen(request, timeout=30) as response:
-        body = response.read()
-    return json.loads(body) if body else {}
+        return parse_reply(response.read())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -139,15 +205,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     repo = os.environ["GITHUB_REPOSITORY"]
-    current = api(f"repos/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}")
-    workflow = current["workflow_id"]
-    runs: list[dict] = []
+    reply = api(f"repos/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}")
+    current = parse_run(reply)
+    workflow = parse_workflow_id(reply)
+    runs: list[QueueRun] = []
     for status in LIVE:
         listing = api(
             f"repos/{repo}/actions/workflows/{workflow}/runs"
-            f"?event=merge_group&status={status}&per_page=100"
+            f"?event=merge_group&status={status.to_wire()}&per_page=100"
         )
-        runs += listing["workflow_runs"]
+        runs += parse_run_list(listing)
     stale = superseded(runs, current)
     orphaned = evicted(
         runs,
@@ -156,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
         skip=set(stale),
     )
     to_cancel = sorted(set(stale) | set(orphaned))
-    pr = queue_pr(current.get("head_branch") or "")
+    pr = queue_pr(current.head_branch)
     print(
         f"PR #{pr}: cancelling {len(stale)} superseded queue run(s): {stale}; "
         f"{len(orphaned)} evicted queue run(s): {orphaned}"
@@ -165,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             continue
         try:
-            api(f"repos/{repo}/actions/runs/{run_id}/cancel", method="POST")
+            api(f"repos/{repo}/actions/runs/{run_id}/cancel", method=HTTPMethod.POST)
         except HTTPError as error:
             # A run that finished meanwhile can no longer be cancelled (409).
             print(f"run {run_id}: cancel returned {error.code}; leaving it")

@@ -1,0 +1,28 @@
+error: return value of `item_kind` names the closed set `kind` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_returns.rs:1:29
+   |
+LL | fn item_kind(item: &str) -> &'static str {
+   |                             ^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_stringly_closed_set_struct_field)]` on by default
+
+error: return value of `parse_mode` names the closed set `mode` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_returns.rs:9:30
+   |
+LL | fn parse_mode(text: &str) -> Option<&'static str> {
+   |                              ^^^^^^^^^^^^^^^^^^^^
+
+error: return value of `auxiliary_role` names the closed set `role` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_returns.rs:16:33
+   |
+LL |     fn auxiliary_role(&self) -> Option<&'static str> {
+   |                                 ^^^^^^^^^^^^^^^^^^^^
+
+error: return value of `phase` names the closed set `phase` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_returns.rs:22:24
+   |
+LL |     fn phase(&self) -> &'static str;
+   |                        ^^^^^^^^^^^^
+
+error: aborting due to 4 previous errors
+

@@ -10,7 +10,7 @@ use crate::gc::worktree_root::SizeCheck;
 use crate::gc::worktree_schedule::{self, Candidate};
 use crate::gc::worktree_size_cache::{cache_path_for, now_unix, read_cache};
 
-use super::repo_worktree::RepoWorktreeState;
+use super::repo_worktree::{RepoWorktreeState, VerdictReason};
 use super::repo_worktree_probe::RepoWorktreeRow;
 use super::repo_worktree_reclaim::{ProcessCwdSnapshot, ReclaimMode};
 use super::{GcOp, GcRequestMsg, RegistryMsg};
@@ -115,8 +115,8 @@ pub(super) fn recover_remnants(
     let keep = keep_list::load(&keep_list::keep_path_for(root));
     for row in rows {
         if !matches!(
-            row.verdict.reason.as_str(),
-            "not empty" | "unverifiable" | "dirty"
+            row.verdict.reason,
+            VerdictReason::NotEmpty | VerdictReason::Unverifiable | VerdictReason::Dirty
         ) || keep.keeps(&row.path)
         {
             continue;
@@ -140,7 +140,7 @@ fn recover_remnant(
         Ok(repo) => repo,
         Err(reason) => {
             if row.reservation || reason != super::worktree_remnants::UNKNOWN_PROVENANCE {
-                row.verdict.reason = reason.to_owned();
+                row.verdict.reason = reason.into();
             }
             return;
         }
@@ -152,19 +152,22 @@ fn recover_remnant(
         || super::entry_path_contains_live_cwd_path(&row.path, live_cwds)
         || super::source_guard::source_in_use_with_processes(path, &procs).is_some()
     {
-        row.verdict.reason = "verified remnant still in use or pinned".to_owned();
+        row.verdict.reason = "verified remnant still in use or pinned".into();
         return;
     }
-    row.verdict.reason = "verified partial worktree removal".to_owned();
+    row.verdict.reason = "verified partial worktree removal".into();
     if mode != ReclaimMode::Delete {
         return;
     }
     if let Err(reason) = super::worktree_remnants::verify(root, path) {
-        row.verdict.reason = reason.to_owned();
+        row.verdict.reason = reason.into();
         return;
     }
-    match crate::gc::delete_audit::record_required("gc.worktree-remnant", path, &row.verdict.reason)
-    {
+    match crate::gc::delete_audit::record_required(
+        "gc.worktree-remnant",
+        path,
+        row.verdict.reason.wire(),
+    ) {
         Ok(()) if trash(path, &root.with_file_name("trash"), tx, now_unix()) => {
             super::worktree_remnants::forget(root, path);
             // A whole-repo prune could discard a different remnant's
@@ -172,11 +175,11 @@ fn recover_remnant(
             let reason =
                 super::repo_worktree_reclaim_exec::forget_quarantined_registration(&repo, path);
             row.verdict.state = RepoWorktreeState::Dangling;
-            row.verdict.reason = reason;
+            row.verdict.reason = reason.into();
             row.reservation = true;
         }
-        Ok(()) => row.verdict.reason = "remnant quarantine failed".to_owned(),
-        Err(error) => row.verdict.reason = format!("audit unavailable: {error}"),
+        Ok(()) => row.verdict.reason = "remnant quarantine failed".into(),
+        Err(error) => row.verdict.reason = format!("audit unavailable: {error}").into(),
     }
 }
 

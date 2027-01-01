@@ -51,11 +51,10 @@ import json
 import shlex
 import sys
 from dataclasses import dataclass
-from typing import TypeAlias
+from enum import Enum
+from typing import TypedDict
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
-
-JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
 
 EXIT_OK = 0
 EXIT_USAGE = 1
@@ -65,6 +64,26 @@ EXIT_OVERSIZE = 3
 TIMEOUT = 120.0
 DEFAULT_MAX_FILES = 50
 DEFAULT_MAX_LINES = 3000
+
+
+class RangeSource(Enum):
+    PR = "pr"
+    LOCAL = "local"
+
+
+class RangeWire(TypedDict):
+    source: str
+    base: str
+    head: str
+    merge_base: str
+    range: str
+    files: int
+    insertions: int
+    deletions: int
+    pr_files: int | None
+    pr_insertions: int | None
+    pr_deletions: int | None
+    oversize: bool
 
 
 class ToolError(Exception):
@@ -147,6 +166,50 @@ def diffstat(merge_base: str, head: str) -> DiffStat:
     return DiffStat(files, insertions, deletions)
 
 
+@dataclass(frozen=True)
+class PrInfo:
+    base_sha: str
+    head_sha: str
+    stat: DiffStat
+
+
+def parse_pr_info(text: str) -> PrInfo:
+    """Parse `gh pr view --json`; a missing field raises KeyError."""
+    info = json.loads(text)
+    return PrInfo(
+        base_sha=info["baseRefOid"],
+        head_sha=info["headRefOid"],
+        stat=DiffStat(info["changedFiles"], info["additions"], info["deletions"]),
+    )
+
+
+@dataclass(frozen=True)
+class ReviewRange:
+    source: RangeSource
+    base: str
+    head: str
+    merge_base: str
+    stat: DiffStat
+    pr_stat: DiffStat | None
+    oversize: bool
+
+    def to_wire(self) -> RangeWire:
+        return {
+            "source": self.source.value,
+            "base": self.base,
+            "head": self.head,
+            "merge_base": self.merge_base,
+            "range": f"{self.merge_base}...{self.head}",
+            "files": self.stat.files,
+            "insertions": self.stat.insertions,
+            "deletions": self.stat.deletions,
+            "pr_files": self.pr_stat.files if self.pr_stat else None,
+            "pr_insertions": self.pr_stat.insertions if self.pr_stat else None,
+            "pr_deletions": self.pr_stat.deletions if self.pr_stat else None,
+            "oversize": self.oversize,
+        }
+
+
 def resolve(
     *,
     pr: str | None = None,
@@ -155,44 +218,38 @@ def resolve(
     max_files: int = DEFAULT_MAX_FILES,
     max_lines: int = DEFAULT_MAX_LINES,
     fetch: bool = True,
-) -> dict[str, JsonValue]:
+) -> ReviewRange:
     pr_stat: DiffStat | None = None
     if pr:
         args = ["pr", "view", pr, "--json", "baseRefOid,headRefOid,changedFiles,additions,deletions"]
         if repo:
             args += ["--repo", repo]
-        info = json.loads(_checked(gh(*args), "gh pr view"))
-        base_sha, head_sha = info["baseRefOid"], info["headRefOid"]
+        info = parse_pr_info(_checked(gh(*args), "gh pr view"))
+        base_sha, head_sha, pr_stat = info.base_sha, info.head_sha, info.stat
         if fetch:
             # Best effort: the objects may already be local.
             git("fetch", "--quiet", "origin", base_sha, head_sha)
-        pr_stat = DiffStat(info["changedFiles"], info["additions"], info["deletions"])
-        source = "pr"
+        source = RangeSource.PR
     else:
         base_ref = base or default_base()
         if fetch and base_ref.startswith("origin/"):
             git("fetch", "--quiet", "origin", base_ref.removeprefix("origin/"))
         base_sha = _checked(git("rev-parse", "--verify", base_ref), f"git rev-parse {base_ref}")
         head_sha = _checked(git("rev-parse", "--verify", "HEAD"), "git rev-parse HEAD")
-        source = "local"
+        source = RangeSource.LOCAL
     merge_base = _checked(git("merge-base", base_sha, head_sha), "git merge-base")
     local_stat = diffstat(merge_base, head_sha)
     matches_pr = pr_stat is not None and pr_stat == local_stat
     big = local_stat.files > max_files or (local_stat.insertions + local_stat.deletions) > max_lines
-    return {
-        "source": source,
-        "base": base_sha,
-        "head": head_sha,
-        "merge_base": merge_base,
-        "range": f"{merge_base}...{head_sha}",
-        "files": local_stat.files,
-        "insertions": local_stat.insertions,
-        "deletions": local_stat.deletions,
-        "pr_files": pr_stat.files if pr_stat else None,
-        "pr_insertions": pr_stat.insertions if pr_stat else None,
-        "pr_deletions": pr_stat.deletions if pr_stat else None,
-        "oversize": big and not matches_pr,
-    }
+    return ReviewRange(
+        source=source,
+        base=base_sha,
+        head=head_sha,
+        merge_base=merge_base,
+        stat=local_stat,
+        pr_stat=pr_stat,
+        oversize=big and not matches_pr,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -219,8 +276,8 @@ def main(argv: list[str] | None = None) -> int:
     except (ToolError, KeyError, ValueError) as error:
         print(f"review_range: {error}", file=sys.stderr)
         return EXIT_FAILED
-    print(json.dumps(out))
-    return EXIT_OVERSIZE if out["oversize"] else EXIT_OK
+    print(json.dumps(out.to_wire()))
+    return EXIT_OVERSIZE if out.oversize else EXIT_OK
 
 
 if __name__ == "__main__":

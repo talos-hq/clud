@@ -83,7 +83,7 @@ fn sample_snapshot() -> SessionSnapshot {
     SessionSnapshot {
         id: "sess-test".to_string(),
         kind: SessionKind::Subprocess,
-        backend: Some("codex".to_string()),
+        backend: Some("codex".into()),
         launch_mode: Some(LaunchMode::Subprocess),
         repo_root: Some("C:/work/repo".to_string()),
         command: vec!["codex".to_string(), "exec".to_string()],
@@ -423,7 +423,7 @@ fn daemon_request_prost_roundtrips_json_shapes() {
         },
         DaemonRequest::Gc {
             payload: GcOp::List {
-                kind: Some("worktree".to_string()),
+                kind: Some("worktree".into()),
             },
         },
         DaemonRequest::Shutdown {

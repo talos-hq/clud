@@ -291,7 +291,9 @@ fn latest_orphan_sweep(lines: impl Iterator<Item = String>) -> Option<OrphanSwee
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
-        if value.get("op").and_then(|op| op.as_str()) != Some("orphan_sweep_finished") {
+        if value.get("op").and_then(|op| op.as_str())
+            != Some(super::daemon_events::ORPHAN_SWEEP_FINISHED)
+        {
             continue;
         }
         let status = OrphanSweepStatus {
@@ -830,7 +832,7 @@ pub fn handle_special_command(args: &Args, interrupted: &AtomicBool) -> Option<i
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_default();
             let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
-            let backend = match options.backend.parse() {
+            let backend = match options.backend.wire().parse() {
                 Ok(backend) => backend,
                 Err(error) => {
                     eprintln!("[clud] {error}");

@@ -38,18 +38,18 @@ def mod():
     return module
 
 
-def _group(key, *, age_hours=1.0, root_exists=True, is_selected=False, referenced=False):
-    return {
-        "project_key": key,
-        "age_hours": age_hours,
-        "root_exists": root_exists,
-        "is_selected": is_selected,
-        "referenced": referenced,
-    }
+def _group(mod, key, *, age_hours=1.0, root_exists=True, is_selected=False, referenced=False):
+    return mod.ManagedGroup(
+        project_key=key,
+        age_hours=age_hours,
+        root_exists=root_exists,
+        is_selected=is_selected,
+        referenced=referenced,
+    )
 
 
 def _reasons(pairs):
-    return dict(pairs)
+    return {key: reason.to_wire() for key, reason in pairs}
 
 
 # --------------------------------------------------------- density heuristic --
@@ -59,7 +59,7 @@ def test_an_uncrowded_prefix_keeps_the_full_48h_grace(mod):
     """Two generations is not a crowd. A 20 h-old group is well past the
     accelerated window but must still be kept, or the heuristic would fire on
     every ordinary two-project machine."""
-    groups = [_group("a", age_hours=20), _group("b", age_hours=1)]
+    groups = [_group(mod, "a", age_hours=20), _group(mod, "b", age_hours=1)]
     remove, keep = mod.gc_plan(groups)
     assert remove == []
     assert _reasons(keep)["a"] == "within-grace"
@@ -69,9 +69,9 @@ def test_a_crowded_prefix_accelerates_unreferenced_generations(mod):
     """Three generations under one prefix is the shape the issue reports (~43 GB
     on the reporting box). Unreferenced ones past the shorter grace go early."""
     groups = [
-        _group("selected", age_hours=20, is_selected=True),
-        _group("old-a", age_hours=20),
-        _group("old-b", age_hours=13),
+        _group(mod, "selected", age_hours=20, is_selected=True),
+        _group(mod, "old-a", age_hours=20),
+        _group(mod, "old-b", age_hours=13),
     ]
     remove, keep = mod.gc_plan(groups)
     assert _reasons(remove) == {
@@ -86,10 +86,10 @@ def test_the_selected_generation_survives_a_crowded_prefix(mod):
     cleanup of *older, stale* generations and must never remove the group the
     current invocation would reuse."""
     groups = [
-        _group("selected", age_hours=47, is_selected=True),
-        _group("x", age_hours=47),
-        _group("y", age_hours=47),
-        _group("z", age_hours=47),
+        _group(mod, "selected", age_hours=47, is_selected=True),
+        _group(mod, "x", age_hours=47),
+        _group(mod, "y", age_hours=47),
+        _group(mod, "z", age_hours=47),
     ]
     remove, keep = mod.gc_plan(groups)
     assert "selected" not in {k for k, _ in remove}
@@ -101,9 +101,9 @@ def test_a_referenced_generation_keeps_the_full_threshold_when_crowded(mod):
     someone is using is the right trade at 48 h — the issue permits it there —
     but not at 12 h merely because the prefix is busy."""
     groups = [
-        _group("live", age_hours=20, referenced=True),
-        _group("dead", age_hours=20),
-        _group("other", age_hours=1),
+        _group(mod, "live", age_hours=20, referenced=True),
+        _group(mod, "dead", age_hours=20),
+        _group(mod, "other", age_hours=1),
     ]
     remove, keep = mod.gc_plan(groups)
     assert _reasons(remove) == {"dead": "crowded-prefix-accelerated"}
@@ -114,9 +114,9 @@ def test_48h_remains_the_hard_upper_bound_even_when_referenced(mod):
     """The normal threshold is not softened by the new rule: past it a group
     goes, container or no container."""
     groups = [
-        _group("ancient", age_hours=49, referenced=True),
-        _group("b", age_hours=1),
-        _group("c", age_hours=1),
+        _group(mod, "ancient", age_hours=49, referenced=True),
+        _group(mod, "b", age_hours=1),
+        _group(mod, "c", age_hours=1),
     ]
     remove, _keep = mod.gc_plan(groups)
     assert _reasons(remove) == {"ancient": "stale-past-threshold"}
@@ -124,9 +124,9 @@ def test_48h_remains_the_hard_upper_bound_even_when_referenced(mod):
 
 def test_missing_worktree_still_wins_over_every_grace(mod):
     groups = [
-        _group("gone", age_hours=0.0, root_exists=False),
-        _group("b", age_hours=1),
-        _group("c", age_hours=1),
+        _group(mod, "gone", age_hours=0.0, root_exists=False),
+        _group(mod, "b", age_hours=1),
+        _group(mod, "c", age_hours=1),
     ]
     remove, _keep = mod.gc_plan(groups)
     assert _reasons(remove) == {"gone": "worktree-gone"}
@@ -135,7 +135,7 @@ def test_missing_worktree_still_wins_over_every_grace(mod):
 def test_density_and_grace_are_configurable(mod):
     """Both knobs are parameters, not constants baked into the branch — the
     issue calls the shorter grace 'configurable'."""
-    groups = [_group("a", age_hours=5), _group("b", age_hours=5)]
+    groups = [_group(mod, "a", age_hours=5), _group(mod, "b", age_hours=5)]
     remove, _keep = mod.gc_plan(groups, density_threshold=2, crowded_grace_hours=4.0)
     assert _reasons(remove) == {
         "a": "crowded-prefix-accelerated",
@@ -148,9 +148,9 @@ def test_a_group_absent_referenced_key_defaults_to_unreferenced(mod):
     'not referenced' keeps the sweep working rather than silently pinning every
     group forever — the age gates still bound what it can touch."""
     groups = [
-        {"project_key": "a", "age_hours": 20, "root_exists": True, "is_selected": False},
-        {"project_key": "b", "age_hours": 1, "root_exists": True, "is_selected": False},
-        {"project_key": "c", "age_hours": 1, "root_exists": True, "is_selected": False},
+        mod.ManagedGroup("a", age_hours=20, root_exists=True, is_selected=False),
+        mod.ManagedGroup("b", age_hours=1, root_exists=True, is_selected=False),
+        mod.ManagedGroup("c", age_hours=1, root_exists=True, is_selected=False),
     ]
     remove, _keep = mod.gc_plan(groups)
     assert _reasons(remove) == {"a": "crowded-prefix-accelerated"}

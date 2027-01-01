@@ -606,7 +606,7 @@ pub fn record_foreground_session(
                 &token,
                 conv_id,
                 Some(&canonical),
-                Some("antigravity"),
+                Some(&crate::backend::HarnessName::Antigravity),
                 title.as_deref(),
             );
         }

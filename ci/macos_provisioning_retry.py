@@ -19,23 +19,134 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import TypedDict, cast
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from ci.ci_types import JsonValue
-
-
-class JobAnnotations(dict[int, list[dict[str, JsonValue]]]):
-    """Mapping from GitHub check-run ID to its annotation objects."""
-
+from ci.release_wire import parse_int
 
 PROVISIONING_ANNOTATION_NEEDLES: tuple[str, ...] = (
     "was not acquired by runner of type hosted",
     "due to capacity constraints",
 )
+
+
+class JobConclusion(Enum):
+    SUCCESS = "success"
+    FAILURE = "failure"
+    CANCELLED = "cancelled"
+    SKIPPED = "skipped"
+    PENDING = "pending"
+    OTHER = "other"
+
+
+@dataclass(frozen=True)
+class JobStep:
+    name: str | None
+    conclusion: JobConclusion
+
+
+@dataclass(frozen=True)
+class HostedJob:
+    """One Actions job; ``conclusion_text`` is GitHub's wording for reports."""
+
+    job_id: int | None
+    name: str
+    runner_name: str
+    conclusion: JobConclusion
+    conclusion_text: str
+    steps: tuple[JobStep, ...]
+
+
+@dataclass(frozen=True)
+class CheckAnnotations:
+    """Annotation messages of one check run."""
+
+    messages: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class AcceptanceGate:
+    """`needs` results of the released acceptance and its retry.
+
+    The ``*_text`` fields repeat the workflow's raw values in the failure message.
+    """
+
+    initial: JobConclusion
+    initial_text: str
+    retry: JobConclusion
+    retry_text: str
+    retry_eligible: bool
+    retry_eligible_text: str
+
+
+def parse_conclusion(raw: object) -> JobConclusion:
+    """Classify a job, step, or `needs` result; null means still running."""
+    if raw is None:
+        return JobConclusion.PENDING
+    known = (item for item in JobConclusion if item is not JobConclusion.PENDING)
+    return next((item for item in known if item.value == raw), JobConclusion.OTHER)
+
+
+def parse_step(raw: object) -> JobStep:
+    """Decode one job step."""
+    step = raw if isinstance(raw, Mapping) else {}
+    name = step.get("name")
+    return JobStep(
+        name=name if isinstance(name, str) else None,
+        conclusion=parse_conclusion(step.get("conclusion")),
+    )
+
+
+def parse_job(raw: object) -> HostedJob:
+    """Decode one job of a workflow run attempt."""
+    if not isinstance(raw, Mapping):
+        raise ValueError("workflow job must be a mapping")
+    steps = raw.get("steps") or []
+    if not isinstance(steps, list):
+        raise ValueError("workflow job steps must be a list")
+    return HostedJob(
+        job_id=parse_int(raw.get("id")),
+        name=str(raw.get("name") or ""),
+        runner_name=str(raw.get("runner_name") or "").strip(),
+        conclusion=parse_conclusion(raw.get("conclusion")),
+        conclusion_text=str(raw.get("conclusion")),
+        steps=tuple(map(parse_step, steps)),
+    )
+
+
+def parse_jobs(raw: bytes) -> list[HostedJob]:
+    """Decode one page of jobs; a page without a job list is empty."""
+    payload: object = json.loads(raw)
+    rows = payload.get("jobs") if isinstance(payload, Mapping) else None
+    return [parse_job(row) for row in rows] if isinstance(rows, list) else []
+
+
+def parse_annotations(raw: bytes) -> CheckAnnotations | None:
+    """Decode a check run's annotation messages; None when it is not a list."""
+    rows: object = json.loads(raw)
+    if not isinstance(rows, list):
+        return None
+    return CheckAnnotations(
+        tuple(str(row.get("message", "")) if isinstance(row, Mapping) else "" for row in rows)
+    )
+
+
+def parse_acceptance_gate(
+    initial_result: str, retry_eligible: str, retry_result: str
+) -> AcceptanceGate:
+    """Decode the acceptance gate's workflow arguments."""
+    return AcceptanceGate(
+        initial=parse_conclusion(initial_result),
+        initial_text=initial_result,
+        retry=parse_conclusion(retry_result),
+        retry_text=retry_result,
+        retry_eligible=retry_eligible == "true",
+        retry_eligible_text=retry_eligible,
+    )
 
 
 @dataclass(frozen=True)
@@ -63,24 +174,22 @@ class RetryDecision:
         return self.detail
 
 
-def _matches_provisioning_annotations(annotations: list[dict] | None) -> bool:
-    if not annotations:
+def _matches_provisioning_annotations(annotations: CheckAnnotations | None) -> bool:
+    if annotations is None or not annotations.messages:
         return True
-    messages = [str(item.get("message", "")).lower() for item in annotations]
+    messages = [message.lower() for message in annotations.messages]
     return any(
         needle in message for message in messages for needle in PROVISIONING_ANNOTATION_NEEDLES
     )
 
 
 def is_zero_step_provisioning_cancellation(
-    job: dict, annotations: list[dict] | None = None
+    job: HostedJob, annotations: CheckAnnotations | None = None
 ) -> bool:
     """True iff `job` failed/cancelled before acquiring any runner or running any step."""
-    if job.get("conclusion") not in ("cancelled", "failure"):
+    if job.conclusion not in (JobConclusion.CANCELLED, JobConclusion.FAILURE):
         return False
-    runner_name = str(job.get("runner_name") or "").strip()
-    steps = job.get("steps") or []
-    if runner_name or len(steps) > 0:
+    if job.runner_name or job.steps:
         return False
     return _matches_provisioning_annotations(annotations)
 
@@ -88,61 +197,50 @@ def is_zero_step_provisioning_cancellation(
 _MAC_PROBE = "Public released native install on macos-15"
 _AGGREGATE = "Installer acceptance aggregate"
 _COVERAGE = "Reject missing, skipped, or failed coverage"
-_FAILED = "failure"
 
 
-class _Step(TypedDict, total=False):
-    name: str
-    conclusion: str | None
-
-
-class _Job(_Step, total=False):
-    steps: list[_Step]
-
-
-def _dependent_coverage(job: _Job, provisioning: list[str]) -> bool:
+def _dependent_coverage(job: HostedJob, provisioning: list[str]) -> bool:
     """The coverage step checks the Mac result before examining evidence.
 
     A missing Mac necessarily fails this step. A second attempt must still
     pass the whole matrix and aggregate. Setup and download failures stand.
     """
-    parent, _, leaf = str(job.get("name") or "").rpartition(" / ")
-    if not parent or leaf != _AGGREGATE or job.get("conclusion") != _FAILED:
+    parent, _, leaf = job.name.rpartition(" / ")
+    if not parent or leaf != _AGGREGATE or job.conclusion is not JobConclusion.FAILURE:
         return False
     if f"{parent} / {_MAC_PROBE}" not in provisioning:
         return False
-    failures = [
-        step.get("name") for step in job.get("steps") or [] if step.get("conclusion") == _FAILED
-    ]
+    failures = [step.name for step in job.steps if step.conclusion is JobConclusion.FAILURE]
     return failures == [_COVERAGE]
 
 
 def classify_jobs(
-    jobs: list[dict],
+    jobs: Sequence[HostedJob],
     *,
     scope_prefix: str = "",
-    annotations_by_job_id: dict[int, list[dict]] | None = None,
+    annotations_by_job_id: dict[int, CheckAnnotations] | None = None,
 ) -> ProvisioningDiagnosis:
     """Partition non-passing jobs into zero-step provisioning cancellations vs real failures."""
     provisioning: list[str] = []
-    failed: list[_Job] = []
+    failed: list[HostedJob] = []
     ann_map = annotations_by_job_id or {}
     for job in jobs:
-        name = str(job.get("name") or "")
-        if scope_prefix and not name.startswith(scope_prefix):
+        if scope_prefix and not job.name.startswith(scope_prefix):
             continue
-        conclusion = job.get("conclusion")
-        if conclusion in ("success", "skipped", None):
+        if job.conclusion in (
+            JobConclusion.SUCCESS,
+            JobConclusion.SKIPPED,
+            JobConclusion.PENDING,
+        ):
             continue
-        job_id = job.get("id")
-        annotations = ann_map.get(job_id) if isinstance(job_id, int) else None
+        annotations = ann_map.get(job.job_id) if job.job_id is not None else None
         if is_zero_step_provisioning_cancellation(job, annotations):
-            provisioning.append(name)
+            provisioning.append(job.name)
         else:
-            failed.append(cast(_Job, job))
+            failed.append(job)
     # The API may return the aggregate before the unassigned host.
     real = [
-        f"{job.get('name') or ''} ({job.get('conclusion')})"
+        f"{job.name} ({job.conclusion_text})"
         for job in failed
         if not _dependent_coverage(job, provisioning)
     ]
@@ -185,7 +283,7 @@ def decide_retry(
     )
 
 
-def _github_get(repo: str, path: str, token: str) -> object:
+def _github_get(repo: str, path: str, token: str) -> bytes:
     request = Request(
         f"https://api.github.com/repos/{repo}/{path}",
         headers={
@@ -196,36 +294,39 @@ def _github_get(repo: str, path: str, token: str) -> object:
         },
     )
     with urlopen(request, timeout=60) as response:
-        return json.load(response)
+        return response.read()
 
 
-def _fetch_attempt_jobs(repo: str, run_id: str, attempt: int, token: str) -> list[dict]:
-    jobs: list[dict] = []
+def _fetch_attempt_jobs(repo: str, run_id: str, attempt: int, token: str) -> list[HostedJob]:
+    jobs: list[HostedJob] = []
     for page in range(1, 11):
-        payload = _github_get(
-            repo,
-            f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page={page}",
-            token,
+        rows = parse_jobs(
+            _github_get(
+                repo,
+                f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page={page}",
+                token,
+            )
         )
-        rows = payload.get("jobs", []) if isinstance(payload, dict) else []
         jobs.extend(rows)
         if len(rows) < 100:
             break
     return jobs
 
 
-def _fetch_annotations(repo: str, jobs: list[dict], token: str) -> JobAnnotations:
-    result = JobAnnotations()
+def _fetch_annotations(repo: str, jobs: list[HostedJob], token: str) -> dict[int, CheckAnnotations]:
+    result: dict[int, CheckAnnotations] = {}
     for job in jobs:
-        job_id = job.get("id")
-        if not isinstance(job_id, int) or not is_zero_step_provisioning_cancellation(job):
+        job_id = job.job_id
+        if job_id is None or not is_zero_step_provisioning_cancellation(job):
             continue
         try:
-            payload = _github_get(repo, f"check-runs/{job_id}/annotations", token)
+            annotations = parse_annotations(
+                _github_get(repo, f"check-runs/{job_id}/annotations", token)
+            )
         except (HTTPError, URLError, ValueError):
             continue
-        if isinstance(payload, list):
-            result[job_id] = payload
+        if annotations is not None:
+            result[job_id] = annotations
     return result
 
 
@@ -284,20 +385,20 @@ def inspect_command(
     return 0
 
 
-def gate_command(initial_result: str, retry_eligible: str, retry_result: str) -> int:
+def gate_command(gate: AcceptanceGate) -> int:
     """Final release acceptance verdict after optional zero-step provisioning retry."""
-    if initial_result == "success":
+    if gate.initial is JobConclusion.SUCCESS:
         print("Released acceptance passed on initial attempt.")
         return 0
-    if retry_eligible == "true" and retry_result == "success":
+    if gate.retry_eligible and gate.retry is JobConclusion.SUCCESS:
         print(
             "Released acceptance passed on provisioning-cancellation retry; no rollback required."
         )
         return 0
     print(
         f"::error::Released acceptance did not succeed "
-        f"(initial={initial_result!r}, retry_eligible={retry_eligible!r}, "
-        f"retry={retry_result!r}); triggering rollback.",
+        f"(initial={gate.initial_text!r}, retry_eligible={gate.retry_eligible_text!r}, "
+        f"retry={gate.retry_text!r}); triggering rollback.",
         file=sys.stderr,
     )
     return 1
@@ -330,7 +431,9 @@ def main(argv: list[str] | None = None) -> int:
             args.max_attempts,
             args.github_output,
         )
-    return gate_command(args.initial_result, args.retry_eligible, args.retry_result)
+    return gate_command(
+        parse_acceptance_gate(args.initial_result, args.retry_eligible, args.retry_result)
+    )
 
 
 if __name__ == "__main__":

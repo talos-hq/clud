@@ -151,7 +151,7 @@ pub fn translate_chat_request(body: &[u8]) -> Result<Value, IngressError> {
     };
 
     let mut system: Vec<Value> = Vec::new();
-    let mut turns: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut turns: Vec<(TurnRole, Vec<Value>)> = Vec::new();
     translate_chat_messages(messages, &mut system, &mut turns)?;
     tool_results_first(&mut turns);
 
@@ -161,7 +161,7 @@ pub fn translate_chat_request(body: &[u8]) -> Result<Value, IngressError> {
         if system.is_empty() {
             return Err(IngressError::EmptyMessages);
         }
-        turns.push(("user".into(), vec![json!({ "type": "text", "text": "" })]));
+        turns.push((TurnRole::User, vec![json!({ "type": "text", "text": "" })]));
     }
 
     if !system.is_empty() {
@@ -199,7 +199,7 @@ pub fn translate_chat_request(body: &[u8]) -> Result<Value, IngressError> {
 fn translate_chat_messages(
     messages: &[Value],
     system: &mut Vec<Value>,
-    turns: &mut Vec<(String, Vec<Value>)>,
+    turns: &mut Vec<(TurnRole, Vec<Value>)>,
 ) -> Result<(), IngressError> {
     let mut leading_system = true;
     for message in messages {
@@ -219,24 +219,29 @@ fn translate_chat_messages(
                 );
             }
             "user" | "assistant" => {
-                let mut blocks = if role == "assistant" {
+                let speaker = if role == "assistant" {
+                    TurnRole::Assistant
+                } else {
+                    TurnRole::User
+                };
+                let mut blocks = if speaker == TurnRole::Assistant {
                     replay_reasoning(message.get("reasoning_details"))
                 } else {
                     Vec::new()
                 };
                 blocks.extend(content_blocks(message.get("content"))?);
-                if role == "assistant" {
+                if speaker == TurnRole::Assistant {
                     blocks.extend(tool_use_blocks(message.get("tool_calls"))?);
                 }
                 if !blocks.is_empty() {
-                    push_turn(turns, role, blocks);
+                    push_turn(turns, speaker, blocks);
                 }
             }
             "tool" => {
                 let block = tool_result_block(message)?;
                 // Consecutive tool results coalesce into a single user turn,
                 // matching Anthropic's same-role turn combination.
-                push_turn(turns, "user", vec![block]);
+                push_turn(turns, TurnRole::User, vec![block]);
             }
             other => return Err(IngressError::UnsupportedPart(format!("role:{other}"))),
         }
@@ -252,7 +257,7 @@ pub(crate) fn append_system_blocks(
     leading: bool,
     mut blocks: Vec<Value>,
     system: &mut Vec<Value>,
-    turns: &mut Vec<(String, Vec<Value>)>,
+    turns: &mut Vec<(TurnRole, Vec<Value>)>,
 ) {
     if leading {
         system.extend(blocks);
@@ -262,16 +267,16 @@ pub(crate) fn append_system_blocks(
                 block["text"] = json!(format!("<system-reminder>{text}</system-reminder>"));
             }
         }
-        push_turn(turns, "user", blocks);
+        push_turn(turns, TurnRole::User, blocks);
     }
 }
 
 /// Anthropic requires protocol results before text in a user turn. The stable
 /// sort preserves instruction/text order and result order independently, even
 /// when a mid-conversation instruction arrives between parallel tool results.
-pub(crate) fn tool_results_first(turns: &mut [(String, Vec<Value>)]) {
+pub(crate) fn tool_results_first(turns: &mut [(TurnRole, Vec<Value>)]) {
     for (role, blocks) in turns {
-        if role == "user" {
+        if *role == TurnRole::User {
             blocks.sort_by_key(|block| {
                 block.get("type").and_then(Value::as_str) != Some("tool_result")
             });
@@ -279,15 +284,23 @@ pub(crate) fn tool_results_first(turns: &mut [(String, Vec<Value>)]) {
     }
 }
 
+/// The speaker of a Messages API turn clud builds: a system prompt never is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TurnRole {
+    User,
+    Assistant,
+}
+
 /// Merge a new turn into the accumulated alternation.
 ///
 /// The Messages API combines consecutive messages with the same role. Coalesce
 /// their blocks here in source order, including marked instructions and tool
 /// results, without introducing synthetic assistant content.
-fn push_turn(turns: &mut Vec<(String, Vec<Value>)>, role: &str, blocks: Vec<Value>) {
+fn push_turn(turns: &mut Vec<(TurnRole, Vec<Value>)>, role: TurnRole, blocks: Vec<Value>) {
     match turns.last_mut() {
-        Some((previous, content)) if previous == role => content.extend(blocks),
-        _ => turns.push((role.to_string(), blocks)),
+        Some((previous, content)) if *previous == role => content.extend(blocks),
+        _ => turns.push((role, blocks)),
     }
 }
 
@@ -781,18 +794,28 @@ impl AnthropicStopReason {
         }
     }
 
-    fn to_openai_finish_reason(self) -> &'static str {
+    fn to_openai_finish_reason(self) -> FinishReason {
         match self {
-            Self::ToolUse => "tool_calls",
-            Self::MaxTokens | Self::ModelContextWindowExceeded => "length",
-            Self::Refusal | Self::Sensitive => "content_filter",
-            Self::None | Self::EndTurn | Self::StopSequence | Self::Other => "stop",
+            Self::ToolUse => FinishReason::ToolCalls,
+            Self::MaxTokens | Self::ModelContextWindowExceeded => FinishReason::Length,
+            Self::Refusal | Self::Sensitive => FinishReason::ContentFilter,
+            Self::None | Self::EndTurn | Self::StopSequence | Self::Other => FinishReason::Stop,
         }
     }
 }
 
+/// OpenAI's `finish_reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+}
+
 /// Anthropic `stop_reason` → OpenAI `finish_reason`, upstream's table.
-pub fn finish_reason(stop_reason: &str) -> &'static str {
+pub fn finish_reason(stop_reason: &str) -> FinishReason {
     AnthropicStopReason::parse(stop_reason).to_openai_finish_reason()
 }
 
@@ -880,8 +903,8 @@ pub fn translate_chat_response(
     }
     append_reasoning_details(&mut message, content);
     let mapped = finish_reason(stop_reason);
-    let finish = if !tool_calls.is_empty() && mapped != "length" {
-        "tool_calls"
+    let finish = if !tool_calls.is_empty() && mapped != FinishReason::Length {
+        FinishReason::ToolCalls
     } else {
         mapped
     };
@@ -1190,7 +1213,7 @@ impl ChatStreamTranslator {
         })]
     }
 
-    fn chunk(&self, delta: Value, finish_reason: Option<&str>) -> Value {
+    fn chunk(&self, delta: Value, finish_reason: Option<FinishReason>) -> Value {
         json!({
             "id": self.id,
             "object": "chat.completion.chunk",
@@ -1892,14 +1915,17 @@ mod tests {
 
     #[test]
     fn stop_reason_table_matches_upstream() {
-        assert_eq!(finish_reason("end_turn"), "stop");
-        assert_eq!(finish_reason("stop_sequence"), "stop");
-        assert_eq!(finish_reason("tool_use"), "tool_calls");
-        assert_eq!(finish_reason("max_tokens"), "length");
-        assert_eq!(finish_reason("model_context_window_exceeded"), "length");
-        assert_eq!(finish_reason("refusal"), "content_filter");
-        assert_eq!(finish_reason("sensitive"), "content_filter");
-        assert_eq!(finish_reason("something_new"), "stop");
+        assert_eq!(json!(finish_reason("end_turn")), "stop");
+        assert_eq!(json!(finish_reason("stop_sequence")), "stop");
+        assert_eq!(json!(finish_reason("tool_use")), "tool_calls");
+        assert_eq!(json!(finish_reason("max_tokens")), "length");
+        assert_eq!(
+            json!(finish_reason("model_context_window_exceeded")),
+            "length"
+        );
+        assert_eq!(json!(finish_reason("refusal")), "content_filter");
+        assert_eq!(json!(finish_reason("sensitive")), "content_filter");
+        assert_eq!(json!(finish_reason("something_new")), "stop");
     }
 
     fn stream(events: &[Value]) -> Vec<Value> {

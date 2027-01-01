@@ -12,7 +12,7 @@
 use std::path::Path;
 use std::time::SystemTime;
 
-use super::block_bad_cmd_grind_caps::{is_grind_role, GATE};
+use super::block_bad_cmd_grind_caps::GrindRole;
 use super::HookPayloadView;
 use crate::grind_directives::{claim, pending, Claim, Directive, MARKER};
 
@@ -33,8 +33,7 @@ pub(super) fn reason_in(dir: &Path, payload: &HookPayloadView, now: SystemTime) 
     let agent_id = payload.agent_id.as_deref()?;
     // The gate runs one read-only check under the gate-evidence rules and
     // changes nothing, so a directive has nothing to tell it.
-    let role = payload.agent_type.as_deref()?;
-    if !is_grind_role(role) || role == GATE {
+    if payload.grind_role()? == GrindRole::Gate {
         return None;
     }
     let session_id = payload.session_id.as_deref()?;

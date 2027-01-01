@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from ci.ci_types import JsonObject, parse_object
 from clud import _env
 
 
@@ -44,17 +46,25 @@ def test_merge_group_restores_queue_labels(
     extended: bool,
 ) -> None:
     from ci import ci_matrix
-    from ci.ci_ok_attempt import ApiObject, AttemptConfig
+    from ci.ci_ok_attempt import AttemptConfig
 
-    def pull(config: AttemptConfig, path: str) -> ApiObject:
+    def pull(
+        config: AttemptConfig,
+        path: str,
+        parse: Callable[[JsonObject], ci_matrix.QueuePull],
+    ) -> ci_matrix.QueuePull:
         assert config.repo == "example/repo"
         assert config.token == "test-token"
         assert path == "pulls/123"
-        return ApiObject(
-            number=123,
-            head={"sha": "b" * 40},
-            base={"ref": "main", "sha": "a" * 40},
-            labels=[{"name": label} for label in labels],
+        return parse(
+            parse_object(
+                {
+                    "number": 123,
+                    "head": {"sha": "b" * 40},
+                    "base": {"ref": "main", "sha": "a" * 40},
+                    "labels": [{"name": label} for label in labels],
+                }
+            )
         )
 
     monkeypatch.setattr(ci_matrix, "fetch_repo_json", pull)
@@ -77,11 +87,17 @@ def test_merge_group_restores_queue_labels(
 def test_merge_group_refuses_incomplete_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     from ci import ci_matrix
 
-    monkeypatch.setattr(ci_matrix, "fetch_repo_json", lambda *_: {"number": 123})
+    monkeypatch.setattr(
+        ci_matrix,
+        "fetch_repo_json",
+        lambda _config, _path, parse: parse(parse_object({"number": 123})),
+    )
     with pytest.raises(ValueError, match="queue PR identity mismatch"):
         ci_matrix.queue_labels(_env.snapshot())
     monkeypatch.setattr(
-        ci_matrix, "fetch_repo_json", lambda *_: {"number": 123, "base": {"ref": "main"}}
+        ci_matrix,
+        "fetch_repo_json",
+        lambda _config, _path, parse: parse(parse_object({"number": 123, "base": {"ref": "main"}})),
     )
     with pytest.raises(ValueError, match="missing queue PR labels"):
         ci_matrix.queue_labels(_env.snapshot())
@@ -119,17 +135,20 @@ def test_unbound_queue_labels_cannot_reduce_coverage(
     monkeypatch: pytest.MonkeyPatch, fetched: str | None, live: str | None
 ) -> None:
     from ci import ci_matrix
-    from ci.ci_ok_attempt import ApiObject
 
     if fetched is None:
         monkeypatch.delenv("MERGE_PR_HEAD")
     else:
         monkeypatch.setenv("MERGE_PR_HEAD", fetched)
-    response = ApiObject(
-        number=123,
-        head={"sha": live} if live is not None else {},
-        base={"ref": "main", "sha": "a" * 40},
-        labels=[],
+    response = ci_matrix.parse_queue_pull(
+        parse_object(
+            {
+                "number": 123,
+                "head": {"sha": live} if live is not None else {},
+                "base": {"ref": "main", "sha": "a" * 40},
+                "labels": [],
+            }
+        )
     )
     monkeypatch.setattr(ci_matrix, "fetch_repo_json", lambda *_: response)
     assert set(ci_matrix.queue_labels(_env.snapshot()).split(",")) == {

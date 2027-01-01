@@ -50,7 +50,7 @@ fn panic_writes_a_crash_report_with_role_and_backtrace() {
     // because we hold the SERIALIZE mutex.
     std::env::set_var("CLUD_DAEMON_STATE_DIR", &state_dir);
 
-    clud::crash_report::install("test");
+    clud::crash_report::install(&"test".into());
 
     // Note: `install()`'s OnceLock-guarded first-call block may have
     // already fired in a previous test (tests in this file share a
@@ -117,10 +117,10 @@ fn install_is_idempotent_and_retag_updates_role() {
     std::env::set_var("CLUD_DAEMON_STATE_DIR", &state_dir);
 
     // First install — may already have happened in the prior test; harmless.
-    clud::crash_report::install("foreground");
+    clud::crash_report::install(&"foreground".into());
     // Retag — second install MUST NOT chain a second hook, otherwise a
     // panic would write two reports.
-    clud::crash_report::install("daemon");
+    clud::crash_report::install(&"daemon".into());
 
     let panic_outcome = std::panic::catch_unwind(|| {
         panic!("retag-check panic");

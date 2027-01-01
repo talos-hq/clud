@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::backend::{HarnessSelection, ModelProvider};
 use crate::clud_settings;
 use crate::preference::{ChoiceOption, ChoiceSelector};
-use crate::provider_catalog::{self, EffortLevel};
+use crate::provider_catalog::{self, ContextWindow, EffortLevel};
 use crate::selector::{self, Key, Note, Row, Selector, Step, View};
 
 /// One selector row per [`ModelProvider::ALL`] entry, built at call time
@@ -86,7 +86,7 @@ enum SettingValue {
     },
     ContextWindow {
         provider: ModelProvider,
-        value: Option<&'static str>,
+        value: Option<ContextWindow>,
     },
 }
 
@@ -161,7 +161,7 @@ impl SettingValue {
                 format!("[{}]", value.map(EffortLevel::as_str).unwrap_or("default"))
             }
             Self::ContextWindow { value, .. } => {
-                format!("[{}]", value.unwrap_or("default"))
+                format!("[{}]", value.map_or("default", ContextWindow::label))
             }
         }
     }
@@ -178,14 +178,51 @@ impl SettingValue {
                 .map(EffortLevel::as_str)
                 .unwrap_or("default")
                 .to_string(),
-            Self::ContextWindow { value, .. } => value.unwrap_or("default").to_string(),
+            Self::ContextWindow { value, .. } => {
+                value.map_or("default", ContextWindow::label).to_string()
+            }
         }
+    }
+}
+
+/// Which setting a row edits. `Display` is the key `clud settings --list` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingKey {
+    DefaultProvider,
+    DefaultHarness,
+    ProviderModel(ModelProvider),
+    ProviderHarness(ModelProvider),
+    ProviderEffort(ModelProvider),
+    ProviderContextWindow(ModelProvider),
+    PrWaitFailFast,
+    GhReadBroker,
+    BlockCd,
+    WebTerm,
+    GcDeleteRemoteBranches,
+}
+
+impl std::fmt::Display for SettingKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (provider, field) = match self {
+            Self::DefaultProvider => return f.write_str("backend.default"),
+            Self::DefaultHarness => return f.write_str("harness.default"),
+            Self::PrWaitFailFast => return f.write_str("git.pr_wait_fail_fast"),
+            Self::GhReadBroker => return f.write_str("git.gh_read_broker"),
+            Self::BlockCd => return f.write_str("bash.block_cd"),
+            Self::WebTerm => return f.write_str("web_term.enabled"),
+            Self::GcDeleteRemoteBranches => return f.write_str("gc.delete_remote_branches"),
+            Self::ProviderModel(provider) => (provider, "model"),
+            Self::ProviderHarness(provider) => (provider, "harness"),
+            Self::ProviderEffort(provider) => (provider, "effort"),
+            Self::ProviderContextWindow(provider) => (provider, "context_window"),
+        };
+        write!(f, "providers.{}.{field}", provider.as_str())
     }
 }
 
 #[derive(Clone)]
 struct SettingItem {
-    key: &'static str,
+    key: SettingKey,
     label: &'static str,
     note: &'static str,
     value: SettingValue,
@@ -196,7 +233,7 @@ fn setting_items() -> Vec<SettingItem> {
     let snapshot = clud_settings::load_launch_preferences_read_only().unwrap_or_default();
     let mut items = vec![
         SettingItem {
-            key: "backend.default",
+            key: SettingKey::DefaultProvider,
             label: "Default model provider",
             note: "Used when neither --claude, --codex, nor --deepseek is supplied.",
             value: SettingValue::ModelProvider(
@@ -204,7 +241,7 @@ fn setting_items() -> Vec<SettingItem> {
             ),
         },
         SettingItem {
-            key: "harness.default",
+            key: SettingKey::DefaultHarness,
             label: "Agent harness",
             note: "default follows the model provider; explicit overrides are announced.",
             value: SettingValue::Harness(launch.harness.unwrap_or_default()),
@@ -214,7 +251,7 @@ fn setting_items() -> Vec<SettingItem> {
         append_provider_profile_items(&mut items, &snapshot, provider);
     }
     items.push(SettingItem {
-        key: "git.pr_wait_fail_fast",
+        key: SettingKey::PrWaitFailFast,
         label: "Fail-fast PR-check watches",
         note: "Routes session PR-check watches through the bundled fail-fast \
                waiter. PR polling loops stay blocked; run watches are not PR \
@@ -223,7 +260,7 @@ fn setting_items() -> Vec<SettingItem> {
         value: SettingValue::Bool(clud_settings::load_pr_wait_fail_fast_enabled().unwrap_or(true)),
     });
     items.push(SettingItem {
-        key: "git.gh_read_broker",
+        key: SettingKey::GhReadBroker,
         label: "Cache session gh api reads",
         note: "Answers session `gh api` GETs from the clud daemon's shared \
                ETag cache (30-60 s TTL, free 304 revalidation) to save the \
@@ -232,13 +269,13 @@ fn setting_items() -> Vec<SettingItem> {
         value: SettingValue::Bool(clud_settings::load_gh_read_broker_enabled().unwrap_or(true)),
     });
     items.push(SettingItem {
-        key: "bash.block_cd",
+        key: SettingKey::BlockCd,
         label: "Pin the session cwd to the repo root",
         note: "A stray `cd` moves the cwd for every later tool call and breaks                repo-relative hooks. `auto` decides per repo from the hooks in                scope; a repo's .clud/settings.json overrides this.",
         value: SettingValue::BlockCd(clud_settings::load_block_cd().unwrap_or_default()),
     });
     items.push(SettingItem {
-        key: "web_term.enabled",
+        key: SettingKey::WebTerm,
         label: "Open bare clud launches in the web terminal",
         note: "Uses the bundled desktop companion; disabled by default.",
         value: SettingValue::Bool(clud_settings::load_web_term_enabled().unwrap_or(false)),
@@ -271,7 +308,7 @@ fn gc_delete_remote_branches_item(value: bool, env_override: Option<&str>) -> Se
         None => GC_DELETE_REMOTE_BRANCHES_NOTE,
     };
     SettingItem {
-        key: "gc.delete_remote_branches",
+        key: SettingKey::GcDeleteRemoteBranches,
         label: "Delete merged branches on origin during GC",
         note,
         value: SettingValue::Bool(value),
@@ -296,7 +333,7 @@ fn provider_display_name(provider: ModelProvider) -> String {
 }
 
 /// Leaks a short-lived formatted string to `'static` so it can populate
-/// `SettingItem::key`/`label` without changing that struct's field types.
+/// `SettingItem::label` without changing that struct's field types.
 /// `clud settings` builds this list at most once per process invocation, so
 /// the leak is bounded and never accumulates across a long-running loop.
 fn leak_string(value: String) -> &'static str {
@@ -318,24 +355,15 @@ fn append_provider_profile_items(
         .unwrap_or(fallback_model);
     let context_window = profile
         .and_then(|profile| profile.context_window.as_deref())
-        .and_then(|value| match value {
-            "auto" => Some("auto"),
-            "1m" => Some("1m"),
-            _ => None,
-        });
-    let settings_id = provider.as_str();
+        .and_then(ContextWindow::parse);
     let display = provider_display_name(provider);
-    let model_key = leak_string(format!("providers.{settings_id}.model"));
-    let harness_key = leak_string(format!("providers.{settings_id}.harness"));
-    let effort_key = leak_string(format!("providers.{settings_id}.effort"));
-    let context_key = leak_string(format!("providers.{settings_id}.context_window"));
     let model_label = leak_string(format!("{display} model"));
     let harness_label = leak_string(format!("{display} harness"));
     let effort_label = leak_string(format!("{display} effort"));
     let context_label = leak_string(format!("{display} context window"));
     items.extend([
         SettingItem {
-            key: model_key,
+            key: SettingKey::ProviderModel(provider),
             label: model_label,
             note: "Canonical catalog model for direct launches.",
             value: SettingValue::Model {
@@ -344,7 +372,7 @@ fn append_provider_profile_items(
             },
         },
         SettingItem {
-            key: harness_key,
+            key: SettingKey::ProviderHarness(provider),
             label: harness_label,
             note: "Harness used when this provider is selected explicitly.",
             value: SettingValue::Harness(
@@ -354,7 +382,7 @@ fn append_provider_profile_items(
             ),
         },
         SettingItem {
-            key: effort_key,
+            key: SettingKey::ProviderEffort(provider),
             label: effort_label,
             note: "Provider-scoped launch effort; default uses catalog policy.",
             value: SettingValue::Effort {
@@ -363,7 +391,7 @@ fn append_provider_profile_items(
             },
         },
         SettingItem {
-            key: context_key,
+            key: SettingKey::ProviderContextWindow(provider),
             label: context_label,
             note: "Provider-scoped context; default uses catalog policy.",
             value: SettingValue::ContextWindow {
@@ -523,45 +551,59 @@ fn patch_from_menu(menu: &Menu) -> clud_settings::GlobalSettingsPatch {
             continue;
         }
         match (item.key, &item.value) {
-            ("backend.default", SettingValue::ModelProvider(value)) => {
+            (SettingKey::DefaultProvider, SettingValue::ModelProvider(value)) => {
                 patch.model_provider = Some(*value);
             }
-            ("harness.default", SettingValue::Harness(value)) => {
+            (SettingKey::DefaultHarness, SettingValue::Harness(value)) => {
                 patch.harness = Some(*value);
             }
-            (key, SettingValue::Model { provider, value }) if key.starts_with("providers.") => {
-                provider_patch(&mut patch, *provider).model = Some((*value).to_string());
+            (SettingKey::ProviderModel(provider), SettingValue::Model { value, .. }) => {
+                provider_patch(&mut patch, provider).model = Some((*value).to_string());
             }
-            (key, SettingValue::Harness(value)) if key.starts_with("providers.") => {
-                if let Some(provider) = provider_from_profile_key(key) {
-                    provider_patch(&mut patch, provider).harness = Some(*value);
-                }
+            (SettingKey::ProviderHarness(provider), SettingValue::Harness(value)) => {
+                provider_patch(&mut patch, provider).harness = Some(*value);
             }
-            (key, SettingValue::Effort { provider, value }) if key.starts_with("providers.") => {
-                provider_patch(&mut patch, *provider).effort = Some(*value);
+            (SettingKey::ProviderEffort(provider), SettingValue::Effort { value, .. }) => {
+                provider_patch(&mut patch, provider).effort = Some(*value);
             }
-            (key, SettingValue::ContextWindow { provider, value })
-                if key.starts_with("providers.") =>
-            {
-                provider_patch(&mut patch, *provider).context_window =
-                    Some(value.map(str::to_string));
+            (
+                SettingKey::ProviderContextWindow(provider),
+                SettingValue::ContextWindow { value, .. },
+            ) => {
+                provider_patch(&mut patch, provider).context_window =
+                    Some(value.map(|window| window.label().to_string()));
             }
-            ("git.pr_wait_fail_fast", SettingValue::Bool(value)) => {
+            (SettingKey::PrWaitFailFast, SettingValue::Bool(value)) => {
                 patch.pr_wait_fail_fast = Some(*value);
             }
-            ("git.gh_read_broker", SettingValue::Bool(value)) => {
+            (SettingKey::GhReadBroker, SettingValue::Bool(value)) => {
                 patch.gh_read_broker = Some(*value);
             }
-            ("bash.block_cd", SettingValue::BlockCd(value)) => {
+            (SettingKey::BlockCd, SettingValue::BlockCd(value)) => {
                 patch.block_cd = Some(*value);
             }
-            ("web_term.enabled", SettingValue::Bool(value)) => {
+            (SettingKey::WebTerm, SettingValue::Bool(value)) => {
                 patch.web_term = Some(*value);
             }
-            ("gc.delete_remote_branches", SettingValue::Bool(value)) => {
+            (SettingKey::GcDeleteRemoteBranches, SettingValue::Bool(value)) => {
                 patch.gc_delete_remote_branches = Some(*value);
             }
-            _ => {}
+            // No row pairs a key with another key's value. Every key is named,
+            // so a new one cannot be dropped here unnoticed.
+            (
+                SettingKey::DefaultProvider
+                | SettingKey::DefaultHarness
+                | SettingKey::ProviderModel(_)
+                | SettingKey::ProviderHarness(_)
+                | SettingKey::ProviderEffort(_)
+                | SettingKey::ProviderContextWindow(_)
+                | SettingKey::PrWaitFailFast
+                | SettingKey::GhReadBroker
+                | SettingKey::BlockCd
+                | SettingKey::WebTerm
+                | SettingKey::GcDeleteRemoteBranches,
+                _,
+            ) => {}
         }
     }
     patch
@@ -587,18 +629,13 @@ fn provider_patch(
     patch.provider_profiles.last_mut().unwrap()
 }
 
-fn provider_from_profile_key(key: &str) -> Option<ModelProvider> {
-    let provider = key.strip_prefix("providers.")?.split('.').next()?;
-    ModelProvider::from_settings_str(provider)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn item(value: bool) -> SettingItem {
         SettingItem {
-            key: "test.key",
+            key: SettingKey::WebTerm,
             label: "Test setting",
             note: "note",
             value: SettingValue::Bool(value),
@@ -721,10 +758,46 @@ mod tests {
         assert_eq!(harness, SettingValue::Harness(HarnessSelection::Default));
     }
 
+    /// `clud settings --list` prints these, and users grep for them.
+    #[test]
+    fn setting_keys_print_their_settings_paths() {
+        let provider = ModelProvider::DeepSeek;
+        for (key, text) in [
+            (SettingKey::DefaultProvider, "backend.default"),
+            (SettingKey::DefaultHarness, "harness.default"),
+            (
+                SettingKey::ProviderModel(provider),
+                "providers.deepseek.model",
+            ),
+            (
+                SettingKey::ProviderHarness(provider),
+                "providers.deepseek.harness",
+            ),
+            (
+                SettingKey::ProviderEffort(provider),
+                "providers.deepseek.effort",
+            ),
+            (
+                SettingKey::ProviderContextWindow(provider),
+                "providers.deepseek.context_window",
+            ),
+            (SettingKey::PrWaitFailFast, "git.pr_wait_fail_fast"),
+            (SettingKey::GhReadBroker, "git.gh_read_broker"),
+            (SettingKey::BlockCd, "bash.block_cd"),
+            (SettingKey::WebTerm, "web_term.enabled"),
+            (
+                SettingKey::GcDeleteRemoteBranches,
+                "gc.delete_remote_branches",
+            ),
+        ] {
+            assert_eq!(key.to_string(), text);
+        }
+    }
+
     #[test]
     fn settings_menu_builds_antigravity_harness_patch() {
         let mut menu = Menu::new(vec![SettingItem {
-            key: "harness.default",
+            key: SettingKey::DefaultHarness,
             label: "Agent harness",
             note: "",
             value: SettingValue::Harness(HarnessSelection::Default),
@@ -750,19 +823,19 @@ mod tests {
     fn typed_items_build_one_atomic_settings_patch() {
         let mut menu = Menu::new(vec![
             SettingItem {
-                key: "backend.default",
+                key: SettingKey::DefaultProvider,
                 label: "",
                 note: "",
                 value: SettingValue::ModelProvider(ModelProvider::Claude),
             },
             SettingItem {
-                key: "harness.default",
+                key: SettingKey::DefaultHarness,
                 label: "",
                 note: "",
                 value: SettingValue::Harness(HarnessSelection::Default),
             },
             SettingItem {
-                key: "git.pr_wait_fail_fast",
+                key: SettingKey::PrWaitFailFast,
                 label: "",
                 note: "",
                 value: SettingValue::Bool(false),
@@ -791,19 +864,19 @@ mod tests {
     fn unrelated_edit_does_not_materialize_launch_preferences() {
         let mut menu = Menu::new(vec![
             SettingItem {
-                key: "backend.default",
+                key: SettingKey::DefaultProvider,
                 label: "",
                 note: "",
                 value: SettingValue::ModelProvider(ModelProvider::Claude),
             },
             SettingItem {
-                key: "harness.default",
+                key: SettingKey::DefaultHarness,
                 label: "",
                 note: "",
                 value: SettingValue::Harness(HarnessSelection::Default),
             },
             SettingItem {
-                key: "git.pr_wait_fail_fast",
+                key: SettingKey::PrWaitFailFast,
                 label: "",
                 note: "",
                 value: SettingValue::Bool(false),
@@ -878,7 +951,7 @@ mod tests {
     fn block_cd_row_lands_in_the_patch() {
         use crate::repo_clud_config::BlockCd;
         let mut menu = Menu::new(vec![SettingItem {
-            key: "bash.block_cd",
+            key: SettingKey::BlockCd,
             label: "Pin the session cwd to the repo root",
             note: "",
             value: SettingValue::BlockCd(BlockCd::Auto),
@@ -893,7 +966,7 @@ mod tests {
     #[test]
     fn gc_delete_remote_branches_row_carries_the_lease_note() {
         let row = gc_delete_remote_branches_item(false, None);
-        assert_eq!(row.key, "gc.delete_remote_branches");
+        assert_eq!(row.key, SettingKey::GcDeleteRemoteBranches);
         assert_eq!(row.value, SettingValue::Bool(false));
         assert!(
             row.note.contains("--force-with-lease=<ref>:<tip>"),

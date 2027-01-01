@@ -152,6 +152,14 @@ pub const BUNDLED_TOOLS: &[BundledTool] = &[
         quiet_ok: false,
     },
     BundledTool {
+        rel_path: "github/pr_merge_watch_records.py",
+        body: include_str!("../../assets/tools/github/pr_merge_watch_records.py"),
+        kill_semantics: KillSemantics::Resumable,
+        command_timeout: Duration::from_secs(3660),
+        progress_timeout: None,
+        quiet_ok: false,
+    },
+    BundledTool {
         rel_path: "github/pr_merge_watch_checks.py",
         body: include_str!("../../assets/tools/github/pr_merge_watch_checks.py"),
         kill_semantics: KillSemantics::Resumable,
@@ -1265,8 +1273,8 @@ mod tests {
             "soldr-clang-shim cargo-chef crgx",
             "soldr --version",
             "soldr_home = \"/root/.soldr\"",
-            "(\"soldr-home\", \"/root/.soldr\")",
-            "\"soldr-home\"",
+            "SOLDR_HOME = \"soldr-home\"",
+            "CacheRole.SOLDR_HOME: \"/root/.soldr\"",
         ] {
             assert!(
                 soldr.body.contains(required_marker),

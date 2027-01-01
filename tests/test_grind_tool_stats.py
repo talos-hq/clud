@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from ci import grind_tool_stats as stats
 
 
@@ -16,13 +18,18 @@ def _result(i: int, text: str, *, error: bool = False) -> dict:
     return {"type": "tool_result", "tool_use_id": f"t{i}", "content": text, "is_error": error}
 
 
+def _report(dirs: list[Path], capsys: pytest.CaptureFixture[str]) -> dict:
+    assert stats.main(["--json", *map(str, dirs)]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
 def _agent(run: Path, name: str, agent_type: str, turns: list[list[dict]]) -> None:
     (run / f"agent-{name}.meta.json").write_text(json.dumps({"agentType": agent_type}))
     lines = [json.dumps({"message": {"content": blocks}}) for blocks in turns]
     (run / f"agent-{name}.jsonl").write_text("\n".join(lines) + "\nnot json\n")
 
 
-def test_counts_repeats_within_a_run(tmp_path: Path) -> None:
+def test_counts_repeats_within_a_run(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     run = tmp_path / "wf_1"
     run.mkdir()
     _agent(
@@ -48,7 +55,7 @@ def test_counts_repeats_within_a_run(tmp_path: Path) -> None:
             [_result(3, "y" * 10), _result(5, "no match", error=True)],
         ],
     )
-    result = stats.report(stats.collect([run]))
+    result = _report([run], capsys)
     assert result["runs"] == 1
     assert result["agents_by_role"] == {"editor": 1, "integrator": 1}
     assert result["calls_per_agent_by_role"] == {"editor": 2.0, "integrator": 4.0}
@@ -61,10 +68,12 @@ def test_counts_repeats_within_a_run(tmp_path: Path) -> None:
     assert result["largest_result_chars"] == 30
 
 
-def test_repeats_do_not_carry_across_runs(tmp_path: Path) -> None:
+def test_repeats_do_not_carry_across_runs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     for name in ("wf_1", "wf_2"):
         run = tmp_path / name
         run.mkdir()
         _agent(run, "a", "grind-planner", [[_use(1, "Read", file_path="/r/a.rs")]])
-    result = stats.report(stats.collect([tmp_path / "wf_1", tmp_path / "wf_2"]))
+    result = _report([tmp_path / "wf_1", tmp_path / "wf_2"], capsys)
     assert (result["runs"], result["read"], result["read_repeat"]) == (2, 2, 0)

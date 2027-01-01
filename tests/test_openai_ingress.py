@@ -15,9 +15,9 @@ from pathlib import Path
 
 import pytest
 
-from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
+from tests.json_types import JsonValue
 
 
 def _binary_name(name: str) -> str:

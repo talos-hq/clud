@@ -9,8 +9,8 @@ import pytest
 import yaml
 
 from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan, evaluate_pre_lint_gate
-from ci.ci_types import JsonValue
-from ci.workflow_plan_dsl import serialize_typed_plan
+from ci.workflow_plan_dsl import parse_needs, serialize_typed_plan
+from tests.json_types import JsonValue
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -80,14 +80,16 @@ def test_lint_job_skips_only_when_attested_and_otherwise_runs(
         "&& fromJSON(needs.pre-lint-gate.outputs.plan).allow_lint }}"
     )
     gate = evaluate_pre_lint_gate(
-        {
-            "static": {
-                "result": "success",
-                "outputs": {"plan": _minimal_plan_json(skip_lint=skip_lint)},
-            },
-            "cache-maint": {"result": cache_maint},
-            "lint-pool": {"result": lint_pool, "outputs": {"runner-labels": '["self-hosted"]'}},
-        }
+        parse_needs(
+            {
+                "static": {
+                    "result": "success",
+                    "outputs": {"plan": _minimal_plan_json(skip_lint=skip_lint)},
+                },
+                "cache-maint": {"result": cache_maint},
+                "lint-pool": {"result": lint_pool, "outputs": {"runner-labels": '["self-hosted"]'}},
+            }
+        )
     )
     assert gate.allow_lint is expected
 

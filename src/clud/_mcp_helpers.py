@@ -15,21 +15,42 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from enum import Enum
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
-from clud import mcp_validate as v
+from clud._json_node import (
+    JsonNode,
+    encode_json,
+    parse_json_text,
+    parse_json_tree,
+    parse_member,
+    parse_text_member,
+)
+from clud._mcp_wire import (
+    BoardNoteWire,
+    CodexModelsWire,
+    EmptyBoardReadWire,
+    ErrorWire,
+    ManagedModelsWire,
+    ModelsWire,
+    SessionErrorWire,
+    StillRunningWire,
+    UnreadableWire,
+    WorktreeWarningWire,
+    dump_payload,
+)
 from clud.backend_protocol import (
     Backend,
     BoardPage,
     DaemonEndpoint,
     HttpMethod,
     RepoLocation,
+    RequestBody,
     SessionEvent,
     SessionRecord,
     UnreadableSession,
-    WirePayload,
 )
 
 _HTTP_TIMEOUT = 20
@@ -38,16 +59,10 @@ _VERSION_DIR_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)")
 _DEFAULT_WAIT_SECONDS = 300
 BOARD_POLL_REARM_SECONDS = 120
 _BUNDLED_CODEX_CHECKED_AT = "2026-12-15T00:00:00Z"
-_CODEX_FAMILY_DEFAULT_EFFORTS: dict[str, str] = {
-    "astra": "medium",
-    "sol": "low",
-    "terra": "medium",
-    "luna": "medium",
-}
 
 
 class _LogCtx(Protocol):
-    async def info(self, data: str, /) -> object: ...
+    async def info(self, data: str, /) -> None: ...
 
 
 class SessionError(RuntimeError):
@@ -57,20 +72,11 @@ class SessionError(RuntimeError):
         super().__init__(message)
         self.session_id = session_id
 
-    def payload(self) -> WirePayload:
-        out = WirePayload({"error": str(self)})
+    def payload(self) -> SessionErrorWire:
+        out: SessionErrorWire = {"error": str(self)}
         if self.session_id:
             out["session_id"] = self.session_id
-        return v.normalize(out)
-
-
-def dump_payload(payload: object) -> str:
-    """Serialize a tool result in the ``{ok, code, message, fix}`` shape."""
-    normalized: object = v.normalize(WirePayload(payload)) if isinstance(payload, dict) else payload
-    try:
-        return json.dumps(normalized, indent=2, default=str)
-    except (TypeError, ValueError):
-        return json.dumps({"error": "result was not JSON-serializable"})
+        return out
 
 
 class ProtocolIncompatibleError(RuntimeError):
@@ -123,7 +129,7 @@ class SemverKey:
 @dataclass(frozen=True)
 class ApiResponse:
     status: int
-    payload: object
+    payload: JsonNode
 
 
 @dataclass(frozen=True)
@@ -153,8 +159,8 @@ class WaitAnyResult:
 @dataclass(frozen=True)
 class WaitAnyPartition:
     sealed: tuple[str, ...]
-    still_running: tuple[WirePayload, ...]
-    unreadable: tuple[WirePayload, ...]
+    still_running: tuple[StillRunningWire, ...]
+    unreadable: tuple[UnreadableWire, ...]
 
 
 @dataclass(frozen=True)
@@ -186,28 +192,76 @@ class StatusLocation:
 @dataclass(frozen=True)
 class BoardPollResult:
     page: BoardPage | None
-    error: WirePayload | None
+    error: ErrorWire | None
+
+
+class CodexEffort(Enum):
+    """Efforts the daemon accepts (``EffortLevel`` in ``provider_catalog.rs``)."""
+
+    NONE = "none"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    XHIGH = "xhigh"
+    MAX = "max"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+def parse_codex_effort(text: str | None) -> CodexEffort | None:
+    try:
+        return CodexEffort(text)
+    except ValueError:
+        return None
+
+
+_CODEX_FAMILY_DEFAULT_EFFORTS: dict[str, CodexEffort] = {
+    "astra": CodexEffort.MEDIUM,
+    "sol": CodexEffort.LOW,
+    "terra": CodexEffort.MEDIUM,
+    "luna": CodexEffort.MEDIUM,
+}
+
+
+class CodexDefaultsSource(Enum):
+    BUILT_IN = "built_in"
+    PUBLISHED_CACHE = "published_cache"
+    SERVER_SETTINGS_CACHE = "server_settings_cache"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+@dataclass(frozen=True)
+class ModelFamily:
+    """The model a family name currently resolves to."""
+
+    name: str
+    model: str
 
 
 @dataclass(frozen=True)
 class CodexExtract:
-    section: WirePayload | None
-    families: object
+    """What one cache file says about Codex; unset fields mean "not stated"."""
+
+    model: str = ""
+    effort: CodexEffort | None = None
+    families: tuple[ModelFamily, ...] = ()
 
 
-def build_argv(clud_bin: str, prompt: str, backend: str, model: str, extra_flags: str) -> list[str]:
+@dataclass(frozen=True)
+class CodexDefaults:
+    model: str
+    effort: CodexEffort
+    source: CodexDefaultsSource
+
+
+def build_argv(
+    clud_bin: str, prompt: str, backend: Backend, model: str, extra_flags: str
+) -> list[str]:
     """Assemble the clud argv for a prompt run."""
-    argv = [clud_bin, "-p", prompt]
-    try:
-        parsed_backend = Backend.from_wire(backend)
-    except ValueError:
-        parsed_backend = None
-    if parsed_backend is Backend.CODEX:
-        argv.append("--codex")
-    elif parsed_backend is Backend.CLAUDE:
-        argv.append("--claude")
-    elif parsed_backend is Backend.ANTIGRAVITY:
-        argv.append("--antigravity")
+    argv = [clud_bin, "-p", prompt, f"--{backend.to_wire()}"]
     if model:
         argv.extend(("--model", model))
     if extra_flags:
@@ -216,7 +270,7 @@ def build_argv(clud_bin: str, prompt: str, backend: str, model: str, extra_flags
 
 
 def run_api_info_cli_parse(stdout: bytes) -> DaemonEndpoint:
-    return DaemonEndpoint.from_discovery(parse_api_response(200, stdout.decode("utf-8")).payload)
+    return DaemonEndpoint.parse_discovery(parse_api_response(200, stdout.decode("utf-8")).payload)
 
 
 async def run_api_info_cli(clud_bin: str, *extra_args: str, timeout: float) -> ApiDiscoveryResult:
@@ -359,15 +413,14 @@ def allow_state_dir_fallback(cli_err: str, explicit_bin: bool, explicit_state_di
     )
 
 
-# pyrighter: edge
 def parse_api_response(status: int, raw: str, *, allow_error_wrap: bool = False) -> ApiResponse:
     if not raw:
-        return ApiResponse(status, None)
+        return ApiResponse(status, JsonNode())
     try:
-        return ApiResponse(status, json.loads(raw))
+        return ApiResponse(status, parse_json_text(raw))
     except json.JSONDecodeError:
         if allow_error_wrap:
-            return ApiResponse(status, WirePayload({"error": raw}))
+            return ApiResponse(status, parse_json_tree(ErrorWire(error=raw)))
         raise
 
 
@@ -375,7 +428,7 @@ def http_json(
     endpoint: DaemonEndpoint,
     method: HttpMethod,
     path: str,
-    body: object = None,
+    body: RequestBody | None = None,
     headers: Mapping[str, str] | None = None,
     *,
     timeout: float = _HTTP_TIMEOUT,
@@ -388,7 +441,7 @@ def http_json(
     data = None
     if body is not None:
         req.add_header("Content-Type", "application/json")
-        data = json.dumps(body).encode()
+        data = encode_json(parse_json_tree(body)).encode()
     try:
         with urllib.request.urlopen(req, data=data, timeout=timeout) as resp:
             raw = resp.read().decode()
@@ -534,26 +587,33 @@ def normalize_optional_cwd(cwd: str) -> str:
     return resolve_cwd(cleaned, os.getcwd())
 
 
-# pyrighter: edge
-def format_status_result(payload: object) -> str:
+@dataclass(frozen=True)
+class WorktreeConflicts:
+    """Other active agents the daemon found in the caller's worktree."""
+
+    peers: tuple[str, ...]
+
+
+def parse_worktree_conflicts(payload: JsonNode) -> WorktreeConflicts:
+    conflicts = parse_member(payload, "conflicts")
+    entries = conflicts.items if conflicts is not None and conflicts.items else ()
+    return WorktreeConflicts(
+        tuple(
+            peer_id for entry in entries if (peer_id := parse_text_member(entry, "id")) is not None
+        )
+    )
+
+
+def format_status_result(payload: JsonNode) -> str:
     """Attach an actionable warning when other active agents share the worktree."""
-    if isinstance(payload, dict):
-        wire = WirePayload(payload)
-        conflicts = wire.get("conflicts")
-        if isinstance(conflicts, list) and conflicts:
-            peers: list[str] = []
-            for entry in conflicts:
-                if isinstance(entry, dict):
-                    peer_id = WirePayload(entry).get("id")
-                    if isinstance(peer_id, str):
-                        peers.append(peer_id)
-            if peers:
-                wire["warning"] = (
-                    f"active agent(s) already occupy this worktree: {', '.join(peers)}. "
-                    "Coordinate via board_post or work in a separate worktree before editing."
-                )
-        return dump_payload(wire)
-    return dump_payload(payload)
+    peers = parse_worktree_conflicts(payload).peers
+    if not peers:
+        return dump_payload(payload)
+    warning: WorktreeWarningWire = {
+        "warning": f"active agent(s) already occupy this worktree: {', '.join(peers)}. "
+        "Coordinate via board_post or work in a separate worktree before editing."
+    }
+    return dump_payload(payload.merged(parse_json_tree(warning)))
 
 
 def board_query(
@@ -575,37 +635,26 @@ def board_query(
     return ("?" + urllib.parse.urlencode(params)) if params else ""
 
 
-def bound_first_read(page: BoardPage, broadcast_cap: int) -> WirePayload:
+def bound_first_read(page: BoardPage, broadcast_cap: int) -> JsonNode:
     """Keep direct messages and cap initial broadcast replay."""
     limited = page.with_broadcast_limit(broadcast_cap)
     page, skipped = limited.page, limited.skipped
     if not skipped:
         return page.wire
-    return WirePayload(
-        {
-            **page.wire,
-            "skipped_broadcasts": skipped,
-            "note": (
-                f"{skipped} older broadcast message(s) withheld from this first read; "
-                "they are still on the board. Call board_read(after=0) to replay the "
-                "whole backlog."
-            ),
-        }
-    )
-
-
-def dump_page(payload: object) -> str:
-    """Serialize a board page without indentation."""
-    normalized: object = v.normalize(WirePayload(payload)) if isinstance(payload, dict) else payload
-    try:
-        return json.dumps(normalized, separators=(",", ":"), default=str)
-    except (TypeError, ValueError):
-        return json.dumps({"error": "result was not JSON-serializable"})
+    note: BoardNoteWire = {
+        "skipped_broadcasts": skipped,
+        "note": (
+            f"{skipped} older broadcast message(s) withheld from this first read; "
+            "they are still on the board. Call board_read(after=0) to replay the "
+            "whole backlog."
+        ),
+    }
+    return page.wire.merged(parse_json_tree(note))
 
 
 def format_empty_board_read(
-    payload: WirePayload, waited_s: float, budget: float, capped: bool
-) -> WirePayload:
+    payload: JsonNode, waited_s: float, budget: float, capped: bool
+) -> JsonNode:
     """Annotate an empty `board_read` page with wait/re-arm guidance."""
     note = f"nothing on the board; waited {waited_s:.0f}s. " + (
         "Call board_read with wait_seconds instead of polling again: "
@@ -614,150 +663,145 @@ def format_empty_board_read(
         else "If you are polling, call board_read(wait_seconds="
         f"{BOARD_POLL_REARM_SECONDS}) so one call covers the wait."
     )
-    out = WirePayload(
-        {
-            **payload,
-            "waited_s": waited_s,
-            "next_wait_seconds": BOARD_POLL_REARM_SECONDS if not budget else int(budget),
-            "note": note,
-        }
-    )
+    out: EmptyBoardReadWire = {
+        "waited_s": waited_s,
+        "next_wait_seconds": BOARD_POLL_REARM_SECONDS if not budget else int(budget),
+        "note": note,
+    }
     if capped:
         out["wait_seconds_capped_to"] = int(budget)
-    return out
+    return payload.merged(parse_json_tree(out))
 
 
-def merge_str_map(target: dict[str, str], raw: object) -> None:
-    if not isinstance(raw, dict):
-        return
-    for key, val in raw.items():
-        if isinstance(key, str) and isinstance(val, str):
-            target[key] = val
+def parse_model_families(node: JsonNode | None) -> tuple[ModelFamily, ...]:
+    members = (node.members if node is not None else None) or {}
+    return tuple(
+        ModelFamily(name, val.scalar)
+        for name, val in members.items()
+        if isinstance(val.scalar, str)
+    )
 
 
-# pyrighter: edge
-def parse_manifest_codex(doc: WirePayload) -> CodexExtract:
-    checked_at = doc.get("checked_at")
-    if not isinstance(checked_at, str) or checked_at < _BUNDLED_CODEX_CHECKED_AT:
-        return CodexExtract(None, None)
-    defaults = doc.get("defaults")
-    codex_default = WirePayload(defaults).get("codex") if isinstance(defaults, dict) else None
-    section = WirePayload(codex_default) if isinstance(codex_default, dict) else None
-    return CodexExtract(section, doc.get("families"))
+@dataclass(frozen=True)
+class ProviderModels:
+    """One backend's entry in the model catalog, relayed as is."""
+
+    listed: JsonNode | None
 
 
-# pyrighter: edge
-def parse_server_settings_codex(doc: WirePayload) -> CodexExtract:
-    sections = doc.get("sections")
-    if not isinstance(sections, dict):
-        return CodexExtract(None, None)
-    codex = WirePayload(sections).get("codex")
-    if not isinstance(codex, dict):
-        return CodexExtract(None, None)
-    codex_wire = WirePayload(codex)
-    return CodexExtract(codex_wire, codex_wire.get("families"))
+def parse_provider_models(catalog: JsonNode, backend: Backend) -> ProviderModels:
+    return ProviderModels(parse_member(catalog, backend.to_wire()))
 
 
-# pyrighter: edge
-def parse_json_file_wire(path: Path) -> WirePayload | None:
+def only_provider(catalog: JsonNode, backend: Backend) -> JsonNode:
+    """The catalog cut down to ``backend``, with a note when it has no entry."""
+    managed: ManagedModelsWire = {"note": "managed by harness default"}
+    listed = parse_provider_models(catalog, backend).listed
+    return parse_json_tree(
+        {backend.to_wire(): parse_json_tree(managed) if listed is None else listed}
+    )
+
+
+def parse_manifest_codex(doc: JsonNode) -> CodexExtract:
+    checked_at = parse_text_member(doc, "checked_at")
+    if checked_at is None or checked_at < _BUNDLED_CODEX_CHECKED_AT:
+        return CodexExtract()
+    defaults = parse_member(doc, "defaults")
+    codex = parse_member(defaults, "codex") if defaults is not None else None
+    return CodexExtract(
+        model=(parse_text_member(codex, "model") if codex is not None else None) or "",
+        effort=parse_codex_effort(
+            parse_text_member(codex, "effort") if codex is not None else None
+        ),
+        families=parse_model_families(parse_member(doc, "families")),
+    )
+
+
+def parse_server_settings_codex(doc: JsonNode) -> CodexExtract:
+    sections = parse_member(doc, "sections")
+    codex = parse_member(sections, "codex") if sections is not None else None
+    if codex is None:
+        return CodexExtract()
+    return CodexExtract(
+        model=parse_text_member(codex, "default_model") or "",
+        effort=parse_codex_effort(parse_text_member(codex, "default_effort")),
+        families=parse_model_families(parse_member(codex, "families")),
+    )
+
+
+def parse_json_file_wire(path: Path) -> JsonNode | None:
+    """The JSON object in ``path``; ``None`` when unreadable or not an object."""
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = parse_json_text(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return WirePayload(doc) if isinstance(doc, dict) else None
+    return doc if doc.is_object else None
 
 
 def apply_codex_cache(
     path: Path,
-    *,
-    extract_section: Callable[[WirePayload], CodexExtract],
-    model_key: str,
-    effort_key: str,
-    source_name: str,
-    state: WirePayload,
+    extract: Callable[[JsonNode], CodexExtract],
+    source: CodexDefaultsSource,
+    defaults: CodexDefaults,
     families: dict[str, str],
-) -> None:
+) -> CodexDefaults:
+    """Overlay one cache file on ``defaults`` and merge its ``families`` in place."""
     doc = parse_json_file_wire(path)
     if doc is None:
-        return
-    extracted = extract_section(doc)
-    section, fam_map = extracted.section, extracted.families
-    merge_str_map(families, fam_map)
-    if section is None:
-        return
-    model = section.get(model_key)
-    if isinstance(model, str) and model:
-        state["default_model"] = model
-        state["source"] = source_name
-    effort = section.get(effort_key)
-    if isinstance(effort, str) and effort:
-        state["default_effort"] = effort
+        return defaults
+    found = extract(doc)
+    families.update((family.name, family.model) for family in found.families)
+    if found.model:
+        defaults = replace(defaults, model=found.model, source=source)
+    if found.effort:
+        defaults = replace(defaults, effort=found.effort)
+    return defaults
 
 
-def cached_codex_models_fallback() -> WirePayload:
+def cached_codex_models_fallback() -> ModelsWire:
     """Read server-updated Codex models from clud's local caches when talking to an older daemon."""
-    home = Path.home()
+    cache = Path.home() / ".clud" / "cache"
     families: dict[str, str] = {
         "astra": "gpt-6.3-astra",
         "sol": "gpt-6.2-sol",
         "terra": "gpt-6.1-terra",
         "luna": "gpt-6-luna",
     }
-    state = WirePayload(
-        {
-            "default_model": "gpt-6.3-astra",
-            "default_effort": "medium",
-            "source": "built_in",
-        }
+    defaults = CodexDefaults("gpt-6.3-astra", CodexEffort.MEDIUM, CodexDefaultsSource.BUILT_IN)
+    defaults = apply_codex_cache(
+        cache / "models" / "manifest.json",
+        parse_manifest_codex,
+        CodexDefaultsSource.PUBLISHED_CACHE,
+        defaults,
+        families,
     )
-    apply_codex_cache(
-        home / ".clud" / "cache" / "models" / "manifest.json",
-        extract_section=parse_manifest_codex,
-        model_key="model",
-        effort_key="effort",
-        source_name="published_cache",
-        state=state,
-        families=families,
+    defaults = apply_codex_cache(
+        cache / "server-settings" / "server-settings.json",
+        parse_server_settings_codex,
+        CodexDefaultsSource.SERVER_SETTINGS_CACHE,
+        defaults,
+        families,
     )
-    apply_codex_cache(
-        home / ".clud" / "cache" / "server-settings" / "server-settings.json",
-        extract_section=parse_server_settings_codex,
-        model_key="default_model",
-        effort_key="default_effort",
-        source_name="server_settings_cache",
-        state=state,
-        families=families,
-    )
-    default_model = str(state["default_model"])
-    default_effort = str(state["default_effort"])
-    source = str(state["source"])
-    models = [
-        WirePayload(
+    source = defaults.source.to_wire()
+    codex: CodexModelsWire = {
+        "default_model": defaults.model,
+        "default_effort": defaults.effort.to_wire(),
+        "default_source": source,
+        "families": families,
+        "models": [
             {
                 "id": wire_id,
                 "cli_id": f"codex-{family}",
                 "discovery_id": f"clud-claude-codex-{family}",
-                "default": wire_id == default_model,
+                "default": wire_id == defaults.model,
                 "default_effort": (
-                    default_effort
-                    if wire_id == default_model
-                    else _CODEX_FAMILY_DEFAULT_EFFORTS.get(family, "medium")
-                ),
+                    defaults.effort
+                    if wire_id == defaults.model
+                    else _CODEX_FAMILY_DEFAULT_EFFORTS.get(family, CodexEffort.MEDIUM)
+                ).to_wire(),
                 "source": source,
             }
-        )
-        for family, wire_id in families.items()
-    ]
-    return WirePayload(
-        {
-            "codex": WirePayload(
-                {
-                    "default_model": default_model,
-                    "default_effort": default_effort,
-                    "default_source": source,
-                    "families": families,
-                    "models": models,
-                }
-            )
-        }
-    )
+            for family, wire_id in families.items()
+        ],
+    }
+    return {"codex": codex}

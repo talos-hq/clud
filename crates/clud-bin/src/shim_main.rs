@@ -315,7 +315,7 @@ pub(crate) mod gh_shim {
         let mut i = 0;
         while i < words.len() {
             let word = words[i];
-            if let Some((name, inline)) = run_watch_value_flag(word) {
+            if let Some((flag, inline)) = run_watch_value_flag(word) {
                 let value = match inline {
                     Some(value) => value,
                     None => {
@@ -326,10 +326,9 @@ pub(crate) mod gh_shim {
                 if value.is_empty() || value.starts_with('-') {
                     return Err(format!("{word} needs a value"));
                 }
-                if name == "--repo" {
-                    repo = Some(value);
-                } else {
-                    interval = Some(value);
+                match flag {
+                    RunWatchFlag::Repo => repo = Some(value),
+                    RunWatchFlag::Interval => interval = Some(value),
                 }
             } else if (word, command) == ("run", 0) || (word, command) == ("watch", 1) {
                 command += 1;
@@ -360,24 +359,30 @@ pub(crate) mod gh_shim {
         !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit())
     }
 
-    /// A `gh run watch` flag that takes a value: its long name and, for the
+    #[derive(Clone, Copy)]
+    enum RunWatchFlag {
+        Repo,
+        Interval,
+    }
+
+    /// A `gh run watch` flag that takes a value and, for the
     /// attached spellings (`--repo=x`, `-Rx`), the value.
-    fn run_watch_value_flag(word: &str) -> Option<(&'static str, Option<&str>)> {
+    fn run_watch_value_flag(word: &str) -> Option<(RunWatchFlag, Option<&str>)> {
         match word {
-            "--repo" | "-R" => return Some(("--repo", None)),
-            "--interval" | "-i" => return Some(("--interval", None)),
+            "--repo" | "-R" => return Some((RunWatchFlag::Repo, None)),
+            "--interval" | "-i" => return Some((RunWatchFlag::Interval, None)),
             _ => {}
         }
         let attached = [
-            ("--repo=", "--repo"),
-            ("--interval=", "--interval"),
-            ("-R", "--repo"),
-            ("-i", "--interval"),
+            ("--repo=", RunWatchFlag::Repo),
+            ("--interval=", RunWatchFlag::Interval),
+            ("-R", RunWatchFlag::Repo),
+            ("-i", RunWatchFlag::Interval),
         ];
-        attached.into_iter().find_map(|(prefix, name)| {
+        attached.into_iter().find_map(|(prefix, flag)| {
             word.strip_prefix(prefix)
                 .filter(|_| !word.starts_with("--") || prefix.starts_with("--"))
-                .map(|value| (name, Some(value)))
+                .map(|value| (flag, Some(value)))
         })
     }
 

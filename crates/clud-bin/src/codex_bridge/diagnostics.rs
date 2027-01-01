@@ -1,11 +1,8 @@
 //! Per-dispatch diagnostics. Concurrent side calls can share a conversation,
 //! so correlate by a fresh bridge ID, never by prompt, session or URL.
 use super::{new_message_id, SharedBridgeLog, UpstreamError};
-use crate::codex_auth::{REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY};
 use crate::codex_sse::ProviderKind;
-use crate::codex_upstream::{
-    CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED, STREAM_ENDED_BEFORE_TERMINAL,
-};
+use crate::codex_upstream::{CredentialFailure, TransportFailure};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -41,15 +38,25 @@ pub(super) enum Reason {
 pub(super) fn reason(error: &UpstreamError) -> Option<Reason> {
     use UpstreamError::{Credentials, Transport};
     Some(match error {
-        Credentials(CLUD_CREDENTIALS_EXPIRED | CREDENTIALS_EXPIRED) => Reason::Expired,
-        Credentials(REFRESH_REJECTED) => Reason::RefreshRejected,
-        Credentials(REFRESH_TEMPORARY) => Reason::RefreshTemporary,
-        Credentials(REFRESH_MALFORMED) => Reason::RefreshMalformed,
-        Transport("connection failed") => Reason::Connect,
-        Transport("read failed") => Reason::Read,
-        Transport("read timed out") => Reason::ReadTimeout,
-        Transport(STREAM_ENDED_BEFORE_TERMINAL) => Reason::PrematureEof,
-        Credentials(_) | Transport(_) => Reason::Unknown,
+        Credentials(CredentialFailure::CludLoginExpired | CredentialFailure::CodexLoginExpired) => {
+            Reason::Expired
+        }
+        Credentials(CredentialFailure::RefreshRejected) => Reason::RefreshRejected,
+        Credentials(CredentialFailure::RefreshTemporary) => Reason::RefreshTemporary,
+        Credentials(CredentialFailure::RefreshMalformed) => Reason::RefreshMalformed,
+        Transport(failure) => match failure {
+            TransportFailure::ConnectionFailed => Reason::Connect,
+            TransportFailure::ReadFailed => Reason::Read,
+            TransportFailure::ReadTimedOut => Reason::ReadTimeout,
+            TransportFailure::StreamEndedBeforeTerminal => Reason::PrematureEof,
+            TransportFailure::ImagesUnreadable
+            | TransportFailure::ImagesStreamUnreadable
+            | TransportFailure::CompactUnreadable
+            | TransportFailure::SearchUnreadable
+            | TransportFailure::ClientWentAway
+            | TransportFailure::RedactionRequestInvalid => Reason::Unknown,
+        },
+        Credentials(_) => Reason::Unknown,
         _ => return None,
     })
 }
@@ -90,10 +97,30 @@ pub(super) struct TraceFields {
     pub attempt: u32,
 }
 
+/// Which error or decision produced a bridge log record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RecordKind {
+    Translate,
+    Compaction,
+    ContinuationInvariant,
+    ProviderInBand,
+    Credentials,
+    Transport,
+    CompactMalformed,
+    Status,
+    Timeout,
+    TooLarge,
+    Cancelled,
+    Downstream,
+    ContextRecovery,
+    ExhaustedCooldown,
+}
+
 #[derive(Serialize)]
 pub(super) struct Record {
     pub ts_ms: u64,
-    pub kind: &'static str,
+    pub kind: RecordKind,
     #[serde(flatten)]
     pub event: Event,
 }

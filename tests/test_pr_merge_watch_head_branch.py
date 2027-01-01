@@ -35,7 +35,9 @@ VIEW = {"headRefName": "feat/x", "headRefOid": "abc123", "isCrossRepository": Fa
 
 
 def decide(watcher, view=None, setting=False, ref="abc123", stacked=(), keep=False):
-    return watcher.head_branch_decision(view or VIEW, setting, ref, list(stacked), keep)
+    pull = watcher.parse_merged_pull(view or VIEW)
+    action, why = watcher.head_branch_decision(pull, setting, ref, list(stacked), keep)
+    return action.to_wire(), why
 
 
 def test_a_branch_at_the_merged_head_is_deleted_when_github_will_not(watcher) -> None:

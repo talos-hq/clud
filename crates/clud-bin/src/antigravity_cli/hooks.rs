@@ -10,6 +10,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::clud_hooks_compile::DISPATCHER_BINARY;
+use crate::hook_event::{HookEvent, PermissionDecision};
 
 /// Top-level hook name emitted into session-scoped `.agents/hooks.json`.
 pub const ANTIGRAVITY_HOOK_NAME: &str = "clud-cmd-scan";
@@ -20,13 +21,9 @@ pub const ANTIGRAVITY_FORMAT_FLAG: &str = "antigravity";
 /// Per-hook execution timeout (seconds) in `.agents/hooks.json`.
 pub const ANTIGRAVITY_HOOK_TIMEOUT_SECS: u64 = 30;
 
-/// Antigravity `PreInvocation` event (runs before each model call and carries
-/// `lastUserInput`, the closest equivalent to Claude's `UserPromptSubmit`).
-pub const PRE_INVOCATION_EVENT: &str = "PreInvocation";
-
 /// Build the `clud-cmd-scan` command string for one Antigravity hook event.
 #[must_use]
-pub fn antigravity_dispatcher_command(event: &str) -> String {
+pub fn antigravity_dispatcher_command(event: &HookEvent) -> String {
     format!("{DISPATCHER_BINARY} --format {ANTIGRAVITY_FORMAT_FLAG} --event {event}")
 }
 
@@ -46,7 +43,7 @@ pub fn build_hooks_document(unsafe_mode: bool) -> Value {
         "matcher": "*",
         "hooks": [{
             "type": "command",
-            "command": antigravity_dispatcher_command("PreToolUse"),
+            "command": antigravity_dispatcher_command(&HookEvent::PreToolUse),
             "timeout": ANTIGRAVITY_HOOK_TIMEOUT_SECS,
         }]
     }]);
@@ -66,18 +63,18 @@ pub fn build_hooks_document(unsafe_mode: bool) -> Value {
                 "matcher": "run_command",
                 "hooks": [{
                     "type": "command",
-                    "command": antigravity_dispatcher_command("PostToolUse"),
+                    "command": antigravity_dispatcher_command(&HookEvent::PostToolUse),
                     "timeout": ANTIGRAVITY_HOOK_TIMEOUT_SECS,
                 }]
             }],
             "PreInvocation": [{
                 "type": "command",
-                "command": antigravity_dispatcher_command(PRE_INVOCATION_EVENT),
+                "command": antigravity_dispatcher_command(&HookEvent::PreInvocation),
                 "timeout": ANTIGRAVITY_HOOK_TIMEOUT_SECS,
             }],
             "Stop": [{
                 "type": "command",
-                "command": antigravity_dispatcher_command("Stop"),
+                "command": antigravity_dispatcher_command(&HookEvent::Stop),
                 "timeout": ANTIGRAVITY_HOOK_TIMEOUT_SECS,
             }],
         }
@@ -114,20 +111,22 @@ pub fn is_antigravity_payload(value: &Value) -> bool {
 /// - `PreInvocation`: `{}`
 /// - `Stop`: `{"decision": "allow"}` or `{"decision": "continue", "reason": ...}`
 #[must_use]
-pub fn translate_hook_output(event: &str, claude_output: Option<&Value>, exit_code: i32) -> Value {
+pub fn translate_hook_output(
+    event: &HookEvent,
+    claude_output: Option<&Value>,
+    exit_code: i32,
+) -> Value {
     match event {
-        "PreToolUse" => translate_pre_tool_use(claude_output, exit_code),
-        "PostToolUse" | "PostToolUseFailure" | PRE_INVOCATION_EVENT => json!({}),
-        "Stop" => translate_stop(claude_output, exit_code),
+        HookEvent::PreToolUse => translate_pre_tool_use(claude_output, exit_code),
+        HookEvent::Stop => translate_stop(claude_output, exit_code),
         _ => json!({}),
     }
 }
 
 fn translate_pre_tool_use(claude_output: Option<&Value>, exit_code: i32) -> Value {
     let specific = claude_output.and_then(|out| out.get("hookSpecificOutput"));
-    let permission = specific
-        .and_then(|spec| spec.get("permissionDecision"))
-        .and_then(Value::as_str);
+    let permission =
+        PermissionDecision::read(specific.and_then(|spec| spec.get("permissionDecision")));
     let reason = specific
         .and_then(|spec| {
             spec.get("permissionDecisionReason")
@@ -140,19 +139,17 @@ fn translate_pre_tool_use(claude_output: Option<&Value>, exit_code: i32) -> Valu
         .and_then(Value::as_object)
         .cloned();
 
-    let decision = match permission {
-        Some("deny") => "deny",
-        Some("ask") => "ask",
-        Some("allow") => "allow",
-        _ if exit_code != 0 => "deny",
-        _ => "allow",
-    };
+    let decision = permission.unwrap_or(if exit_code != 0 {
+        PermissionDecision::Deny
+    } else {
+        PermissionDecision::Allow
+    });
 
     let mut out = Map::new();
-    out.insert("decision".to_string(), Value::String(decision.to_string()));
+    out.insert("decision".to_string(), json!(decision));
     if let Some(reason) = reason {
         out.insert("reason".to_string(), Value::String(reason.to_string()));
-    } else if decision == "deny" {
+    } else if decision == PermissionDecision::Deny {
         out.insert(
             "reason".to_string(),
             Value::String("blocked by clud safety hook".to_string()),
@@ -257,7 +254,7 @@ mod tests {
     #[test]
     fn translate_pre_tool_use_covers_allow_deny_ask_and_overwrite() {
         assert_eq!(
-            translate_hook_output("PreToolUse", None, 0),
+            translate_hook_output(&HookEvent::PreToolUse, None, 0),
             json!({ "decision": "allow" })
         );
 
@@ -269,7 +266,7 @@ mod tests {
             }
         });
         assert_eq!(
-            translate_hook_output("PreToolUse", Some(&deny), 2),
+            translate_hook_output(&HookEvent::PreToolUse, Some(&deny), 2),
             json!({ "decision": "deny", "reason": "use soldr cargo" })
         );
 
@@ -281,7 +278,7 @@ mod tests {
             }
         });
         assert_eq!(
-            translate_hook_output("PreToolUse", Some(&rewrite), 0),
+            translate_hook_output(&HookEvent::PreToolUse, Some(&rewrite), 0),
             json!({
                 "decision": "allow",
                 "overwrite": { "CommandLine": "clud safe-rm foo" }
@@ -296,7 +293,7 @@ mod tests {
             }
         });
         assert_eq!(
-            translate_hook_output("PreToolUse", Some(&ask), 0),
+            translate_hook_output(&HookEvent::PreToolUse, Some(&ask), 0),
             json!({
                 "decision": "ask",
                 "overwrite": { "CommandLine": "rm -rf /tmp/x && echo done" }
@@ -306,15 +303,21 @@ mod tests {
 
     #[test]
     fn translate_post_tool_use_and_stop_honor_antigravity_contracts() {
-        assert_eq!(translate_hook_output("PostToolUse", None, 0), json!({}));
-        assert_eq!(translate_hook_output("PreInvocation", None, 0), json!({}));
         assert_eq!(
-            translate_hook_output("Stop", None, 0),
+            translate_hook_output(&HookEvent::PostToolUse, None, 0),
+            json!({})
+        );
+        assert_eq!(
+            translate_hook_output(&HookEvent::PreInvocation, None, 0),
+            json!({})
+        );
+        assert_eq!(
+            translate_hook_output(&HookEvent::Stop, None, 0),
             json!({ "decision": "allow" })
         );
         assert_eq!(
             translate_hook_output(
-                "Stop",
+                &HookEvent::Stop,
                 Some(&json!({ "decision": "block", "reason": "tests still running" })),
                 2
             ),

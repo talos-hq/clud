@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::index::{self, canonical_cwd, Lineage, Route, SessionEntry};
+use super::index::{self, canonical_cwd, Lineage, Route, RouteProvider, SessionEntry};
 use super::transcript::Transcript;
 
 /// Route argument for a provider, as recorded at launch.
@@ -37,12 +37,12 @@ pub fn route_from_arg(arg: &str) -> Route {
     match arg {
         "claude" => Route::Claude,
         "antigravity" | "agy" => Route::Antigravity,
-        "codex" => Route::ViaClaude("Codex".into()),
-        "deepseek" => Route::ViaClaude("DeepSeek".into()),
-        "kimi" => Route::ViaClaude("Kimi".into()),
-        "openrouter" => Route::ViaClaude("OpenRouter".into()),
-        "unified" => Route::ViaClaude("Unified gateway".into()),
-        other => Route::ViaClaude(other.to_string()),
+        "codex" => Route::ViaClaude(RouteProvider::Codex),
+        "deepseek" => Route::ViaClaude(RouteProvider::DeepSeek),
+        "kimi" => Route::ViaClaude(RouteProvider::Kimi),
+        "openrouter" => Route::ViaClaude(RouteProvider::OpenRouter),
+        "unified" => Route::ViaClaude(RouteProvider::UnifiedGateway),
+        other => Route::ViaClaude(other.into()),
     }
 }
 
@@ -296,7 +296,7 @@ mod tests {
         assert!(handle(&args(&state, "SessionStart", "codex", None), &payload).is_none());
         let index = index::read(&state, &canonical_cwd(&cwd));
         let entry = index.find("s-9").unwrap();
-        assert_eq!(entry.route, Route::ViaClaude("Codex".into()));
+        assert_eq!(entry.route, Route::ViaClaude(RouteProvider::Codex));
         assert!(!entry.route_inferred);
         assert_eq!(entry.title.as_deref(), Some("do the thing"));
     }

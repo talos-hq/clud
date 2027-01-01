@@ -403,21 +403,14 @@ fn dynamic_codex_context_window(
     wire_id: &str,
     choice: &crate::codex_runtime::Choice,
 ) -> Option<u32> {
-    let cli_id = if wire_id == choice.astra {
-        "codex-astra"
-    } else if wire_id == choice.sol {
-        "codex-sol"
-    } else if wire_id == choice.luna {
-        "codex-luna"
-    } else if wire_id == choice.terra {
-        "codex-terra"
-    } else if wire_id == choice.default_model {
-        return provider_catalog::reviewed_default_model(ModelProvider::Codex)
-            .and_then(|entry| entry.claude_max_context_tokens);
-    } else {
-        return None;
+    let entry = match choice.cli_id_for_wire_id(wire_id) {
+        Some(cli_id) => provider_catalog::model_by_cli_id(cli_id),
+        None if wire_id == choice.default_model => {
+            provider_catalog::reviewed_default_model(ModelProvider::Codex)
+        }
+        None => None,
     };
-    provider_catalog::model_by_cli_id(cli_id).and_then(|entry| entry.claude_max_context_tokens)
+    entry.and_then(|entry| entry.claude_max_context_tokens)
 }
 
 /// The flip for the direct-route per-turn-effort injection (#1528).

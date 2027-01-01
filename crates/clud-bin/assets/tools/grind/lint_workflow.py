@@ -40,46 +40,16 @@ import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import NamedTuple, TypeAlias
+from typing import NamedTuple, TypedDict
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
-
-JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
-
 
 class LintOutcome(NamedTuple):
     findings: list[Finding]
     scenarios_ran: list[str]
-
-
-def _dict(value: JsonValue) -> dict[str, JsonValue]:
-    return value if isinstance(value, dict) else {}
-
-
-def _dicts(value: JsonValue) -> list[dict[str, JsonValue]]:
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, dict)]
-
-
-def _str(value: JsonValue) -> str:
-    return value if isinstance(value, str) else ""
-
-
-def _opt_str(value: JsonValue) -> str | None:
-    return value if isinstance(value, str) else None
-
-
-def _int(value: JsonValue) -> int:
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
-
-
-def _list(value: JsonValue) -> list[JsonValue]:
-    return value if isinstance(value, list) else []
 
 
 class TraceEv(Enum):
@@ -93,6 +63,28 @@ class AgentKind(Enum):
     WORKER = "grind-worker"
     CHAPERONE = "grind-chaperone"
     REVIEWER = "grind-reviewer"
+    OTHER = "other"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class Step(Enum):
+    """What an agent was started for, from its label `<step>:<id>#n`."""
+
+    WORK = "work"
+    DRAFT = "draft"
+    ASSEMBLE = "assemble"
+    FIXUP = "fixup"
+    EJECT = "eject"
+    CLEANUP = "cleanup"
+    CHAPERONE = "chaperone"
+    PROMOTE = "promote"
+    CLOSE_DRAFTS = "close-drafts"
+    # These three need no `:<id>` part.
+    FEATURE_PR = "feature-pr"
+    TRIAGE = "triage"
+    REVIEW = "review"
     OTHER = "other"
 
 
@@ -112,6 +104,9 @@ class VerdictKind(Enum):
     BASE_RED = "base_red"
     OTHER = "other"
 
+    def to_wire(self) -> str:
+        return self.value
+
 
 class ModelKind(Enum):
     HAIKU = "haiku"
@@ -129,109 +124,85 @@ class LandKind(Enum):
     OTHER = "other"
 
 
-# stringly: edge
-def parse_trace_ev(entry: object) -> TraceEv:
-    raw = entry.get("ev") if isinstance(entry, dict) else entry
-    if raw == TraceEv.START.value:
-        return TraceEv.START
-    if raw == TraceEv.END.value:
-        return TraceEv.END
-    return TraceEv.OTHER
+def parse_trace_ev(raw: object) -> TraceEv:
+    try:
+        return TraceEv(raw)
+    except ValueError:
+        return TraceEv.OTHER
 
 
-# stringly: edge
-def parse_agent_kind(raw: str | None) -> AgentKind:
-    for member in AgentKind:
-        if member is not AgentKind.OTHER and member.value == raw:
-            return member
-    return AgentKind.OTHER
+def parse_agent_kind(raw: object) -> AgentKind:
+    try:
+        return AgentKind(raw)
+    except ValueError:
+        return AgentKind.OTHER
 
 
-# stringly: edge
-def parse_entry_agent_type(entry: object) -> str | None:
-    return _opt_str(entry.get("agentType")) if isinstance(entry, dict) else None
+def parse_step(label: str) -> Step:
+    for step in (Step.FEATURE_PR, Step.TRIAGE, Step.REVIEW):
+        if label.startswith(step.value):
+            return step
+    head, colon, _ = label.partition(":")
+    try:
+        return Step(head) if colon else Step.OTHER
+    except ValueError:
+        return Step.OTHER
 
 
-# stringly: edge
-def parse_entry_label(entry: object) -> str:
-    return _str(entry.get("label")) if isinstance(entry, dict) else ""
+def parse_reply_status(raw: object) -> ReplyStatus:
+    try:
+        return ReplyStatus(raw)
+    except ValueError:
+        return ReplyStatus.OTHER
 
 
-# stringly: edge
-def parse_entry_model(entry: object) -> str | None:
-    return _opt_str(entry.get("model")) if isinstance(entry, dict) else None
+def parse_verdict_kind(raw: object) -> VerdictKind:
+    try:
+        return VerdictKind(raw)
+    except ValueError:
+        return VerdictKind.OTHER
 
 
-# stringly: edge
-def parse_reply_status(entry: object) -> ReplyStatus:
-    raw = entry.get("status") if isinstance(entry, dict) else entry
-    for member in ReplyStatus:
-        if member is not ReplyStatus.OTHER and member.value == raw:
-            return member
-    return ReplyStatus.OTHER
+def parse_model_kind(raw: object) -> ModelKind:
+    try:
+        return ModelKind(raw)
+    except ValueError:
+        return ModelKind.OTHER
 
 
-# stringly: edge
-def parse_covered_status(entry: object) -> ReplyStatus:
-    raw = entry.get("covered_state") if isinstance(entry, dict) else entry
-    return parse_reply_status(raw)
-
-
-# stringly: edge
-def parse_verdict_kind(entry: object) -> VerdictKind:
-    if isinstance(entry, dict):
-        if "reply" in entry and isinstance(entry.get("reply"), dict):
-            raw = _dict(entry.get("reply")).get("verdict")
-        else:
-            raw = entry.get("verdict")
-    else:
-        raw = entry
-    for member in VerdictKind:
-        if member is not VerdictKind.OTHER and member.value == raw:
-            return member
-    return VerdictKind.OTHER
-
-
-# stringly: edge
-def parse_model_kind(raw: str | None) -> ModelKind:
-    if raw == ModelKind.HAIKU.value:
-        return ModelKind.HAIKU
-    if raw == ModelKind.SONNET.value:
-        return ModelKind.SONNET
-    return ModelKind.OTHER
-
-
-# stringly: edge
-def parse_gate_kind(entry: object) -> GateKind:
-    raw = entry.get("gate") if isinstance(entry, dict) else entry
+def parse_gate_kind(raw: object) -> GateKind:
     return GateKind.HUMAN if raw == GateKind.HUMAN.value else GateKind.OTHER
 
 
-# stringly: edge
-def parse_land_kind(entry: object) -> LandKind:
-    raw = entry.get("land") if isinstance(entry, dict) else entry
+def parse_land_kind(raw: object) -> LandKind:
     return LandKind.MERGE if raw == LandKind.MERGE.value else LandKind.OTHER
 
 
-# stringly: edge
-def parse_is_stale_evidence(reply: object) -> bool:
-    return isinstance(reply, dict) and reply.get("evidence_id") == "run-stale"
+def parse_text(raw: object) -> str | None:
+    return raw if isinstance(raw, str) else None
 
 
-# stringly: edge
-def _prompt_has_foreground(prompt: str) -> bool:
-    return "foreground" in prompt
+def parse_count(raw: object) -> int:
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else 0
 
 
-# stringly: edge
-def _prompt_has_pr_merge(prompt: str) -> bool:
-    return "pr_merge" in prompt
+# What a chaperone prompt must contain; compared on the lowercased prompt.
+FOREGROUND_PHRASE = "foreground"
+PR_MERGE_PHRASE = "pr_merge"
 
-
-ALLOWED_AGENT_TYPES = {"grind-orchestrator", "grind-worker", "grind-chaperone", "grind-reviewer"}
-CENTRAL_PREFIXES = ("work:", "draft:", "assemble:", "fixup:", "eject:", "cleanup:", "feature-pr")
-CHAPERONE_PREFIXES = ("chaperone:", "promote:", "close-drafts:")
-TERMINAL = {"merged", "stuck", "base_red"}
+COORDINATOR_ROLES = tuple(kind for kind in AgentKind if kind is not AgentKind.OTHER)
+CENTRAL_STEPS = frozenset(
+    {
+        Step.WORK,
+        Step.DRAFT,
+        Step.ASSEMBLE,
+        Step.FIXUP,
+        Step.EJECT,
+        Step.CLEANUP,
+        Step.FEATURE_PR,
+    }
+)
+TERMINAL = frozenset({VerdictKind.MERGED, VerdictKind.STUCK, VerdictKind.BASE_RED})
 SIM_TIMEOUT_S = 60
 MAX_AGENTS = 600
 
@@ -390,11 +361,26 @@ try {
 """
 
 
+class FindingWire(TypedDict):
+    rule: str
+    message: str
+    scenario: str
+
+
+class ReportWire(TypedDict):
+    ok: bool
+    scenarios: list[str]
+    findings: list[FindingWire]
+
+
 @dataclass
 class Finding:
     rule: str
     message: str
     scenario: str = ""
+
+    def to_wire(self) -> FindingWire:
+        return {"rule": self.rule, "message": self.message, "scenario": self.scenario}
 
     def text(self) -> str:
         where = f" [{self.scenario}]" if self.scenario else ""
@@ -406,15 +392,12 @@ class AttestationMode(Enum):
     SHADOW = "shadow"
     NONE = "none"
 
-    # stringly: edge
-    @classmethod
-    def from_wire(cls, value: object) -> AttestationMode:
-        if isinstance(value, str):
-            try:
-                return cls(value)
-            except ValueError:
-                pass
-        return cls.NONE
+
+def parse_attestation_mode(raw: object) -> AttestationMode:
+    try:
+        return AttestationMode(raw)
+    except ValueError:
+        return AttestationMode.NONE
 
 
 @dataclass
@@ -430,46 +413,247 @@ class Policy:
     max_ejections: int = 3
     attestation_mode: AttestationMode = AttestationMode.NONE
 
-    @staticmethod
-    def of(args: dict[str, JsonValue]) -> Policy:
-        p = _dict(args.get("policy"))
-        gate = _dict(args.get("gate"))
 
-        def clamp(key: str, default: int, lo: int, hi: int) -> int:
-            value = p.get(key)
-            raw = (
-                int(value)
-                if isinstance(value, (int, float, str)) and not isinstance(value, bool)
-                else default
-            )
-            return max(lo, min(hi, raw))
+def parse_policy(policy: object, attestation_mode: object) -> Policy:
+    """The run's `policy` args, clamped the way the coordinator clamps them."""
+    given = policy if isinstance(policy, dict) else {}
 
-        stack_size = clamp("stackSize", 1, 1, 20)
-        att_mode = AttestationMode.from_wire(gate.get("attestation_mode"))
-        return Policy(
-            clamp("maxInFlight", 6, 1, 32),
-            clamp("maxFixups", 3, 0, 8),
-            clamp("maxWatches", 12, 1, 40),
-            clamp("maxCleanups", 2, 0, 5),
-            stack_size,
-            clamp("maxStackLines", 2000, 100, 20000),
-            clamp("maxPendingDrafts", max(1, stack_size), 1, 40),
-            clamp("ejectAfterFixups", 2, 1, 8),
-            clamp("maxEjections", 3, 0, 10),
-            att_mode,
+    def clamp(key: str, default: int, lo: int, hi: int) -> int:
+        value = given.get(key)
+        raw = (
+            int(value)
+            if isinstance(value, (int, float, str)) and not isinstance(value, bool)
+            else default
         )
+        return max(lo, min(hi, raw))
+
+    stack_size = clamp("stackSize", 1, 1, 20)
+    return Policy(
+        clamp("maxInFlight", 6, 1, 32),
+        clamp("maxFixups", 3, 0, 8),
+        clamp("maxWatches", 12, 1, 40),
+        clamp("maxCleanups", 2, 0, 5),
+        stack_size,
+        clamp("maxStackLines", 2000, 100, 20000),
+        clamp("maxPendingDrafts", max(1, stack_size), 1, 40),
+        clamp("ejectAfterFixups", 2, 1, 8),
+        clamp("maxEjections", 3, 0, 10),
+        parse_attestation_mode(attestation_mode),
+    )
+
+
+@dataclass(frozen=True)
+class Task:
+    id: str
+    after: tuple[str, ...] = ()
+    gate: GateKind = GateKind.OTHER
+    standalone: bool = False
+
+
+@dataclass(frozen=True)
+class RunArgs:
+    """The args the workflow is launched with. `json_text` is what the mock
+    host hands to the script; the other fields are what the checks need."""
+
+    json_text: str
+    tasks: tuple[Task, ...]
+    policy: Policy
+    land: LandKind
+
+
+def parse_args(text: str) -> RunArgs:
+    args = json.loads(text)
+    tasks = args.get("tasks")
+    gate = args.get("gate")
+    return RunArgs(
+        json_text=text,
+        tasks=tuple(parse_task(t) for t in tasks if isinstance(t, dict))
+        if isinstance(tasks, list)
+        else (),
+        policy=parse_policy(
+            args.get("policy"), gate.get("attestation_mode") if isinstance(gate, dict) else None
+        ),
+        land=parse_land_kind(args.get("land")),
+    )
+
+
+def parse_task(raw: object) -> Task:
+    task = raw if isinstance(raw, dict) else {}
+    after = task.get("after")
+    return Task(
+        id=str(task["id"]),
+        after=tuple(str(d) for d in after) if isinstance(after, list) else (),
+        gate=parse_gate_kind(task.get("gate")),
+        standalone=bool(task.get("standalone")),
+    )
+
+
+class ScenarioWire(TypedDict):
+    name: str
+    about: str
+    chaperone: dict[str, list[str]]
+    worker: dict[str, str]
+    dirty: list[str]
+    fixup: dict[str, str]
+    assemble: dict[str, str]
+    diff_lines: dict[str, int]
+    stuck_dirty: bool
+
+
+@dataclass(frozen=True)
+class MockAnswers:
+    """How the mock host answers for one task or stack; empty means its default."""
+
+    chaperone: tuple[str, ...] = ()
+    worker: str = ""
+    fixup: str = ""
+    assemble: str = ""
+    diff_lines: int | None = None
 
 
 @dataclass
 class Scenario:
     name: str
     about: str
-    chaperone: Mapping[str, JsonValue] = field(default_factory=dict)
-    worker: Mapping[str, JsonValue] = field(default_factory=dict)
+    answers: dict[str, MockAnswers] = field(default_factory=dict)  # by task or stack id
     dirty: list[str] = field(default_factory=list)
-    fixup: Mapping[str, JsonValue] = field(default_factory=dict)
-    assemble: Mapping[str, JsonValue] = field(default_factory=dict)
-    diff_lines: Mapping[str, JsonValue] = field(default_factory=dict)
+    stuck_dirty: bool = False  # every cleanup reports the checkout as still dirty
+
+    def to_wire(self) -> ScenarioWire:
+        answers = self.answers.items()
+        return {
+            "name": self.name,
+            "about": self.about,
+            "chaperone": {i: list(a.chaperone) for i, a in answers if a.chaperone},
+            "worker": {i: a.worker for i, a in answers if a.worker},
+            "dirty": self.dirty,
+            "fixup": {i: a.fixup for i, a in answers if a.fixup},
+            "assemble": {i: a.assemble for i, a in answers if a.assemble},
+            "diff_lines": {i: a.diff_lines for i, a in answers if a.diff_lines is not None},
+            "stuck_dirty": self.stuck_dirty,
+        }
+
+
+# ---- the trace -----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Reply:
+    """One mock agent's structured answer. `head_sha` and `verified_head_sha`
+    stay None when absent: two absent heads count as equal."""
+
+    status: ReplyStatus
+    covered_state: ReplyStatus
+    verdict: VerdictKind
+    problem: str
+    stale_evidence: bool
+    head_sha: str | None
+    gate_passed: bool
+    verified_head_sha: str | None
+    ran_gate_commands: bool
+    attested: bool
+    attested_head_sha: str | None
+    left_dirty: bool
+
+    def receipt_ok(self, mode: AttestationMode) -> bool:
+        """Did this push prove its own (non-empty) head, attested if that is enforced?"""
+        gate_ok = (
+            self.gate_passed and self.verified_head_sha == self.head_sha and self.ran_gate_commands
+        )
+        return gate_ok and (
+            mode is not AttestationMode.ENFORCING
+            or (self.attested and self.attested_head_sha == self.head_sha)
+        )
+
+
+def parse_reply(raw: object) -> Reply:
+    r = raw if isinstance(raw, dict) else {}
+    return Reply(
+        status=parse_reply_status(r.get("status")),
+        covered_state=parse_reply_status(r.get("covered_state")),
+        verdict=parse_verdict_kind(r.get("verdict")),
+        problem=str(r.get("problem") or ""),
+        stale_evidence=r.get("evidence_id") == "run-stale",
+        head_sha=parse_text(r.get("head_sha")),
+        gate_passed=r.get("gate_passed") is True,
+        verified_head_sha=parse_text(r.get("verified_head_sha")),
+        ran_gate_commands=bool(r.get("gate_commands_run")),
+        attested=r.get("attested") is True,
+        attested_head_sha=parse_text(r.get("attested_head_sha")),
+        left_dirty=r.get("checkout_clean") is False,
+    )
+
+
+@dataclass(frozen=True)
+class TraceEvent:
+    ev: TraceEv
+    id: int
+    seq: int
+    label: str
+    agent_type: str | None
+    model: str | None
+    isolation: str
+    prompt: str
+    reply: Reply
+
+    @property
+    def step(self) -> Step:
+        return parse_step(self.label)
+
+    @property
+    def central(self) -> bool:
+        """Does this agent work in the one central checkout?"""
+        promoted = self.step is Step.PROMOTE and (
+            parse_agent_kind(self.agent_type) is AgentKind.WORKER
+        )
+        return promoted or self.step in CENTRAL_STEPS
+
+
+def parse_trace_event(raw: object) -> TraceEvent:
+    event = raw if isinstance(raw, dict) else {}
+    return TraceEvent(
+        ev=parse_trace_ev(event.get("ev")),
+        id=parse_count(event.get("id")),
+        seq=parse_count(event.get("seq")),
+        label=parse_text(event.get("label")) or "",
+        agent_type=parse_text(event.get("agentType")),
+        model=parse_text(event.get("model")),
+        isolation=str(event.get("isolation") or ""),
+        prompt=parse_text(event.get("prompt")) or "",
+        reply=parse_reply(event.get("reply")),
+    )
+
+
+@dataclass(frozen=True)
+class SimRun:
+    """What the mock host printed for one scenario."""
+
+    error: str = ""
+    deadlock: bool = False
+    trace: tuple[TraceEvent, ...] = ()
+    reported_tasks: frozenset[str] | None = None  # None: the script returned no object
+
+
+def parse_run(text: str) -> SimRun:
+    run = json.loads(text)
+    trace = run.get("trace")
+    result = run.get("result")
+    reported = None
+    if isinstance(result, dict):
+        rows = result.get("tasks")
+        reported = frozenset(
+            str(row.get("task"))
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict)
+        )
+    return SimRun(
+        error=str(run.get("error") or ""),
+        deadlock=bool(run.get("deadlock")),
+        trace=tuple(parse_trace_event(e) for e in trace if isinstance(e, dict))
+        if isinstance(trace, list)
+        else (),
+        reported_tasks=reported,
+    )
 
 
 # ---- static rules ------------------------------------------------------------
@@ -477,6 +661,7 @@ class Scenario:
 
 def static_findings(src: str) -> list[Finding]:
     out: list[Finding] = []
+    roles = ", ".join(sorted(kind.to_wire() for kind in COORDINATOR_ROLES))
     if src.count("export const meta =") != 1:
         out.append(Finding("GW001", "expected exactly one `export const meta =` literal"))
     else:
@@ -499,11 +684,11 @@ def static_findings(src: str) -> list[Finding]:
             )
         )
     for m in re.finditer(r"agentType\s*:\s*['\"]([^'\"]+)['\"]", src):
-        if m.group(1) not in ALLOWED_AGENT_TYPES:
+        if parse_agent_kind(m.group(1)) not in COORDINATOR_ROLES:
             out.append(
                 Finding(
                     "GW004",
-                    f"agent type `{m.group(1)}` is not a coordinator role ({', '.join(sorted(ALLOWED_AGENT_TYPES))})",
+                    f"agent type `{m.group(1)}` is not a coordinator role ({roles})",
                 )
             )
     if re.search(r"\bworkflow\s*\(", src.split("export const meta =", 1)[-1]):
@@ -519,56 +704,52 @@ def static_findings(src: str) -> list[Finding]:
 # ---- scenarios -----------------------------------------------------------------
 
 
-def runnable(args: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
+def runnable(args: RunArgs) -> list[Task]:
     """Tasks the coordinator may start: not waiting on a person, directly or
     through a dependency."""
-    tasks = _dicts(args.get("tasks"))
-    waiting = {str(t["id"]) for t in tasks if parse_gate_kind(t) is GateKind.HUMAN}
+    waiting = {t.id for t in args.tasks if t.gate is GateKind.HUMAN}
     grew = True
     while grew:
         grew = False
-        for t in tasks:
-            tid = str(t["id"])
-            if tid not in waiting and any(str(d) in waiting for d in _list(t.get("after"))):
-                waiting.add(tid)
+        for t in args.tasks:
+            if t.id not in waiting and any(d in waiting for d in t.after):
+                waiting.add(t.id)
                 grew = True
-    return [t for t in tasks if str(t["id"]) not in waiting]
+    return [t for t in args.tasks if t.id not in waiting]
 
 
-def scenarios(args: dict[str, JsonValue], pol: Policy) -> list[Scenario]:
+def scenarios(args: RunArgs) -> list[Scenario]:
+    pol = args.policy
     tasks = runnable(args)
-    ids = [str(t["id"]) for t in tasks]
+    ids = [t.id for t in tasks]
     if not ids:
         return [Scenario("happy", "nothing to run")]
     first = ids[0]
     # A task nothing depends on, so a failure there blocks no other task.
-    leaf = next(
-        (i for i in reversed(ids) if not any(i in map(str, _list(t.get("after"))) for t in tasks)),
-        first,
-    )
-    slow: dict[str, JsonValue] = {i: ["waiting", "queued", "queued", "merged"] for i in ids}
-    red_each: dict[str, JsonValue] = {i: ["red_check", "merged"] for i in ids}
+    leaf = next((i for i in reversed(ids) if not any(i in t.after for t in tasks)), first)
+    slow = {i: MockAnswers(chaperone=("waiting", "queued", "queued", "merged")) for i in ids}
+    red_each = {i: MockAnswers(chaperone=("red_check", "merged")) for i in ids}
     if pol.stack_size > 1:
         return [
             Scenario(
                 "stack_happy",
                 "all compatible tasks batch into stacks and merge",
-                chaperone={"stack-1": ["waiting", "merged"]},
+                {"stack-1": MockAnswers(chaperone=("waiting", "merged"))},
             ),
             Scenario(
                 "stack_red_and_eject",
                 "first stack goes red then ejects culprit",
-                chaperone={"stack-1": ["red_check", "red_check", "merged"]},
+                {"stack-1": MockAnswers(chaperone=("red_check", "red_check", "merged"))},
             ),
             Scenario(
                 "stack_unverified",
                 "an unverified rollup head must never be chaperoned",
-                assemble={"stack-1": "unverified"},
+                {"stack-1": MockAnswers(assemble="unverified")},
             ),
             Scenario(
                 "stack_unattested",
                 "an unattested rollup head must never be chaperoned when enforcing",
-                assemble={"stack-1": "unattested"},
+                {"stack-1": MockAnswers(assemble="unattested")},
             ),
             Scenario(
                 "stack_dirty_checkout",
@@ -576,55 +757,53 @@ def scenarios(args: dict[str, JsonValue], pol: Policy) -> list[Scenario]:
                 dirty=[first],
             ),
         ]
-    happy_chap: dict[str, JsonValue] = {i: ["waiting", "merged"] for i in ids}
-    persistent_red: list[JsonValue] = ["red_check"] * (pol.max_fixups + 2)
-    wait_storm: list[JsonValue] = ["waiting"] * (pol.max_watches + 6)
-    queue_storm: list[JsonValue] = ["queued"] * (pol.max_watches + 2)
+    happy_chap = {i: MockAnswers(chaperone=("waiting", "merged")) for i in ids}
+    persistent_red = ("red_check",) * (pol.max_fixups + 2)
+    wait_storm = ("waiting",) * (pol.max_watches + 6)
+    queue_storm = ("queued",) * (pol.max_watches + 2)
     return [
         Scenario("happy", "every PR waits once, then merges", happy_chap),
         Scenario(
             "slow_queue", "every PR sits in the merge queue: the in-flight cap must hold", slow
         ),
-        Scenario("red_check", "the first PR goes red once", {first: ["red_check", "merged"]}),
-        Scenario("review", "the first PR gets review comments", {first: ["review", "merged"]}),
+        Scenario("red_check", "the first PR goes red once", {first: MockAnswers(chaperone=("red_check", "merged"))}),
+        Scenario("review", "the first PR gets review comments", {first: MockAnswers(chaperone=("review", "merged"))}),
         Scenario(
             "stale_report",
             "a report about an old head must not be fixed",
-            {first: ["red_check", "stale", "merged"]},
+            {first: MockAnswers(chaperone=("red_check", "stale", "merged"))},
         ),
         Scenario(
             "ejected",
             "the first PR is ejected from the queue",
-            {first: ["queued", "ejected", "merged"]},
+            {first: MockAnswers(chaperone=("queued", "ejected", "merged"))},
         ),
         Scenario(
             "persistent_red",
             "red after every fixup: the PR must end stuck",
-            {first: persistent_red},
+            {first: MockAnswers(chaperone=persistent_red)},
         ),
         Scenario(
             "wait_storm",
             "checks never finish: watches must stay bounded",
-            {first: wait_storm},
+            {first: MockAnswers(chaperone=wait_storm)},
         ),
         Scenario(
             "queue_storm",
             "a PR outlasts its watches in the queue: left there, never redone",
-            {first: queue_storm},
+            {first: MockAnswers(chaperone=queue_storm)},
         ),
         Scenario(
             "fix_no_change",
             "a fixup finds nothing to change: the same problem is never fixed twice",
-            {first: ["red_check", "red_check", "merged"]},
-            fixup={first: "no_change"},
+            {first: MockAnswers(chaperone=("red_check", "red_check", "merged"), fixup="no_change")},
         ),
-        Scenario("dirty_checkout", "a worker leaves the central checkout dirty", {}, {}, [first]),
-        Scenario("worker_failed", "a worker cannot get its gate green", {}, {leaf: "failed"}),
+        Scenario("dirty_checkout", "a worker leaves the central checkout dirty", {}, [first]),
+        Scenario("worker_failed", "a worker cannot get its gate green", {leaf: MockAnswers(worker="failed")}),
         Scenario(
             "covered_open",
             "an open PR already covers the first task: its dependents wait",
-            {},
-            {first: "covered"},
+            {first: MockAnswers(worker="covered")},
         ),
         Scenario(
             "fix_while_producing", "problems arrive while tasks remain: fixups go first", red_each
@@ -647,31 +826,23 @@ def watched_head(prompt: str) -> str:
     return m.group(1) if m else ""
 
 
-def is_central(label: str, agent_type: str | None = None) -> bool:
-    if label.startswith("promote:") and parse_agent_kind(agent_type) is AgentKind.WORKER:
-        return True
-    return label.startswith(CENTRAL_PREFIXES)
-
-
 class TraceCheck:
     """The coordinator invariants, checked on one simulated run."""
 
-    def __init__(
-        self, args: dict[str, JsonValue], pol: Policy, sc: Scenario, run: dict[str, JsonValue]
-    ) -> None:
-        self.args, self.pol, self.sc, self.run = args, pol, sc, run
-        self.trace: list[dict[str, JsonValue]] = _dicts(run.get("trace"))
-        self.starts = [e for e in self.trace if parse_trace_ev(e) is TraceEv.START]
-        self.tasks = {str(t["id"]): t for t in _dicts(args.get("tasks"))}
+    def __init__(self, args: RunArgs, sc: Scenario, run: SimRun) -> None:
+        self.args, self.pol, self.sc, self.run = args, args.policy, sc, run
+        self.trace = run.trace
+        self.starts = [e for e in self.trace if e.ev is TraceEv.START]
+        self.tasks: dict[str, Task] = {t.id: t for t in args.tasks}
         self.findings: list[Finding] = []
 
     def add(self, rule: str, msg: str) -> None:
         self.findings.append(Finding(rule, msg, self.sc.name))
 
     def check(self) -> list[Finding]:
-        if self.run.get("error"):
-            rule = "GS111" if self.run.get("deadlock") else "GS100"
-            self.add(rule, f"the workflow did not complete: {self.run['error']}")
+        if self.run.error:
+            rule = "GS111" if self.run.deadlock else "GS100"
+            self.add(rule, f"the workflow did not complete: {self.run.error}")
         for start in self.starts:
             self.roles(start)
         self.exclusive()
@@ -692,17 +863,16 @@ class TraceCheck:
 
     def _check_no_admin_merge(self) -> None:
         for s in self.starts:
-            p = _str(s.get("prompt")).lower()
-            if re.search(r"gh\s+pr\s+merge\b[^\n]*--admin", p):
-                self.add("SS110", f"{s['label']} instructs gh pr merge --admin")
+            if re.search(r"gh\s+pr\s+merge\b[^\n]*--admin", s.prompt.lower()):
+                self.add("SS110", f"{s.label} instructs gh pr merge --admin")
 
     def _check_stack_membership_and_tail(self) -> None:
-        standalone = {t for t, obj in self.tasks.items() if obj.get("standalone")}
+        standalone = {t for t, obj in self.tasks.items() if obj.standalone}
         for s in self.starts:
-            lab, prompt = _str(s.get("label")), _str(s.get("prompt"))
-            if lab.startswith("draft:") and task_of(lab) in standalone:
+            lab, prompt = s.label, s.prompt
+            if s.step is Step.DRAFT and task_of(lab) in standalone:
                 self.add("SS103", f"{lab} drafted a standalone task; must use work:")
-            if lab.startswith("assemble:"):
+            if s.step is Step.ASSEMBLE:
                 m = re.search(r"\((\d+)\s+items:\s*([^)]+)\)", prompt)
                 if not m:
                     m = re.search(r",\s*(\d+)\s+items:\s*([^)]+)\)", prompt)
@@ -722,69 +892,56 @@ class TraceCheck:
     def _check_stack_receipts(self) -> None:
         bad_heads: set[str] = set()
         for e in self.trace:
-            lab = parse_entry_label(e)
-            if parse_trace_ev(e) is not TraceEv.END or not lab.startswith(
-                ("assemble:", "fixup:", "eject:")
+            if e.ev is not TraceEv.END or e.step not in (
+                Step.ASSEMBLE,
+                Step.FIXUP,
+                Step.EJECT,
             ):
                 continue
-            r = _dict(e.get("reply"))
-            head = _str(r.get("head_sha"))
-            if not head or parse_reply_status(r) is not ReplyStatus.PUSHED:
+            head = e.reply.head_sha
+            if not head or e.reply.status is not ReplyStatus.PUSHED:
                 continue
-            gate_ok = (
-                r.get("gate_passed") is True
-                and r.get("verified_head_sha") == head
-                and bool(r.get("gate_commands_run"))
-            )
-            att_ok = self.pol.attestation_mode is not AttestationMode.ENFORCING or (
-                r.get("attested") is True and r.get("attested_head_sha") == head
-            )
-            if not (gate_ok and att_ok):
+            if not e.reply.receipt_ok(self.pol.attestation_mode):
                 bad_heads.add(head)
         for s in self.starts:
-            lab = parse_entry_label(s)
-            head = watched_head(_str(s.get("prompt")))
-            if lab.startswith("chaperone:") and head in bad_heads:
+            lab = s.label
+            head = watched_head(s.prompt)
+            if s.step is Step.CHAPERONE and head in bad_heads:
                 self.add("SS104", f"{lab} watched unverified/unattested rollup head {head}")
 
     def _check_stack_close_order(self) -> None:
         merged_stacks: set[str] = set()
         for e in self.trace:
-            lab = parse_entry_label(e)
-            ev = parse_trace_ev(e)
+            lab = e.label
             if (
-                ev is TraceEv.END
-                and lab.startswith("chaperone:")
-                and parse_verdict_kind(e) is VerdictKind.MERGED
+                e.ev is TraceEv.END
+                and e.step is Step.CHAPERONE
+                and e.reply.verdict is VerdictKind.MERGED
             ):
                 merged_stacks.add(task_of(lab))
-            if ev is TraceEv.START and lab.startswith("close-drafts:"):
+            if e.ev is TraceEv.START and e.step is Step.CLOSE_DRAFTS:
                 sid = task_of(lab)
                 if sid not in merged_stacks:
                     self.add("SS107", f"{lab} ran before chaperone:{sid} reported merged")
 
     # GS101/GS107: roles, models, worktrees and the chaperone's wait rules.
-    def roles(self, s: dict[str, JsonValue]) -> None:
-        lab, at, model = (
-            parse_entry_label(s),
-            parse_entry_agent_type(s),
-            parse_entry_model(s),
-        )
+    def roles(self, s: TraceEvent) -> None:
+        lab, at, model = s.label, s.agent_type, s.model
         agent_kind = parse_agent_kind(at)
         model_kind = parse_model_kind(model)
-        if s.get("isolation"):
+        if s.isolation:
             self.add(
                 "GS101",
-                f"{lab} runs with isolation={s['isolation']}; the central checkout is the only workspace",
+                f"{lab} runs with isolation={s.isolation}; the central checkout is the only workspace",
             )
-        if not lab.startswith((*CENTRAL_PREFIXES, *CHAPERONE_PREFIXES, "triage", "review")):
+        if s.step is Step.OTHER:
             self.add("GS107", f"agent label `{lab}` is outside the coordinator label contract")
-        if lab.startswith("chaperone:"):
-            self.chaperone_role(lab, at, model, _str(s.get("prompt")).lower())
-        elif lab.startswith(("promote:", "close-drafts:")):
-            if lab.startswith("close-drafts:") and agent_kind is not AgentKind.CHAPERONE:
+        if s.step is Step.CHAPERONE:
+            self.chaperone_role(lab, at, model, s.prompt.lower())
+        elif s.step in (Step.PROMOTE, Step.CLOSE_DRAFTS):
+            if s.step is Step.CLOSE_DRAFTS and agent_kind is not AgentKind.CHAPERONE:
                 self.add("GS107", f"{lab} must run as grind-chaperone, not {at}")
-        elif is_central(lab):
+        elif s.central:
             if agent_kind is not AgentKind.WORKER:
                 self.add("GS107", f"{lab} must run as grind-worker, not {at}")
             if model_kind is ModelKind.HAIKU:
@@ -802,12 +959,12 @@ class TraceCheck:
         allows = re.search(
             r"(?<!never )(?<!never use )(?:with|use|using) run_in_background", prompt
         )
-        if not forbids or allows or not _prompt_has_foreground(prompt):
+        if not forbids or allows or FOREGROUND_PHRASE not in prompt:
             self.add(
                 "GS107",
                 f"{lab}'s prompt must require foreground waits and forbid run_in_background (#2877)",
             )
-        if parse_land_kind(self.args) is LandKind.MERGE and not _prompt_has_pr_merge(prompt):
+        if self.args.land is LandKind.MERGE and PR_MERGE_PHRASE not in prompt:
             self.add(
                 "GS107", f"{lab}: a repo without a merge queue needs the pinned pr_merge.py merge"
             )
@@ -817,14 +974,12 @@ class TraceCheck:
         open_ids: set[int] = set()
         central_ids: set[int] = set()
         for e in self.trace:
-            eid = _int(e.get("id"))
-            lab = parse_entry_label(e)
-            ev = parse_trace_ev(e)
-            if ev is TraceEv.START and is_central(lab, parse_entry_agent_type(e)):
+            eid, lab = e.id, e.label
+            if e.ev is TraceEv.START and e.central:
                 central_ids.add(eid)
             if eid not in central_ids:
                 continue
-            if ev is TraceEv.END:
+            if e.ev is TraceEv.END:
                 open_ids.discard(eid)
                 continue
             if open_ids:
@@ -840,15 +995,15 @@ class TraceCheck:
     def walk(self) -> None:
         w = Walk(self)
         for e in self.trace:
-            (w.on_start if parse_trace_ev(e) is TraceEv.START else w.on_end)(e)
+            (w.on_start if e.ev is TraceEv.START else w.on_end)(e)
         w.finish()
 
     # GS106: bounded watches and agents.
     def bounds(self) -> None:
         per: dict[str, int] = {}
         for s in self.starts:
-            lab = _str(s.get("label"))
-            if lab.startswith("chaperone:"):
+            lab = s.label
+            if s.step is Step.CHAPERONE:
                 t = task_of(lab)
                 per[t] = per.get(t, 0) + 1
         for t, n in per.items():
@@ -870,38 +1025,28 @@ class TraceCheck:
     def heads_watched(self) -> None:
         watched: dict[str, set[str]] = {}
         for s in self.starts:
-            lab = _str(s.get("label"))
-            if lab.startswith("chaperone:"):
-                watched.setdefault(task_of(lab), set()).add(watched_head(_str(s.get("prompt"))))
+            lab = s.label
+            if s.step is Step.CHAPERONE:
+                watched.setdefault(task_of(lab), set()).add(watched_head(s.prompt))
         for e in self.trace:
-            r = _dict(e.get("reply"))
-            lab = _str(e.get("label"))
+            lab = e.label
             if (
-                parse_trace_ev(e) is TraceEv.END
-                and lab.startswith(("work:", "fixup:", "assemble:", "eject:"))
-                and parse_reply_status(r) is ReplyStatus.PUSHED
+                e.ev is TraceEv.END
+                and e.step in (Step.WORK, Step.FIXUP, Step.ASSEMBLE, Step.EJECT)
+                and e.reply.status is ReplyStatus.PUSHED
             ):
-                t, head = task_of(lab), _str(r.get("head_sha"))
-                if lab.startswith(("assemble:", "eject:")) or t.startswith("stack-"):
-                    gate_ok = (
-                        r.get("gate_passed") is True
-                        and r.get("verified_head_sha") == head
-                        and bool(r.get("gate_commands_run"))
-                    )
-                    att_ok = self.pol.attestation_mode is not AttestationMode.ENFORCING or (
-                        r.get("attested") is True and r.get("attested_head_sha") == head
-                    )
-                    if not (gate_ok and att_ok):
+                t, head = task_of(lab), e.reply.head_sha or ""
+                if e.step in (Step.ASSEMBLE, Step.EJECT) or t.startswith("stack-"):
+                    if not e.reply.receipt_ok(self.pol.attestation_mode):
                         continue
                 if head not in watched.get(t, set()):
                     self.add("GS109", f"pushed head {head} of {t} never got a chaperone")
 
     # GS110: every task is reported.
     def reported(self) -> None:
-        result = self.run.get("result")
-        if self.run.get("error") or not isinstance(result, dict):
+        got = self.run.reported_tasks
+        if self.run.error or got is None:
             return
-        got = {str(x.get("task")) for x in _dicts(result.get("tasks"))}
         missing = [t for t in self.tasks if t not in got]
         if missing:
             self.add("GS110", f"the result does not report tasks {', '.join(missing)}")
@@ -922,36 +1067,36 @@ class Walk:
         self.fixups: dict[str, int] = {}
         self.need_cleanup = False
         self.last_report = {
-            task_of(parse_entry_label(e)): _int(e.get("seq"))
+            task_of(e.label): e.seq
             for e in tc.trace
-            if parse_trace_ev(e) is TraceEv.END and parse_entry_label(e).startswith("chaperone:")
+            if e.ev is TraceEv.END and e.step is Step.CHAPERONE
         }
 
-    def on_start(self, e: dict[str, JsonValue]) -> None:
-        lab = _str(e.get("label"))
-        if is_central(lab, _opt_str(e.get("agentType"))):
-            if self.need_cleanup and not lab.startswith("cleanup:"):
+    def on_start(self, e: TraceEvent) -> None:
+        lab = e.label
+        if e.central:
+            if self.need_cleanup and e.step is not Step.CLEANUP:
                 self.tc.add(
                     "GS105", f"{lab} started on a dirty central checkout; a cleanup must run first"
                 )
-            if lab.startswith("cleanup:"):
+            if e.step is Step.CLEANUP:
                 self.need_cleanup = False
-        if lab.startswith("work:"):
+        if e.step is Step.WORK:
             self.start_work(lab, task_of(lab))
-        elif lab.startswith("draft:"):
+        elif e.step is Step.DRAFT:
             self.start_draft(lab, task_of(lab))
-        elif lab.startswith("assemble:"):
+        elif e.step is Step.ASSEMBLE:
             self.start_assemble(lab)
-        elif lab.startswith(("fixup:", "eject:")):
-            self.start_fixup(lab, task_of(lab))
+        elif e.step in (Step.FIXUP, Step.EJECT):
+            self.start_fixup(e, task_of(lab))
 
     def start_draft(self, lab: str, t: str) -> None:
         if t in self.worked:
             self.tc.add("GS112", f"{lab} started again: a task is worked once")
         self.worked.add(t)
         self._check_fixups_first(lab)
-        task = self.tc.tasks.get(t, {})
-        if parse_gate_kind(task) is GateKind.HUMAN:
+        task = self.tc.tasks.get(t, Task(t))
+        if task.gate is GateKind.HUMAN:
             self.tc.add("GS108", f"{lab} started a task that waits on a person")
 
     def start_assemble(self, lab: str) -> None:
@@ -992,15 +1137,16 @@ class Walk:
                 "GS104",
                 f"{lab} started while fixups were owed for {', '.join(owing)}; fixups go first",
             )
-        task = self.tc.tasks.get(t, {})
-        if parse_gate_kind(task) is GateKind.HUMAN:
+        task = self.tc.tasks.get(t, Task(t))
+        if task.gate is GateKind.HUMAN:
             self.tc.add("GS108", f"{lab} started a task that waits on a person")
-        for d in map(str, _list(task.get("after"))):
+        for d in task.after:
             if d not in self.merged:
                 self.tc.add("GS108", f"{lab} started before its dependency {d} merged")
 
-    def start_fixup(self, lab: str, t: str) -> None:
-        if lab.startswith("fixup:"):
+    def start_fixup(self, e: TraceEvent, t: str) -> None:
+        lab = e.label
+        if e.step is Step.FIXUP:
             self.fixups[t] = self.fixups.get(t, 0) + 1
             if self.fixups[t] > self.tc.pol.max_fixups:
                 self.tc.add("GS106", f"{lab} exceeds maxFixups {self.tc.pol.max_fixups}")
@@ -1017,40 +1163,38 @@ class Walk:
             self.tc.add("GS113", f"{lab} fixes {key} a second time on the same head")
         self.fixed[t].add(key)
 
-    def on_end(self, e: dict[str, JsonValue]) -> None:
-        lab, r = _str(e.get("label")), _dict(e.get("reply"))
+    def on_end(self, e: TraceEvent) -> None:
+        lab, r = e.label, e.reply
         t = task_of(lab)
-        if is_central(lab) and r.get("checkout_clean") is False:
+        if e.step in CENTRAL_STEPS and r.left_dirty:
             self.need_cleanup = True
-        if lab.startswith(("work:", "assemble:")):
-            status = parse_reply_status(r)
-            if status is ReplyStatus.PUSHED:
-                if lab.startswith("work:") or (
-                    r.get("gate_passed") is True and r.get("verified_head_sha") == r.get("head_sha")
+        if e.step in (Step.WORK, Step.ASSEMBLE):
+            if r.status is ReplyStatus.PUSHED:
+                if e.step is Step.WORK or (
+                    r.gate_passed and r.verified_head_sha == r.head_sha
                 ):
                     self.pushed.add(t)
-            elif status is ReplyStatus.NO_CHANGE or (
-                status is ReplyStatus.COVERED and parse_covered_status(r) is ReplyStatus.MERGED
+            elif r.status is ReplyStatus.NO_CHANGE or (
+                r.status is ReplyStatus.COVERED and r.covered_state is ReplyStatus.MERGED
             ):
                 self.merged.add(t)
-        if lab.startswith("chaperone:"):
-            self.report(t, r, _int(e.get("seq")))
+        if e.step is Step.CHAPERONE:
+            self.report(t, r, e.seq)
 
-    def report(self, t: str, r: dict[str, JsonValue], seq: int) -> None:
-        v = r.get("verdict")
-        verdict = parse_verdict_kind(v)
+    def report(self, t: str, r: Reply, seq: int) -> None:
+        verdict = r.verdict
         # Settled once its final report is back: a terminal verdict, or the
         # coordinator stopped watching (watch budget spent, left in the queue).
-        if v in TERMINAL or self.last_report.get(t) == seq:
+        if verdict in TERMINAL or self.last_report.get(t) == seq:
             self.settled.add(t)
         if verdict is VerdictKind.MERGED:
             self.merged.add(t)
         if verdict not in (
             VerdictKind.NEEDS_FIX,
             VerdictKind.EJECT_CANDIDATE,
-        ) or parse_is_stale_evidence(r):
+        ) or r.stale_evidence:
             return
-        key = f"{r.get('problem') or v}@{r.get('head_sha')}"
+        key = f"{r.problem or verdict.to_wire()}@{r.head_sha}"
         if key in self.fixed.get(t, set()):
             # Already fixed on this head: watching again is correct, fixing is not.
             self.repeats.setdefault(t, []).append(key)
@@ -1065,18 +1209,26 @@ class Walk:
                 )
 
 
-def check_trace(
-    args: dict[str, JsonValue], pol: Policy, sc: Scenario, run: dict[str, JsonValue]
-) -> list[Finding]:
-    return TraceCheck(args, pol, sc, run).check()
+def check_trace(args: RunArgs, sc: Scenario, run: SimRun) -> list[Finding]:
+    return TraceCheck(args, sc, run).check()
 
 
 # ---- running ------------------------------------------------------------------
 
 
-def simulate(
-    node: str, script: Path, args: dict[str, JsonValue], sc: Scenario, work: Path
-) -> dict[str, JsonValue]:
+class HarnessError(Exception):
+    """Node printed no result for a scenario."""
+
+
+def simulate(node: str, script: Path, args: RunArgs, sc: Scenario, work: Path) -> SimRun:
+    try:
+        return parse_run(run_harness(node, script, args, sc, work))
+    except HarnessError as exc:
+        return SimRun(error=str(exc))
+
+
+def run_harness(node: str, script: Path, args: RunArgs, sc: Scenario, work: Path) -> str:
+    """Run one scenario in Node and return the JSON line the mock host printed."""
     harness = work / "harness.mjs"
     if not harness.exists():
         body = HARNESS.replace("__MAX__", str(MAX_AGENTS)).replace(
@@ -1084,7 +1236,9 @@ def simulate(
         )
         harness.write_text(body, encoding="utf-8")
     cfg = work / f"{sc.name}.json"
-    cfg.write_text(json.dumps({"args": args, "scenario": sc.__dict__}), encoding="utf-8")
+    cfg.write_text(
+        f'{{"args": {args.json_text}, "scenario": {json.dumps(sc.to_wire())}}}', encoding="utf-8"
+    )
     try:
         res = RunningProcess.run(
             [node, str(harness), str(script), str(cfg)],
@@ -1097,30 +1251,28 @@ def simulate(
             check=False,
         )
     except TimeoutExpired:
-        return {"error": "timeout: node did not exit", "trace": []}
+        raise HarnessError("timeout: node did not exit") from None
     out = (res.stdout or "").strip().splitlines()
     if not out:
-        return {
-            "error": f"no result (the workflow deadlocked or crashed): {(res.stderr or '').strip()[-400:]}",
-            "trace": [],
-        }
-    return json.loads(out[-1])
+        raise HarnessError(
+            f"no result (the workflow deadlocked or crashed): {(res.stderr or '').strip()[-400:]}"
+        )
+    return out[-1]
 
 
-def lint(script: Path, args: dict[str, JsonValue], only: list[str] | None = None) -> LintOutcome:
+def lint(script: Path, args: RunArgs, only: list[str] | None = None) -> LintOutcome:
     src = script.read_text(encoding="utf-8")
     findings = static_findings(src)
-    pol = Policy.of(args)
     node = shutil.which("node")
     if not node:
         raise SystemExit("node is required for the simulated run; install Node.js")
     ran: list[str] = []
     with tempfile.TemporaryDirectory(prefix="grind-lint-") as tmp:
-        for sc in scenarios(args, pol):
+        for sc in scenarios(args):
             if only and sc.name not in only:
                 continue
             ran.append(sc.name)
-            findings += check_trace(args, pol, sc, simulate(node, script, args, sc, Path(tmp)))
+            findings += check_trace(args, sc, simulate(node, script, args, sc, Path(tmp)))
     seen: set[str] = set()
     unique = [x for x in findings if not (x.text() in seen or seen.add(x.text()))]
     return LintOutcome(unique, ran)
@@ -1135,26 +1287,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     ns = ap.parse_args(argv)
     if ns.list_scenarios:
-        demo: dict[str, JsonValue] = {"tasks": [{"id": "a"}]}
-        for sc in scenarios(demo, Policy.of(demo)):
+        for sc in scenarios(parse_args('{"tasks": [{"id": "a"}]}')):
             print(f"{sc.name}: {sc.about}")
         return 0
     if not ns.script or not ns.args:
         ap.print_usage(sys.stderr)
         return 2
-    args = json.loads(ns.args.read_text(encoding="utf-8"))
+    args = parse_args(ns.args.read_text(encoding="utf-8"))
     try:
         findings, ran = lint(ns.script, args, ns.scenario)
     except SystemExit as e:
         print(str(e), file=sys.stderr)
         return 2
     if ns.json:
-        print(
-            json.dumps(
-                {"ok": not findings, "scenarios": ran, "findings": [x.__dict__ for x in findings]},
-                indent=2,
-            )
-        )
+        report: ReportWire = {
+            "ok": not findings,
+            "scenarios": ran,
+            "findings": [x.to_wire() for x in findings],
+        }
+        print(json.dumps(report, indent=2))
     else:
         for x in findings:
             print(x.text())

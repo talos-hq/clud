@@ -42,6 +42,7 @@ Recommended `~/.claude/settings.json` wiring (matcher "*", async):
 
 from __future__ import annotations
 
+import enum
 import json
 import os
 import queue
@@ -49,9 +50,7 @@ import sys
 import threading
 import time
 import urllib.request
-from typing import TypeAlias
-
-JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+from typing import NamedTuple, TypedDict
 
 # Tight cap — hook callers must never wait on a stuck daemon.
 HTTP_TIMEOUT_SEC = 2.0
@@ -74,32 +73,64 @@ STDIN_READ_IDLE_TIMEOUT_SEC = _float_env("CLUD_TELEMETRY_STDIN_IDLE_TIMEOUT_SEC"
 STDIN_READ_DEADLINE_SEC = _float_env("CLUD_TELEMETRY_STDIN_DEADLINE_SEC", 2.0)
 
 
-def _cmd_summary(payload: dict[str, JsonValue]) -> str:
-    """Pick the most useful one-line summary for the `cmd` field.
+class Subject(enum.Enum):
+    """Which part of a tool's input identifies the call on the dashboard."""
 
-    The daemon's `TelemetryIngest` schema has a single `cmd: String`
-    field; we lossy-summarize tool-specific input down to something a
-    human reading the dashboard's per-PID table can scan at a glance.
-    """
-    raw_tool_name = payload.get("tool_name", "?")
-    tool_name = raw_tool_name if isinstance(raw_tool_name, str) else str(raw_tool_name)
+    COMMAND = "command"
+    FILE_PATH = "file_path"
+    PATTERN = "pattern"
+    WHOLE_INPUT = ""
+
+
+TOOL_SUBJECTS: dict[str, Subject] = {
+    "Bash": Subject.COMMAND,
+    "Edit": Subject.FILE_PATH,
+    "Write": Subject.FILE_PATH,
+    "Read": Subject.FILE_PATH,
+    "NotebookEdit": Subject.FILE_PATH,
+    "Grep": Subject.PATTERN,
+    "Glob": Subject.PATTERN,
+}
+
+
+class HookPayload(NamedTuple):
+    cmd: str
+    cwd: str | None
+
+
+class TelemetryRecord(TypedDict):
+    """The daemon's `TelemetryIngest` schema."""
+
+    parent_pid: int
+    time_ms: int
+    cmd: str
+    cwd: str
+    env: dict[str, str]
+
+
+def parse_payload(raw: str) -> HookPayload | None:
+    """Reduce a hook payload to what the daemon stores; None when it is not an object."""
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        return None
+    tool_name = str(payload.get("tool_name", "?"))
     raw_input = payload.get("tool_input")
-    tool_input: dict[str, JsonValue] = raw_input if isinstance(raw_input, dict) else {}
+    tool_input = raw_input if isinstance(raw_input, dict) else {}
+    # The daemon's schema has a single `cmd` string, so tool-specific input is
+    # lossily summarized to something a human can scan in the per-PID table.
+    subject = TOOL_SUBJECTS.get(tool_name, Subject.WHOLE_INPUT)
+    if subject is Subject.WHOLE_INPUT:
+        summary = _truncated_snapshot(tool_name, json.dumps(tool_input, ensure_ascii=False))
+    else:
+        summary = str(tool_input.get(subject.value, ""))
+    cwd = payload.get("cwd")
+    return HookPayload(f"{tool_name}: {summary}", str(cwd) if cwd else None)
 
-    if tool_name == "Bash":
-        return f"Bash: {tool_input.get('command', '')}"
-    if tool_name in ("Edit", "Write", "Read", "NotebookEdit"):
-        return f"{tool_name}: {tool_input.get('file_path', '')}"
-    if tool_name in ("Grep", "Glob"):
-        return f"{tool_name}: {tool_input.get('pattern', '')}"
-    # Fallback: tool_name plus a truncated JSON snapshot of input.
-    try:
-        snippet = json.dumps(tool_input, ensure_ascii=False, default=str)
-    except Exception:
-        snippet = repr(tool_input)
+
+def _truncated_snapshot(tool_name: str, snippet: str) -> str:
     if len(snippet) > CMD_MAX_LEN - len(tool_name) - 2:
-        snippet = snippet[: CMD_MAX_LEN - len(tool_name) - 5] + "..."
-    return f"{tool_name}: {snippet}"
+        return snippet[: CMD_MAX_LEN - len(tool_name) - 5] + "..."
+    return snippet
 
 
 def _read_stdin_bounded() -> str:  # noqa: C901
@@ -160,17 +191,20 @@ def main() -> int:
             return 0
 
         try:
-            payload = json.loads(raw)
+            payload = parse_payload(raw)
         except Exception:
             return 0  # Malformed hook payload — nothing actionable.
 
-        body = {
+        if payload is None:
+            return 0
+
+        body: TelemetryRecord = {
             "parent_pid": os.getppid(),
             "time_ms": int(time.time() * 1000),
-            "cmd": _cmd_summary(payload),
+            "cmd": payload.cmd,
             # Hook payload's `cwd` reflects Claude Code's cwd at fire
             # time; fall back to ours when absent.
-            "cwd": payload.get("cwd") or os.getcwd(),
+            "cwd": payload.cwd or os.getcwd(),
             # Every CLUD_* env var, verbatim. Callers can use this as a
             # tagging mechanism (e.g. CLUD_SESSION_ID, CLUD_TASK, ...).
             "env": {k: v for k, v in os.environ.items() if k.startswith("CLUD_")},

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::registry::{now_unix, registry_has_entry};
-use super::{GcError, InsertInput, Registry, EXTERN_REPO_KIND, SIBLING_CLONE_KIND, WORKTREE_KIND};
+use super::{GcError, GcKind, InsertInput, Registry};
 use crate::worktrees;
 
 // ---------- lock-reason pid extraction ----------
@@ -106,7 +106,7 @@ pub fn reconcile_sibling_clones_dir(
 /// cannot diverge.
 pub(crate) fn reconcile_registered_dir(
     registry: &Registry,
-    kind: &str,
+    kind: &GcKind,
     watch_dir: &Path,
     repo_root: Option<&Path>,
 ) -> Result<ScanResult, GcError> {
@@ -118,7 +118,7 @@ pub(crate) fn reconcile_registered_dir(
 /// child set. This rejects unrelated descendants under the broad sibling root
 /// before they can schedule an expensive reconciliation pass.
 pub(crate) fn watch_event_may_affect_registration(
-    kind: &str,
+    kind: &GcKind,
     watch_dir: &Path,
     repo_root: Option<&Path>,
     event_path: &Path,
@@ -141,11 +141,11 @@ pub(crate) fn watch_event_may_affect_registration(
         .unwrap_or(false)
 }
 
-fn scan_kind_for_watch(kind: &str) -> Result<ScanKind, GcError> {
+fn scan_kind_for_watch(kind: &GcKind) -> Result<ScanKind, GcError> {
     match kind {
-        WORKTREE_KIND => Ok(ScanKind::Worktree),
-        EXTERN_REPO_KIND => Ok(ScanKind::ExternRepo),
-        SIBLING_CLONE_KIND => Ok(ScanKind::SiblingClone),
+        GcKind::Worktree => Ok(ScanKind::Worktree),
+        GcKind::ExternRepo => Ok(ScanKind::ExternRepo),
+        GcKind::SiblingClone => Ok(ScanKind::SiblingClone),
         other => Err(GcError::Io(format!("unknown GC watch kind: {other}"))),
     }
 }
@@ -158,11 +158,11 @@ pub(in crate::gc) enum ScanKind {
 }
 
 impl ScanKind {
-    pub(in crate::gc) fn kind(self) -> &'static str {
+    pub(in crate::gc) fn kind(self) -> GcKind {
         match self {
-            Self::Worktree => WORKTREE_KIND,
-            Self::ExternRepo => EXTERN_REPO_KIND,
-            Self::SiblingClone => SIBLING_CLONE_KIND,
+            Self::Worktree => GcKind::Worktree,
+            Self::ExternRepo => GcKind::ExternRepo,
+            Self::SiblingClone => GcKind::SiblingClone,
         }
     }
 
@@ -269,7 +269,7 @@ fn reconcile_dir_with_kind(
         }
         let path_str = path.to_string_lossy().to_string();
 
-        let existed_before = registry_has_entry(registry, scan_kind.kind(), &path_str)?;
+        let existed_before = registry_has_entry(registry, &scan_kind.kind(), &path_str)?;
 
         if existed_before {
             // No-op insert; just bump the skipped counter.
@@ -279,7 +279,7 @@ fn reconcile_dir_with_kind(
 
         let branch = best_effort_branch(&path);
         let input = InsertInput {
-            kind: scan_kind.kind().to_string(),
+            kind: scan_kind.kind(),
             path: path_str,
             repo_root: repo_root.map(|p| p.to_string_lossy().to_string()),
             branch,

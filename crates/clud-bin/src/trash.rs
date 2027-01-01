@@ -22,11 +22,41 @@ pub struct TrashRecord {
     pub quarantined_path: PathBuf,
 }
 
+/// The filesystem call that failed, as its message names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsAction {
+    Resolve,
+    Stat,
+    CreateDirAll,
+    Rename,
+    CreateDir,
+    CreateUniqueDir,
+    Copy,
+    ReadDir,
+    ReadDirEntry,
+}
+
+impl std::fmt::Display for FsAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Resolve => "resolve",
+            Self::Stat => "stat",
+            Self::CreateDirAll => "create_dir_all",
+            Self::Rename => "rename",
+            Self::CreateDir => "create_dir",
+            Self::CreateUniqueDir => "create unique trash dir",
+            Self::Copy => "copy",
+            Self::ReadDir => "read_dir",
+            Self::ReadDirEntry => "read_dir entry",
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum TrashError {
     InvalidPath(PathBuf),
     Io {
-        action: &'static str,
+        action: FsAction,
         path: PathBuf,
         source: io::Error,
     },
@@ -159,7 +189,7 @@ fn dry_run(paths: &[PathBuf], trash_root: &Path) -> i32 {
 
 pub fn insert_input_for_record(record: &TrashRecord, now_unix: i64) -> InsertInput {
     InsertInput {
-        kind: "trash".to_string(),
+        kind: crate::gc::GcKind::Trash,
         path: record.quarantine_dir.to_string_lossy().to_string(),
         repo_root: None,
         branch: None,
@@ -174,12 +204,12 @@ pub fn trash_one_path(
     cross_volume: bool,
 ) -> Result<TrashRecord, TrashError> {
     let source = absolute_path(path).map_err(|source| TrashError::Io {
-        action: "resolve",
+        action: FsAction::Resolve,
         path: path.to_path_buf(),
         source,
     })?;
     let source_meta = std::fs::symlink_metadata(&source).map_err(|source_err| TrashError::Io {
-        action: "stat",
+        action: FsAction::Stat,
         path: source.clone(),
         source: source_err,
     })?;
@@ -189,12 +219,12 @@ pub fn trash_one_path(
         .ok_or_else(|| TrashError::InvalidPath(source.clone()))?;
 
     std::fs::create_dir_all(trash_root).map_err(|source| TrashError::Io {
-        action: "create_dir_all",
+        action: FsAction::CreateDirAll,
         path: trash_root.to_path_buf(),
         source,
     })?;
     let trash_root_abs = absolute_path(trash_root).map_err(|source| TrashError::Io {
-        action: "resolve",
+        action: FsAction::Resolve,
         path: trash_root.to_path_buf(),
         source,
     })?;
@@ -226,7 +256,7 @@ pub fn trash_one_path(
                 }
             } else {
                 TrashError::Io {
-                    action: "rename",
+                    action: FsAction::Rename,
                     path: source.clone(),
                     source: source_err,
                 }
@@ -281,7 +311,7 @@ fn create_unique_quarantine_dir(trash_root: &Path) -> Result<PathBuf, TrashError
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(source) => {
                 return Err(TrashError::Io {
-                    action: "create_dir",
+                    action: FsAction::CreateDir,
                     path: dir,
                     source,
                 });
@@ -289,7 +319,7 @@ fn create_unique_quarantine_dir(trash_root: &Path) -> Result<PathBuf, TrashError
         }
     }
     Err(TrashError::Io {
-        action: "create unique trash dir",
+        action: FsAction::CreateUniqueDir,
         path: trash_root.to_path_buf(),
         source: io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -325,7 +355,7 @@ fn copy_path(source: &Path, dest: &Path, metadata: &std::fs::Metadata) -> Result
         std::fs::copy(source, dest)
             .map(|_| ())
             .map_err(|source_err| TrashError::Io {
-                action: "copy",
+                action: FsAction::Copy,
                 path: source.to_path_buf(),
                 source: source_err,
             })
@@ -334,24 +364,24 @@ fn copy_path(source: &Path, dest: &Path, metadata: &std::fs::Metadata) -> Result
 
 fn copy_dir_all(source: &Path, dest: &Path) -> Result<(), TrashError> {
     std::fs::create_dir_all(dest).map_err(|source_err| TrashError::Io {
-        action: "create_dir_all",
+        action: FsAction::CreateDirAll,
         path: dest.to_path_buf(),
         source: source_err,
     })?;
     for entry in std::fs::read_dir(source).map_err(|source_err| TrashError::Io {
-        action: "read_dir",
+        action: FsAction::ReadDir,
         path: source.to_path_buf(),
         source: source_err,
     })? {
         let entry = entry.map_err(|source_err| TrashError::Io {
-            action: "read_dir entry",
+            action: FsAction::ReadDirEntry,
             path: source.to_path_buf(),
             source: source_err,
         })?;
         let from = entry.path();
         let to = dest.join(entry.file_name());
         let metadata = entry.metadata().map_err(|source_err| TrashError::Io {
-            action: "stat",
+            action: FsAction::Stat,
             path: from.clone(),
             source: source_err,
         })?;

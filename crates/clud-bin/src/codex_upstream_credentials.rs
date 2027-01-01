@@ -100,13 +100,6 @@ impl CredentialSource for ApiKeyCredentials {
     }
 }
 
-/// The metered `OPENAI_API_KEY` fallback, refused unless the operator set
-/// both metered overrides for Codex. A missing subscription never silently
-/// becomes pay-per-token billing.
-pub(crate) const METERED_API_KEY_REFUSED: &str =
-    "no clud ChatGPT subscription login; OPENAI_API_KEY is metered and needs \
-     CLUD_ALLOW_METERED=1 and CLUD_METERED_PROVIDER=codex";
-
 fn metered_api_key_from_env() -> Result<ApiKeyCredentials, UpstreamError> {
     metered_api_key_gate(
         crate::metered_policy::process_allows_codex_api_key(),
@@ -121,7 +114,9 @@ pub(super) fn metered_api_key_gate(
     if allowed {
         api_key()
     } else {
-        Err(UpstreamError::Credentials(METERED_API_KEY_REFUSED))
+        Err(UpstreamError::Credentials(
+            CredentialFailure::MeteredApiKeyRefused,
+        ))
     }
 }
 
@@ -151,7 +146,9 @@ pub(super) fn resolve_api_key_target(
     let key = api_key
         .map(|key| key.trim().to_string())
         .filter(|key| !key.is_empty())
-        .ok_or(UpstreamError::Credentials("OPENAI_API_KEY is not set"))?;
+        .ok_or(UpstreamError::Credentials(CredentialFailure::Other(
+            "OPENAI_API_KEY is not set",
+        )))?;
     let base = base_url
         .map(|url| url.trim().to_string())
         .filter(|url| !url.is_empty())
@@ -182,13 +179,14 @@ pub struct CludSubscriptionCredentials {
 
 impl CludSubscriptionCredentials {
     pub fn from_home() -> Result<Self, UpstreamError> {
-        let home =
-            crate::home::user_home().ok_or(UpstreamError::Credentials("no home directory"))?;
+        let home = crate::home::user_home().ok_or(UpstreamError::Credentials(
+            CredentialFailure::Other("no home directory"),
+        ))?;
         let credentials = match codex_auth::load_fresh_typed_at(&home) {
             Ok(credentials) => credentials,
             Err(codex_auth::CodexAuthLoadError::Missing) => {
                 return Err(UpstreamError::Credentials(
-                    codex_auth::NO_SUBSCRIPTION_LOGIN,
+                    CredentialFailure::NoSubscriptionLogin,
                 ));
             }
             Err(error) => return Err(subscription_upstream_error(&error)),
@@ -200,15 +198,17 @@ impl CludSubscriptionCredentials {
 
     pub fn from_record(credentials: SubscriptionCredentials) -> Result<Self, UpstreamError> {
         if credentials.access_token.trim().is_empty() {
-            return Err(UpstreamError::Credentials(
+            return Err(UpstreamError::Credentials(CredentialFailure::Other(
                 "clud subscription credentials have no access token",
-            ));
+            )));
         }
         if credentials
             .expires_at_unix
             .is_some_and(|expiry| token_expiry_reached(expiry, SystemTime::now()))
         {
-            return Err(UpstreamError::Credentials(CLUD_CREDENTIALS_EXPIRED));
+            return Err(UpstreamError::Credentials(
+                CredentialFailure::CludLoginExpired,
+            ));
         }
         let email = credentials.email.clone();
         Ok(Self {
@@ -222,17 +222,17 @@ impl CludSubscriptionCredentials {
 }
 
 pub(crate) fn subscription_upstream_error(error: &codex_auth::CodexAuthLoadError) -> UpstreamError {
-    let message = match error {
+    let failure = match error {
         codex_auth::CodexAuthLoadError::RefreshTemporary
-        | codex_auth::CodexAuthLoadError::LockContended => codex_auth::REFRESH_TEMPORARY,
-        codex_auth::CodexAuthLoadError::RefreshRejected => codex_auth::REFRESH_REJECTED,
-        codex_auth::CodexAuthLoadError::RefreshMalformed => codex_auth::REFRESH_MALFORMED,
-        codex_auth::CodexAuthLoadError::Missing => codex_auth::NO_SUBSCRIPTION_LOGIN,
+        | codex_auth::CodexAuthLoadError::LockContended => CredentialFailure::RefreshTemporary,
+        codex_auth::CodexAuthLoadError::RefreshRejected => CredentialFailure::RefreshRejected,
+        codex_auth::CodexAuthLoadError::RefreshMalformed => CredentialFailure::RefreshMalformed,
+        codex_auth::CodexAuthLoadError::Missing => CredentialFailure::NoSubscriptionLogin,
         codex_auth::CodexAuthLoadError::Corrupt
         | codex_auth::CodexAuthLoadError::Unreadable(_)
-        | codex_auth::CodexAuthLoadError::Other(_) => CLUD_CREDENTIALS_EXPIRED,
+        | codex_auth::CodexAuthLoadError::Other(_) => CredentialFailure::CludLoginExpired,
     };
-    UpstreamError::Credentials(message)
+    UpstreamError::Credentials(failure)
 }
 
 fn classify_subscription_load_error(
@@ -298,9 +298,9 @@ impl CredentialSource for CludSubscriptionCredentials {
         let replacement = codex_auth::refresh_after_rejection_typed(home, access_token)
             .map_err(|error| subscription_upstream_error(&error))?;
         if replacement.account_id != self.target.account_id || replacement.email != self.email {
-            return Err(UpstreamError::Credentials(
+            return Err(UpstreamError::Credentials(CredentialFailure::Other(
                 "Codex account changed during credential recovery",
-            ));
+            )));
         }
         Self::from_record(replacement).map(|source| Some(source.target))
     }
@@ -312,36 +312,44 @@ impl CodexCliCredentials {
         let home = std::env::var_os("CODEX_HOME")
             .map(std::path::PathBuf::from)
             .or_else(|| crate::home::user_home().map(|home| home.join(".codex")))
-            .ok_or(UpstreamError::Credentials("no Codex home directory"))?;
-        let raw = std::fs::read(home.join("auth.json"))
-            .map_err(|_| UpstreamError::Credentials("Codex auth.json is not readable"))?;
+            .ok_or(UpstreamError::Credentials(CredentialFailure::Other(
+                "no Codex home directory",
+            )))?;
+        let raw = std::fs::read(home.join("auth.json")).map_err(|_| {
+            UpstreamError::Credentials(CredentialFailure::Other("Codex auth.json is not readable"))
+        })?;
         Self::from_auth_json(&raw)
     }
 
     /// Parse an `auth.json` document. Split out so the shape is testable
     /// without touching a real credential file.
     pub fn from_auth_json(raw: &[u8]) -> Result<Self, UpstreamError> {
-        let document: serde_json::Value = serde_json::from_slice(raw)
-            .map_err(|_| UpstreamError::Credentials("Codex auth.json is not valid JSON"))?;
+        let document: serde_json::Value = serde_json::from_slice(raw).map_err(|_| {
+            UpstreamError::Credentials(CredentialFailure::Other(
+                "Codex auth.json is not valid JSON",
+            ))
+        })?;
         let access_token = document
             .pointer("/tokens/access_token")
             .and_then(serde_json::Value::as_str)
             .filter(|token| !token.trim().is_empty())
-            .ok_or(UpstreamError::Credentials(
+            .ok_or(UpstreamError::Credentials(CredentialFailure::Other(
                 "Codex auth.json has no access token",
-            ))?;
+            )))?;
         let refresh_token = document
             .pointer("/tokens/refresh_token")
             .and_then(serde_json::Value::as_str)
             .filter(|token| !token.trim().is_empty())
-            .ok_or(UpstreamError::Credentials(
+            .ok_or(UpstreamError::Credentials(CredentialFailure::Other(
                 "Codex auth.json has no refresh token",
-            ))?;
+            )))?;
         // Full refresh is #629's scope. This is only the guardrail: a login
         // that has already expired must fail with an instruction the user can
         // act on, rather than an opaque upstream error a retry cannot fix.
         if token_is_expired(access_token, SystemTime::now()) {
-            return Err(UpstreamError::Credentials(CREDENTIALS_EXPIRED));
+            return Err(UpstreamError::Credentials(
+                CredentialFailure::CodexLoginExpired,
+            ));
         }
         let account_id = document
             .pointer("/tokens/account_id")
@@ -502,7 +510,7 @@ impl ResolvedCredentials {
     ) -> Result<Self, UpstreamError> {
         match subscription {
             Ok(credentials) => Ok(Self::Subscription(credentials)),
-            Err(UpstreamError::Credentials("no clud ChatGPT subscription login")) => {
+            Err(UpstreamError::Credentials(CredentialFailure::NoSubscriptionLogin)) => {
                 api_key().map(Self::ApiKey)
             }
             Err(error) => Err(error),
@@ -596,10 +604,11 @@ mod preflight_tests {
             .expect_err("no consent");
         assert!(matches!(
             refused,
-            UpstreamError::Credentials(METERED_API_KEY_REFUSED)
+            UpstreamError::Credentials(CredentialFailure::MeteredApiKeyRefused)
         ));
-        assert!(METERED_API_KEY_REFUSED.contains("CLUD_ALLOW_METERED=1"));
-        assert!(METERED_API_KEY_REFUSED.contains("CLUD_METERED_PROVIDER=codex"));
+        let text = CredentialFailure::MeteredApiKeyRefused.to_string();
+        assert!(text.contains("CLUD_ALLOW_METERED=1"));
+        assert!(text.contains("CLUD_METERED_PROVIDER=codex"));
         let missing = ResolvedCredentials::preflight_with(
             Err(codex_auth::CodexAuthLoadError::Missing),
             || metered_api_key_gate(false, || unreachable!("key must not be read")),
@@ -768,7 +777,7 @@ mod preflight_tests {
         let upstream = subscription_upstream_error(&load_err);
         assert_eq!(
             upstream,
-            UpstreamError::Credentials(codex_auth::REFRESH_TEMPORARY)
+            UpstreamError::Credentials(CredentialFailure::RefreshTemporary)
         );
         assert_eq!(
             classify_subscription_load_error(&load_err),

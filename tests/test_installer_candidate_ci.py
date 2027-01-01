@@ -17,6 +17,7 @@ from ci.installer_candidate import (
     TARGETS,
     build_fixture,
     candidate_filename,
+    parse_host_evidence,
     require_evidence,
     verify_artifact,
 )
@@ -110,15 +111,19 @@ def evidence(target: str) -> dict:
     }
 
 
+def require_rows(rows: list[dict], *args) -> None:
+    require_evidence([parse_host_evidence(json.dumps(row)) for row in rows], *args)
+
+
 def test_aggregate_rejects_missing_skipped_and_mismatched_host_evidence() -> None:
     rows = [evidence(target) for target in REQUIRED_TARGETS]
-    require_evidence(rows, SOURCE_SHA, VERSION)
+    require_rows(rows, SOURCE_SHA, VERSION)
     with pytest.raises(ValueError, match="missing"):
-        require_evidence(rows[:-1], SOURCE_SHA, VERSION)
+        require_rows(rows[:-1], SOURCE_SHA, VERSION)
     with pytest.raises(ValueError, match="did not succeed"):
-        require_evidence([*rows[:-1], {**rows[-1], "result": "skipped"}], SOURCE_SHA, VERSION)
+        require_rows([*rows[:-1], {**rows[-1], "result": "skipped"}], SOURCE_SHA, VERSION)
     with pytest.raises(ValueError, match="source"):
-        require_evidence([*rows[:-1], {**rows[-1], "source_sha": "b" * 40}], SOURCE_SHA, VERSION)
+        require_rows([*rows[:-1], {**rows[-1], "source_sha": "b" * 40}], SOURCE_SHA, VERSION)
 
 
 def test_fixture_binds_all_six_artifacts_and_prior_release(tmp_path, monkeypatch) -> None:
@@ -151,13 +156,17 @@ def test_fixture_binds_all_six_artifacts_and_prior_release(tmp_path, monkeypatch
         "ci.installer_candidate.urlopen",
         lambda *_args, **_kwargs: io.BytesIO(json.dumps(prior).encode()),
     )
-    fixture = build_fixture(artifacts, tmp_path / "fixture", SOURCE_SHA, VERSION)
+    build_fixture(artifacts, tmp_path / "fixture", SOURCE_SHA, VERSION)
+    text = (tmp_path / "fixture" / "catalog.json").read_text(encoding="utf-8")
+    fixture = json.loads(text)
+    assert text == json.dumps(fixture, sort_keys=True, indent=2) + "\n"
+    assert fixture["releases"][1] == prior["releases"][0]
     assert len(fixture["releases"][0]["platforms"]) == 6
     assert fixture["releases"][1]["version"] == "2.8.13"
-    require_evidence(rows, SOURCE_SHA, VERSION, artifacts)
+    require_rows(rows, SOURCE_SHA, VERSION, artifacts)
     rows[0]["sha256"] = "f" * 64
     with pytest.raises(ValueError, match="different bytes"):
-        require_evidence(rows, SOURCE_SHA, VERSION, artifacts)
+        require_rows(rows, SOURCE_SHA, VERSION, artifacts)
 
 
 def test_pr_workflow_declares_every_native_candidate_lane() -> None:

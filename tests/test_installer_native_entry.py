@@ -21,9 +21,10 @@ import pytest
 from running_process import PseudoTerminalProcess
 from running_process.compat import TimeoutExpired
 
-from ci.ci_types import EnvDict, JsonValue
+from ci.ci_types import EnvDict
 from ci.platforms import IS_MACOS, IS_WINDOWS, host_machine
 from tests._timeouts import scaled
+from tests.json_types import JsonValue
 from tests.process import run as run_process
 
 if not IS_WINDOWS:

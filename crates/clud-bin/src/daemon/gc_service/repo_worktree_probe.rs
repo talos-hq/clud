@@ -23,13 +23,9 @@ use crate::worktrees::{parse_worktree_porcelain, WorktreeEntry};
 use super::extern_repo::{git_discovery_env_is_poisoned, log_probe_stderr, probe_cmd_streams};
 use super::repo_worktree::{
     repo_worktree_verdict, reserved_dir_verdict, PrFact, RepoWorktreeFacts, RepoWorktreeVerdict,
-    ReservedDirFacts,
+    ReservedDirFacts, VerdictReason,
 };
 use super::repo_worktree_reclaim::{own_git_helpers, process_inside, ProcessCwdSnapshot};
-
-/// `clud gc list` kind for these rows. Not a registry kind: no redb row
-/// backs them, so no purge path can select them.
-pub(crate) const REPO_WORKTREE_KIND: &str = "repo-worktree";
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// `gh` talks to the network; give it longer, still bounded.
@@ -60,7 +56,7 @@ pub(crate) struct RepoWorktreeRow {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct PrRecord {
     pub(crate) number: u64,
-    pub(crate) state: String,
+    pub(crate) state: crate::loop_spec::GhState,
     #[serde(rename = "headRefName")]
     pub(crate) head_ref_name: String,
     #[serde(rename = "headRefOid")]
@@ -83,20 +79,17 @@ pub(crate) fn pr_fact_for_branch(
         return PrFact::Unavailable;
     };
     let mine: Vec<&PrRecord> = prs.iter().filter(|p| p.head_ref_name == branch).collect();
-    if let Some(open) = mine.iter().find(|p| p.state.eq_ignore_ascii_case("OPEN")) {
+    if let Some(open) = mine.iter().find(|p| p.state.is_open()) {
         return PrFact::Open {
             number: open.number,
         };
     }
-    let mut merged: Vec<&&PrRecord> = mine
-        .iter()
-        .filter(|p| p.state.eq_ignore_ascii_case("MERGED"))
-        .collect();
+    let mut merged: Vec<&&PrRecord> = mine.iter().filter(|p| p.state.is_merged()).collect();
     if merged.is_empty() {
         // #1961: a closed, unmerged PR is named rather than read as "no PR".
         return mine
             .iter()
-            .filter(|p| p.state.eq_ignore_ascii_case("CLOSED"))
+            .filter(|p| p.state.is_closed())
             .map(|p| p.number)
             .max()
             .map_or(PrFact::NoPr, |number| PrFact::Closed { number });
@@ -176,7 +169,7 @@ pub(crate) fn lookup_prs_with_timeout(
     let out = crate::tools::gh::GhClient::in_dir(repo_root)
         .call_with_deadline(
             crate::tools::gh::GhRequest::PrList {
-                state: "all",
+                state: crate::tools::gh::PrStateFilter::All,
                 limit: Some(500),
                 head: None,
                 json_fields: "number,state,headRefName,headRefOid",
@@ -642,16 +635,16 @@ fn probe_entries_each<'p>(
             let is_main = main_path.as_deref() == Some(canonical(&entry.path).as_path());
             let (facts, tip) = facts_for(entry, is_main, &live_cwds, procs, prs, wt_root);
             let mut verdict = repo_worktree_verdict(&facts);
-            if verdict.reason == "grace" {
+            if verdict.reason == VerdictReason::Grace {
                 verdict.reason = match facts.age_secs {
                     Some(age) => {
                         let remaining = crate::gc::worktree_root::ABANDONED_EMPTY_GRACE_SECS
                             .saturating_sub(age);
                         let deadline =
                             crate::gc::worktree_size_cache::now_unix() + remaining as i64;
-                        format!("grace until unix {deadline}")
+                        format!("grace until unix {deadline}").into()
                     }
-                    None => "checkout activity unavailable".to_owned(),
+                    None => "checkout activity unavailable".into(),
                 };
             }
             sink(RepoWorktreeRow {

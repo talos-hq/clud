@@ -20,8 +20,8 @@ from pathlib import Path
 import pytest
 
 from ci import bundle_handoff
-from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
+from tests.json_types import JsonValue
 
 
 @dataclass(frozen=True)

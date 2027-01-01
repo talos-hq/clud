@@ -29,6 +29,7 @@ environment.
 
 from __future__ import annotations
 
+import enum
 import os
 import sys
 import sysconfig
@@ -37,8 +38,13 @@ from pathlib import Path
 from running_process import RunningProcess
 
 
+class OsFamily(enum.Enum):
+    WINDOWS = "nt"
+    POSIX = "posix"
+
+
 def binary() -> Path | None:
-    name = "ast-grep.exe" if os.name == "nt" else "ast-grep"
+    name = "ast-grep.exe" if OsFamily(os.name) is OsFamily.WINDOWS else "ast-grep"
     for directory in (sysconfig.get_path("scripts"), str(Path(sys.executable).parent)):
         candidate = Path(directory) / name
         if candidate.is_file():

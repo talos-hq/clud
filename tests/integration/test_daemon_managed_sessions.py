@@ -9,10 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from ci.ci_types import JsonValue, StrIntMap
+from ci.ci_types import StrIntMap
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import poll_until, scaled, scaled_deadline, scaled_float
+from tests.json_types import JsonValue
 
 from . import _daemon_helpers
 from ._daemon_helpers import (

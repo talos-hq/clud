@@ -12,22 +12,25 @@ import hashlib
 import html
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit
 
 from installer.catalog import (
     ONLINE_URL as INSTALL_CATALOG_URL,
     VERSION,
-    JsonValue,
+    FetchBytes,
     direct_target,
     linux_variant,
     version_key,
     wheel_target,
 )
 from installer.verify_native_assets import verify_universal_macho
+from installer.wire import GithubAsset, GithubRelease
+
 
 
 class PackageKind(Enum):
@@ -71,6 +74,7 @@ class _PackageCacheKey:
 
 @dataclass(frozen=True)
 class _CachedPackage:
+    name: str
     sha256: str | None
     size_bytes: int | None
     url: str | None
@@ -82,6 +86,40 @@ class _PackageSortKey:
     os: str
     arch: str
     name: str
+
+
+class PackageEntryWire(TypedDict):
+    name: str
+    kind: str
+    os: str | None
+    arch: str | None
+    variant: str | None
+    media_type: str
+    size_bytes: int
+    sha256: str
+    url: str
+    pages_url: NotRequired[str]
+
+
+class ReleaseEntryWire(TypedDict):
+    version: str
+    tag: str
+    published_at: str
+    release_url: str
+    packages: list[PackageEntryWire]
+
+
+StableChannelWire = TypedDict("StableChannelWire", {"latest-stable": str})
+
+
+class ReleasesManifestWire(TypedDict):
+    kind: Literal["ReleaseCatalog"]
+    schema_version: int
+    tool: Literal["clud"]
+    online_url: str
+    install_catalog_url: str
+    channels: StableChannelWire
+    releases: list[ReleaseEntryWire]
 
 
 @dataclass(frozen=True)
@@ -97,8 +135,8 @@ class PackageEntry:
     url: str
     pages_url: str | None = None
 
-    def to_wire(self) -> dict[str, JsonValue]:
-        entry: dict[str, JsonValue] = {
+    def to_wire(self) -> PackageEntryWire:
+        entry: PackageEntryWire = {
             "name": self.name,
             "kind": self.kind.to_wire(),
             "os": self.os,
@@ -114,25 +152,18 @@ class PackageEntry:
         return entry
 
     @classmethod
-    def from_wire(cls, raw: dict[str, JsonValue]) -> PackageEntry:
-        os_val = raw.get("os")
-        arch_val = raw.get("arch")
-        variant_val = raw.get("variant")
-        media_val = raw.get("media_type")
-        pages_val = raw.get("pages_url")
-        size_val = raw["size_bytes"]
-        assert isinstance(size_val, int) and not isinstance(size_val, bool)
+    def from_wire(cls, raw: PackageEntryWire) -> PackageEntry:
         return cls(
-            name=str(raw["name"]),
-            kind=PackageKind.from_wire(str(raw["kind"])),
-            os=os_val if isinstance(os_val, str) else None,
-            arch=arch_val if isinstance(arch_val, str) else None,
-            variant=variant_val if isinstance(variant_val, str) else None,
-            media_type=media_val if isinstance(media_val, str) else "",
-            size_bytes=size_val,
-            sha256=str(raw["sha256"]),
-            url=str(raw["url"]),
-            pages_url=pages_val if isinstance(pages_val, str) else None,
+            name=raw["name"],
+            kind=PackageKind.from_wire(raw["kind"]),
+            os=raw.get("os"),
+            arch=raw.get("arch"),
+            variant=raw.get("variant"),
+            media_type=raw.get("media_type", ""),
+            size_bytes=raw["size_bytes"],
+            sha256=raw["sha256"],
+            url=raw["url"],
+            pages_url=raw.get("pages_url"),
         )
 
 
@@ -144,7 +175,7 @@ class ReleaseEntry:
     release_url: str
     packages: tuple[PackageEntry, ...]
 
-    def to_wire(self) -> dict[str, JsonValue]:
+    def to_wire(self) -> ReleaseEntryWire:
         return {
             "version": self.version,
             "tag": self.tag,
@@ -154,20 +185,15 @@ class ReleaseEntry:
         }
 
     @classmethod
-    def from_wire(cls, raw: dict[str, JsonValue]) -> ReleaseEntry:
-        raw_packages = raw["packages"]
-        assert isinstance(raw_packages, list)
-        packages = tuple(
-            PackageEntry.from_wire(pkg) for pkg in raw_packages if isinstance(pkg, dict)
-        )
-        published_at = raw.get("published_at", "")
+    def from_wire(cls, raw: ReleaseEntryWire) -> ReleaseEntry:
         return cls(
-            version=str(raw["version"]),
-            tag=str(raw["tag"]),
-            published_at=str(published_at) if published_at is not None else "",
-            release_url=str(raw["release_url"]),
-            packages=packages,
+            version=raw["version"],
+            tag=raw["tag"],
+            published_at=raw.get("published_at") or "",
+            release_url=raw["release_url"],
+            packages=tuple(map(PackageEntry.from_wire, raw["packages"])),
         )
+
 
 PAGES_ORIGIN = "https://talos-hq.github.io"
 RELEASES_MANIFEST_URL = f"{PAGES_ORIGIN}/clud/releases/manifest.json"
@@ -245,23 +271,19 @@ footer{color:var(--muted);font-size:.85rem;margin-top:2rem;display:flex;gap:1rem
 """
 
 
-def _symbols_os(target: str) -> str:
-    if target == "pc-windows-msvc":
-        return "windows"
-    if target == "apple-darwin":
-        return "darwin"
-    return "linux"
+#: Symbol archives for every other target are Linux.
+_SYMBOLS_OS = {"pc-windows-msvc": "windows", "apple-darwin": "darwin"}
 
 
 def classify_asset(name: str, version: str) -> AssetClassification:
     """Classify one GitHub release asset into its package type and platform."""
     if direct := direct_target(name, version):
-        lv = linux_variant(name, direct.os_name)
+        lv = linux_variant(name, direct.os)
         return AssetClassification(
             kind=PackageKind.NATIVE_BINARY,
-            os=direct.os_name,
+            os=direct.os.to_wire(),
             arch=direct.arch,
-            variant=lv.flavor or "native",
+            variant=lv.flavor.to_wire() if lv.flavor else "native",
             media_type="application/octet-stream",
         )
     if name == f"clud-{version}-universal-apple-darwin":
@@ -283,12 +305,40 @@ def classify_asset(name: str, version: str) -> AssetClassification:
     if wheel := wheel_target(name, version):
         return AssetClassification(
             kind=PackageKind.WHEEL,
-            os=wheel.os_name,
+            os=wheel.os.to_wire(),
             arch=wheel.arch,
             variant="wheel",
             media_type="application/zip",
         )
     return _classify_aux_asset(name, version)
+
+
+_RELEASE_CATALOG = AssetClassification(
+    kind=PackageKind.CATALOG,
+    os=None,
+    arch=None,
+    variant="json",
+    media_type="application/json",
+)
+#: Release files whose name carries no version.
+_FIXED_NAME_ASSETS = {
+    "SHA256SUMS": AssetClassification(
+        kind=PackageKind.CHECKSUMS,
+        os=None,
+        arch=None,
+        variant="sha256sums",
+        media_type="text/plain",
+    ),
+    "BUILD-IDS.txt": AssetClassification(
+        kind=PackageKind.METADATA,
+        os=None,
+        arch=None,
+        variant="build-ids",
+        media_type="text/plain",
+    ),
+    "installer-candidate-manifest.json": _RELEASE_CATALOG,
+    "models-manifest.json": _RELEASE_CATALOG,
+}
 
 
 def _classify_aux_asset(name: str, version: str) -> AssetClassification:
@@ -300,34 +350,12 @@ def _classify_aux_asset(name: str, version: str) -> AssetClassification:
             variant="sdist",
             media_type="application/gzip",
         )
-    if name == "SHA256SUMS":
-        return AssetClassification(
-            kind=PackageKind.CHECKSUMS,
-            os=None,
-            arch=None,
-            variant="sha256sums",
-            media_type="text/plain",
-        )
-    if name == "BUILD-IDS.txt":
-        return AssetClassification(
-            kind=PackageKind.METADATA,
-            os=None,
-            arch=None,
-            variant="build-ids",
-            media_type="text/plain",
-        )
-    if name in ("installer-candidate-manifest.json", "models-manifest.json"):
-        return AssetClassification(
-            kind=PackageKind.CATALOG,
-            os=None,
-            arch=None,
-            variant="json",
-            media_type="application/json",
-        )
+    if known := _FIXED_NAME_ASSETS.get(name):
+        return known
     if match := _SYMBOLS.fullmatch(name):
         return AssetClassification(
             kind=PackageKind.SYMBOLS,
-            os=_symbols_os(match["target"]),
+            os=_SYMBOLS_OS.get(match["target"], "linux"),
             arch=match["arch"],
             variant="symbols",
             media_type="application/zstd",
@@ -340,9 +368,9 @@ def _classify_aux_asset(name: str, version: str) -> AssetClassification:
     )
 
 
-def is_valid_https_url(url: object) -> bool:
+def is_valid_https_url(url: str | None) -> bool:
     """True when ``url`` is an HTTPS URL with a host and no whitespace/control chars."""
-    if not isinstance(url, str) or not url:
+    if not url:
         return False
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
         return False
@@ -350,22 +378,20 @@ def is_valid_https_url(url: object) -> bool:
         parsed = urlsplit(url)
     except ValueError:
         return False
-    return parsed.scheme == "https" and bool(parsed.hostname)
+    return url.lower().startswith("https://") and bool(parsed.hostname)
 
 
-def is_valid_pages_download_url(url: object) -> bool:
+def is_valid_pages_download_url(url: str | None) -> bool:
     """True when ``url`` points to a same-origin Pages download path without traversal."""
-    if not is_valid_https_url(url):
+    if url is None or not is_valid_https_url(url):
         return False
-    assert isinstance(url, str)
     prefix = f"{PAGES_ORIGIN}/clud/downloads/"
     if not url.startswith(prefix) or len(url) == len(prefix):
         return False
     parsed = urlsplit(url)
     parts = parsed.path.split("/")
     return (
-        parsed.scheme == "https"
-        and parsed.netloc == urlsplit(PAGES_ORIGIN).netloc
+        f"{parsed.scheme}://{parsed.netloc}" == PAGES_ORIGIN
         and not parsed.query
         and not parsed.fragment
         and ".." not in parts
@@ -373,9 +399,24 @@ def is_valid_pages_download_url(url: object) -> bool:
     )
 
 
-def _verified_packages(
-    manifest: dict[str, JsonValue] | None,
-) -> dict[_PackageCacheKey, _CachedPackage]:
+VerifiedPackages = Mapping[_PackageCacheKey, _CachedPackage]
+
+
+def parse_cached_package(raw: object) -> _CachedPackage | None:
+    if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
+        return None
+    sha256, size, url = raw.get("sha256"), raw.get("size_bytes"), raw.get("url")
+    return _CachedPackage(
+        name=raw["name"],
+        sha256=sha256 if isinstance(sha256, str) else None,
+        size_bytes=size if isinstance(size, int) and not isinstance(size, bool) else None,
+        url=url if isinstance(url, str) else None,
+    )
+
+
+def parse_verified_packages(raw: str | bytes) -> dict[_PackageCacheKey, _CachedPackage]:
+    """Index the latest-stable packages of a published manifest; empty when unusable."""
+    manifest = json.loads(raw)
     if (
         not isinstance(manifest, dict)
         or manifest.get("kind") != "ReleaseCatalog"
@@ -388,62 +429,42 @@ def _verified_packages(
     releases = manifest.get("releases")
     if not isinstance(channels, dict) or not isinstance(releases, list):
         return {}
-    verified_latest = channels.get("latest-stable")
-    if not isinstance(verified_latest, str) or not verified_latest:
+    latest = channels.get("latest-stable")
+    if not isinstance(latest, str) or not latest:
         return {}
     cached: dict[_PackageCacheKey, _CachedPackage] = {}
     for rel in releases:
-        if not isinstance(rel, dict) or rel.get("version") != verified_latest:
+        packages = rel.get("packages") if isinstance(rel, dict) else None
+        if not isinstance(packages, list) or rel.get("version") != latest:
             continue
-        packages = rel.get("packages")
-        if not isinstance(packages, list):
-            continue
-        for pkg in packages:
-            if isinstance(pkg, dict):
-                pkg_name = pkg.get("name")
-                if isinstance(pkg_name, str):
-                    sha_val = pkg.get("sha256")
-                    size_val = pkg.get("size_bytes")
-                    url_val = pkg.get("url")
-                    cached[_PackageCacheKey(verified_latest, pkg_name)] = _CachedPackage(
-                        sha256=sha_val if isinstance(sha_val, str) else None,
-                        size_bytes=(
-                            size_val
-                            if isinstance(size_val, int) and not isinstance(size_val, bool)
-                            else None
-                        ),
-                        url=url_val if isinstance(url_val, str) else None,
-                    )
+        for package in filter(None, map(parse_cached_package, packages)):
+            cached[_PackageCacheKey(latest, package.name)] = package
     return cached
 
 
-def _parse_sha256(digest: object) -> str | None:
-    if not isinstance(digest, str) or not digest.startswith("sha256:"):
+def _parse_sha256(digest: str | None) -> str | None:
+    if digest is None or not digest.startswith("sha256:"):
         return None
     hex_digest = digest.removeprefix("sha256:").lower()
     return hex_digest if _HEX64.fullmatch(hex_digest) else None
 
 
 def _build_package(
-    asset: dict[str, JsonValue],
+    asset: GithubAsset,
     version: str,
     *,
     is_latest: bool,
-    fetch_bytes,
+    fetch_bytes: FetchBytes,
     same_origin_downloads: dict[str, str],
-    cached: dict[_PackageCacheKey, _CachedPackage],
+    cached: VerifiedPackages,
 ) -> PackageEntry | None:
-    name = asset.get("name")
-    url = asset.get("browser_download_url")
-    size = asset.get("size")
-    sha256 = _parse_sha256(asset.get("digest"))
+    name, url, size = asset.name, asset.url, asset.size
+    sha256 = _parse_sha256(asset.digest)
     if (
-        not isinstance(name, str)
-        or not name
-        or not isinstance(url, str)
+        not name
+        or url is None
         or not is_valid_https_url(url)
-        or not isinstance(size, int)
-        or isinstance(size, bool)
+        or size is None
         or size <= 0
         or sha256 is None
     ):
@@ -487,38 +508,22 @@ def _release_sort_key(pkg: PackageEntry) -> _PackageSortKey:
 
 
 def _build_release_entry(
-    release: dict[str, JsonValue],
+    release: GithubRelease,
     *,
     latest_stable: str,
-    fetch_bytes,
+    fetch_bytes: FetchBytes,
     same_origin_downloads: dict[str, str],
-    cached: dict[_PackageCacheKey, _CachedPackage],
+    cached: VerifiedPackages,
 ) -> ReleaseEntry | None:
-    tag = release.get("tag_name")
-    published_at = release.get("published_at")
-    assets = release.get("assets")
-    if (
-        not isinstance(tag, str)
-        or not isinstance(published_at, str)
-        or len(published_at) < 20
-        or not published_at.endswith("Z")
-        or not isinstance(assets, list)
-    ):
+    version, published_at = release.version, release.published_at
+    if published_at is None or len(published_at) < 20 or not published_at.endswith("Z"):
         return None
-    version = tag.removeprefix("v")
-    if (
-        release.get("draft")
-        or release.get("prerelease")
-        or not VERSION.fullmatch(version)
-        or "-" in version
-    ):
+    if release.draft or release.prerelease or not VERSION.fullmatch(version) or "-" in version:
         return None
     is_latest = version == latest_stable
     packages: list[PackageEntry] = []
     seen_names: set[str] = set()
-    for asset in assets:
-        if not isinstance(asset, dict):
-            continue
+    for asset in release.assets:
         pkg = _build_package(
             asset,
             version,
@@ -536,15 +541,15 @@ def _build_release_entry(
     if not packages:
         return None
     packages.sort(key=_release_sort_key)
-    raw_url = release.get("html_url")
+    html_url = release.html_url
     release_url = (
-        raw_url
-        if isinstance(raw_url, str) and is_valid_https_url(raw_url)
-        else f"https://github.com/talos-hq/clud/releases/tag/{tag}"
+        html_url
+        if html_url is not None and is_valid_https_url(html_url)
+        else f"https://github.com/talos-hq/clud/releases/tag/{release.tag}"
     )
     return ReleaseEntry(
         version=version,
-        tag=tag,
+        tag=release.tag,
         published_at=published_at,
         release_url=release_url,
         packages=tuple(packages),
@@ -552,21 +557,19 @@ def _build_release_entry(
 
 
 def releases_manifest_from_releases(
-    releases: Sequence[dict[str, JsonValue]],
+    releases: Sequence[GithubRelease],
     latest_stable: str,
-    fetch_bytes,
+    fetch_bytes: FetchBytes,
     *,
     same_origin_downloads: dict[str, str] | None = None,
-    verified_manifest: dict[str, JsonValue] | None = None,
-) -> dict[str, JsonValue]:
+    verified_packages: VerifiedPackages | None = None,
+) -> ReleasesManifestWire:
     """Build the full-package ``releases/manifest.json`` for stable releases."""
     downloads = same_origin_downloads or {}
-    cached = _verified_packages(verified_manifest)
+    cached = verified_packages or {}
     entries: list[ReleaseEntry] = []
     seen_versions: set[str] = set()
     for release in releases:
-        if not isinstance(release, dict):
-            continue
         entry = _build_release_entry(
             release,
             latest_stable=latest_stable,
@@ -581,7 +584,6 @@ def releases_manifest_from_releases(
     entries.sort(key=lambda item: version_key(item.version), reverse=True)
     if not any(item.version == latest_stable for item in entries):
         raise ValueError(f"latest-stable release {latest_stable} is absent from releases manifest")
-    releases_wire: list[JsonValue] = [entry.to_wire() for entry in entries]
     return {
         "kind": "ReleaseCatalog",
         "schema_version": 1,
@@ -589,25 +591,25 @@ def releases_manifest_from_releases(
         "online_url": RELEASES_MANIFEST_URL,
         "install_catalog_url": INSTALL_CATALOG_URL,
         "channels": {"latest-stable": latest_stable},
-        "releases": releases_wire,
+        "releases": [entry.to_wire() for entry in entries],
     }
 
 
 def write_releases_manifest(
     destination: Path,
-    releases: Sequence[dict[str, JsonValue]],
+    releases: Sequence[GithubRelease],
     latest_stable: str,
-    fetch_bytes,
+    fetch_bytes: FetchBytes,
     *,
     same_origin_downloads: dict[str, str] | None = None,
-    verified_manifest: dict[str, JsonValue] | None = None,
-) -> dict[str, JsonValue]:
+    verified_packages: VerifiedPackages | None = None,
+) -> ReleasesManifestWire:
     manifest = releases_manifest_from_releases(
         releases,
         latest_stable,
         fetch_bytes,
         same_origin_downloads=same_origin_downloads,
-        verified_manifest=verified_manifest,
+        verified_packages=verified_packages,
     )
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -687,15 +689,10 @@ def _render_history(releases: Sequence[ReleaseEntry], latest_version: str) -> st
     )
 
 
-def render_releases_page(manifest: dict[str, JsonValue]) -> str:
+def render_releases_page(manifest: ReleasesManifestWire) -> str:
     """Render the complete all-packages & historical releases HTML page."""
-    channels = manifest["channels"]
-    assert isinstance(channels, dict)
-    latest_version = channels["latest-stable"]
-    assert isinstance(latest_version, str)
-    raw_releases = manifest["releases"]
-    assert isinstance(raw_releases, list)
-    releases = [ReleaseEntry.from_wire(rel) for rel in raw_releases if isinstance(rel, dict)]
+    latest_version = manifest["channels"]["latest-stable"]
+    releases = [ReleaseEntry.from_wire(rel) for rel in manifest["releases"]]
     latest = next((rel for rel in releases if rel.version == latest_version), None)
     if latest is None:
         raise ValueError("latest-stable release is absent from releases manifest")

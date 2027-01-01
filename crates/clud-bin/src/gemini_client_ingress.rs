@@ -34,6 +34,7 @@
 //! * **`service_tier` is not forwarded**; clud's catalog does not carry a tier
 //!   per route and forwarding an unknown tier is a validation error upstream.
 
+use crate::openai_ingress::TurnRole;
 use crate::provider_catalog::EffortLevel;
 use serde_json::{json, Value};
 
@@ -309,9 +310,9 @@ fn build_messages(
 
     for content in contents {
         let role = match content.get("role").and_then(Value::as_str) {
-            Some("model") => "assistant",
-            Some("function") | Some("tool") => "user",
-            Some("user") | None | Some("") => "user",
+            Some("model") => TurnRole::Assistant,
+            Some("function") | Some("tool") => TurnRole::User,
+            Some("user") | None | Some("") => TurnRole::User,
             Some(other) => {
                 return Err(GeminiClientIngressError::UnsupportedPart(format!(
                     "content role {other}"
@@ -370,7 +371,7 @@ fn build_messages(
         }
 
         let merged = match messages.last_mut() {
-            Some(last) if last.get("role").and_then(Value::as_str) == Some(role) => last,
+            Some(last) if last.get("role") == Some(&json!(role)) => last,
             _ => {
                 messages.push(json!({ "role": role, "content": [] }));
                 messages.last_mut().expect("a message was just pushed")
@@ -411,11 +412,11 @@ fn next_generated_tool_id(counter: &mut u64) -> String {
 
 fn tool_use_block(
     call: &Value,
-    role: &str,
+    role: TurnRole,
     pending_tool_ids: &mut Vec<String>,
     counter: &mut u64,
 ) -> Result<Value, GeminiClientIngressError> {
-    if role != "assistant" {
+    if role != TurnRole::Assistant {
         return Err(GeminiClientIngressError::UnsupportedPart(
             "functionCall in a user turn".to_string(),
         ));
@@ -479,7 +480,7 @@ fn mime_type(value: &Value) -> Option<&str> {
         .find(|mime| !mime.is_empty())
 }
 
-fn inline_data_block(inline: &Value, role: &str) -> Result<Value, GeminiClientIngressError> {
+fn inline_data_block(inline: &Value, role: TurnRole) -> Result<Value, GeminiClientIngressError> {
     let mime = mime_type(inline).unwrap_or_default();
     let data = inline
         .get("data")
@@ -503,7 +504,7 @@ fn inline_data_block(inline: &Value, role: &str) -> Result<Value, GeminiClientIn
             "source": { "type": "base64", "media_type": mime, "data": data },
         }));
     }
-    if role == "assistant" {
+    if role == TurnRole::Assistant {
         // A model turn cannot be silently shortened; the placeholder keeps the
         // transcript shape without claiming Claude can read the media.
         return Ok(text_block(&format!(

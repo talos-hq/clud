@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.message import Message
@@ -72,7 +73,10 @@ class FakeGitHub:
         self.open_issues = list(open_issues or [])
         self.calls: list[_ApiCall] = []
 
-    def __call__(self, path: str, *, method: str = "GET", body: dict | None = None):
+    def __call__(self, path: str, *, method: str = "GET", body: dict | None = None) -> bytes:
+        return json.dumps(self._reply(path, method, body)).encode()
+
+    def _reply(self, path: str, method: str, body: dict | None):
         self.calls.append(_ApiCall(method, path, body))
         if path == "releases/latest":
             if not self.latest_tag:
@@ -102,6 +106,16 @@ class FakeGitHub:
             self.open_issues.clear()
             return {"state": body["state"]}
         raise AssertionError(f"unexpected call: {method} {path}")
+
+
+def test_github_payload_decoding() -> None:
+    commit = {"commit": {"committer": {"date": ""}, "author": {"date": "2026-12-01T00:00:00Z"}}}
+    assert release_drift.parse_commit_date(json.dumps([commit]).encode()) == "2026-12-01T00:00:00Z"
+    assert release_drift.parse_commit_date(b"[]") == ""
+    assert release_drift.parse_stable_tag(b'{"tag_name": "v1", "prerelease": true}') is None
+    assert release_drift.parse_stable_tag(b'{"tag_name": "v1"}') == "v1"
+    rows = [{"number": 1, "pull_request": {}}, {"number": 2}]
+    assert release_drift.parse_open_issues(json.dumps(rows).encode()) == [2]
 
 
 def test_reconcile_opens_updates_and_closes_single_pinned_issue(

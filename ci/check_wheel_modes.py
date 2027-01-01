@@ -19,6 +19,9 @@ import sys
 import zipfile
 from pathlib import Path
 
+#: Wheel data directory that pip installs onto PATH.
+SCRIPTS_DIR = "scripts"
+
 
 def _is_windows_wheel(wheel: Path) -> bool:
     platform_tag = wheel.stem.rsplit("-", 1)[-1].lower()
@@ -33,7 +36,7 @@ def check_wheel(wheel: Path) -> list[str]:
     with zipfile.ZipFile(wheel) as archive:
         for info in archive.infolist():
             parts = info.filename.split("/")
-            if len(parts) < 3 or not parts[0].endswith(".data") or parts[1] != "scripts":
+            if len(parts) < 3 or not parts[0].endswith(".data") or parts[1] != SCRIPTS_DIR:
                 continue
             if info.is_dir():
                 continue

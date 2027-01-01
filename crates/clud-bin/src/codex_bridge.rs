@@ -277,7 +277,7 @@ impl UnifiedGatewayConfig {
             && self
                 .upstream_routing
                 .as_ref()
-                .is_some_and(|routing| routing.data_collection.as_deref() == Some("allow"));
+                .is_some_and(crate::route_plan::ProviderRouting::allows_training);
         crate::secret_redaction::policy::Policy::resolve(
             provider,
             model,
@@ -2575,9 +2575,9 @@ fn serve_images_stream(
     let mut writer = ChunkedImagesBody::new(stream, idle_timeout);
     let outcome = {
         let mut sink = |chunk: &[u8]| {
-            writer
-                .write_chunk(chunk)
-                .map_err(|_| UpstreamError::Transport("client went away"))
+            writer.write_chunk(chunk).map_err(|_| {
+                UpstreamError::Transport(crate::codex_upstream::TransportFailure::ClientWentAway)
+            })
         };
         client.images_stream(body, connection.shutdown, &mut sink)
     };
@@ -4807,7 +4807,12 @@ fn log_continuation_invariant(
         "downstream_status": 400,
         "conversation_scope": conversation_key.scope(),
         "input_count": failure.input_count,
-        "input_kinds": failure.input_kinds,
+        // Sorted by label, the order this log line has always had.
+        "input_kinds": failure
+            .input_kinds
+            .iter()
+            .map(|(kind, count)| (kind.label(), count))
+            .collect::<std::collections::BTreeMap<_, _>>(),
         "function_call_count": failure.function_call_count,
         "function_call_output_count": failure.function_call_output_count,
         "unmatched_call_count": failure.unmatched_call_count,
@@ -5311,7 +5316,7 @@ fn record_retry(
 
 fn record_compact_recovery_failed(
     trace: &RequestTrace,
-    conversation_scope: &'static str,
+    conversation_scope: crate::codex_history::ConversationScope,
     error: &PipelineError,
 ) {
     let Some(log) = &trace.log else {
@@ -5338,7 +5343,7 @@ fn record_compact_recovery_failed(
 
 fn record_context_recovery(
     trace: &RequestTrace,
-    conversation_scope: &'static str,
+    conversation_scope: crate::codex_history::ConversationScope,
     report: crate::codex_pipeline::ContextRecoveryReport,
 ) {
     let Some(log) = &trace.log else {
@@ -5346,7 +5351,7 @@ fn record_context_recovery(
     };
     let event = serde_json::json!(diagnostics::Record {
         ts_ms: unix_ms(),
-        kind: "context_recovery",
+        kind: diagnostics::RecordKind::ContextRecovery,
         event: diagnostics::Event::ContextRecovery {
             trace: trace.fields(),
             conversation_scope: conversation_scope.to_string(),
@@ -5384,25 +5389,25 @@ fn add_failure_fields(event: &mut serde_json::Value, failure: &UpstreamFailure) 
     fields.insert("detail".into(), failure.detail().into());
 }
 
-fn upstream_error_kind(error: &UpstreamError) -> &'static str {
+fn upstream_error_kind(error: &UpstreamError) -> diagnostics::RecordKind {
     match error {
-        UpstreamError::Credentials(_) => "credentials",
-        UpstreamError::Transport(_) => "transport",
-        UpstreamError::CompactMalformed => "compact_malformed",
-        UpstreamError::Status(_) => "status",
-        UpstreamError::Timeout => "timeout",
-        UpstreamError::TooLarge => "too_large",
-        UpstreamError::Cancelled => "cancelled",
-        UpstreamError::Downstream(_) => "downstream",
+        UpstreamError::Credentials(_) => diagnostics::RecordKind::Credentials,
+        UpstreamError::Transport(_) => diagnostics::RecordKind::Transport,
+        UpstreamError::CompactMalformed => diagnostics::RecordKind::CompactMalformed,
+        UpstreamError::Status(_) => diagnostics::RecordKind::Status,
+        UpstreamError::Timeout => diagnostics::RecordKind::Timeout,
+        UpstreamError::TooLarge => diagnostics::RecordKind::TooLarge,
+        UpstreamError::Cancelled => diagnostics::RecordKind::Cancelled,
+        UpstreamError::Downstream(_) => diagnostics::RecordKind::Downstream,
     }
 }
 
-fn pipeline_error_kind(error: &PipelineError) -> &'static str {
+fn pipeline_error_kind(error: &PipelineError) -> diagnostics::RecordKind {
     match error {
-        PipelineError::Translate(_) => "translate",
-        PipelineError::Compaction(_) => "compaction",
-        PipelineError::ContinuationInvariant(_) => "continuation_invariant",
-        PipelineError::Provider(_) => "provider_in_band",
+        PipelineError::Translate(_) => diagnostics::RecordKind::Translate,
+        PipelineError::Compaction(_) => diagnostics::RecordKind::Compaction,
+        PipelineError::ContinuationInvariant(_) => diagnostics::RecordKind::ContinuationInvariant,
+        PipelineError::Provider(_) => diagnostics::RecordKind::ProviderInBand,
         PipelineError::Upstream(error) => upstream_error_kind(error),
     }
 }

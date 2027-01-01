@@ -29,6 +29,7 @@ use serde::Deserialize;
 
 use crate::board_subagent::subagent_board_id;
 use crate::daemon::{read_api_info, resolve_board_state_dir, ApiClient};
+use crate::hook_event::HookEvent;
 
 use super::HookPayloadView;
 
@@ -189,8 +190,11 @@ fn claim_from_state_dir(
 /// Check for and atomically claim unread direct board messages on `PostToolUse`
 /// / `PostToolUseFailure`. Returns `None` (zero stdout) when opted out, empty,
 /// or on any error.
-pub(super) fn check_and_claim(event: &str, payload: &HookPayloadView) -> Option<String> {
-    if !matches!(event, "PostToolUse" | "PostToolUseFailure") {
+pub(super) fn check_and_claim(event: &HookEvent, payload: &HookPayloadView) -> Option<String> {
+    if !matches!(
+        event,
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure
+    ) {
         return None;
     }
     if !is_enabled() {

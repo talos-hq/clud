@@ -113,7 +113,7 @@ impl Session {
             let count = self
                 .counts
                 .kinds
-                .entry(matched.kind.to_string())
+                .entry(matched.kind.label().to_string())
                 .or_default();
             *count = count.saturating_add(1);
             consumed = matched.end;

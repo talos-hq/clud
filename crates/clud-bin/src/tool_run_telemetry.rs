@@ -1,5 +1,14 @@
 use super::*;
 
+crate::wire_enum::wire_enum! {
+    /// Which end of a tool call an event reports. A daemon of another version
+    /// may receive one it does not know, and ignores it.
+    pub enum ToolEventKind {
+        Start = "start",
+        Finish = "finish",
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ToolTelemetry {
     server: Option<String>,
@@ -11,7 +20,7 @@ pub(super) struct ToolTelemetry {
 
 #[derive(Debug, Serialize)]
 struct ToolTelemetryEvent<'a> {
-    event: &'a str,
+    event: ToolEventKind,
     id: &'a str,
     name: &'a str,
     start_time_ms: u64,
@@ -56,7 +65,7 @@ impl ToolTelemetry {
         let start_time_ms = self.start_time_ms;
         thread::spawn(move || {
             let event = ToolTelemetryEvent {
-                event: "start",
+                event: ToolEventKind::Start,
                 id: &id,
                 name: &name,
                 start_time_ms,
@@ -77,7 +86,7 @@ impl ToolTelemetry {
         };
         let stderr_tail = if exit_code == 0 { None } else { stderr_tail };
         let event = ToolTelemetryEvent {
-            event: "finish",
+            event: ToolEventKind::Finish,
             id: &self.id,
             name: &self.name,
             start_time_ms: self.start_time_ms,

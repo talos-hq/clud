@@ -14,15 +14,16 @@ from installer.catalog import (
     fetch,
     fetch_first,
 )
+from installer.wire import CatalogWire, parse_catalog, parse_github_release_document
 
 
-def build(tag: str, destination: Path) -> dict:
+def build(tag: str, destination: Path) -> CatalogWire:
     if not tag or "/" in tag or "\\" in tag:
         raise ValueError("invalid release tag")
-    release = json.loads(fetch(f"{REPO_API}/tags/{quote(tag, safe='')}"))
-    if release.get("tag_name") != tag:
+    release = parse_github_release_document(fetch(f"{REPO_API}/tags/{quote(tag, safe='')}"))
+    if release.tag != tag:
         raise ValueError("release API returned a different tag")
-    stable_catalog = json.loads(fetch_first(INSTALL_CATALOG_URLS))
+    stable_catalog = parse_catalog(fetch_first(INSTALL_CATALOG_URLS))
     catalog = candidate_catalog_from_release(release, stable_catalog)
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
@@ -35,7 +36,8 @@ def main() -> None:
     parser.add_argument("destination", type=Path)
     args = parser.parse_args()
     catalog = build(args.tag, args.destination)
-    print(f"candidate={catalog['channels']['candidate']} stable={catalog['channels']['latest-stable']}")
+    channels = catalog["channels"]
+    print(f"candidate={channels.get('candidate')} stable={channels['latest-stable']}")
 
 
 if __name__ == "__main__":

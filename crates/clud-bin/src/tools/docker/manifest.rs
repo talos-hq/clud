@@ -15,7 +15,8 @@ pub enum DockerRequest<'a> {
         filter_name: Option<&'a str>,
     },
     InspectFormat {
-        format: &'a str,
+        /// A Go template, passed to `--format` as is.
+        go_template: &'a str,
         ids: &'a [&'a str],
     },
     RmForce {
@@ -61,8 +62,8 @@ impl ToolManifest for DockerManifest {
                 }
                 inv
             }
-            DockerRequest::InspectFormat { format, ids } => inv
-                .push_args(["inspect", "--format", format])
+            DockerRequest::InspectFormat { go_template, ids } => inv
+                .push_args(["inspect", "--format", go_template])
                 .push_args(ids.iter().copied()),
             DockerRequest::RmForce { name } => inv.push_args(["rm", "--force", name]),
             DockerRequest::VolumeRm { names } => inv
@@ -99,7 +100,7 @@ mod tests {
         );
 
         let inspect = manifest.render(DockerRequest::InspectFormat {
-            format: "{{json .Mounts}}",
+            go_template: "{{json .Mounts}}",
             ids: &["abc", "def"],
         });
         assert_eq!(

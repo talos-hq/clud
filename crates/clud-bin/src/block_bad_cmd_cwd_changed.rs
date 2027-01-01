@@ -90,11 +90,7 @@ pub fn handle_cwd_changed(raw_payload: &str, parent: Option<&Path>) -> i32 {
     // now subject to. A block cannot be enforced (the cwd has already
     // changed), so it surfaces as a warning instead.
     if let Some(payload) = parse_payload_value(&value, &new_cwd) {
-        if let Some(denial) = declared_hook_denial(
-            crate::clud_hooks_compile::CWD_CHANGED_EVENT,
-            &payload,
-            raw_payload,
-        ) {
+        if let Some(denial) = declared_hook_denial(&HookEvent::CwdChanged, &payload, raw_payload) {
             for message in &denial.log_messages {
                 append_log(message);
             }

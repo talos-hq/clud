@@ -802,7 +802,7 @@ fn init_foreground_process(args: &args::Args) {
     // It explicitly does NOT attach a SIGINT / CTRL_C_EVENT handler — the
     // existing `ctrlc`-based path (`startup::install_ctrl_c_flag` below /
     // #372 forensic capture) remains the authoritative Ctrl-C handler.
-    crash_report::install_native("foreground");
+    crash_report::install_native(&crash_report::CrashRole::Foreground);
 
     // Issue #1964: no process-wide `UV_CACHE_DIR`. #408's pin belongs to
     // bundled tools only, which `clud tool` sets below; pinning every
@@ -1040,11 +1040,12 @@ fn resolve_do_target(args: &mut args::Args) {
         target: Some(target),
     }) = &args.command
     {
-        let kind = command::do_kind::classify(
-            target,
-            clud::env::EnvKey::CludDoKind.var().ok().as_deref(),
-            command::do_kind::query_sub_issues,
-        );
+        let kind =
+            command::do_kind::parse_override(clud::env::EnvKey::CludDoKind.var().ok().as_deref())
+                .map_err(|error| error.to_string())
+                .and_then(|kind| {
+                    command::do_kind::classify(target, kind, command::do_kind::query_sub_issues)
+                });
         match kind {
             Ok(kind) => {
                 args.do_meta = kind == command::do_kind::DoKind::Meta;
@@ -1570,11 +1571,8 @@ fn refuse_unproven_free_model(args: &args::Args, launch_target: backend::Resolve
     let source = args
         .resolved_model_selection
         .as_ref()
-        .and_then(|selection| selection.model_source)
-        .and_then(|source| serde_json::to_value(source).ok())
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| "unknown".to_string());
-    if let Some(notice) = clud::openrouter_free::price_notice(wire, &catalog, &source) {
+        .and_then(|selection| selection.model_source);
+    if let Some(notice) = clud::openrouter_free::price_notice(wire, &catalog, source) {
         eprintln!("{notice}");
     }
     // Free ids hit OpenRouter's caps mid-session, which Claude Code reports
@@ -2950,7 +2948,7 @@ fn run_antigravity_direct(
                 &token,
                 conv_id,
                 Some(&canonical),
-                Some("antigravity"),
+                Some(&clud::backend::HarnessName::Antigravity),
                 None,
             );
         }

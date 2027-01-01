@@ -103,7 +103,7 @@ fn register_board_card(record: &super::api_sessions::ApiSessionRecord, parent: O
                 .to_string_lossy()
                 .into_owned(),
         ),
-        kind: Some(record.backend.as_str().to_string()),
+        agent_type: Some(record.backend.as_str().to_string()),
         ..super::board::AgentUpdate::default()
     };
     if let Err(error) = super::board::register_agent(update) {
@@ -119,17 +119,27 @@ struct ErrorDto<'a> {
     code: &'a str,
     message: &'a str,
 }
+/// What the daemon did with a turn or interrupt request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ApiAck {
+    Started,
+    /// The idempotency key named a turn that already exists.
+    Replayed,
+    Interrupted,
+}
+
 #[derive(Serialize)]
 struct TurnResponse<'a> {
     session_id: &'a str,
     turn_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     generation: Option<u64>,
-    status: &'a str,
+    status: ApiAck,
 }
 #[derive(Serialize)]
 struct InterruptResponse {
-    status: &'static str,
+    status: ApiAck,
     forced: bool,
 }
 #[derive(Serialize)]
@@ -346,8 +356,8 @@ pub(super) fn turn_plan(
     let harness = record
         .resolved_settings
         .harness
-        .as_deref()
-        .and_then(HarnessSelection::from_settings_str)
+        .as_ref()
+        .and_then(|name| HarnessSelection::from_settings_str(name.wire()))
         .unwrap_or_else(|| HarnessSelection::for_backend(backend));
     let routing_mode = record
         .resolved_settings
@@ -565,7 +575,7 @@ pub(super) fn handle(
                     request,
                     200,
                     &serde_json::to_vec(&InterruptResponse {
-                        status: "interrupted",
+                        status: ApiAck::Interrupted,
                         forced,
                     })
                     .unwrap(),
@@ -614,7 +624,7 @@ pub(super) fn handle(
                             session_id: id,
                             turn_id: entry.turn_id.clone(),
                             generation: None,
-                            status: "replayed",
+                            status: ApiAck::Replayed,
                         })
                         .unwrap(),
                     );
@@ -645,7 +655,7 @@ pub(super) fn handle(
                         session_id: id,
                         turn_id,
                         generation: Some(generation),
-                        status: "started",
+                        status: ApiAck::Started,
                     })
                     .unwrap(),
                 ),
@@ -656,7 +666,7 @@ pub(super) fn handle(
                         session_id: id,
                         turn_id,
                         generation: None,
-                        status: "replayed",
+                        status: ApiAck::Replayed,
                     })
                     .unwrap(),
                 ),
@@ -715,6 +725,17 @@ mod tests {
             r#"{"backend":"claude","cwd":"/","origin":"bogus"}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn acks_keep_their_wire_text() {
+        for (ack, text) in [
+            (ApiAck::Started, "started"),
+            (ApiAck::Replayed, "replayed"),
+            (ApiAck::Interrupted, "interrupted"),
+        ] {
+            assert_eq!(serde_json::to_value(ack).unwrap(), text);
+        }
     }
 
     #[test]
@@ -882,7 +903,7 @@ mod tests {
                 .append_event(
                     &record.id,
                     None,
-                    "opaque".to_string(),
+                    "opaque".into(),
                     serde_json::json!({"cursor": cursor}),
                 )
                 .unwrap();

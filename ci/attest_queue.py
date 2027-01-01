@@ -33,17 +33,17 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 from urllib.request import Request, urlopen
 
 import tomllib
 
 from ci.cancel_superseded import queue_pr
-from ci.ci_types import JsonValue, StrMap
+from ci.ci_types import StrMap, parse_object
 
 QUEUE_POLICY = "ci-attestations-queue.toml"
 MODES = ("off", "shadow", "on")
@@ -56,7 +56,50 @@ SIGNATURE_QUERY = """query($owner:String!,$name:String!,$number:Int!,$head:GitOb
   }
 }"""
 
-GraphQL = Callable[[str, Mapping[str, JsonValue]], dict[str, JsonValue]]
+#: `SignatureState` GitHub reports for a commit signature it verified.
+_VALID_SIGNATURE = "VALID"
+
+
+class SignatureVariables(TypedDict):
+    owner: str
+    name: str
+    number: int
+    head: str
+
+
+class GraphQLRequest(TypedDict):
+    query: str
+    variables: SignatureVariables
+
+
+@dataclass(frozen=True)
+class SignatureReply:
+    """The facts `SIGNATURE_QUERY` returns about one PR head."""
+
+    failed: bool
+    head_oid: str | None
+    head_repository: str | None
+    verified: bool
+    signer: str
+
+
+GraphQL = Callable[[str, SignatureVariables], SignatureReply]
+
+
+def parse_signature_reply(text: str | bytes) -> SignatureReply:
+    reply = parse_object(json.loads(text))
+    repo = reply.child("data").child("repository")
+    pr = repo.child("pullRequest")
+    signature = repo.child("object").child("signature")
+    signer = signature.child("signer").text("login") or ""
+    return SignatureReply(
+        failed=bool(reply.members.get("errors")),
+        head_oid=pr.text("headRefOid"),
+        head_repository=pr.child("headRepository").text("nameWithOwner"),
+        verified=signature.members.get("isValid") is True
+        and signature.text("state") == _VALID_SIGNATURE,
+        signer=signer.lower(),
+    )
 
 
 class SkipMap(dict[str, bool]):
@@ -90,16 +133,16 @@ class QueuePolicy:
     mode: QueueMode
     signers: frozenset[str]
 
-    @classmethod
-    def parse(cls, text: str | None) -> QueuePolicy:
-        if text is None:
-            return cls(QueueMode.OFF, frozenset())
-        raw = tomllib.loads(text)
-        mode = QueueMode.from_wire(raw.get("forward", "off"))
-        signers = raw.get("signers", [])
-        if not isinstance(signers, list) or not all(isinstance(s, str) and s for s in signers):
-            raise ValueError(f"{QUEUE_POLICY}: signers must be a list of GitHub logins")
-        return cls(mode, frozenset(s.lower() for s in signers))
+
+def parse_queue_policy(text: str | None) -> QueuePolicy:
+    if text is None:
+        return QueuePolicy(QueueMode.OFF, frozenset())
+    raw = tomllib.loads(text)
+    mode = QueueMode.from_wire(raw.get("forward", "off"))
+    signers = raw.get("signers", [])
+    if not isinstance(signers, list) or not all(isinstance(s, str) and s for s in signers):
+        raise ValueError(f"{QUEUE_POLICY}: signers must be a list of GitHub logins")
+    return QueuePolicy(mode, frozenset(s.lower() for s in signers))
 
 
 @dataclass(frozen=True)
@@ -114,19 +157,16 @@ class Decision:
     def reason(self) -> str:
         return self.detail
 
+    def live_skips(self) -> SkipMap:
+        """Every policy job by short name; only `on` may skip one."""
+        live = self.mode is QueueMode.ON
+        return SkipMap({job.split(":", 1)[1]: live and skip for job, skip in self.skips.items()})
+
     def outputs(self) -> StrMap:
         """`skip_<job>` for every policy job; only `on` may say true."""
-        live = self.mode is QueueMode.ON
         return StrMap(
-            {
-                "skip_" + job.split(":", 1)[1]: "true" if live and skip else "false"
-                for job, skip in self.skips.items()
-            }
+            {f"skip_{job}": "true" if skip else "false" for job, skip in self.live_skips().items()}
         )
-
-
-def _as_dict(value: JsonValue) -> dict[str, JsonValue]:
-    return value if isinstance(value, dict) else {}
 
 
 def signer_problem(
@@ -134,21 +174,17 @@ def signer_problem(
 ) -> str | None:
     """None when `pr_head` is the live, same-repo head and an allowed signer signed it."""
     owner, name = repository.split("/", 1)
-    data = graphql(
+    reply = graphql(
         SIGNATURE_QUERY, {"owner": owner, "name": name, "number": number, "head": pr_head}
     )
-    if data.get("errors"):
+    if reply.failed:
         return "GitHub GraphQL lookup failed"
-    repo = _as_dict(_as_dict(data.get("data")).get("repository"))
-    pr = _as_dict(repo.get("pullRequest"))
-    if pr.get("headRefOid") != pr_head:
+    if reply.head_oid != pr_head:
         return f"PR #{number}'s live head is not the fetched {pr_head[:12]}"
-    if _as_dict(pr.get("headRepository")).get("nameWithOwner") != repository:
+    if reply.head_repository != repository:
         return "fork or unknown head repository"
-    signature = _as_dict(_as_dict(repo.get("object")).get("signature"))
-    raw_login = _as_dict(signature.get("signer")).get("login")
-    login = raw_login.lower() if isinstance(raw_login, str) else ""
-    if signature.get("isValid") is not True or signature.get("state") != "VALID" or not login:
+    login = reply.signer
+    if not reply.verified or not login:
         return "PR head has no GitHub-verified signature"
     if login not in signers:
         return f"signer {login} is not in the base's {QUEUE_POLICY} signers"
@@ -200,10 +236,11 @@ def open_repo(root: str) -> Any:
     return Repo(root=Path(top), surfaces=(*DEFAULT_SURFACES, QUEUE_POLICY))
 
 
-def github_graphql(query: str, variables: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+def github_graphql(query: str, variables: SignatureVariables) -> SignatureReply:
+    body: GraphQLRequest = {"query": query, "variables": variables}
     request = Request(
         "https://api.github.com/graphql",
-        data=json.dumps({"query": query, "variables": dict(variables)}).encode(),
+        data=json.dumps(body).encode(),
         method="POST",
         headers={
             "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
@@ -211,12 +248,12 @@ def github_graphql(query: str, variables: Mapping[str, JsonValue]) -> dict[str, 
         },
     )
     with urlopen(request, timeout=30) as response:
-        return json.loads(response.read())
+        return parse_signature_reply(response.read())
 
 
 def _report(decision: Decision, github_output: bool) -> None:
-    for key, value in decision.outputs().items():
-        print(f"{'skip' if value == 'true' else 'run '} {key[5:]}")
+    for job, skip in decision.live_skips().items():
+        print(f"{'skip' if skip else 'run '} {job}")
     print(f"forwarding {decision.mode.to_wire()}: {decision.reason}")
     path = os.environ.get("GITHUB_OUTPUT")
     if github_output and path:
@@ -234,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--github-output", action="store_true")
     args = parser.parse_args(argv)
     repo = open_repo(args.root)
-    policy = QueuePolicy.parse(repo.git.show(args.base, QUEUE_POLICY))
+    policy = parse_queue_policy(repo.git.show(args.base, QUEUE_POLICY))
     if policy.mode is QueueMode.OFF:
         print(f"forwarding off ({QUEUE_POLICY} at the base); the queue runs every lane")
         return 0

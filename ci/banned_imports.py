@@ -260,6 +260,7 @@ def scan_platform_tree_kills(path: Path) -> list[TreeKillViolation]:
 #: component verbatim, so a leading dot is part of the name -- `extern-repos`
 #: does not match `.extern-repos`, and an entry that never matches is an
 #: exclusion that silently does nothing.
+# stringly-ok: directory names on disk, an open vocabulary
 EXCLUDED_PYTHON_PARTS = frozenset(
     {
         ".git",
@@ -289,14 +290,17 @@ def iter_python_files() -> list[Path]:
     return sorted(paths)
 
 
+_RAW_PROCESS_MODULE = "subprocess"
+
+
 def _subprocess_use_line(node: ast.AST) -> int | None:
     """The line where this node imports or uses `subprocess`, else None."""
     if isinstance(node, ast.Import):
-        found = any(alias.name == "subprocess" for alias in node.names)
+        found = any(alias.name == _RAW_PROCESS_MODULE for alias in node.names)
     elif isinstance(node, ast.ImportFrom):
-        found = node.module == "subprocess"
+        found = node.module == _RAW_PROCESS_MODULE
     elif isinstance(node, ast.Attribute):
-        found = isinstance(node.value, ast.Name) and node.value.id == "subprocess"
+        found = isinstance(node.value, ast.Name) and node.value.id == _RAW_PROCESS_MODULE
     else:
         return None
     return node.lineno if found else None
@@ -306,7 +310,7 @@ def scan_python_file(path: Path) -> list[ImportViolation]:
     """Reject Python's raw subprocess module in product tooling."""
     try:
         content = path.read_text(encoding="utf-8")
-        if "subprocess" not in content:
+        if _RAW_PROCESS_MODULE not in content:
             return []
         tree = ast.parse(content, filename=str(path))
     except (OSError, UnicodeDecodeError, SyntaxError):

@@ -1525,3 +1525,10 @@ fn context_length_exceeded_client_message_matches_anthropic_prompt_too_long_cont
     );
     assert!(!msg.contains(secret), "{msg}");
 }
+
+#[test]
+fn search_wire_sets_keep_unknown_text() {
+    crate::wire_enum::assert_wire_round_trip(AnnotationKind::known());
+    crate::wire_enum::assert_wire_round_trip(SearchItemKind::known());
+    crate::wire_enum::assert_wire_round_trip(SearchStatus::known());
+}

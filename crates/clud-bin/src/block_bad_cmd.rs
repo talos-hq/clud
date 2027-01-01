@@ -4,6 +4,9 @@
 //! (argv[0] dispatch, #1551; formerly `clud-block-bad-cmd`) so hook
 //! fires do not launch Python or uv.
 
+use crate::backend::HarnessName;
+use crate::hook_event::{HookEvent, PermissionDecision};
+use crate::loop_plan_mode::PermissionMode;
 use crate::repo_clud_config::{
     compile_match_pattern, ArgumentMatcher, BadCommandRule, BadPipelineRule, CommandMatcher,
     MatchMode, MatchPattern, RuleSource,
@@ -138,6 +141,13 @@ pub struct HookPayloadView {
     pub transcript_path: Option<PathBuf>,
 }
 
+impl HookPayloadView {
+    /// The `/grind` role that made this call, when it was a capped one.
+    fn grind_role(&self) -> Option<GrindRole> {
+        GrindRole::from_agent_type(self.agent_type.as_deref()?)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow,
@@ -161,13 +171,25 @@ fn rm_identity_denial_log_line(tool_name: &str, reason: &str) -> String {
 /// unit test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitPathCapture {
-    pub kind: &'static str,
+    pub kind: GitPathCaptureKind,
     pub path: PathBuf,
     pub origin_cwd: PathBuf,
 }
 
-pub const GIT_CLONE_CAPTURE_KIND: &str = "git-clone";
-pub const GIT_WORKTREE_ADD_CAPTURE_KIND: &str = "git-worktree-add";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitPathCaptureKind {
+    Clone,
+    WorktreeAdd,
+}
+
+impl std::fmt::Display for GitPathCaptureKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Clone => "git-clone",
+            Self::WorktreeAdd => "git-worktree-add",
+        })
+    }
+}
 
 /// `git clone` destinations outside a repo's `.extern-repos/` are denied
 /// by default; this is the rule id an agent sets via
@@ -298,7 +320,7 @@ pub enum HookFormat {
 /// roles, and only one of them should run the repo's declared hooks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookInvocation {
-    pub event: String,
+    pub event: HookEvent,
     /// `--event` was passed, so this is one of the lines clud compiled into
     /// the frontend rather than a hand-installed guard.
     pub explicit: bool,
@@ -314,16 +336,16 @@ pub struct HookInvocation {
 /// the other events (#967 Phase 2).
 pub fn hook_event_from_args<I: IntoIterator<Item = String>>(args: I) -> HookInvocation {
     let mut args = args.into_iter();
-    let mut event: Option<String> = None;
+    let mut event: Option<HookEvent> = None;
     let mut format = HookFormat::Auto;
     while let Some(argument) = args.next() {
         if let Some(value) = argument.strip_prefix("--event=") {
             if !value.is_empty() {
-                event = Some(value.to_string());
+                event = Some(HookEvent::from(value));
             }
         } else if argument == "--event" {
             if let Some(value) = args.next().filter(|value| !value.is_empty()) {
-                event = Some(value);
+                event = Some(HookEvent::from(value));
             }
         } else if let Some(value) = argument.strip_prefix("--format=") {
             format = parse_hook_format(value);
@@ -340,7 +362,7 @@ pub fn hook_event_from_args<I: IntoIterator<Item = String>>(args: I) -> HookInvo
             format,
         },
         None => HookInvocation {
-            event: PRE_TOOL_USE_EVENT.to_string(),
+            event: HookEvent::PreToolUse,
             explicit: false,
             format,
         },
@@ -405,7 +427,7 @@ fn emit_hook_raw_stdout(text: &str) {
 /// pipeline without touching process stdin/stdout. Used by unit tests.
 pub fn evaluate_antigravity_hook_payload(event: &str, raw_stdin: &str) -> Value {
     let invocation = HookInvocation {
-        event: event.to_string(),
+        event: HookEvent::from(event),
         explicit: true,
         format: HookFormat::Antigravity,
     };
@@ -415,7 +437,7 @@ pub fn evaluate_antigravity_hook_payload(event: &str, raw_stdin: &str) -> Value 
         incomplete: None,
     };
     let (captured, code) = run_with_captured_stdout(&invocation, Some(stdin));
-    crate::antigravity_cli::hooks::translate_hook_output(event, captured.as_ref(), code)
+    crate::antigravity_cli::hooks::translate_hook_output(&invocation.event, captured.as_ref(), code)
 }
 
 fn run_with_captured_stdout_raw(
@@ -485,9 +507,6 @@ fn push_gate_reason(
     }
 }
 
-/// The event a bare invocation serves.
-pub const PRE_TOOL_USE_EVENT: &str = "PreToolUse";
-
 pub fn run_for_event(invocation: &HookInvocation) -> i32 {
     if invocation.format == HookFormat::Antigravity {
         let (captured, code) = run_with_captured_stdout(invocation, None);
@@ -501,8 +520,11 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
     }
     if invocation.format == HookFormat::Auto
         && matches!(
-            invocation.event.as_str(),
-            PRE_TOOL_USE_EVENT | "PostToolUse" | "PostToolUseFailure" | "Stop"
+            invocation.event,
+            HookEvent::PreToolUse
+                | HookEvent::PostToolUse
+                | HookEvent::PostToolUseFailure
+                | HookEvent::Stop
         )
     {
         let stdin = read_stdin_bounded();
@@ -520,7 +542,7 @@ pub fn run_for_event(invocation: &HookInvocation) -> i32 {
             println!("{translated}");
             return 0;
         }
-        if invocation.event == PRE_TOOL_USE_EVENT {
+        if invocation.event == HookEvent::PreToolUse {
             return run_pretool_with_dedup(invocation, stdin, parsed.as_ref());
         }
         return run_for_event_inner(invocation, Some(stdin));
@@ -631,22 +653,19 @@ fn sanitize_codex_pretool_stdout_checked(mut value: Value) -> (Option<Value>, bo
     else {
         return (Some(value), false);
     };
-    let decision = specific
-        .get("permissionDecision")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let decision = PermissionDecision::read(specific.get("permissionDecision"));
     let has_updated_input = specific.get("updatedInput").is_some();
     let mut escalated_deny = false;
-    match decision.as_deref() {
-        Some("allow") if !has_updated_input => {
+    match decision {
+        Some(PermissionDecision::Allow) if !has_updated_input => {
             specific.remove("permissionDecision");
             specific.remove("permissionDecisionReason");
         }
-        Some("ask") => {
+        Some(PermissionDecision::Ask) => {
             // Codex rejects `permissionDecision: "ask"` (with or without
             // `updatedInput`). Fail closed as `deny` rather than stripping to
             // a silent allow.
-            specific.insert("permissionDecision".into(), Value::String("deny".into()));
+            specific.insert("permissionDecision".into(), json!(PermissionDecision::Deny));
             specific.remove("updatedInput");
             if !specific.contains_key("permissionDecisionReason") {
                 specific.insert(
@@ -659,7 +678,7 @@ fn sanitize_codex_pretool_stdout_checked(mut value: Value) -> (Option<Value>, bo
             }
             escalated_deny = true;
         }
-        _ => {}
+        Some(PermissionDecision::Allow | PermissionDecision::Deny) | None => {}
     }
     let has_useful_field = specific.keys().any(|key| key != "hookEventName");
     if has_useful_field {
@@ -689,13 +708,13 @@ pub(super) fn shell_command_from_input(tool_input: Option<&Value>) -> Option<&st
     reason = "complexity ratchet baseline (zackees/ci.yml#229); split this function"
 )]
 fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<StdinRead>) -> i32 {
-    let event = invocation.event.as_str();
+    let event = &invocation.event;
 
     // The CwdChanged backstop speaks its own protocol: the payload describes
     // a session-cwd move, not a tool call, and the handler always exits 0
     // (the harness gives this event no decision control). None of the
     // PreToolUse machinery below — gate, payload shape, Tier A — applies.
-    if event == crate::clud_hooks_compile::CWD_CHANGED_EVENT {
+    if *event == HookEvent::CwdChanged {
         let stdin = preloaded_stdin.unwrap_or_else(read_stdin_bounded);
         for message in &stdin.log_messages {
             append_log(message);
@@ -709,18 +728,18 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     // #1962/#1971: Claude Code's worktrees, built under `~/.clud/worktrees`
     // instead of `.claude/worktrees/`. Placement, not policy, so it runs
     // ahead of every switch below; these events speak their own protocol.
-    if event == crate::claude_worktree_hook::WORKTREE_CREATE_EVENT {
+    if *event == HookEvent::WorktreeCreate {
         return crate::claude_worktree_hook::run_create(&read_stdin_bounded().text);
     }
-    if event == crate::claude_worktree_hook::WORKTREE_REMOVE_EVENT {
+    if *event == HookEvent::WorktreeRemove {
         return crate::claude_worktree_hook::run_remove(&read_stdin_bounded().text);
     }
     // Board identity and worktree lease lifecycle for Claude Code subagents;
     // context/bookkeeping only, never a denial.
-    if event == crate::board_subagent::SUBAGENT_START_EVENT {
+    if *event == HookEvent::SubagentStart {
         return crate::board_subagent::run(&read_stdin_bounded().text);
     }
-    if event == crate::board_subagent::SUBAGENT_STOP_EVENT {
+    if *event == HookEvent::SubagentStop {
         return crate::board_subagent::run_stop(&read_stdin_bounded().text);
     }
 
@@ -729,15 +748,13 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     // tool-call machinery below; a repo that declares its own
     // UserPromptSubmit / PreInvocation hooks shares this (deduplicated) line
     // and still gets them run.
-    if event == crate::worktree_consent::USER_PROMPT_SUBMIT_EVENT
-        || event == crate::antigravity_cli::hooks::PRE_INVOCATION_EVENT
-    {
+    if *event == HookEvent::UserPromptSubmit || *event == HookEvent::PreInvocation {
         let stdin = preloaded_stdin.unwrap_or_else(read_stdin_bounded);
         let _ = crate::worktree_consent::handle_prompt(&stdin.text);
         crate::loop_plan_mode::observe(event, &stdin.text);
         crate::board_hooks::observe(event, &stdin.text);
         crate::resurrect::observe_hook(event, &stdin.text);
-        if event == crate::worktree_consent::USER_PROMPT_SUBMIT_EVENT {
+        if *event == HookEvent::UserPromptSubmit {
             block_bad_cmd_stall_hint::reset_from_raw(&stdin.text);
         }
         if serves_declared_hooks(invocation) {
@@ -768,7 +785,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     // usual fail-open posture is inverted here.
     let gate_enforced = !owner_bypass
         && !crate::runner::unsafe_mode_enabled()
-        && event == PRE_TOOL_USE_EVENT
+        && *event == HookEvent::PreToolUse
         && block_bad_cmd_gate::gate_mode() == block_bad_cmd_gate::GateMode::Enforce;
 
     let stdin = preloaded_stdin.unwrap_or_else(read_stdin_bounded);
@@ -779,7 +796,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     crate::board_hooks::observe(event, &stdin.text);
     // #3286: keep per-terminal resurrect token bindings aligned with live conversation IDs.
     crate::resurrect::observe_hook(event, &stdin.text);
-    if event == "SessionEnd" {
+    if *event == HookEvent::SessionEnd {
         block_bad_cmd_stall_hint::cleanup_from_raw(&stdin.text);
     }
     for message in &stdin.log_messages {
@@ -843,7 +860,10 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     block_bad_cmd_grind_gate::observe(event, raw_payload, &payload);
     // #2122/#2955: PostToolUse / PostToolUseFailure never enter PreToolUse
     // command policy, rewrites, or denies — handle them in one dedicated path.
-    if matches!(event, "PostToolUse" | "PostToolUseFailure") {
+    if matches!(
+        event,
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure
+    ) {
         block_bad_cmd_verify_ratio::record_finish(raw_payload, payload.session_id.as_deref());
         return run_post_tool_use(
             invocation,
@@ -863,7 +883,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
 
     // Settings authority is an exact native user decision, never a session
     // bypass flag or agent-supplied claim. This protects file tools too.
-    if event == PRE_TOOL_USE_EVENT {
+    if *event == HookEvent::PreToolUse {
         if let Some(reason) = block_bad_cmd_rm_override::reason_for_payload(&payload) {
             append_log(&format!("RM-OVERRIDE-BLOCKED: {reason}"));
             emit_hook_stdout(deny_json(&reason));
@@ -876,7 +896,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         append_log(&format!(
             "{ALLOW_ALL_CMDS_ENV}=1: command policy bypassed, settings authority retained"
         ));
-        if event == PRE_TOOL_USE_EVENT {
+        if *event == HookEvent::PreToolUse {
             if let Some(note) = block_bad_cmd_stomp::advisory_note(raw_payload, &payload) {
                 let output = block_bad_cmd_verify_ratio::context_json(&note);
                 emit_hook_stdout(with_hook_notice(output, event, &payload));
@@ -891,7 +911,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
                 return code;
             }
         }
-        if event == PRE_TOOL_USE_EVENT {
+        if *event == HookEvent::PreToolUse {
             capture_git_paths_without_policy(&payload);
             if let Some(note) = block_bad_cmd_stomp::advisory_note(raw_payload, &payload) {
                 let output = block_bad_cmd_verify_ratio::context_json(&note);
@@ -911,16 +931,11 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     // `CLUD_ALLOW_ALL_CMDS=1` (as `export …` or a `VAR=… cmd` prefix) skips
     // the checks for that call. Capped `/grind` roles cannot use it, or any
     // worker could lift its own caps by typing it.
-    if command_opts_out(&payload.command)
-        && !payload
-            .agent_type
-            .as_deref()
-            .is_some_and(block_bad_cmd_grind_caps::is_grind_role)
-    {
+    if command_opts_out(&payload.command) && payload.grind_role().is_none() {
         append_log(&format!(
             "{ALLOW_ALL_CMDS_ENV}=1 in command: all command checks bypassed"
         ));
-        if event == PRE_TOOL_USE_EVENT {
+        if *event == HookEvent::PreToolUse {
             if let Some(note) = block_bad_cmd_stomp::advisory_note(raw_payload, &payload) {
                 let output = block_bad_cmd_verify_ratio::context_json(&note);
                 emit_hook_stdout(with_hook_notice(output, event, &payload));
@@ -934,7 +949,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     // one read-only query repeated across gaps — and says so once, without
     // denying it. Fails open on any state error; see the module docs.
     let mut poll_note: Option<String> = None;
-    if event == PRE_TOOL_USE_EVENT {
+    if *event == HookEvent::PreToolUse {
         if block_bad_cmd_repeat::opts_out(&payload.command) {
             append_log(&format!(
                 "REPEAT-GUARD-OVERRIDE: {} in command: repeat guard bypassed for tool_name={:?}",
@@ -972,7 +987,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     // throws an uncaught `Script error:` aborting the JS `exec` batch), these
     // emit non-blocking `additionalContext` advisories unless
     // `CLUD_CODEX_STRICT_HYGIENE=1` is set.
-    let hygiene_note = if event == PRE_TOOL_USE_EVENT {
+    let hygiene_note = if *event == HookEvent::PreToolUse {
         let advisory_only = codex_advisory_hygiene(raw_payload, &payload.tool_name);
         match evaluate_hygiene_guards(&payload, raw_payload, advisory_only) {
             Ok(note) => note,
@@ -1003,7 +1018,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
 
     // #1949: on a non-Claude route, refuse a `/loop` stop before the loop
     // ever scheduled a second round. Refused once; a repeated stop passes.
-    if event == PRE_TOOL_USE_EVENT {
+    if *event == HookEvent::PreToolUse {
         if payload.tool_name == "EnterPlanMode" {
             if let Some(reason) = crate::loop_plan_mode::refusal(payload.session_id.as_deref()) {
                 emit_hook_stdout(deny_json(reason));
@@ -1029,7 +1044,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     // The `grind-*` agent types belong to the `grind-run` workflow, which
     // starts them without an `Agent` call. An `Agent` call for one is the
     // model delegating to it from an ordinary prompt, so refuse it.
-    if event == PRE_TOOL_USE_EVENT {
+    if *event == HookEvent::PreToolUse {
         if let Some(reason) = block_bad_cmd_grind_caps::agent_spawn_reason(
             &payload.tool_name,
             payload.tool_input.as_ref(),
@@ -1047,7 +1062,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
 
     // #1962/#1971: nothing may create `.claude/worktrees/` or a new entry in
     // it; Claude Code's own worktrees are relocated by the WorktreeCreate hook.
-    if event == PRE_TOOL_USE_EVENT {
+    if *event == HookEvent::PreToolUse {
         if let Some(reason) = block_bad_cmd_claude_worktrees::reason(
             &payload.tool_name,
             payload.tool_input.as_ref(),
@@ -1064,7 +1079,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
 
     // #1984: `EnterWorktree` and worktree-isolated agents need the user's
     // consent; Bash `git worktree add` is checked after the command parse.
-    if event == PRE_TOOL_USE_EVENT
+    if *event == HookEvent::PreToolUse
         && crate::worktree_consent::tool_creates_worktree(
             &payload.tool_name,
             payload.tool_input.as_ref(),
@@ -1078,7 +1093,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         }
     }
 
-    if event == PRE_TOOL_USE_EVENT {
+    if *event == HookEvent::PreToolUse {
         if let Some(code) = grind_pretool_denial(&payload) {
             return code;
         }
@@ -1087,7 +1102,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     // #1301: a review that diffs against a stale `@{upstream}` (after a rebase)
     // reads the whole rebase delta. Any caller, not only grind roles: the
     // built-in `/code-review` hardcodes that range and clud does not own it.
-    if event == PRE_TOOL_USE_EVENT && block_bad_cmd_gate::gates_tool(&payload.tool_name) {
+    if *event == HookEvent::PreToolUse && block_bad_cmd_gate::gates_tool(&payload.tool_name) {
         if let Some((tag, reason)) = push_gate_reason(
             &payload.command,
             &payload.cwd,
@@ -1137,7 +1152,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     // #1461: rewrite agent-authored deletion to safe-rm before the harness's
     // deny backstop is evaluated. Forms that cannot be rewritten safely are
     // refused with an actionable safe-rm message.
-    let posix_shell = event == PRE_TOOL_USE_EVENT
+    let posix_shell = *event == HookEvent::PreToolUse
         && block_bad_cmd_gate::gates_tool(&payload.tool_name)
         && shell_dialect_for_payload(&payload) == ShellDialect::Posix;
     let mut deletion_rewrite = None;
@@ -1156,7 +1171,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         }
     }
 
-    if event == PRE_TOOL_USE_EVENT && rm_identity_applies_to_tool(&payload.tool_name) {
+    if *event == HookEvent::PreToolUse && rm_identity_applies_to_tool(&payload.tool_name) {
         let path = crate::env::EnvKey::Path.var().unwrap_or_default();
         if let Err(reason) = block_bad_cmd_rm_identity::check(&payload.command, &path) {
             append_log(&rm_identity_denial_log_line(&payload.tool_name, &reason));
@@ -1170,7 +1185,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         crate::repo_clud_config::discover_effective_clud_config(&payload.cwd).unwrap_or_default();
     let effective_command = deletion_rewrite.as_deref().unwrap_or(&payload.command);
 
-    if event == PRE_TOOL_USE_EVENT
+    if *event == HookEvent::PreToolUse
         && crate::env::EnvKey::CludCheckoutClaimOverride
             .var()
             .ok()
@@ -1252,7 +1267,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         && evaluation
             .git_path_captures
             .iter()
-            .any(|capture| capture.kind == GIT_WORKTREE_ADD_CAPTURE_KIND)
+            .any(|capture| capture.kind == GitPathCaptureKind::WorktreeAdd)
     {
         evaluation.reason = crate::worktree_consent::refusal(payload.session_id.as_deref());
     }
@@ -1265,7 +1280,7 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
     // carry no other rewrite and not be a gate check.
     let may_substitute = deletion_rewrite.is_none()
         && evaluation.rewritten_command.is_none()
-        && payload.agent_type.as_deref() != Some(block_bad_cmd_grind_caps::GATE)
+        && payload.grind_role() != Some(GrindRole::Gate)
         // Codex may ignore `updatedInput` and run the original `cd`
         // (fail open), so it keeps the deny until that is verified.
         && !is_codex_session()
@@ -1324,8 +1339,8 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         return 2;
     }
 
-    if payload.agent_type.as_deref() == Some(block_bad_cmd_grind_caps::GATE)
-        && event == PRE_TOOL_USE_EVENT
+    if payload.grind_role() == Some(GrindRole::Gate)
+        && *event == HookEvent::PreToolUse
         && payload.tool_name == "Bash"
     {
         if deletion_rewrite.is_some() || evaluation.rewritten_command.is_some() {
@@ -1483,10 +1498,10 @@ fn run_for_event_inner(invocation: &HookInvocation, preloaded_stdin: Option<Stdi
         return 0;
     }
 
-    let stomp_note = (event == PRE_TOOL_USE_EVENT)
+    let stomp_note = (*event == HookEvent::PreToolUse)
         .then(|| block_bad_cmd_stomp::advisory_note(raw_payload, &payload))
         .flatten();
-    let stall_note = (event == PRE_TOOL_USE_EVENT)
+    let stall_note = (*event == HookEvent::PreToolUse)
         .then(|| block_bad_cmd_stall_hint::advisory_note(&payload, raw_payload))
         .flatten();
     if let Some(note) = merge_notes(
@@ -1903,7 +1918,7 @@ fn checkout_claim_denial(payload: &HookPayloadView, target: &Path) -> Option<Str
 /// enough to hit the read cap and likely to contain the word `rm` for reasons
 /// that have nothing to do with what ran.
 fn refuse_unverifiable_payload(
-    event: &str,
+    event: &HookEvent,
     gate_enforced: bool,
     raw: &str,
     what: &str,
@@ -1913,7 +1928,7 @@ fn refuse_unverifiable_payload(
     {
         return None;
     }
-    if event != PRE_TOOL_USE_EVENT {
+    if *event != HookEvent::PreToolUse {
         return None;
     }
     if gate_enforced {
@@ -2006,19 +2021,30 @@ pub const CODEX_STRICT_HYGIENE_ENV: &str = "CLUD_CODEX_STRICT_HYGIENE";
 /// `codex` sessions launched outside `clud`.
 fn is_codex_session() -> bool {
     is_codex_session_from_env(
-        crate::env::EnvKey::CludHarness.var().ok().as_deref(),
+        crate::env::EnvKey::CludHarness
+            .var()
+            .ok()
+            .as_deref()
+            .and_then(parse_session_harness)
+            .as_ref(),
         crate::env::EnvKey::ClaudeProjectDir.get_os().as_deref(),
     )
 }
 
+/// Decode `CLUD_HARNESS`, ignoring case and surrounding space. Blank means unset.
+fn parse_session_harness(raw: &str) -> Option<HarnessName> {
+    let name = raw.trim();
+    (!name.is_empty()).then(|| HarnessName::from(name.to_ascii_lowercase()))
+}
+
 pub(crate) fn is_codex_session_from_env(
-    harness: Option<&str>,
+    harness: Option<&HarnessName>,
     project_dir: Option<&std::ffi::OsStr>,
 ) -> bool {
-    if let Some(harness) = harness.map(str::trim).filter(|s| !s.is_empty()) {
-        return harness.eq_ignore_ascii_case("codex");
-    }
-    codex_without_project_dir(project_dir)
+    harness.map_or_else(
+        || codex_without_project_dir(project_dir),
+        |harness| *harness == HarnessName::Codex,
+    )
 }
 
 /// Positive Codex signal used for Codex wire-protocol compliance (#3274) and
@@ -2026,9 +2052,8 @@ pub(crate) fn is_codex_session_from_env(
 /// without `CLAUDE_PROJECT_DIR` keep their existing Claude behavior.
 pub(crate) fn is_explicit_codex_hook(raw_payload: &Value, tool_name: &str) -> bool {
     if let Ok(harness) = crate::env::EnvKey::CludHarness.var() {
-        let trimmed = harness.trim();
-        if !trimmed.is_empty() {
-            return trimmed.eq_ignore_ascii_case("codex");
+        if let Some(harness) = parse_session_harness(&harness) {
+            return harness == HarnessName::Codex;
         }
     }
     let codex_env = [
@@ -2147,7 +2172,7 @@ struct DeclaredHookDenial {
 }
 
 fn run_declared_hook_checks(
-    event: &str,
+    event: &HookEvent,
     payload: &HookPayloadView,
     raw_payload: &str,
 ) -> Option<i32> {
@@ -2163,7 +2188,7 @@ fn run_declared_hook_checks(
     // A hook that spoke the harness's JSON protocol gets relayed verbatim.
     match denial.stdout {
         Some(stdout) => emit_hook_raw_stdout(&stdout),
-        None if event == PRE_TOOL_USE_EVENT => emit_hook_stdout(deny_json(&denial.reason)),
+        None if *event == HookEvent::PreToolUse => emit_hook_stdout(deny_json(&denial.reason)),
         None => {}
     }
     eprintln!("{msg}");
@@ -2187,7 +2212,7 @@ fn run_declared_hook_checks(
 /// and the first block stops the call. Costs one `is_file` probe when the
 /// session's own repo declares nothing and the call touches nothing else.
 fn declared_hook_denial(
-    event: &str,
+    event: &HookEvent,
     payload: &HookPayloadView,
     raw_payload: &str,
 ) -> Option<DeclaredHookDenial> {
@@ -2270,7 +2295,7 @@ fn declared_hook_denial(
             continue;
         }
 
-        let entries = hooks.matching(event, tool_name);
+        let entries = hooks.matching(event.wire(), tool_name);
         if entries.is_empty() {
             continue;
         }
@@ -2323,13 +2348,13 @@ pub(crate) fn cd_substitution_output(
     payload: &HookPayloadView,
     command: String,
     notice: &str,
-    event: &str,
-    permission_mode: Option<&str>,
+    event: &HookEvent,
+    permission_mode: Option<PermissionMode>,
 ) -> Option<Value> {
     let mut updated = payload.tool_input.clone()?;
     *command_text_mut(updated.as_object_mut()?, &payload.tool_name)? = Value::String(command);
     let rewrite = match permission_mode? {
-        "bypassPermissions" => allow_with_updated_input_json(updated),
+        PermissionMode::BypassPermissions => allow_with_updated_input_json(updated),
         _ => ask_with_updated_input_json(updated),
     };
     let output = block_bad_cmd_hook_notice::merge(rewrite, event, notice);
@@ -2461,7 +2486,7 @@ fn git_path_capture_insert_input(
     now_unix: i64,
 ) -> crate::gc::InsertInput {
     crate::gc::InsertInput {
-        kind: gc_registry_kind(capture.kind).to_string(),
+        kind: gc_registry_kind(capture.kind),
         path: capture.path.to_string_lossy().to_string(),
         repo_root: repo_root.map(|p| p.to_string_lossy().to_string()),
         branch: None,
@@ -2690,7 +2715,7 @@ pub fn deny_json(reason: &str) -> Value {
     json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
+            "permissionDecision": PermissionDecision::Deny,
             "permissionDecisionReason": reason,
         }
     })
@@ -2701,7 +2726,7 @@ pub fn allow_json(reason: &str) -> Value {
     json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
+            "permissionDecision": PermissionDecision::Allow,
             "permissionDecisionReason": reason,
         }
     })
@@ -2711,7 +2736,7 @@ pub fn allow_with_updated_input_json(updated_input: Value) -> Value {
     json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "allow",
+            "permissionDecision": PermissionDecision::Allow,
             "updatedInput": updated_input,
         }
     })
@@ -2725,7 +2750,7 @@ pub fn ask_with_updated_input_json(updated_input: Value) -> Value {
     json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "permissionDecision": "ask",
+            "permissionDecision": PermissionDecision::Ask,
             "updatedInput": updated_input,
         }
     })
@@ -3532,7 +3557,7 @@ fn log_bad_cmd_denied(provenance: &DenialProvenance, payload: &HookPayloadView) 
 fn detect_git_path(
     invocation: &crate::shell_ast::Invocation,
     fallback_cwd: Option<&Path>,
-) -> Option<Result<GitPathCapture, &'static str>> {
+) -> Option<Result<GitPathCapture, GitPathCaptureKind>> {
     let argv = invocation.effective_argv();
     let program_known_git = argv
         .first()
@@ -3553,9 +3578,12 @@ fn detect_git_path(
     let (base, rest) = skip_git_global_options(&argv[1..], &origin_cwd)?;
     let texts: Vec<String> = rest.iter().map(|value| value.text().to_string()).collect();
     let (kind, destination) = match texts.first().map(String::as_str) {
-        Some("clone") => (GIT_CLONE_CAPTURE_KIND, git_clone_destination(&texts[1..])),
+        Some("clone") => (
+            GitPathCaptureKind::Clone,
+            git_clone_destination(&texts[1..]),
+        ),
         Some("worktree") if texts.get(1).map(String::as_str) == Some("add") => (
-            GIT_WORKTREE_ADD_CAPTURE_KIND,
+            GitPathCaptureKind::WorktreeAdd,
             git_worktree_add_destination(&texts[2..]),
         ),
         _ => return None,
@@ -3632,7 +3660,7 @@ fn worktree_root_violation_reason(
     context: &EvaluationContext<'_>,
     evaluation: &mut CommandEvaluation,
 ) -> Option<String> {
-    if capture.kind != GIT_WORKTREE_ADD_CAPTURE_KIND {
+    if capture.kind != GitPathCaptureKind::WorktreeAdd {
         return None;
     }
     let root = context.worktree_root?;
@@ -3799,12 +3827,12 @@ fn shell_word(text: &str) -> String {
 /// be shown to land in an allowed place, so the guard that would judge it
 /// refuses it (the Unknown policy for safety rules).
 fn unresolved_git_destination_reason(
-    kind: &'static str,
+    kind: GitPathCaptureKind,
     invocation: &crate::shell_ast::Invocation,
     context: &EvaluationContext<'_>,
     evaluation: &mut CommandEvaluation,
 ) -> Option<String> {
-    let (rule, guarded) = if kind == GIT_CLONE_CAPTURE_KIND {
+    let (rule, guarded) = if kind == GitPathCaptureKind::Clone {
         (
             CLONE_EXTERN_REPOS_GUARD_RULE_ID,
             context.repo_root.is_some(),
@@ -3953,7 +3981,7 @@ fn extern_repos_violation_reason(
     repo_root: Option<&Path>,
     evaluation: &mut CommandEvaluation,
 ) -> Option<String> {
-    if capture.kind != GIT_CLONE_CAPTURE_KIND {
+    if capture.kind != GitPathCaptureKind::Clone {
         return None;
     }
     let repo_root = repo_root?;
@@ -4115,13 +4143,12 @@ fn is_msys_drive_root(normalized: &str) -> bool {
 /// string it should be tracked under, reusing the existing tracked-entry
 /// taxonomy and its already-implemented sweep/prune policy (zackees/clud#532)
 /// rather than introducing a bespoke one: a `git worktree add` destination
-/// is exactly what `WORKTREE_KIND` already models, and an ad hoc `git
-/// clone` is exactly what `SIBLING_CLONE_KIND` already models.
-fn gc_registry_kind(capture_kind: &str) -> &'static str {
-    if capture_kind == GIT_WORKTREE_ADD_CAPTURE_KIND {
-        crate::gc::WORKTREE_KIND
-    } else {
-        crate::gc::SIBLING_CLONE_KIND
+/// is exactly what `GcKind::Worktree` already models, and an ad hoc `git
+/// clone` is exactly what `GcKind::SiblingClone` already models.
+fn gc_registry_kind(capture_kind: GitPathCaptureKind) -> crate::gc::GcKind {
+    match capture_kind {
+        GitPathCaptureKind::WorktreeAdd => crate::gc::GcKind::Worktree,
+        GitPathCaptureKind::Clone => crate::gc::GcKind::SiblingClone,
     }
 }
 
@@ -4636,6 +4663,7 @@ mod block_bad_cmd_cwd_changed;
 
 #[path = "block_bad_cmd_grind_caps.rs"]
 mod block_bad_cmd_grind_caps;
+use block_bad_cmd_grind_caps::GrindRole;
 
 #[path = "block_bad_cmd_grind_gate.rs"]
 mod block_bad_cmd_grind_gate;
@@ -4693,7 +4721,7 @@ pub fn session_stats(session_id: &str) -> Option<String> {
 /// `PreToolUse` command policy, rewrites, or denies.
 fn run_post_tool_use(
     invocation: &HookInvocation,
-    event: &str,
+    event: &HookEvent,
     payload: &HookPayloadView,
     raw_payload: &Value,
     stdin_text: &str,
@@ -4705,14 +4733,10 @@ fn run_post_tool_use(
         payload.cwd.to_string_lossy(),
         payload.command
     ));
-    let opted_out = owner_bypass
-        || (command_opts_out(&payload.command)
-            && !payload
-                .agent_type
-                .as_deref()
-                .is_some_and(block_bad_cmd_grind_caps::is_grind_role));
+    let opted_out =
+        owner_bypass || (command_opts_out(&payload.command) && payload.grind_role().is_none());
     let stall_note = if !opted_out && !crate::runner::unsafe_mode_enabled() {
-        if event == "PostToolUseFailure" {
+        if *event == HookEvent::PostToolUseFailure {
             block_bad_cmd_stall_hint::record_post_tool_failure(payload, raw_payload)
         } else {
             block_bad_cmd_stall_hint::record_post_tool_use(payload, raw_payload);
@@ -4738,12 +4762,12 @@ mod block_bad_cmd_hook_notice;
 
 /// Print this call's pending project-hook failure notice and/or opt-in
 /// `PostToolUse` direct board mail as the call's only output (#1739, #2955).
-fn print_hook_notice(event: &str, payload: &HookPayloadView) -> bool {
+fn print_hook_notice(event: &HookEvent, payload: &HookPayloadView) -> bool {
     print_hook_notice_with(event, payload, None)
 }
 
 fn print_hook_notice_with(
-    event: &str,
+    event: &HookEvent,
     payload: &HookPayloadView,
     extra_note: Option<String>,
 ) -> bool {
@@ -4768,7 +4792,7 @@ fn print_hook_notice_with(
 
 /// `output` carrying this call's pending project-hook failure notice, if any
 /// (#1739).
-fn with_hook_notice(output: Value, event: &str, payload: &HookPayloadView) -> Value {
+fn with_hook_notice(output: Value, event: &HookEvent, payload: &HookPayloadView) -> Value {
     match block_bad_cmd_hook_notice::take(payload.session_id.as_deref()) {
         Some(notice) => block_bad_cmd_hook_notice::merge(output, event, &notice),
         None => output,
@@ -4837,7 +4861,7 @@ mod block_bad_cmd_grind_directive;
 /// Whether `agent_type` is a capped `/grind` role. The role list lives in the
 /// caps module; this is its one door for the rest of the crate.
 pub(crate) fn is_grind_agent(agent_type: &str) -> bool {
-    block_bad_cmd_grind_caps::is_grind_role(agent_type)
+    GrindRole::from_agent_type(agent_type).is_some()
 }
 
 /// The `/grind` refusals of a PreToolUse call: prints the denial and returns
@@ -4870,15 +4894,11 @@ fn grind_caps_reason(payload: &HookPayloadView) -> Option<String> {
     if let Some(reason) = block_bad_cmd_grind_gate::resume_reason(payload) {
         return Some(reason);
     }
-    if payload.agent_type.as_deref() == Some(block_bad_cmd_grind_caps::GATE) {
+    if payload.grind_role() == Some(GrindRole::Gate) {
         return block_bad_cmd_grind_gate::reason(payload)
             .map(|reason| format!("Blocked by the /grind role caps: {reason}."));
     }
-    let Some(role) = payload
-        .agent_type
-        .as_deref()
-        .filter(|role| block_bad_cmd_grind_caps::is_grind_role(role))
-    else {
+    let Some(role) = payload.grind_role() else {
         return grind_router_reason(payload);
     };
     let (run, warning) = block_bad_cmd_grind_caps::RunFacts::for_session(
@@ -5005,7 +5025,7 @@ mod tests {
                 || block_bad_cmd_grind_gate::guards_report_tool(tool)
                 || crate::worktree_consent::tool_creates_worktree(tool, None)
                 || block_bad_cmd_grind_caps::tool_reason(
-                    block_bad_cmd_grind_caps::PLANNER,
+                    GrindRole::Planner,
                     tool,
                     &facts,
                 )
@@ -5074,6 +5094,35 @@ mod tests {
         );
     }
 
+    /// The caps bind only the exact bundled role names. Any other agent type,
+    /// including one that merely looks like a role, is left to the general
+    /// rules, for the tool, deletion and shell caps alike.
+    #[test]
+    fn an_unknown_agent_type_gets_no_grind_caps() {
+        let dir = TemporaryDirectory::new().unwrap();
+        for command in [
+            "gh pr merge 5 --admin",
+            "safe-rm /elsewhere/file",
+            "gh issue create --title x",
+        ] {
+            let verdict = |agent_type: &str| {
+                let raw = json!({
+                    "tool_name": "Bash",
+                    "tool_input": {"command": command},
+                    "agent_type": agent_type,
+                });
+                let payload = parse_payload(&raw.to_string(), dir.path()).expect("payload parses");
+                grind_caps_reason(&payload)
+            };
+            for capped in ["grind-worker", "grind-integrator"] {
+                assert!(verdict(capped).is_some(), "{capped}: {command}");
+            }
+            for unknown in ["grind-other", "Grind-Worker", " grind-worker", "worker", ""] {
+                assert_eq!(verdict(unknown), None, "{unknown:?}: {command}");
+            }
+        }
+    }
+
     fn denies(command: &str) -> bool {
         evaluate_command(command, None, false, &[]).reason.is_some()
     }
@@ -5087,7 +5136,7 @@ mod tests {
         let truncated = r#"{"tool_name":"Bash","tool_input":{"command":"rm -rf \"$SP\"/"#;
         assert_eq!(
             refuse_unverifiable_payload(
-                PRE_TOOL_USE_EVENT,
+                &HookEvent::PreToolUse,
                 false,
                 truncated,
                 "stdin was truncated"
@@ -5108,7 +5157,12 @@ mod tests {
             "not json at all",
         ] {
             assert_eq!(
-                refuse_unverifiable_payload(PRE_TOOL_USE_EVENT, false, raw, "stdin was truncated"),
+                refuse_unverifiable_payload(
+                    &HookEvent::PreToolUse,
+                    false,
+                    raw,
+                    "stdin was truncated"
+                ),
                 None,
                 "expected fail-open for {raw:?}"
             );
@@ -5120,7 +5174,12 @@ mod tests {
     fn the_gate_refuses_every_unverifiable_payload() {
         for raw in ["", "not json at all", r#"{"tool_name":"Bash""#] {
             assert_eq!(
-                refuse_unverifiable_payload(PRE_TOOL_USE_EVENT, true, raw, "stdin was truncated"),
+                refuse_unverifiable_payload(
+                    &HookEvent::PreToolUse,
+                    true,
+                    raw,
+                    "stdin was truncated"
+                ),
                 Some(2),
                 "expected gate denial for {raw:?}"
             );
@@ -5144,7 +5203,12 @@ mod tests {
             "ls /srv/confirm",
         ] {
             assert_eq!(
-                refuse_unverifiable_payload(PRE_TOOL_USE_EVENT, false, raw, "stdin was truncated"),
+                refuse_unverifiable_payload(
+                    &HookEvent::PreToolUse,
+                    false,
+                    raw,
+                    "stdin was truncated"
+                ),
                 None,
                 "expected no denial for {raw:?}"
             );
@@ -5164,7 +5228,12 @@ mod tests {
             r#"{"tool_name":"Bash","tool_input":{"command":"echo hi\n\trm -rf $SP"#,
         ] {
             assert_eq!(
-                refuse_unverifiable_payload(PRE_TOOL_USE_EVENT, false, raw, "stdin was truncated"),
+                refuse_unverifiable_payload(
+                    &HookEvent::PreToolUse,
+                    false,
+                    raw,
+                    "stdin was truncated"
+                ),
                 Some(2),
                 "a removal after a JSON-escaped newline must still fail closed: {raw:?}"
             );
@@ -5182,7 +5251,12 @@ mod tests {
             r#"{"tool_name":"Bash","tool_input":{"command":"rmdir"#,
         ] {
             assert_eq!(
-                refuse_unverifiable_payload(PRE_TOOL_USE_EVENT, false, raw, "stdin was truncated"),
+                refuse_unverifiable_payload(
+                    &HookEvent::PreToolUse,
+                    false,
+                    raw,
+                    "stdin was truncated"
+                ),
                 Some(2),
                 "a payload truncated just after naming a removal must fail closed: {raw:?}"
             );
@@ -5197,6 +5271,7 @@ mod tests {
     fn only_pre_tool_use_can_refuse_an_unverifiable_payload() {
         let removal = r#"{"tool_name":"Bash","tool_input":{"command":"rm -rf "$SP"/"#;
         for event in ["PostToolUse", "Stop", "SessionStart", "UserPromptSubmit"] {
+            let event = &HookEvent::from(event);
             assert_eq!(
                 refuse_unverifiable_payload(event, false, removal, "stdin was truncated"),
                 None,
@@ -5226,7 +5301,12 @@ mod tests {
             r#"{"tool_input":{"command":"RM -RF $SP/"#,
         ] {
             assert_eq!(
-                refuse_unverifiable_payload(PRE_TOOL_USE_EVENT, false, raw, "stdin was truncated"),
+                refuse_unverifiable_payload(
+                    &HookEvent::PreToolUse,
+                    false,
+                    raw,
+                    "stdin was truncated"
+                ),
                 Some(2),
                 "expected a denial for {raw:?}"
             );
@@ -5243,7 +5323,12 @@ mod tests {
             r#"{"tool_input":{"command":"\\usr\\bin\\rm.exe -rf $SP"#,
         ] {
             assert_eq!(
-                refuse_unverifiable_payload(PRE_TOOL_USE_EVENT, false, raw, "stdin was truncated"),
+                refuse_unverifiable_payload(
+                    &HookEvent::PreToolUse,
+                    false,
+                    raw,
+                    "stdin was truncated"
+                ),
                 Some(2),
                 "a removal invoked by path must fail closed: {raw:?}"
             );
@@ -5269,7 +5354,12 @@ mod tests {
             r#"{"tool_input":{"command":"\u0072\u006ddir $SP"#,
         ] {
             assert_eq!(
-                refuse_unverifiable_payload(PRE_TOOL_USE_EVENT, false, raw, "stdin was truncated"),
+                refuse_unverifiable_payload(
+                    &HookEvent::PreToolUse,
+                    false,
+                    raw,
+                    "stdin was truncated"
+                ),
                 Some(2),
                 "expected a denial for {raw:?}"
             );
@@ -6937,7 +7027,7 @@ mod tests {
         let cwd = PathBuf::from("/repo/.extern-repos");
         let command = "git clone https://example.com/foo.git bar";
         let capture = detect_git_path_capture(command, Some(&cwd)).expect("clone should capture");
-        assert_eq!(capture.kind, GIT_CLONE_CAPTURE_KIND);
+        assert_eq!(capture.kind, GitPathCaptureKind::Clone);
         assert_eq!(capture.path, cwd.join("bar"));
         assert_eq!(capture.origin_cwd, cwd);
     }
@@ -6964,7 +7054,7 @@ mod tests {
         let cwd = PathBuf::from("/repo");
         let command = "git worktree add .claude/worktrees/agent-42 -b agent-42";
         let capture = detect_git_path_capture(command, Some(&cwd)).unwrap();
-        assert_eq!(capture.kind, GIT_WORKTREE_ADD_CAPTURE_KIND);
+        assert_eq!(capture.kind, GitPathCaptureKind::WorktreeAdd);
         assert_eq!(capture.path, cwd.join(".claude/worktrees/agent-42"));
     }
 
@@ -6985,7 +7075,7 @@ mod tests {
         let command = "sudo git clone https://example.com/foo.git bar";
         let capture = detect_git_path_capture(command, Some(&cwd))
             .expect("sudo-wrapped clone should still be captured, not silently skipped");
-        assert_eq!(capture.kind, GIT_CLONE_CAPTURE_KIND);
+        assert_eq!(capture.kind, GitPathCaptureKind::Clone);
         assert_eq!(capture.path, cwd.join("bar"));
     }
 
@@ -6995,7 +7085,7 @@ mod tests {
         let command = "sudo git worktree add .claude/worktrees/agent-9";
         let capture = detect_git_path_capture(command, Some(&cwd))
             .expect("sudo-wrapped worktree add should still be captured");
-        assert_eq!(capture.kind, GIT_WORKTREE_ADD_CAPTURE_KIND);
+        assert_eq!(capture.kind, GitPathCaptureKind::WorktreeAdd);
         assert_eq!(capture.path, cwd.join(".claude/worktrees/agent-9"));
     }
 
@@ -7021,13 +7111,13 @@ mod tests {
         // Regression test: the repo_root run() already resolved must reach
         // the GC registry row, not be dropped on the floor as `None`.
         let capture = GitPathCapture {
-            kind: GIT_CLONE_CAPTURE_KIND,
+            kind: GitPathCaptureKind::Clone,
             path: PathBuf::from("/repo/.extern-repos/foo"),
             origin_cwd: PathBuf::from("/repo/.extern-repos"),
         };
         let input =
             git_path_capture_insert_input(&capture, Some(Path::new("/repo")), 1_700_000_000);
-        assert_eq!(input.kind, crate::gc::SIBLING_CLONE_KIND);
+        assert_eq!(input.kind, crate::gc::GcKind::SiblingClone);
         assert_eq!(input.path, capture.path.to_string_lossy());
         assert_eq!(input.repo_root.as_deref(), Some("/repo"));
         assert_eq!(input.now_unix, 1_700_000_000);
@@ -7036,12 +7126,12 @@ mod tests {
     #[test]
     fn git_path_capture_insert_input_allows_no_repo_root() {
         let capture = GitPathCapture {
-            kind: GIT_WORKTREE_ADD_CAPTURE_KIND,
+            kind: GitPathCaptureKind::WorktreeAdd,
             path: PathBuf::from("/scratch/bar"),
             origin_cwd: PathBuf::from("/scratch"),
         };
         let input = git_path_capture_insert_input(&capture, None, 0);
-        assert_eq!(input.kind, crate::gc::WORKTREE_KIND);
+        assert_eq!(input.kind, crate::gc::GcKind::Worktree);
         assert!(input.repo_root.is_none());
     }
 
@@ -7093,7 +7183,7 @@ mod tests {
         assert_eq!(capture.path, cwd.join("bar"));
         assert_eq!(
             gc_registry_kind(capture.kind),
-            crate::gc::SIBLING_CLONE_KIND
+            crate::gc::GcKind::SiblingClone
         );
     }
 
@@ -7111,7 +7201,7 @@ mod tests {
         );
         assert!(evaluation.reason.is_none());
         let capture = &evaluation.git_path_captures[0];
-        assert_eq!(gc_registry_kind(capture.kind), crate::gc::WORKTREE_KIND);
+        assert_eq!(gc_registry_kind(capture.kind), crate::gc::GcKind::Worktree);
     }
 
     #[test]
@@ -7728,7 +7818,12 @@ mod tests {
             assert!(block_bad_cmd_gate::gates_tool(&view.tool_name));
             let raw = serde_json::to_string(&payload).unwrap();
             assert_eq!(
-                refuse_unverifiable_payload(PRE_TOOL_USE_EVENT, false, &raw, "could not extract"),
+                refuse_unverifiable_payload(
+                    &HookEvent::PreToolUse,
+                    false,
+                    &raw,
+                    "could not extract"
+                ),
                 Some(2),
                 "{key} should fail closed"
             );
@@ -7747,7 +7842,7 @@ mod tests {
         // A shell call with an unknown key but no removal still fails open.
         let raw = r#"{"tool_name":"Bash","tool_input":{"cmd":"echo hi"}}"#;
         assert_eq!(
-            refuse_unverifiable_payload(PRE_TOOL_USE_EVENT, false, raw, "could not extract"),
+            refuse_unverifiable_payload(&HookEvent::PreToolUse, false, raw, "could not extract"),
             None,
         );
     }
@@ -8223,6 +8318,9 @@ mod tests {
 
     #[test]
     fn antigravity_scanner_enforces_pre_and_post_tool_use_contracts() {
+        // Another test grants a real override for `find /` while it runs, and the
+        // environment is shared by every test thread.
+        let _guard = OVERRIDE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let cwd = dir.path().to_string_lossy().into_owned();
 
@@ -8387,10 +8485,17 @@ mod tests {
     fn codex_session_detection_and_advisory_hygiene_behave_as_designed() {
         use std::ffi::OsStr;
         assert!(is_codex_session_from_env(
-            Some("codex"),
+            Some(&HarnessName::Codex),
             Some(OsStr::new("/leaked/claude/dir"))
         ));
-        assert!(!is_codex_session_from_env(Some("claude"), None));
+        assert!(!is_codex_session_from_env(Some(&HarnessName::Claude), None));
+        for (raw, expected) in [
+            (" CoDex ", Some(HarnessName::Codex)),
+            ("newer", Some(HarnessName::Other("newer".into()))),
+            ("  ", None),
+        ] {
+            assert_eq!(parse_session_harness(raw), expected, "{raw:?}");
+        }
         assert!(is_codex_session_from_env(None, None));
         assert!(!is_codex_session_from_env(None, Some(OsStr::new("/repo"))));
 
@@ -8515,9 +8620,9 @@ mod tests {
         }
     }
 
-    fn run_stall_event(event: &str, payload: &Value) -> (Option<Value>, i32) {
+    fn run_stall_event(event: &HookEvent, payload: &Value) -> (Option<Value>, i32) {
         let inv = HookInvocation {
-            event: event.to_string(),
+            event: event.clone(),
             explicit: true,
             format: HookFormat::Claude,
         };
@@ -8541,11 +8646,11 @@ mod tests {
         let _env = StallHintEnvGuard::isolated(&home);
         let cwd = work.to_string_lossy().into_owned();
         let sid = format!("test-stall-hint-claude-{}", std::process::id());
-        let _ = run_stall_event("SessionEnd", &json!({ "session_id": sid }));
+        let _ = run_stall_event(&HookEvent::SessionEnd, &json!({ "session_id": sid }));
 
         // 1st gh run rerun -> silent allow (exit 0, no stdout).
         let (out1, code1) = run_stall_event(
-            PRE_TOOL_USE_EVENT,
+            &HookEvent::PreToolUse,
             &json!({
                 "session_id": sid,
                 "tool_use_id": "tu-1",
@@ -8562,7 +8667,7 @@ mod tests {
 
         // 2nd gh run rerun -> soft additionalContext hint, exit 0, NO permissionDecision.
         let (out2, code2) = run_stall_event(
-            PRE_TOOL_USE_EVENT,
+            &HookEvent::PreToolUse,
             &json!({
                 "session_id": sid,
                 "tool_use_id": "tu-2",
@@ -8587,7 +8692,7 @@ mod tests {
 
         // Existing hard deny guards stay completely untouched.
         let (deny_out, deny_code) = run_stall_event(
-            PRE_TOOL_USE_EVENT,
+            &HookEvent::PreToolUse,
             &json!({
                 "session_id": sid,
                 "tool_use_id": "tu-deny",
@@ -8604,10 +8709,10 @@ mod tests {
 
         // UserPromptSubmit resets active streak, and SessionEnd cleans up state.
         let _ = run_stall_event(
-            crate::worktree_consent::USER_PROMPT_SUBMIT_EVENT,
+            &HookEvent::UserPromptSubmit,
             &json!({ "session_id": sid, "prompt": "try new plan" }),
         );
-        let _ = run_stall_event("SessionEnd", &json!({ "session_id": sid }));
+        let _ = run_stall_event(&HookEvent::SessionEnd, &json!({ "session_id": sid }));
 
         // merge_notes joins stall_hint alongside verify_ratio / poll_guard notes.
         let merged = merge_notes(
@@ -8629,7 +8734,7 @@ mod tests {
         let _env = StallHintEnvGuard::isolated(&home);
         let cwd = work.to_string_lossy().into_owned();
         let sid = format!("test-stall-hint-fail-{}", std::process::id());
-        let _ = run_stall_event("SessionEnd", &json!({ "session_id": sid }));
+        let _ = run_stall_event(&HookEvent::SessionEnd, &json!({ "session_id": sid }));
 
         let fail_payload = |id: &str| {
             json!({
@@ -8641,25 +8746,30 @@ mod tests {
             })
         };
         for i in 1..=3 {
-            let (out, code) =
-                run_stall_event("PostToolUseFailure", &fail_payload(&format!("pf-{i}")));
+            let (out, code) = run_stall_event(
+                &HookEvent::PostToolUseFailure,
+                &fail_payload(&format!("pf-{i}")),
+            );
             assert_eq!(code, 0);
             assert!(out.is_none(), "failure #{i} below threshold: {out:?}");
         }
         // Passing verify resets the failure streak.
-        let (pass_out, pass_code) = run_stall_event("PostToolUse", &fail_payload("pt-ok"));
+        let (pass_out, pass_code) =
+            run_stall_event(&HookEvent::PostToolUse, &fail_payload("pt-ok"));
         assert_eq!(pass_code, 0);
         assert!(pass_out.is_none());
         for i in 4..=6 {
-            let (out, code) =
-                run_stall_event("PostToolUseFailure", &fail_payload(&format!("pf-{i}")));
+            let (out, code) = run_stall_event(
+                &HookEvent::PostToolUseFailure,
+                &fail_payload(&format!("pf-{i}")),
+            );
             assert_eq!(code, 0);
             assert!(
                 out.is_none(),
                 "post-reset failure #{i} below threshold: {out:?}"
             );
         }
-        let (out7, code7) = run_stall_event("PostToolUseFailure", &fail_payload("pf-7"));
+        let (out7, code7) = run_stall_event(&HookEvent::PostToolUseFailure, &fail_payload("pf-7"));
         assert_eq!(code7, 0);
         let out7 = out7.expect("4th consecutive PostToolUseFailure must emit soft hint");
         assert!(
@@ -8669,7 +8779,7 @@ mod tests {
                 .contains("[clud stall-hint]"),
             "{out7}"
         );
-        let _ = run_stall_event("SessionEnd", &json!({ "session_id": sid }));
+        let _ = run_stall_event(&HookEvent::SessionEnd, &json!({ "session_id": sid }));
     }
 
     #[test]
@@ -8682,7 +8792,10 @@ mod tests {
         let _env = StallHintEnvGuard::isolated(&home);
         let cwd = work.to_string_lossy().into_owned();
         let agy_sid = format!("test-stall-hint-agy-{}", std::process::id());
-        let _ = run_stall_event("SessionEnd", &json!({ "conversationId": agy_sid }));
+        let _ = run_stall_event(
+            &HookEvent::SessionEnd,
+            &json!({ "conversationId": agy_sid }),
+        );
 
         let agy_call = |id: &str, cmd: &str| {
             evaluate_antigravity_hook_payload(
@@ -8711,6 +8824,9 @@ mod tests {
                 .contains("[clud stall-hint]"),
             "{agy2}"
         );
-        let _ = run_stall_event("SessionEnd", &json!({ "conversationId": agy_sid }));
+        let _ = run_stall_event(
+            &HookEvent::SessionEnd,
+            &json!({ "conversationId": agy_sid }),
+        );
     }
 }

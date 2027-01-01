@@ -42,11 +42,15 @@ def remove_tree(path: Path) -> None:
         shutil.rmtree(path, onerror=_clear_readonly_and_retry)
 
 
+# pytest's `tmp_path_retention_policy` spelling for "keep failed tests only".
+_KEEP_FAILED = "failed"
+
+
 def _managed_basetemp(config: pytest.Config) -> Path | None:
     factory = getattr(config, "_tmp_path_factory", None)
     if factory is None or factory._given_basetemp is not None:
         return None
-    if factory._retention_policy != "failed":
+    if factory._retention_policy != _KEEP_FAILED:
         return None
     return factory._basetemp
 

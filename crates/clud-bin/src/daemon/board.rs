@@ -116,7 +116,7 @@ pub(crate) fn activate_session_turn(record: &super::api_sessions::ApiSessionReco
     let update = AgentUpdate {
         id: record.id.clone(),
         cwd: Some(cwd),
-        kind: Some(record.backend.as_str().to_string()),
+        agent_type: Some(record.backend.as_str().to_string()),
         ..AgentUpdate::default()
     };
     let _ = with_agents(|agents| agents.activate_turn(update, turn_id, now_ms()));
@@ -804,7 +804,7 @@ mod tests {
                 AgentUpdate {
                     parent: Some("main".into()),
                     cwd: Some("/repo".into()),
-                    kind: Some("codex".into()),
+                    agent_type: Some("codex".into()),
                     repo: Some("zackees/clud".into()),
                     branch: Some("feat/x".into()),
                     ..update("sub-1")

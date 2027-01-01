@@ -11,17 +11,40 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TypedDict
 
 from installer.site import published_paths
-from models.manifest import JsonValue, merge_manifest, should_publish, validate_manifest
+from models.manifest import (
+    CodexEffort,
+    CodexFamily,
+    PublishedManifest,
+    PublishTrigger,
+    merge_manifest,
+    parse_codex_effort,
+    parse_codex_family,
+    parse_manifest,
+    parse_publish_trigger,
+    should_publish,
+    validate_manifest,
+)
 
 
 @dataclass(frozen=True)
 class SelectionPolicy:
     blocked_chatgpt_backend_models: tuple[str, ...] = ()
-    default_codex_family: str | None = None
+    default_codex_family: CodexFamily | None = None
     default_codex_model: str | None = None
-    default_codex_effort: str | None = None
+    default_codex_effort: CodexEffort | None = None
+
+
+class SelectionPolicyWire(TypedDict, total=False):
+    """``models/selection-policy.json``."""
+
+    blocked_chatgpt_backend_models: list[str]
+    default_codex_family: str | None
+    default_codex_model: str | None
+    default_codex_effort: str | None
+
 
 PAGES = "https://talos-hq.github.io/clud"
 # GitHub-owned fallback for the model document (published by model-pages.yml).
@@ -45,38 +68,28 @@ def fetch(url: str, *, max_response: int = MAX_RESPONSE) -> bytes:
     return body
 
 
-def fetch_json(url: str) -> dict[str, JsonValue]:
-    result = json.loads(fetch(url))
-    if not isinstance(result, dict):
-        raise ValueError(f"expected JSON object: {url}")
-    return result
-
-
-def _model_ids(payload: dict[str, JsonValue], *, openrouter: bool) -> set[str]:
+def parse_openrouter_ids(raw: bytes) -> set[str]:
+    """OpenAI model IDs in OpenRouter's catalog, without the vendor prefix."""
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError(f"expected JSON object: {OPENROUTER_MODELS}")
     entries = payload.get("data")
     if not isinstance(entries, list):
         raise ValueError("model catalog has no data array")
-    ids: set[str] = set()
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        raw_id = entry.get("id")
-        if not isinstance(raw_id, str):
-            continue
-        model_id = raw_id
-        if openrouter:
-            if not model_id.startswith("openai/"):
-                continue
-            model_id = model_id.removeprefix("openai/")
-        ids.add(model_id)
-    return ids
+    ids = (entry.get("id") for entry in entries if isinstance(entry, dict))
+    return {
+        model_id.removeprefix("openai/")
+        for model_id in ids
+        if isinstance(model_id, str) and model_id.startswith("openai/")
+    }
 
 
-def _models_dev_ids(payload: dict[str, JsonValue]) -> set[str]:
+def parse_models_dev_ids(raw: bytes) -> set[str]:
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError(f"expected JSON object: {MODELS_DEV}")
     openai = payload.get("openai")
-    if not isinstance(openai, dict):
-        raise ValueError("models.dev has no OpenAI model catalog")
-    models = openai.get("models")
+    models = openai.get("models") if isinstance(openai, dict) else None
     if not isinstance(models, dict):
         raise ValueError("models.dev has no OpenAI model catalog")
     return set(models)
@@ -85,21 +98,20 @@ def _models_dev_ids(payload: dict[str, JsonValue]) -> set[str]:
 def observed_model_ids() -> set[str]:
     """Union surviving public catalogs; failures cannot remove previous IDs."""
     observed: set[str] = set()
-    for name, url, extract in (
-        ("OpenRouter", OPENROUTER_MODELS, lambda data: _model_ids(data, openrouter=True)),
-        ("models.dev", MODELS_DEV, _models_dev_ids),
+    for name, url, parse_ids in (
+        ("OpenRouter", OPENROUTER_MODELS, parse_openrouter_ids),
+        ("models.dev", MODELS_DEV, parse_models_dev_ids),
     ):
         try:
-            observed.update(extract(fetch_json(url)))
+            observed.update(parse_ids(fetch(url)))
         except (OSError, ValueError, TypeError, KeyError) as exc:
             print(f"warning: {name} catalog unavailable: {exc}", file=sys.stderr)
     return observed
 
 
-def load_policy(policy_path: Path | None = None) -> SelectionPolicy:
-    """Read and validate ``models/selection-policy.json``."""
-    path = policy_path or POLICY_PATH
-    policy = json.loads(path.read_text(encoding="utf-8"))
+def parse_policy(raw: str) -> SelectionPolicyWire:
+    """Decode the policy file; unknown keys survive a rewrite."""
+    policy: SelectionPolicyWire = json.loads(raw)
     if not isinstance(policy, dict):
         raise ValueError("selection policy must be a JSON object")
     blocked_ids = policy.get("blocked_chatgpt_backend_models", [])
@@ -111,19 +123,32 @@ def load_policy(policy_path: Path | None = None) -> SelectionPolicy:
         val = policy.get(key)
         if val is not None and not isinstance(val, str):
             raise ValueError(f"invalid {key} in selection policy")
+    return policy
+
+
+def load_policy(policy_path: Path | None = None) -> SelectionPolicy:
+    """Read and validate ``models/selection-policy.json``."""
+    policy = parse_policy((policy_path or POLICY_PATH).read_text(encoding="utf-8"))
     return SelectionPolicy(
-        blocked_chatgpt_backend_models=tuple(blocked_ids),
-        default_codex_family=policy.get("default_codex_family"),
+        blocked_chatgpt_backend_models=tuple(policy.get("blocked_chatgpt_backend_models", [])),
+        default_codex_family=parse_codex_family(policy.get("default_codex_family")),
         default_codex_model=policy.get("default_codex_model"),
-        default_codex_effort=policy.get("default_codex_effort"),
+        default_codex_effort=parse_codex_effort(policy.get("default_codex_effort")),
     )
 
 
-def _previous_document() -> dict[str, JsonValue] | None:
+def parse_published_manifest(raw: bytes, url: str) -> PublishedManifest:
+    document = json.loads(raw)
+    if not isinstance(document, dict):
+        raise ValueError(f"expected JSON object: {url}")
+    return parse_manifest(document)
+
+
+def _previous_document() -> PublishedManifest | None:
     error: Exception | None = None
     for url in MODEL_MANIFEST_URLS:
         try:
-            document = fetch_json(url)
+            body = fetch(url)
         except urllib.error.HTTPError as exc:
             if exc.code == 404 and url == MODEL_MANIFEST_URLS[0]:
                 return None
@@ -132,19 +157,18 @@ def _previous_document() -> dict[str, JsonValue] | None:
         except OSError as exc:
             error = exc
             continue
-        validate_manifest(document)
-        return document
+        return parse_published_manifest(body, url)
     raise OSError("no published model manifest is reachable") from error
 
 
 def stage_site(
     destination: Path,
     *,
-    trigger: str,
+    trigger: PublishTrigger,
     now: datetime,
-    default_family: str | None = None,
+    default_family: CodexFamily | None = None,
     default_model: str | None = None,
-    default_effort: str | None = None,
+    default_effort: CodexEffort | None = None,
 ) -> str:
     """Return 'publish', 'unchanged', or 'recent-manual'. Errors leave Pages untouched."""
     previous = _previous_document()
@@ -152,15 +176,14 @@ def stage_site(
         return "recent-manual"
     checked_at = now.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     policy = load_policy()
-    explicit_family = (default_family or "").strip()
     explicit_model = (default_model or "").strip()
-    effective_family = explicit_family or policy.default_codex_family
+    effective_family = default_family or policy.default_codex_family
     effective_model = explicit_model or (
-        None if explicit_family else policy.default_codex_model
+        None if default_family else policy.default_codex_model
     )
-    effective_effort = (default_effort or "").strip() or policy.default_codex_effort
+    effective_effort = default_effort or policy.default_codex_effort
     document = merge_manifest(
-        previous,
+        previous.families if previous else None,
         observed_model_ids(),
         checked_at=checked_at,
         trigger=trigger,
@@ -172,8 +195,9 @@ def stage_site(
     validate_manifest(document)
     if (
         previous
-        and previous.get("families") == document["families"]
-        and previous.get("defaults") == document["defaults"]
+        and not previous.has_unknown_entries
+        and previous.families == document["families"]
+        and previous.codex_default.to_wire() == document["defaults"]["codex"]
     ):
         return "unchanged"
     # Pages deployment replaces the entire site. Preserve the already-verified
@@ -208,11 +232,11 @@ def main() -> None:
     args = parser.parse_args()
     result = stage_site(
         args.destination,
-        trigger=args.trigger,
+        trigger=parse_publish_trigger(args.trigger),
         now=datetime.now(timezone.utc),
-        default_family=args.default_family or None,
+        default_family=parse_codex_family(args.default_family),
         default_model=args.default_model or None,
-        default_effort=args.default_effort or None,
+        default_effort=parse_codex_effort(args.default_effort),
     )
     if args.github_output:
         with args.github_output.open("a", encoding="utf-8") as output:

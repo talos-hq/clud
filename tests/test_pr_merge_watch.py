@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -82,7 +83,7 @@ def head_checks_for(watcher, rows: list):
         "conclusion": None,
         "created_at": "2026-10-02T00:00:00Z",
     }
-    return watcher.HeadChecks(check_runs, [run])
+    return watcher.HeadChecks(watcher.parse_checks(check_runs), watcher.parse_workflow_runs([run]))
 
 
 def test_tool_watchdog_cap_clamps_default_and_explicit_timeout(
@@ -252,7 +253,7 @@ def test_fetch_checks_distinguishes_no_checks_from_api_failure(
 def test_coderabbit_status_comments_are_advisory(
     watcher, comments: list[dict], expected_state: str, expected_reason: str | None
 ) -> None:
-    observation = watcher.classify_coderabbit([], comments)
+    observation = watcher.classify_coderabbit([], watcher.parse_review_nodes(comments))
     assert observation.state is watcher.CodeRabbitState(expected_state)
     assert observation.reason == expected_reason
     assert not observation.actionable
@@ -274,7 +275,7 @@ def test_coderabbit_unresolved_thread_is_actionable(watcher) -> None:
         }
     ]
 
-    observation = watcher.classify_coderabbit(threads, [])
+    observation = watcher.classify_coderabbit(watcher.parse_review_nodes(threads), [])
     assert observation.state is watcher.CodeRabbitState.ACTIONABLE
     assert observation.actionable
     assert observation.unresolved_threads == 1
@@ -302,7 +303,9 @@ def test_coderabbit_unresolved_thread_wins_over_skipped_status(watcher) -> None:
         }
     ]
 
-    observation = watcher.classify_coderabbit(threads, comments)
+    observation = watcher.classify_coderabbit(
+        watcher.parse_review_nodes(threads), watcher.parse_review_nodes(comments)
+    )
     assert observation.state is watcher.CodeRabbitState.ACTIONABLE
     assert observation.actionable
 
@@ -310,12 +313,14 @@ def test_coderabbit_unresolved_thread_wins_over_skipped_status(watcher) -> None:
 def test_coderabbit_credit_status_without_review_skipped_is_neutral(watcher) -> None:
     observation = watcher.classify_coderabbit(
         [],
-        [
-            {
-                "user": {"login": "coderabbitai[bot]"},
-                "body": "Automated reviews are paused: your review quota has been exhausted.",
-            }
-        ],
+        watcher.parse_review_nodes(
+            [
+                {
+                    "user": {"login": "coderabbitai[bot]"},
+                    "body": "Automated reviews are paused: your review quota has been exhausted.",
+                }
+            ]
+        ),
     )
     assert observation.state is watcher.CodeRabbitState.SKIPPED
     assert observation.reason == "credits_exhausted"
@@ -574,8 +579,12 @@ def test_empty_rollup_on_a_fresh_push_is_not_green(
         if polls == 1:
             gate = gate_snapshot(watcher, [], rest=completed_workflow)
             if completed_workflow:
-                gate.head_checks.workflow_runs[0]["status"] = "completed"
-                gate.head_checks.workflow_runs[0]["conclusion"] = "success"
+                runs = gate.head_checks.workflow_runs
+                runs[0] = replace(
+                    runs[0],
+                    status=watcher.RunStatus.COMPLETED,
+                    conclusion=watcher.CheckConclusion.SUCCESS,
+                )
             return gate
         return gate_snapshot(
             watcher,
@@ -610,7 +619,7 @@ def test_2677_completed_workflow_without_registered_checks_is_pending(watcher, r
         "status": "completed",
         "conclusion": "success",
     }
-    verdict = watcher.judge_check_runs([], [run], "abc123", required)
+    verdict = watcher.judge_check_runs([], watcher.parse_workflow_runs([run]), "abc123", required)
     assert verdict.state is watcher.VerdictState.PENDING
 
 
@@ -1248,7 +1257,7 @@ def test_a_failed_cancel_is_classified_and_never_raises(
         watcher.GhResult(1, "", stderr),
         watcher.CancelOptions(**_opts(watcher)),
         None,
-        "runs",
+        watcher.CancelMode.RUNS,
     )
     out = capsys.readouterr().out
     assert f"CANCEL  id=123 status={status}" in out
@@ -1269,11 +1278,12 @@ def load_case(family: str, case_id: str) -> dict:
 
 
 def judge(watcher, case: dict, **overrides):
-    kwargs = {"statuses": case.get("statuses"), "head_branch": case.get("head_branch")}
+    statuses = watcher.parse_commit_statuses(case.get("statuses"))
+    kwargs = {"statuses": statuses, "head_branch": case.get("head_branch")}
     kwargs.update(overrides)
     return watcher.judge_check_runs(
-        case["check_runs"],
-        case["workflow_runs"],
+        watcher.parse_checks(case["check_runs"]),
+        watcher.parse_workflow_runs(case["workflow_runs"]),
         case["head_sha"],
         set(case["required"]),
         **kwargs,
@@ -1292,7 +1302,9 @@ def head_gate(watcher, poll: dict, statuses: list | None = None):
         coderabbit_probe=watcher.CodeRabbitProbe(watcher.CodeRabbitProbeState.NOT_DETECTED, 0),
         coderabbit=watcher.CodeRabbitObservation(watcher.CodeRabbitState.QUIET),
         head_checks=watcher.HeadChecks(
-            poll["check_runs"], poll["workflow_runs"], list(statuses or poll.get("statuses") or [])
+            watcher.parse_checks(poll["check_runs"]),
+            watcher.parse_workflow_runs(poll["workflow_runs"]),
+            watcher.parse_commit_statuses(list(statuses or poll.get("statuses") or [])),
         ),
     )
 

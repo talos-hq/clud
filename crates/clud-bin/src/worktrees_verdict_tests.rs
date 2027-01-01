@@ -45,7 +45,7 @@ fn inputs(status: WorktreeStatus, age: Duration, lock_status: LockStatus) -> Sta
 fn verdict(state: RepoWorktreeState, reason: &str) -> RepoWorktreeVerdict {
     RepoWorktreeVerdict {
         state,
-        reason: reason.to_string(),
+        reason: reason.into(),
     }
 }
 

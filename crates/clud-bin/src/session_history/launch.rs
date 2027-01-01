@@ -16,7 +16,7 @@ use crate::sync::{Deadline, Mutex, MutexGuard, WaitError};
 
 use super::hook::RecoveryFile;
 use super::import;
-use super::index::{self, canonical_cwd, Route};
+use super::index::{self, canonical_cwd, Route, RouteProvider};
 use super::picker::{Candidate, PickOutcome, RecoveryChoice};
 use super::recover::{self, Decision, ResumeMode, ResumePlan};
 use super::transcript::{estimate_resume_tokens, Transcript};
@@ -144,7 +144,7 @@ fn launch_on_route(args: &mut Args, route: &Route) {
             args.antigravity = true;
             args.harness = Some(HarnessSelection::Antigravity);
         }
-        Route::ViaClaude(name) if name == "Unified gateway" => args.unified = true,
+        Route::ViaClaude(RouteProvider::UnifiedGateway) => args.unified = true,
         Route::ViaClaude(name) => {
             let provider = ModelProvider::ALL
                 .iter()

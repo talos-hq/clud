@@ -27,6 +27,34 @@ use kernal_api::hash::Sha256Hasher as Sha256;
 use crate::cache_health::TokenUsage;
 use crate::codex_translate;
 
+crate::wire_enum::wire_enum! {
+    /// The `type` of one Responses API stream event.
+    pub(crate) enum ResponsesEventType {
+        Completed = "response.completed",
+        ContentPartAdded = "response.content_part.added",
+        ContentPartDone = "response.content_part.done",
+        Created = "response.created",
+        Failed = "response.failed",
+        FunctionCallArgumentsDelta = "response.function_call_arguments.delta",
+        FunctionCallArgumentsDone = "response.function_call_arguments.done",
+        InProgress = "response.in_progress",
+        Incomplete = "response.incomplete",
+        OutputItemAdded = "response.output_item.added",
+        OutputItemDone = "response.output_item.done",
+        OutputTextAnnotationAdded = "response.output_text.annotation.added",
+        OutputTextDelta = "response.output_text.delta",
+        OutputTextDone = "response.output_text.done",
+        ReasoningSummaryPartAdded = "response.reasoning_summary_part.added",
+        ReasoningSummaryPartDone = "response.reasoning_summary_part.done",
+        ReasoningSummaryTextDelta = "response.reasoning_summary_text.delta",
+        ReasoningSummaryTextDone = "response.reasoning_summary_text.done",
+        ReasoningTextDelta = "response.reasoning_text.delta",
+        RefusalDelta = "response.refusal.delta",
+        RefusalDone = "response.refusal.done",
+        Error = "error",
+    }
+}
+
 /// One decoded SSE frame. `event` is absent when the producer sent only data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseFrame {
@@ -232,10 +260,32 @@ struct SearchSource {
     title: Option<String>,
 }
 
+crate::wire_enum::wire_enum! {
+    /// An `output_text` annotation's `type`.
+    enum AnnotationKind {
+        UrlCitation = "url_citation",
+    }
+}
+
+crate::wire_enum::wire_enum! {
+    /// The output item types the search view reads.
+    enum SearchItemKind {
+        Message = "message",
+        WebSearchCall = "web_search_call",
+    }
+}
+
+crate::wire_enum::wire_enum! {
+    /// A `web_search_call` status. Only `completed` counts as done.
+    enum SearchStatus {
+        Completed = "completed",
+    }
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 struct SearchAnnotation {
     #[serde(rename = "type", default)]
-    kind: String,
+    kind: AnnotationKind,
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
@@ -265,11 +315,11 @@ struct SearchAction {
 #[derive(Debug, Default, serde::Deserialize)]
 struct SearchItem {
     #[serde(rename = "type", default)]
-    kind: String,
+    kind: SearchItemKind,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
-    status: Option<String>,
+    status: Option<SearchStatus>,
     #[serde(default)]
     action: Option<SearchAction>,
     #[serde(default)]
@@ -335,7 +385,7 @@ impl WebSearch {
     }
 
     fn annotation(&mut self, annotation: &SearchAnnotation) {
-        if annotation.kind == "url_citation" {
+        if annotation.kind == AnnotationKind::UrlCitation {
             if let Some(url) = self.link(annotation.url.as_deref(), annotation.title.as_deref()) {
                 self.citations.push(url);
             }
@@ -349,13 +399,13 @@ impl WebSearch {
     }
 
     fn item(&mut self, item: &SearchItem, index: u64) {
-        if item.kind == "message" {
+        if item.kind == SearchItemKind::Message {
             for part in item.content.as_deref().into_iter().flatten() {
                 self.annotations(part.annotations.as_deref());
             }
             return;
         }
-        if item.kind != "web_search_call" {
+        if item.kind != SearchItemKind::WebSearchCall {
             return;
         }
         let id = item.id.clone().unwrap_or_else(|| format!("ws_{index}"));
@@ -379,8 +429,8 @@ impl WebSearch {
                 self.calls.len() - 1
             });
         let call = &mut self.calls[slot];
-        if let Some(status) = item.status.as_deref() {
-            call.completed = status == "completed";
+        if let Some(status) = &item.status {
+            call.completed = *status == SearchStatus::Completed;
         }
         if let Some(action) = item.action.as_ref() {
             if let Some(query) = action
@@ -401,20 +451,25 @@ impl WebSearch {
         call.urls.extend(urls);
     }
 
-    fn observe(&mut self, kind: &str, data: &str) -> bool {
-        if self.only && matches!(kind, "response.refusal.delta" | "response.refusal.done") {
+    fn observe(&mut self, kind: &ResponsesEventType, data: &str) -> bool {
+        if self.only
+            && matches!(
+                kind,
+                ResponsesEventType::RefusalDelta | ResponsesEventType::RefusalDone
+            )
+        {
             return true;
         }
         let relevant = matches!(
             kind,
-            "response.output_item.added"
-                | "response.output_item.done"
-                | "response.output_text.annotation.added"
-                | "response.content_part.done"
-                | "response.output_text.done"
-                | "response.completed"
-                | "response.incomplete"
-        ) || (self.only && kind == "response.output_text.delta");
+            ResponsesEventType::OutputItemAdded
+                | ResponsesEventType::OutputItemDone
+                | ResponsesEventType::OutputTextAnnotationAdded
+                | ResponsesEventType::ContentPartDone
+                | ResponsesEventType::OutputTextDone
+                | ResponsesEventType::Completed
+                | ResponsesEventType::Incomplete
+        ) || (self.only && *kind == ResponsesEventType::OutputTextDelta);
         if !relevant {
             return false;
         }
@@ -422,10 +477,13 @@ impl WebSearch {
             return false;
         };
         match kind {
-            "response.output_item.added" | "response.output_item.done" => {
+            ResponsesEventType::OutputItemAdded | ResponsesEventType::OutputItemDone => {
                 if let Some(item) = event.item.as_ref() {
                     self.item(item, event.output_index.unwrap_or_default());
-                    if self.only && item.kind == "message" && kind == "response.output_item.done" {
+                    if self.only
+                        && item.kind == SearchItemKind::Message
+                        && *kind == ResponsesEventType::OutputItemDone
+                    {
                         if self.answer.is_empty() {
                             self.answer = item
                                 .content
@@ -439,17 +497,17 @@ impl WebSearch {
                     }
                 }
             }
-            "response.output_text.annotation.added" => {
+            ResponsesEventType::OutputTextAnnotationAdded => {
                 if let Some(annotation) = event.annotation.as_ref() {
                     self.annotation(annotation);
                 }
             }
-            "response.content_part.done" => {
+            ResponsesEventType::ContentPartDone => {
                 if let Some(part) = event.part.as_ref() {
                     self.annotations(part.annotations.as_deref());
                 }
             }
-            "response.output_text.done" => {
+            ResponsesEventType::OutputTextDone => {
                 self.annotations(event.annotations.as_deref());
                 if self.only && self.answer.is_empty() {
                     if let Some(text) = event.text {
@@ -457,13 +515,13 @@ impl WebSearch {
                     }
                 }
             }
-            "response.output_text.delta" if self.only => {
+            ResponsesEventType::OutputTextDelta if self.only => {
                 if let Some(delta) = event.delta.as_deref() {
                     self.answer.push_str(delta);
                 }
                 return true;
             }
-            "response.completed" | "response.incomplete" => {
+            ResponsesEventType::Completed | ResponsesEventType::Incomplete => {
                 for (index, item) in event
                     .response
                     .as_ref()
@@ -561,8 +619,7 @@ impl StreamTranslator {
     ) -> Self {
         let mut translator = Self::new(&request.model, message_id);
         translator.tool_names = tool_names;
-        translator.search.only =
-            matches!(request.tools.as_deref(), Some([tool]) if tool.kind == "web_search");
+        translator.search.only = matches!(request.tools.as_deref(), Some([tool]) if tool.kind == codex_translate::ResponsesToolKind::WebSearch);
         translator
     }
 
@@ -597,21 +654,25 @@ impl StreamTranslator {
             return Vec::new();
         };
         let value = serde_json::Value::Object(envelope.fields);
-        let kind = value["type"]
-            .as_str()
-            .or(frame.event.as_deref())
-            .unwrap_or("");
+        let kind = &ResponsesEventType::from(
+            value["type"]
+                .as_str()
+                .or(frame.event.as_deref())
+                .unwrap_or(""),
+        );
         if self.search.observe(kind, &frame.data) {
             return Vec::new();
         }
         let mut out = Vec::new();
         match kind {
-            "response.created" | "response.in_progress" => self.ensure_started(&mut out),
+            ResponsesEventType::Created | ResponsesEventType::InProgress => {
+                self.ensure_started(&mut out)
+            }
 
-            "response.output_text.delta" | "response.refusal.delta" => {
+            ResponsesEventType::OutputTextDelta | ResponsesEventType::RefusalDelta => {
                 self.ensure_started(&mut out);
                 self.finalize_thinking(&mut out);
-                if kind == "response.refusal.delta" {
+                if *kind == ResponsesEventType::RefusalDelta {
                     self.has_refusal_delta = true;
                 } else {
                     self.has_text_delta = true;
@@ -622,14 +683,14 @@ impl StreamTranslator {
                     out.push(text_delta_frame(index, delta));
                 }
             }
-            "response.content_part.done"
-            | "response.output_text.done"
-            | "response.refusal.done" => {
+            ResponsesEventType::ContentPartDone
+            | ResponsesEventType::OutputTextDone
+            | ResponsesEventType::RefusalDone => {
                 self.handle_text_part_done(kind, &value, &mut out);
             }
 
             // --- reasoning -------------------------------------------------
-            "response.reasoning_summary_part.added" => {
+            ResponsesEventType::ReasoningSummaryPartAdded => {
                 self.ensure_started(&mut out);
                 if let Some(state) = self.thinking.as_mut() {
                     // Several summary parts belong to ONE thinking block; only
@@ -643,7 +704,8 @@ impl StreamTranslator {
                     }
                 }
             }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            ResponsesEventType::ReasoningSummaryTextDelta
+            | ResponsesEventType::ReasoningTextDelta => {
                 self.ensure_started(&mut out);
                 let index = self.ensure_thinking_block(&mut out);
                 if let Some(delta) = value.get("delta").and_then(serde_json::Value::as_str) {
@@ -651,9 +713,9 @@ impl StreamTranslator {
                 }
             }
 
-            "response.output_item.added" => self.handle_output_item_added(&value, &mut out),
+            ResponsesEventType::OutputItemAdded => self.handle_output_item_added(&value, &mut out),
 
-            "response.function_call_arguments.delta" => {
+            ResponsesEventType::FunctionCallArgumentsDelta => {
                 self.ensure_started(&mut out);
                 self.finalize_thinking(&mut out);
                 let slot = self.slot_for(&value, &serde_json::Value::Null);
@@ -684,7 +746,7 @@ impl StreamTranslator {
                 }
                 self.flush_call_arguments(slot, &mut out);
             }
-            "response.function_call_arguments.done" => {
+            ResponsesEventType::FunctionCallArgumentsDone => {
                 let slot = self.slot_for(&value, &serde_json::Value::Null);
                 if let Some(arguments) = value.get("arguments").and_then(serde_json::Value::as_str)
                 {
@@ -698,7 +760,7 @@ impl StreamTranslator {
                 self.flush_call_arguments(slot, &mut out);
             }
 
-            "response.output_item.done" => {
+            ResponsesEventType::OutputItemDone => {
                 let Some(item) = value.get("item") else {
                     return out;
                 };
@@ -748,14 +810,14 @@ impl StreamTranslator {
                 }
             }
 
-            "response.completed" | "response.incomplete" => {
+            ResponsesEventType::Completed | ResponsesEventType::Incomplete => {
                 self.absorb_usage(&value);
                 if self.stop_reason.is_none() {
                     self.stop_reason = Some(map_stop_reason(kind, &value, self.saw_tool_call));
                 }
                 out.extend(self.finish());
             }
-            "response.failed" | "error" => out.extend(self.fail(&value)),
+            ResponsesEventType::Failed | ResponsesEventType::Error => out.extend(self.fail(&value)),
             _ => {}
         }
         out
@@ -964,11 +1026,11 @@ impl StreamTranslator {
 
     fn handle_text_part_done(
         &mut self,
-        kind: &str,
+        kind: &ResponsesEventType,
         value: &serde_json::Value,
         out: &mut Vec<String>,
     ) {
-        if kind == "response.refusal.done" && !self.has_refusal_delta {
+        if *kind == ResponsesEventType::RefusalDone && !self.has_refusal_delta {
             if let Some(refusal) = value
                 .get("refusal")
                 .and_then(serde_json::Value::as_str)
@@ -1280,7 +1342,11 @@ pub(crate) fn sanitize_tool_id(id: &str) -> String {
     format!("{}_{}", &masked[..boundary], suffix)
 }
 
-fn map_stop_reason(kind: &str, value: &serde_json::Value, saw_tool_call: bool) -> String {
+fn map_stop_reason(
+    kind: &ResponsesEventType,
+    value: &serde_json::Value,
+    saw_tool_call: bool,
+) -> String {
     let raw = value
         .pointer("/response/stop_reason")
         .and_then(serde_json::Value::as_str)
@@ -1292,7 +1358,7 @@ fn map_stop_reason(kind: &str, value: &serde_json::Value, saw_tool_call: bool) -
         .unwrap_or("");
     // #3278: an incomplete response (token cutoff or content filter) must NOT
     // report `tool_use` and hand the harness truncated JSON to execute.
-    if kind == "response.incomplete" {
+    if *kind == ResponsesEventType::Incomplete {
         return match raw {
             "content_filter" | "refusal" => "refusal",
             "model_context_window_exceeded" => "model_context_window_exceeded",

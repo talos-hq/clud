@@ -619,9 +619,9 @@ fn login(home: &Path, open_browser: bool, interrupted: &AtomicBool) -> i32 {
     }
 }
 
-fn authorization_url(redirect_uri: &str, challenge: &str, state: &str, nonce: &str) -> String {
+fn authorization_url(redirect_uri: &str, challenge: &str, csrf_token: &str, nonce: &str) -> String {
     format!(
-        "{OAUTH_ISSUER}/oauth/authorize?response_type=code&client_id={CODEX_CLIENT_ID}&redirect_uri={}&scope={}&code_challenge={challenge}&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state={state}&nonce={nonce}",
+        "{OAUTH_ISSUER}/oauth/authorize?response_type=code&client_id={CODEX_CLIENT_ID}&redirect_uri={}&scope={}&code_challenge={challenge}&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state={csrf_token}&nonce={nonce}",
         form_encode(redirect_uri),
         form_encode("openid profile email offline_access api.connectors.read api.connectors.invoke"),
     )
@@ -648,7 +648,7 @@ fn bind_callback_listener() -> Result<TcpListener, String> {
 
 fn wait_for_callback_with(
     listener: &TcpListener,
-    expected_state: &str,
+    expected_csrf_token: &str,
     deadline: Instant,
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
@@ -676,7 +676,7 @@ fn wait_for_callback_with(
                     .and_then(|raw| raw.lines().next())
                     .and_then(|line| line.split_whitespace().nth(1))
                     .ok_or_else(|| "received malformed OAuth callback".to_string())?;
-                let result = callback_code(target, expected_state);
+                let result = callback_code(target, expected_csrf_token);
                 let response = if result.is_ok() {
                     b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nSign-in complete. You may close this tab.".as_slice()
                 } else {
@@ -694,7 +694,7 @@ fn wait_for_callback_with(
     Err("OAuth callback timed out; re-run `clud auth login codex`".to_string())
 }
 
-fn callback_code(target: &str, expected_state: &str) -> Result<String, String> {
+fn callback_code(target: &str, expected_csrf_token: &str) -> Result<String, String> {
     if target.split('?').next() != Some(CALLBACK_PATH) {
         return Err("OAuth callback used an unexpected path".to_string());
     }
@@ -709,7 +709,7 @@ fn callback_code(target: &str, expected_state: &str) -> Result<String, String> {
                 .map(|(_, value)| form_decode(value))
         })
     };
-    if value("state").as_deref() != Some(expected_state) {
+    if value("state").as_deref() != Some(expected_csrf_token) {
         return Err("OAuth callback state did not match; sign-in was rejected".to_string());
     }
     if value("error").is_some() {

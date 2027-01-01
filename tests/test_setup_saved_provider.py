@@ -7,8 +7,9 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from ci.ci_types import EnvDict, JsonValue
+from ci.ci_types import EnvDict
 from tests import process
+from tests.json_types import JsonValue
 
 # A well-formed, obviously fake key, assembled so scanners do not flag it.
 FAKE_KEY = "sk-or-v1-" + "0123456789abcdef" * 4

@@ -18,6 +18,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from email.message import Message
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
@@ -82,8 +83,13 @@ class ByteHasher(Protocol):
     def hexdigest(self) -> str: ...
 
 
-class HeaderMapping(Protocol):
-    def get(self, name: str, failobj: Any = None) -> Any: ...
+class HttpMethod(Enum):
+    GET = "GET"
+    POST = "POST"
+    DELETE = "DELETE"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 @dataclass(frozen=True)
@@ -313,7 +319,7 @@ def open_http_conn(parsed: urllib.parse.ParseResult, timeout: float) -> http.cli
 
 
 def http_json_request(
-    method: str,
+    method: HttpMethod,
     url: str,
     token: str | None = None,
     payload_json: str | None = None,
@@ -325,7 +331,7 @@ def http_json_request(
         headers["Content-Type"] = "application/json"
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    req = urllib.request.Request(url, data=data, method=method.to_wire(), headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
@@ -373,14 +379,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _header_value(headers: HeaderMapping | None, name: str) -> str | None:
+def _header_value(headers: Message | None, name: str) -> str | None:
     if headers is None:
         return None
     raw = headers.get(name)
     return raw if isinstance(raw, str) else None
 
 
-def _parse_content_length(headers: HeaderMapping | None) -> int | None:
+def _parse_content_length(headers: Message | None) -> int | None:
     raw = _header_value(headers, "Content-Length")
     if raw is None:
         return None
@@ -408,7 +414,7 @@ def _prepare_resumable_target(
     state: ResumableState,
 ) -> ResumableTarget:
     status = getattr(resp, "status", 200)
-    headers: HeaderMapping | None = getattr(resp, "headers", None)
+    headers: Message | None = getattr(resp, "headers", None)
     resp_len = _parse_content_length(headers)
     if state.offset > 0 and status == 206:
         raw_cr = _header_value(headers, "Content-Range")

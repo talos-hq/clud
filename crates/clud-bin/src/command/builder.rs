@@ -738,14 +738,14 @@ enum LandBias {
     Off,
 }
 
-/// #2570: when the land bias resolves to Merge, [`land_instructions`] already
+/// #2570: when the land bias resolves to Merge, [`land_instructions_for`] already
 /// appends [`super::do_prompt::LAND_CONTRACT`] to the appended system prompt.
 /// `do_procedure` embeds the same contract text, so this drops that copy
 /// (with the blank line that separated it) instead of shipping ~1.6 KB twice
 /// on every request of the session. Pr and Off biases append different, or no,
 /// text, so the procedure's copy stays.
-fn strip_duplicate_land_contract(procedure: String, land: &str) -> String {
-    if land != super::do_prompt::LAND_CONTRACT {
+fn strip_duplicate_land_contract(procedure: String, bias: LandBias) -> String {
+    if bias != LandBias::Merge {
         return procedure;
     }
     let separated = format!("{}\n\n", super::do_prompt::LAND_CONTRACT);
@@ -766,18 +766,14 @@ fn resolve_land_bias(no_land: bool, env: Option<&str>, setting: Option<&str>) ->
     }
 }
 
-fn land_instructions(args: &Args) -> &'static str {
+fn land_bias(args: &Args) -> LandBias {
     let setting = crate::home::user_home()
         .map(|home| crate::clud_settings::load_land_bias_at(&home))
         .unwrap_or(Ok(None))
         .unwrap_or_else(|_| Some(String::new()));
     let env =
         std::env::var_os("CLUD_LAND_BIAS").map(|value| value.into_string().unwrap_or_default());
-    land_instructions_for(resolve_land_bias(
-        args.no_land,
-        env.as_deref(),
-        setting.as_deref(),
-    ))
+    resolve_land_bias(args.no_land, env.as_deref(), setting.as_deref())
 }
 
 fn land_instructions_for(bias: LandBias) -> &'static str {
@@ -1232,7 +1228,8 @@ fn build_launch_plan_for_target_at(
     } else {
         (String::new(), args.passthrough.clone())
     };
-    let land = land_instructions(args);
+    let bias = land_bias(args);
+    let land = land_instructions_for(bias);
     // Routing toward the bounded diagnostics tools is an agent-mode
     // instruction: a human in an interactive session keeps the shorter
     // prompt and decides for themselves.
@@ -1354,7 +1351,7 @@ fn build_launch_plan_for_target_at(
         // text, so strip that copy instead of shipping 1.6 KB twice.
         let procedure = strip_duplicate_land_contract(
             do_procedure(args.do_rendered_prompt.as_deref()).to_string(),
-            land,
+            bias,
         );
         deletion_instructions.push_str(&procedure);
     }
@@ -2232,8 +2229,7 @@ mod codex_hook_hash_tests {
 
 #[cfg(test)]
 mod land_contract_tests {
-    use super::super::do_prompt::LAND_CONTRACT;
-    use super::strip_duplicate_land_contract;
+    use super::{strip_duplicate_land_contract, LandBias};
 
     /// A real procedure for a single-issue target, as `clud do` renders it.
     fn rendered_procedure() -> String {
@@ -2252,7 +2248,7 @@ mod land_contract_tests {
     fn merge_bias_drops_the_second_copy_from_the_rendered_procedure() {
         let procedure = rendered_procedure();
         assert_eq!(procedure.matches("Land the work").count(), 1);
-        let out = strip_duplicate_land_contract(procedure, LAND_CONTRACT);
+        let out = strip_duplicate_land_contract(procedure, LandBias::Merge);
         assert_eq!(out.matches("Land the work").count(), 0);
         // The rest of the procedure survives, and no blank-line run is left
         // where the contract used to be.
@@ -2265,15 +2261,14 @@ mod land_contract_tests {
     #[test]
     fn pr_bias_keeps_the_procedure_copy() {
         let procedure = rendered_procedure();
-        let shorter = "Land the work: deliver a validated and pushed PR.";
-        let out = strip_duplicate_land_contract(procedure, shorter);
+        let out = strip_duplicate_land_contract(procedure, LandBias::Pr);
         assert_eq!(out.matches("Land the work").count(), 1);
     }
 
     #[test]
     fn empty_land_keeps_the_procedure_copy() {
         let procedure = rendered_procedure();
-        let out = strip_duplicate_land_contract(procedure, "");
+        let out = strip_duplicate_land_contract(procedure, LandBias::Off);
         assert_eq!(out.matches("Land the work").count(), 1);
     }
 }

@@ -12,7 +12,7 @@ from ci.installer_plan import (
     evaluate_candidate_build_gate,
     evaluate_candidate_catalog_gate,
 )
-from ci.workflow_plan_dsl import serialize_typed_plan
+from ci.workflow_plan_dsl import parse_needs, serialize_typed_plan
 
 
 @pytest.mark.parametrize(
@@ -75,28 +75,34 @@ def test_installer_stage1_candidate_gates() -> None:
         )
     )
     ok_build = evaluate_candidate_build_gate(
-        {
-            "plan": {"result": "success", "outputs": {"plan": plan_json}},
-            "candidate-build": {"result": "success"},
-        }
+        parse_needs(
+            {
+                "plan": {"result": "success", "outputs": {"plan": plan_json}},
+                "candidate-build": {"result": "success"},
+            }
+        )
     )
     assert ok_build.allow_candidate_catalog is True
     assert ok_build.allow_candidate_dsh is True
 
     skipped_build = evaluate_candidate_build_gate(
-        {
-            "plan": {"result": "success", "outputs": {"plan": plan_json}},
-            "candidate-build": {"result": "skipped"},
-        }
+        parse_needs(
+            {
+                "plan": {"result": "success", "outputs": {"plan": plan_json}},
+                "candidate-build": {"result": "skipped"},
+            }
+        )
     )
     assert skipped_build.allow_candidate_catalog is False
     assert skipped_build.allow_candidate_dsh is False
 
     ok_cat = evaluate_candidate_catalog_gate(
-        {
-            "plan": {"result": "success", "outputs": {"plan": plan_json}},
-            "candidate-catalog": {"result": "success"},
-        }
+        parse_needs(
+            {
+                "plan": {"result": "success", "outputs": {"plan": plan_json}},
+                "candidate-catalog": {"result": "success"},
+            }
+        )
     )
     assert ok_cat.allow_candidate_hosts is True
 

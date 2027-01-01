@@ -19,8 +19,9 @@ import pytest
 import yaml
 
 from ci import process
-from ci.ci_types import JsonValue, StrMap
+from ci.ci_types import StrMap
 from ci.platforms import IS_LINUX
+from tests.json_types import JsonValue
 
 ROOT = Path(__file__).resolve().parent.parent
 ACTION_YML = ROOT / ".github" / "actions" / "setup-exec" / "action.yml"

@@ -12,6 +12,18 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 
+from ci.ci_types import JsonObject, parse_object
+
+
+@dataclass(frozen=True)
+class HarnessArtifact:
+    executable: str
+
+
+@dataclass(frozen=True)
+class RenderedError:
+    text: str
+
 
 @dataclass(frozen=True)
 class CargoMessages:
@@ -21,20 +33,32 @@ class CargoMessages:
     errors: list[str] = field(default_factory=list)
 
 
-def _artifact_harness(record: dict) -> str | None:
-    executable = record.get("executable")
-    profile = record.get("profile") or {}
-    if isinstance(executable, str) and executable and profile.get("test") is True:
-        return executable
+def parse_artifact(record: JsonObject) -> HarnessArtifact | None:
+    executable = record.text("executable")
+    if executable and record.child("profile").members.get("test") is True:
+        return HarnessArtifact(executable)
     return None
 
 
-def _message_error(record: dict) -> str | None:
-    message = record.get("message") or {}
-    level = message.get("level")
-    rendered = message.get("rendered")
-    if isinstance(level, str) and level.startswith("error") and isinstance(rendered, str):
-        return rendered
+def parse_diagnostic(record: JsonObject) -> RenderedError | None:
+    message = record.child("message")
+    rendered = message.text("rendered")
+    if rendered is not None and (message.text("level") or "").startswith("error"):
+        return RenderedError(rendered)
+    return None
+
+
+def parse_message(line: str) -> HarnessArtifact | RenderedError | None:
+    """Parse one stream line; None for every record xbuild has no use for."""
+    try:
+        record = parse_object(json.loads(line))
+    except json.JSONDecodeError:
+        return None
+    reason = record.text("reason")
+    if reason == "compiler-artifact":
+        return parse_artifact(record)
+    if reason == "compiler-message":
+        return parse_diagnostic(record)
     return None
 
 
@@ -43,19 +67,10 @@ def parse(stdout: str) -> CargoMessages:
     harnesses: list[str] = []
     errors: list[str] = []
     for line in stdout.splitlines():
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(record, dict):
-            continue
-        reason = record.get("reason")
-        if reason == "compiler-artifact":
-            harness = _artifact_harness(record)
-            if harness is not None and harness not in harnesses:
-                harnesses.append(harness)
-        elif reason == "compiler-message":
-            error = _message_error(record)
-            if error is not None:
-                errors.append(error)
+        message = parse_message(line)
+        if isinstance(message, HarnessArtifact):
+            if message.executable not in harnesses:
+                harnesses.append(message.executable)
+        elif isinstance(message, RenderedError):
+            errors.append(message.text)
     return CargoMessages(harnesses=harnesses, errors=errors)

@@ -36,6 +36,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::gc::CreatorRole;
+
 /// Path list (`std::env::split_paths` syntax) of the directories a session
 /// may delete under. Set by clud for every session child.
 pub const ROOTS_ENV: &str = "CLUD_RM_ROOTS";
@@ -111,8 +113,26 @@ fn usage() -> String {
     )
 }
 
+/// Why the command line was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UsageError {
+    #[error("missing operand")]
+    MissingOperand,
+    #[error("{0}")]
+    UnknownOption(String),
+}
+
+impl UsageError {
+    const fn exit_code(&self) -> i32 {
+        match self {
+            Self::MissingOperand => 1,
+            Self::UnknownOption(_) => 2,
+        }
+    }
+}
+
 /// `Ok(None)` for `--help`.
-pub fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
+pub fn parse_args(args: &[String]) -> Result<Option<Options>, UsageError> {
     let mut options = Options::default();
     let mut flags = true;
     for arg in args {
@@ -150,14 +170,18 @@ pub fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
                             'v' => options.verbose = true,
                             'd' => options.dir = true,
                             'i' | 'I' => {}
-                            _ => return Err(format!("unknown option {other:?}")),
+                            _ => {
+                                return Err(UsageError::UnknownOption(format!(
+                                    "unknown option {other:?}"
+                                )))
+                            }
                         }
                     }
                 }
                 other => {
-                    return Err(format!(
+                    return Err(UsageError::UnknownOption(format!(
                         "unknown option {other:?}; put `--` before a path that starts with `-`"
-                    ))
+                    )))
                 }
             }
             continue;
@@ -166,7 +190,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<Options>, String> {
         options.paths.push(arg.clone());
     }
     if options.paths.is_empty() && !options.force {
-        return Err("missing operand".into());
+        return Err(UsageError::MissingOperand);
     }
     Ok(Some(options))
 }
@@ -917,7 +941,7 @@ pub struct Context {
     /// `~/.clud/state/logs/rm`; `None` skips the audit record.
     pub audit_dir: Option<PathBuf>,
     pub session_id: Option<String>,
-    pub role: String,
+    pub role: CreatorRole,
     /// Register the trash entry with the daemon's GC registry.
     pub register: bool,
     pub now: SystemTime,
@@ -962,7 +986,10 @@ impl Context {
         let role = std::env::var(ROLE_ENV)
             .ok()
             .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| if roots.from_env { "agent" } else { "user" }.to_string());
+            .map_or_else(
+                || CreatorRole::from(if roots.from_env { "agent" } else { "user" }),
+                CreatorRole::from,
+            );
         Ok((
             Self {
                 cwd,
@@ -992,11 +1019,56 @@ fn effective_uid() -> Option<u32> {
     crate::platform::rm_tool::effective_uid()
 }
 
+/// What happened to one path. The text is what `safe-rm` prints and audits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Action {
+    Refused,
+    Failed,
+    Skipped,
+    Trashed,
+    Purged,
+    WouldTrash,
+    WouldPurge,
+}
+
+impl Action {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Trashed => "trashed",
+            Self::Purged => "purged",
+            Self::WouldTrash => "would-trash",
+            Self::WouldPurge => "would-purge",
+        }
+    }
+
+    /// Whether one such path makes the whole call exit 1.
+    #[must_use]
+    pub const fn is_failure(self) -> bool {
+        match self {
+            Self::Refused | Self::Failed => true,
+            Self::Skipped | Self::Trashed | Self::Purged | Self::WouldTrash | Self::WouldPurge => {
+                false
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(self.label())
+    }
+}
+
 /// One path's outcome, for output and the audit record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub path: String,
-    pub action: &'static str,
+    pub action: Action,
     pub reason: Option<String>,
     pub trash_path: Option<PathBuf>,
 }
@@ -1014,7 +1086,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         Err(error) => {
             eprintln!("{COMMAND}: {error}\n{}", usage());
-            return if error == "missing operand" { 1 } else { 2 };
+            return error.exit_code();
         }
     };
     let (ctx, mut roots) = match Context::from_env() {
@@ -1089,7 +1161,7 @@ pub fn run_with(
     for raw in &options.paths {
         let refuse = |reason: String| Outcome {
             path: raw.clone(),
-            action: "refused",
+            action: Action::Refused,
             reason: Some(reason),
             trash_path: None,
         };
@@ -1101,7 +1173,7 @@ pub fn run_with(
                 if accepted.iter().any(|t| path.starts_with(&t.path)) {
                     outcomes.push(Outcome {
                         path: raw.clone(),
-                        action: "skipped",
+                        action: Action::Skipped,
                         reason: Some("already inside a removed directory".into()),
                         trash_path: None,
                     });
@@ -1110,7 +1182,7 @@ pub fn run_with(
                 } else {
                     outcomes.push(Outcome {
                         path: raw.clone(),
-                        action: "skipped",
+                        action: Action::Skipped,
                         reason: Some("missing with -f".into()),
                         trash_path: None,
                     });
@@ -1125,7 +1197,7 @@ pub fn run_with(
         if accepted.iter().any(|t| target.path.starts_with(&t.path)) {
             outcomes.push(Outcome {
                 path: raw.clone(),
-                action: "skipped",
+                action: Action::Skipped,
                 reason: Some("already inside a removed directory".into()),
                 trash_path: None,
             });
@@ -1159,7 +1231,7 @@ pub fn run_with(
             if inside {
                 outcomes.push(Outcome {
                     path: t.path.display().to_string(),
-                    action: "skipped",
+                    action: Action::Skipped,
                     reason: Some("inside a directory removed by the same call".into()),
                     trash_path: None,
                 });
@@ -1185,9 +1257,9 @@ pub fn run_with(
             Outcome {
                 path: shown.clone(),
                 action: if purge_it {
-                    "would-purge"
+                    Action::WouldPurge
                 } else {
-                    "would-trash"
+                    Action::WouldTrash
                 },
                 reason: target.ledger.clone(),
                 trash_path: None,
@@ -1204,13 +1276,13 @@ pub fn run_with(
             match purge(target) {
                 Ok(()) => Outcome {
                     path: shown.clone(),
-                    action: "purged",
+                    action: Action::Purged,
                     reason: target.ledger.clone(),
                     trash_path: None,
                 },
                 Err(error) => Outcome {
                     path: shown.clone(),
-                    action: "failed",
+                    action: Action::Failed,
                     reason: Some(error),
                     trash_path: None,
                 },
@@ -1242,14 +1314,14 @@ pub fn run_with(
                     moved.push((shown.clone(), dest.clone()));
                     Outcome {
                         path: shown.clone(),
-                        action: "trashed",
+                        action: Action::Trashed,
                         reason: target.ledger.clone(),
                         trash_path: Some(dest),
                     }
                 }
                 Err(error) => Outcome {
                     path: shown.clone(),
-                    action: "failed",
+                    action: Action::Failed,
                     reason: Some(error),
                     trash_path: None,
                 },
@@ -1280,9 +1352,9 @@ pub fn run_with(
 
     let mut failed = false;
     for outcome in &outcomes {
+        failed |= outcome.action.is_failure();
         match outcome.action {
-            "refused" | "failed" => {
-                failed = true;
+            Action::Refused | Action::Failed => {
                 let _ = writeln!(
                     err,
                     "{cmd}: {} {}: {}",
@@ -1291,12 +1363,11 @@ pub fn run_with(
                     outcome.reason.as_deref().unwrap_or("")
                 );
             }
-            "trashed" if options.verbose => {
+            Action::Trashed if options.verbose => {
                 let _ = writeln!(out, "removed '{}'", outcome.path);
             }
-            "trashed" => {}
-            "skipped" => {}
-            action => {
+            Action::Trashed | Action::Skipped => {}
+            action @ (Action::Purged | Action::WouldTrash | Action::WouldPurge) => {
                 let _ = writeln!(out, "{action} {}", outcome.path);
             }
         }
@@ -1556,7 +1627,7 @@ fn register_entry(dir: &Path, origin: &str, now: SystemTime) {
         return;
     };
     let input = crate::gc::InsertInput {
-        kind: "trash".to_string(),
+        kind: crate::gc::GcKind::Trash,
         path: dir.to_string_lossy().into_owned(),
         repo_root: None,
         branch: None,

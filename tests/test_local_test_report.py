@@ -295,15 +295,18 @@ def test_timeout_metadata_is_never_a_green_result(report, monkeypatch, tmp_path,
     monkeypatch.setattr(
         report,
         "run_command",
-        lambda *_: {
-            "artifact": name,
-            "state": "timeout",
-            "exit_code": 0,
-            "bytes": 16,
-            "pipe_eof": False,
-            "child_exited": True,
-            "termination_requested": True,
-        },
+        lambda *_: _capture(
+            report,
+            {
+                "artifact": name,
+                "state": "timeout",
+                "exit_code": 0,
+                "bytes": 16,
+                "pipe_eof": False,
+                "child_exited": True,
+                "termination_requested": True,
+            },
+        ),
     )
     assert report.main(["--", "unused"]) == 124
     result = report.json.loads(capsys.readouterr().out.splitlines()[0])
@@ -324,14 +327,17 @@ def test_missing_eof_cannot_claim_complete(report, monkeypatch, tmp_path, capsys
     monkeypatch.setattr(
         report,
         "run_command",
-        lambda *_: {
-            "artifact": name,
-            "state": "complete",
-            "exit_code": 0,
-            "bytes": 0,
-            "pipe_eof": False,
-            "child_exited": True,
-        },
+        lambda *_: _capture(
+            report,
+            {
+                "artifact": name,
+                "state": "complete",
+                "exit_code": 0,
+                "bytes": 0,
+                "pipe_eof": False,
+                "child_exited": True,
+            },
+        ),
     )
     assert report.main(["--", "unused"]) == 1
     assert "complete safe report" in capsys.readouterr().err
@@ -491,6 +497,39 @@ def test_redirected_stdin_reaches_test_command(monkeypatch, tmp_path):
     assert any("redirected-input" in line for line in summary["diagnostics"])
 
 
+def _capture(report, fields):
+    return report.parse_capture(report.json.dumps({"schema_version": 1, **fields}).encode())
+
+
+def _render(report, fields, limit):
+    rendered = report.render_capture(_capture(report, fields), limit)
+    return rendered.text, rendered.exit_status
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"state": "napping"}, "unknown state"),
+        ({"state": "artifact_read_error"}, "unknown state"),
+        ({"evidence_state": "timeout"}, "unknown evidence state"),
+        ({"exit_code": 256}, "invalid exit status"),
+        ({"exit_code": True}, "invalid exit status"),
+        ({"exit_code": None}, "incomplete completion metadata"),
+        ({"pipe_eof": 1}, "incomplete completion metadata"),
+    ],
+)
+def test_untrusted_capture_metadata_is_refused(report, tmp_path, change, message):
+    fields = {
+        "artifact": str(tmp_path / "a.log"),
+        "state": "complete",
+        "exit_code": 0,
+        "pipe_eof": True,
+        "child_exited": True,
+    }
+    with pytest.raises(ValueError, match=message):
+        _render(report, {**fields, **change}, 8192)
+
+
 @pytest.mark.parametrize("timeout", [None, 1, 86400])
 def test_reporter_deadline_is_only_explicit(report, monkeypatch, tmp_path, timeout):
     from types import SimpleNamespace
@@ -512,7 +551,7 @@ def test_reporter_main_requests_no_default_deadline(report, monkeypatch, tmp_pat
     timeouts = []
     monkeypatch.setattr(report, "artifact_root", lambda: tmp_path)
     monkeypatch.setattr(report, "run_command", lambda _, timeout, command: timeouts.append(timeout))
-    monkeypatch.setattr(report, "render_capture", lambda *_: ("ok", 0))
+    monkeypatch.setattr(report, "render_capture", lambda *_: report.Rendered("ok", 0))
     assert report.main(["--", "validation"]) == 0
     assert timeouts == [None]
 
@@ -539,9 +578,9 @@ def test_incomplete_evidence_preserves_observed_failure(
     }
     if IS_WINDOWS and exit_code < 0:
         with pytest.raises(ValueError, match="invalid exit status"):
-            report.render_capture(result, limit)
+            _render(report, result, limit)
         return
-    text, actual = report.render_capture(result, limit)
+    text, actual = _render(report, result, limit)
     summary = json.loads(text.splitlines()[0])
     assert actual == status
     assert summary["verdict"] == "incomplete"
@@ -674,9 +713,9 @@ def test_unreadable_artifact_keeps_incomplete_reason_and_status(
     }
     if IS_WINDOWS and exit_code < 0:
         with pytest.raises(ValueError, match="invalid exit status"):
-            report.render_capture(result, 512)
+            _render(report, result, 512)
         return
-    text, actual = report.render_capture(result, 512)
+    text, actual = _render(report, result, 512)
     summary = report.json.loads(text.splitlines()[0])
     assert actual == status
     assert summary["verdict"] == "incomplete"
@@ -706,14 +745,17 @@ def test_tight_report_budget_preserves_status_with_quoted_path(
         monkeypatch.setattr(
             report,
             "run_command",
-            lambda *_: {
-                "artifact": str(root / "local-test-abcd1234.log"),
-                "state": state,
-                "exit_code": exit_code,
-                "bytes": 0,
-                "pipe_eof": True,
-                "child_exited": True,
-            },
+            lambda *_: _capture(
+                report,
+                {
+                    "artifact": str(root / "local-test-abcd1234.log"),
+                    "state": state,
+                    "exit_code": exit_code,
+                    "bytes": 0,
+                    "pipe_eof": True,
+                    "child_exited": True,
+                },
+            ),
         )
         assert report.main(["--limit", "512", "--", "validation"]) == exit_code
     text = capsys.readouterr().out

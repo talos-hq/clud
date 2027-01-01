@@ -62,7 +62,10 @@ mod worker_wire_io;
 
 pub(crate) use api_http_client::ApiClient;
 pub(crate) use board::MAX_LEASE_TTL_MS as BOARD_MAX_LEASE_TTL_MS;
-pub use board_agents::{AgentCardView as BoardAgentView, RepoOccupancy as BoardRepoOccupancy};
+pub use board_agents::{
+    AgentCardView as BoardAgentView, LeaseState as BoardLeaseState,
+    RepoOccupancy as BoardRepoOccupancy,
+};
 pub(crate) use board_client::{
     emit_conflict_notice as emit_board_conflict_notice, get_board_agents_for_worktree,
     post_board_agent, resolve_state_dir as resolve_board_state_dir,
@@ -122,7 +125,7 @@ pub use http::{
 pub(crate) use paths::state_dir as resolve_state_dir;
 pub use paths::{default_state_dir, default_trash_dir};
 pub use types::GcWatchRoot;
-pub use types::{ListRow, RepoVisit, ENV_ALLOW_DAEMON_SPAWN};
+pub use types::{GcRowState, ListRow, RepoVisit, ENV_ALLOW_DAEMON_SPAWN};
 
 mod orphan_census;
 pub(crate) use api_turn_controller::BOARD_ID_ENV as API_SESSION_ENV;

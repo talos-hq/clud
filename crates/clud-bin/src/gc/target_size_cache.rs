@@ -13,13 +13,25 @@ const MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 const ENTRY_BUDGET: usize = 200_000;
 const ROW_BUDGET: usize = 2000;
 
+crate::wire_enum::wire_enum! {
+    /// How one `target/` measurement ended.
+    pub enum TargetStatus {
+        Complete = "complete",
+        Missing = "missing",
+        Unreadable = "unreadable",
+        SymlinkSkipped = "symlink-skipped",
+        NotDirectory = "not-directory",
+        BudgetExhausted = "budget-exhausted",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TargetRow {
     pub repo_root: String,
     pub worktree: String,
     pub target: String,
     pub bytes: Option<u64>,
-    pub status: String,
+    pub status: TargetStatus,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -99,7 +111,7 @@ fn measure(
                 worktree,
                 target: target.to_string_lossy().into_owned(),
                 bytes,
-                status: status.to_string(),
+                status,
             }
         })
         .collect();
@@ -110,22 +122,22 @@ fn measure(
     }
 }
 
-fn directory_ready(root: &Path) -> Result<(), &'static str> {
+fn directory_ready(root: &Path) -> Result<(), TargetStatus> {
     let metadata = match root.symlink_metadata() {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err("missing"),
-        Err(_) => return Err("unreadable"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(TargetStatus::Missing),
+        Err(_) => return Err(TargetStatus::Unreadable),
     };
     if metadata.file_type().is_symlink() {
-        return Err("symlink-skipped");
+        return Err(TargetStatus::SymlinkSkipped);
     }
     if !metadata.is_dir() {
-        return Err("not-directory");
+        return Err(TargetStatus::NotDirectory);
     }
     Ok(())
 }
 
-fn measure_tree(root: &Path, budget: &mut usize) -> (Option<u64>, &'static str) {
+fn measure_tree(root: &Path, budget: &mut usize) -> (Option<u64>, TargetStatus) {
     if let Err(status) = directory_ready(root) {
         return (None, status);
     }
@@ -136,7 +148,7 @@ fn measure_tree(root: &Path, budget: &mut usize) -> (Option<u64>, &'static str) 
             return (None, status);
         }
     }
-    (Some(bytes), "complete")
+    (Some(bytes), TargetStatus::Complete)
 }
 
 fn scan_directory(
@@ -144,12 +156,15 @@ fn scan_directory(
     stack: &mut Vec<PathBuf>,
     bytes: &mut u64,
     budget: &mut usize,
-) -> Result<(), &'static str> {
-    let entries = fs::read_dir(directory).map_err(|_| "unreadable")?;
+) -> Result<(), TargetStatus> {
+    let entries = fs::read_dir(directory).map_err(|_| TargetStatus::Unreadable)?;
     for entry in entries {
-        *budget = budget.checked_sub(1).ok_or("budget-exhausted")?;
-        let entry = entry.map_err(|_| "unreadable")?;
-        let metadata = entry.path().symlink_metadata().map_err(|_| "unreadable")?;
+        *budget = budget.checked_sub(1).ok_or(TargetStatus::BudgetExhausted)?;
+        let entry = entry.map_err(|_| TargetStatus::Unreadable)?;
+        let metadata = entry
+            .path()
+            .symlink_metadata()
+            .map_err(|_| TargetStatus::Unreadable)?;
         if metadata.is_file() {
             *bytes = bytes.saturating_add(metadata.len());
         } else if metadata.is_dir() {
@@ -269,14 +284,17 @@ mod tests {
         let temp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         assert_eq!(
             measure_tree(&temp.path().join("absent"), &mut 10),
-            (None, "missing")
+            (None, TargetStatus::Missing)
         );
         fs::write(temp.path().join("output"), b"abc").unwrap();
         assert_eq!(
             measure_tree(temp.path(), &mut 0),
-            (None, "budget-exhausted")
+            (None, TargetStatus::BudgetExhausted)
         );
-        assert_eq!(measure_tree(temp.path(), &mut 10), (Some(3), "complete"));
+        assert_eq!(
+            measure_tree(temp.path(), &mut 10),
+            (Some(3), TargetStatus::Complete)
+        );
     }
 
     #[test]
@@ -303,7 +321,7 @@ mod tests {
                 worktree: "worktree".to_string(),
                 target: "x".repeat(MAX_CACHE_BYTES as usize),
                 bytes: None,
-                status: "missing".to_string(),
+                status: TargetStatus::Missing,
             }],
         };
         let bytes = bounded_snapshot_bytes(snapshot).unwrap();

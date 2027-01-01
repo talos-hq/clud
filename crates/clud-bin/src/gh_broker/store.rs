@@ -94,7 +94,7 @@ pub struct LedgerEntry {
     pub session_id: Option<String>,
     pub key: String,
     /// `cache`, `304`, `incremental`, `full`, `passthrough` or `error`.
-    pub outcome: String,
+    pub outcome: super::service::ReportedOutcome,
     pub upstream_requests: u32,
     pub rate_remaining: Option<u64>,
     /// Merged reads: objects the upstream fetch added or changed.
@@ -494,7 +494,7 @@ mod tests {
             ts_ms: 1,
             session_id: None,
             key: "k".into(),
-            outcome: outcome.into(),
+            outcome: super::super::service::ReportedOutcome::Other(outcome.into()),
             upstream_requests: 0,
             rate_remaining: None,
             changed: None,
@@ -544,14 +544,14 @@ mod tests {
             .ledger()
             .unwrap()
             .into_iter()
-            .map(|e| e.outcome)
+            .map(|e| e.outcome.as_str().to_string())
             .collect();
         assert_eq!(outcomes, ["full", "cache", "304"]);
         let tail: Vec<_> = store
             .ledger_tail(2)
             .unwrap()
             .into_iter()
-            .map(|e| e.outcome)
+            .map(|e| e.outcome.as_str().to_string())
             .collect();
         assert_eq!(tail, ["cache", "304"]);
     }
@@ -608,7 +608,7 @@ mod tests {
                 ts_ms: 42,
                 session_id: Some("s1".into()),
                 key: "/repos/o/r".into(),
-                outcome: "cache".into(),
+                outcome: super::super::service::Outcome::Cache.into(),
                 upstream_requests: 0,
                 rate_remaining: Some(4999),
                 changed: None,
@@ -626,7 +626,7 @@ mod tests {
         );
         let rows = store.ledger().unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].outcome, "cache");
+        assert_eq!(rows[0].outcome.as_str(), "cache");
     }
 
     #[test]

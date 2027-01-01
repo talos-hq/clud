@@ -644,9 +644,9 @@ where
 /// already captured at parse time. The layer name is the compact form used in
 /// denials (`user` / `repo` / `repo-local`), mapped from the internal scope
 /// label.
-fn stamp_bad_command_sources(raw: &mut RawRepoCludConfig, path: &Path, scope: &str) {
+fn stamp_bad_command_sources(raw: &mut RawRepoCludConfig, path: &Path, layer: SettingsLayer) {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let layer = layer_name_for_scope(scope);
+    let layer = layer.provenance_name();
     for rule in &mut raw.bad_commands {
         if let Some(source) = rule.source.as_mut() {
             source.file = Some(canonical.clone());
@@ -655,13 +655,33 @@ fn stamp_bad_command_sources(raw: &mut RawRepoCludConfig, path: &Path, scope: &s
     }
 }
 
-/// Map the internal scope label used by discovery to the compact provenance
-/// layer name surfaced in denials.
-fn layer_name_for_scope(scope: &str) -> &'static str {
-    match scope {
-        "repo-local" => "repo-local",
-        "repo-level" => "repo",
-        _ => "user",
+/// Which settings file a config was read from. `Display` is the wording of
+/// discovery messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsLayer {
+    RepoLocal,
+    Repo,
+    User,
+}
+
+impl SettingsLayer {
+    /// The compact name denials show.
+    const fn provenance_name(self) -> &'static str {
+        match self {
+            Self::RepoLocal => "repo-local",
+            Self::Repo => "repo",
+            Self::User => "user",
+        }
+    }
+}
+
+impl std::fmt::Display for SettingsLayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::RepoLocal => "repo-local",
+            Self::Repo => "repo-level",
+            Self::User => "user-level",
+        })
     }
 }
 
@@ -948,10 +968,10 @@ fn discover_repo_clud_config_raw(start: &Path) -> Option<RawRepoCludConfig> {
         // a gitignored override file is for.
         let found_local = local
             .is_file()
-            .then(|| read_and_parse_raw(&local, "repo-local"));
+            .then(|| read_and_parse_raw(&local, SettingsLayer::RepoLocal));
         let found_shared = shared
             .is_file()
-            .then(|| read_and_parse_raw(&shared, "repo-level"));
+            .then(|| read_and_parse_raw(&shared, SettingsLayer::Repo));
         if found_local.is_some() || found_shared.is_some() {
             // Local wins per field; `merge` already concatenates and dedupes
             // `bad_commands` by id with the upper layer taking precedence.
@@ -976,15 +996,15 @@ fn discover_user_clud_config_raw() -> Option<RawRepoCludConfig> {
     if !candidate.is_file() {
         return None;
     }
-    read_and_parse_raw(&candidate, "user-level")
+    read_and_parse_raw(&candidate, SettingsLayer::User)
 }
 
-fn read_and_parse_raw(path: &Path, scope: &str) -> Option<RawRepoCludConfig> {
+fn read_and_parse_raw(path: &Path, layer: SettingsLayer) -> Option<RawRepoCludConfig> {
     let text = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(err) => {
             eprintln!(
-                "clud: failed to read {} ({scope}): {err}; ignoring",
+                "clud: failed to read {} ({layer}): {err}; ignoring",
                 path.display()
             );
             return None;
@@ -992,12 +1012,12 @@ fn read_and_parse_raw(path: &Path, scope: &str) -> Option<RawRepoCludConfig> {
     };
     match parse_raw_repo_clud_config(&text) {
         Ok(mut raw) => {
-            stamp_bad_command_sources(&mut raw, path, scope);
+            stamp_bad_command_sources(&mut raw, path, layer);
             Some(raw)
         }
         Err(err) => {
             eprintln!(
-                "clud: {scope} settings file at {} is malformed: {err}; ignoring",
+                "clud: {layer} settings file at {} is malformed: {err}; ignoring",
                 path.display()
             );
             None

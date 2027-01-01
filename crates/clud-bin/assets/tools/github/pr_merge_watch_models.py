@@ -23,10 +23,25 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum, IntEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO, TypeAlias
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    NamedTuple,
+    NoReturn,
+    Required,
+    TextIO,
+    TypeAlias,
+    TypedDict,
+    Unpack,
+)
 
 if TYPE_CHECKING:
-    from pr_merge_watch import CancelOptions
+    from pr_merge_watch_reviews import (
+        CancelOptions,
+    )
+    from pr_merge_watch_progress import (
+        BaseTriggers,
+    )
 
 _HOST: Any = None
 
@@ -40,8 +55,130 @@ def _w() -> Any:
     return _HOST
 
 
-class JsonObj(dict[str, Any]):
-    """Concrete GitHub API JSON object wrapper."""
+# GitHub's (or a tool's) own spelling of a closed set, kept so it can be printed
+# back unchanged. Compare it only through the matching `parse_*` enum.
+WireSpelling: TypeAlias = str
+# Prose or a caller-supplied label that no code branches on.
+FreeText: TypeAlias = str
+JsonScalar: TypeAlias = "str | int | float | bool | None"
+
+
+class TriggersWire(TypedDict):
+    """`--triggers-for-base` output."""
+
+    base: str
+    pr_workflows: list[str]
+    dispatchable: list[str]
+
+
+# --- Event log --------------------------------------------------------------
+class QueuedJobWire(TypedDict):
+    name: str
+    labels: list[str]
+
+
+class StuckJobWire(QueuedJobWire):
+    run_id: int
+
+
+class FailedCheckWire(TypedDict):
+    name: str
+    state: WireSpelling
+    link: str | None
+    workflow: str
+
+
+class CodeRabbitLogWire(TypedDict, total=False):
+    state: Required[WireSpelling]
+    sampled_merged_prs: int
+    reason: FreeText
+    unresolved_threads: int
+
+
+class GhdCheckWire(TypedDict, total=False):
+    name: str
+    url: str
+
+
+class GhdDocumentWire(TypedDict, total=False):
+    """`ghd pr-wait` output; logged whole, so its other fields are kept."""
+
+    outcome: WireSpelling
+    reason: FreeText
+    failing_checks: list[GhdCheckWire]
+
+
+class MergeFieldsWire(TypedDict, total=False):
+    mergeable: str
+    merge_state_status: WireSpelling
+
+
+class ExitFieldsWire(MergeFieldsWire, total=False):
+    """Extra fields an `EXIT` event can have beside its code and reason."""
+
+    why: str
+    stderr: str
+    signal: int
+
+
+class LogFieldsWire(ExitFieldsWire, total=False):
+    """Every field an event of the JSONL watch log can have."""
+
+    attempts: int
+    auto_merge: bool
+    cancel_on: list[str]
+    check: str | FailedCheckWire
+    check_name: str
+    checks: CheckCounts | dict[str, int] | list[str]
+    classifier: str | None
+    code: int
+    coderabbit: str | CodeRabbitLogWire
+    consecutive: int
+    deferred_until_s: int | None
+    detail: str
+    entry: WireSpelling | None
+    first_error: str
+    ghd_exit: int
+    head: str
+    head_sha: str
+    item_id: int
+    jobs: list[StuckJobWire]
+    max_queued_sec: int
+    mode: WireSpelling
+    new: str | None
+    note: str
+    old: str
+    outcome: WireSpelling
+    pinned: str
+    position: int | None
+    queue_sha: str | None
+    reason: FreeText
+    required: bool
+    result: GhdDocumentWire
+    retry_after_sec: float
+    run_id: int
+    source: str
+    state: WireSpelling
+    status: WireSpelling
+    timeout: int
+    timeout_sec: int
+    trigger: str
+    wait_cap_sec: float
+    waited_sec: float
+
+
+class LogRecordWire(LogFieldsWire, total=False):
+    """One line of the watch log."""
+
+    v: int
+    ts: str
+    elapsed_sec: float
+    event: str
+    repo: str
+    pr: int
+    log_path: str
+    watcher_pid: int
+    watcher_host: str
 
 
 class WatchLogEvent(Enum):
@@ -71,13 +208,39 @@ class RulesetEnforcement(Enum):
     OTHER = "other"
 
 
+def _as_int(value: JsonScalar) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _lower(value: JsonScalar) -> str:
+    return str(value or "").lower()
+
+
+def _parse_iso(ts: str | None) -> float | None:
+    """Parse an RFC3339 / ISO-8601 timestamp into epoch seconds. Returns
+    None on any malformed input."""
+    if not isinstance(ts, str):
+        return None
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
 class CodeRabbitOutcome(Enum):
     PENDING = "pending"
     SUCCESS = "success"
     COMPLETED = "completed"
     RATE_LIMITED = "rate_limited"
     SKIPPED = "skipped"
+    ABSENT = "absent"
+    SUPPRESSED = "suppressed"
+    TIMEOUT = "timeout"
+    UNREADABLE = "unreadable"
     OTHER = "other"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class CancelTrigger(Enum):
@@ -113,40 +276,55 @@ class MergeMethodKind(Enum):
     SQUASH = "squash"
     MERGE = "merge"
     REBASE = "rebase"
-    OTHER = "other"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class HeadBranchAction(Enum):
     DELETE = "delete"
     KEEP = "keep"
-    OTHER = "other"
+    GONE = "gone"
+    DELETED = "deleted"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 class GhdOutcome(Enum):
+    CHECKS_PASSED = "checks_passed"
     MERGED = "merged"
+    QUEUED = "queued"
+    TIMEOUT = "timeout"
+    CHECK_FAILED = "check_failed"
+    DEQUEUED = "dequeued"
     CLOSED = "closed"
     OTHER = "other"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class GhdFallbackReason(Enum):
+    """Why ghd could not watch, when the bundled watcher still can."""
+
+    GITHUB_NOT_FOUND = "github_not_found"
+    GITHUB_FORBIDDEN = "github_forbidden"
+    GITHUB_AUTH_REQUIRED = "github_auth_required"
+    OTHER = "other"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 _TIMEOUT_DROP_RE = re.compile(r"timed out|timeout", re.IGNORECASE)
 _LEGACY_STATUS_WORKFLOW = "status"
 
 
-# pyrighter: edge
-def as_json_obj(value: object) -> JsonObj:
-    if isinstance(value, JsonObj):
-        return value
-    if isinstance(value, dict):
-        return JsonObj(value)
-    return JsonObj()
-
-
-# pyrighter: edge
 def parse_watch_log_event(raw: str) -> WatchLogEvent:
     return WatchLogEvent.CANCEL_ITEM if raw == "cancel_item" else WatchLogEvent.OTHER
 
 
-# pyrighter: edge
 def parse_gh_subcmd(raw: str) -> GhSubcmd:
     if raw == "api":
         return GhSubcmd.API
@@ -155,12 +333,10 @@ def parse_gh_subcmd(raw: str) -> GhSubcmd:
     return GhSubcmd.OTHER
 
 
-# pyrighter: edge
 def parse_is_legacy_status_workflow(workflow: str | None) -> bool:
     return workflow == _LEGACY_STATUS_WORKFLOW
 
 
-# pyrighter: edge
 def parse_ruleset_rule_type(raw: object) -> RulesetRuleType:
     if raw == "required_status_checks":
         return RulesetRuleType.REQUIRED_STATUS_CHECKS
@@ -169,33 +345,14 @@ def parse_ruleset_rule_type(raw: object) -> RulesetRuleType:
     return RulesetRuleType.OTHER
 
 
-# pyrighter: edge
 def parse_ruleset_target(raw: object) -> RulesetTarget:
     return RulesetTarget.BRANCH if raw == "branch" else RulesetTarget.OTHER
 
 
-# pyrighter: edge
 def parse_ruleset_enforcement(raw: object) -> RulesetEnforcement:
     return RulesetEnforcement.ACTIVE if raw == "active" else RulesetEnforcement.OTHER
 
 
-# pyrighter: edge
-def parse_coderabbit_outcome(raw: object) -> CodeRabbitOutcome:
-    text = raw.strip().lower() if isinstance(raw, str) else ""
-    if text == "pending":
-        return CodeRabbitOutcome.PENDING
-    if text == "success":
-        return CodeRabbitOutcome.SUCCESS
-    if text == "completed":
-        return CodeRabbitOutcome.COMPLETED
-    if text == "rate_limited":
-        return CodeRabbitOutcome.RATE_LIMITED
-    if text == "skipped":
-        return CodeRabbitOutcome.SKIPPED
-    return CodeRabbitOutcome.OTHER
-
-
-# pyrighter: edge
 def parse_cancel_triggers(raw_items: object) -> set[CancelTrigger]:
     out: set[CancelTrigger] = set()
     if not isinstance(raw_items, (set, list, tuple, frozenset)):
@@ -214,19 +371,16 @@ def parse_cancel_triggers(raw_items: object) -> set[CancelTrigger]:
     return out
 
 
-# pyrighter: edge
 def parse_broker_outcome(raw: object) -> BrokerOutcome:
     return BrokerOutcome.UNAVAILABLE if raw == "unavailable" else BrokerOutcome.OTHER
 
 
-# pyrighter: edge
 def parse_queue_drop_reason(raw: str | None) -> QueueDropReason:
     if isinstance(raw, str) and raw.casefold() == "merged":
         return QueueDropReason.MERGED
     return QueueDropReason.OTHER
 
 
-# pyrighter: edge
 def parse_enqueue_refusal(raw: str | None) -> EnqueueRefusal:
     if raw == "cap":
         return EnqueueRefusal.CAP
@@ -235,47 +389,113 @@ def parse_enqueue_refusal(raw: str | None) -> EnqueueRefusal:
     return EnqueueRefusal.OTHER
 
 
-# pyrighter: edge
-def parse_merge_methods(raw_items: object) -> set[MergeMethodKind]:
-    out: set[MergeMethodKind] = set()
-    if not isinstance(raw_items, (set, list, tuple, frozenset)):
-        return out
-    for item in raw_items:
-        if item == "squash":
-            out.add(MergeMethodKind.SQUASH)
-        elif item == "merge":
-            out.add(MergeMethodKind.MERGE)
-        elif item == "rebase":
-            out.add(MergeMethodKind.REBASE)
-    return out
+def parse_merge_method(raw: str | None) -> MergeMethodKind | None:
+    """`--merge-method`, whose choices argparse has already checked."""
+    return MergeMethodKind(raw) if raw is not None else None
 
 
-# pyrighter: edge
-def parse_head_branch_action(raw: object) -> HeadBranchAction:
-    if raw == "delete":
-        return HeadBranchAction.DELETE
-    if raw == "keep":
-        return HeadBranchAction.KEEP
-    return HeadBranchAction.OTHER
-
-
-# pyrighter: edge
 def parse_ghd_outcome(raw: object) -> GhdOutcome:
-    if raw == "merged":
-        return GhdOutcome.MERGED
-    if raw == "closed":
-        return GhdOutcome.CLOSED
+    for member in GhdOutcome:
+        if member.value == raw:
+            return member
     return GhdOutcome.OTHER
 
 
-# pyrighter: edge  # stringly: edge
-def _env_flag_one(raw: object) -> bool:
+def parse_ghd_fallback_reason(raw: object) -> GhdFallbackReason:
+    for member in GhdFallbackReason:
+        if member.value == raw:
+            return member
+    return GhdFallbackReason.OTHER
+
+
+@dataclass(frozen=True)
+class GhdReport:
+    outcome: GhdOutcome
+    reason: GhdFallbackReason
+    failing_checks: list[GhdCheckWire]
+    document: GhdDocumentWire  # logged whole
+
+
+def parse_ghd_report(stdout: str) -> GhdReport:
+    document: GhdDocumentWire
+    try:
+        document = json.loads(stdout)
+    except (ValueError, TypeError):
+        document = {}
+    if not isinstance(document, dict):
+        document = {}
+    checks = document.get("failing_checks")
+    return GhdReport(
+        parse_ghd_outcome(document.get("outcome")),
+        parse_ghd_fallback_reason(document.get("reason")),
+        [check for check in checks if isinstance(check, dict)] if isinstance(checks, list) else [],
+        document,
+    )
+
+
+def parse_gh_backend(raw: str) -> GhBackend:
+    return GhBackend.GHD if raw == GhBackend.GHD.value else GhBackend.DEFAULT
+
+
+def parse_broker_flag(raw: str | None) -> bool:
+    """`CLUD_GH_READ_BROKER`: clud sets exactly `1`; anything else is off."""
     return raw == "1"
 
 
-# pyrighter: edge  # stringly: edge
-def _has_reason_key(node: object) -> bool:
-    return isinstance(node, dict) and "reason" in node
+class DaemonInfoWire(TypedDict, total=False):
+    """The part of the session daemon's `daemon.json` read here."""
+
+    dashboard_port: int
+    dashboard_token: str
+
+
+class WatchRequestWire(TypedDict):
+    """The body of a `/gh/watch` request."""
+
+    gh: str
+    hostname: str | None
+    env: list[list[str]]
+    session_id: str | None
+    endpoints: list[str] | None
+    seen: list[str | None]
+    wait_ms: int
+
+
+class WatchReplyWire(TypedDict, total=False):
+    digests: list[str | None]
+    changed: bool
+    deferred_until_s: int | None
+
+
+@dataclass(frozen=True)
+class DaemonAddress:
+    port: int
+    token: str
+
+
+@dataclass(frozen=True)
+class WatchReply:
+    digests: list[str | None]
+    changed: bool
+    deferred_until: int | None
+
+
+def parse_daemon_address(text: str) -> DaemonAddress | None:
+    """Where the daemon listens; ValueError when `text` is not JSON."""
+    info: DaemonInfoWire = json.loads(text)
+    port = info.get("dashboard_port") if isinstance(info, dict) else None
+    token = info.get("dashboard_token") if isinstance(info, dict) else None
+    if not isinstance(port, int) or not isinstance(token, str) or not token:
+        return None
+    return DaemonAddress(port, token)
+
+
+def parse_watch_reply(raw: bytes) -> WatchReply | None:
+    reply: WatchReplyWire = json.loads(raw)
+    digests = reply.get("digests") if isinstance(reply, dict) else None
+    if not isinstance(digests, list):
+        return None
+    return WatchReply(digests, bool(reply.get("changed")), reply.get("deferred_until_s"))
 
 
 class WatchExit(IntEnum):
@@ -348,38 +568,29 @@ def _parse_bucket(raw: str) -> CheckBucket:
             return member
     return CheckBucket.PENDING
 
-def parse_check_status(item: object) -> CheckRunStatus:
-    raw = item.get("status") if isinstance(item, dict) else item
-    lowered = _w()._lower(raw)
+def parse_check_status(raw: object) -> CheckRunStatus:
+    lowered = raw.lower() if isinstance(raw, str) else ""
     for member in CheckRunStatus:
         if member is not CheckRunStatus.OTHER and member.value == lowered:
             return member
     return CheckRunStatus.OTHER
 
-def parse_raw_status_text(item: object) -> str:
-    return _w()._lower(item.get("status")) if isinstance(item, dict) else _w()._lower(item)
-
-def parse_conclusion(item: object) -> CheckConclusion:
-    raw = item.get("conclusion") if isinstance(item, dict) else item
-    lowered = _w()._lower(raw)
+def parse_conclusion(raw: object) -> CheckConclusion:
+    lowered = raw.lower() if isinstance(raw, str) else ""
     for member in CheckConclusion:
         if member is not CheckConclusion.OTHER and member.value == lowered:
             return member
     return CheckConclusion.OTHER
 
-def parse_workflow_event(item: object) -> WorkflowEvent:
-    raw = item.get("event") if isinstance(item, dict) else item
+def parse_workflow_event(raw: object) -> WorkflowEvent:
     if raw == WorkflowEvent.MERGE_GROUP.value:
         return WorkflowEvent.MERGE_GROUP
     if raw == WorkflowEvent.WORKFLOW_DISPATCH.value:
         return WorkflowEvent.WORKFLOW_DISPATCH
     return WorkflowEvent.OTHER
 
-def parse_run_head_sha(item: object) -> str:
-    return str(item.get("head_sha") or "") if isinstance(item, dict) else ""
-
 def parse_commit_status_state(raw: object) -> CommitStatusState:
-    lowered = _w()._lower(raw)
+    lowered = raw.lower() if isinstance(raw, str) else ""
     for member in CommitStatusState:
         if member is not CommitStatusState.OTHER and member.value == lowered:
             return member
@@ -394,6 +605,8 @@ class LegacyCommitStatus:
     state: CommitStatusState
     wire_text: str
     target_url: str | None
+    description: str = ""
+    created_at: str | None = None
 
 def parse_commit_status(raw: object) -> LegacyCommitStatus | None:
     if not isinstance(raw, dict):
@@ -401,23 +614,18 @@ def parse_commit_status(raw: object) -> LegacyCommitStatus | None:
     context = raw.get("context")
     if not isinstance(context, str):
         return None
-    wire_text = _w()._lower(raw.get("state"))
+    wire_text = _lower(raw.get("state"))
     target_url = raw.get("target_url")
+    created_at = raw.get("created_at")
     return LegacyCommitStatus(
-        status_id=_w()._as_int(raw.get("id")) or 0,
+        status_id=_as_int(raw.get("id")) or 0,
         context=context,
         state=parse_commit_status_state(wire_text),
         wire_text=wire_text,
         target_url=target_url if isinstance(target_url, str) and target_url else None,
+        description=str(raw.get("description") or ""),
+        created_at=created_at if isinstance(created_at, str) else None,
     )
-
-@dataclass(frozen=True)
-class HeadBranchView:
-    """Typed boundary view of PR head-branch cleanup metadata (DCT)."""
-
-    head_ref_name: str
-    delete_branch_on_merge: bool | None
-    ref_sha: str | None
 
 EXIT_GREEN = WatchExit.GREEN
 
@@ -464,10 +672,6 @@ MERGEABLE_UNKNOWN_MAX_POLLS = 6
 NO_CHECKS_SETTLE_SEC = 5
 
 SKIP_CI_MARKER = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]", re.I)
-
-QUEUED_STATUSES = {"queued", "waiting", "pending", "requested"}
-
-ACTIVE_RUN_STATUSES = QUEUED_STATUSES | {"in_progress"}
 
 CANCEL_ON_CHOICES = {"fail", "review", "timeout", "closed", "always", "never"}
 
@@ -531,42 +735,37 @@ class WatchLog:
         stream = path.open("w", encoding="utf-8", newline="\n")
         log = cls(path, display_path, started_monotonic, stream)
         log._write(
-            JsonObj(
-                {
-                    "v": 1,
+            {
+                "v": 1,
                 "ts": _utc_text(started_at),
                 "elapsed_sec": 0.0,
                 "event": "START",
                 "repo": repo or "origin",
                 "pr": pr,
-                    "log_path": display_path,
-                }
-            )
+                "log_path": display_path,
+            }
         )
         print(f"LOG {display_path}", file=sys.stderr, flush=True)
         return log
 
-    def _write(self, record: JsonObj) -> None:
+    def _write(self, record: LogRecordWire) -> None:
         self.stream.write(json.dumps(record, separators=(",", ":")) + "\n")
         self.stream.flush()
 
-    # pyrighter: edge
-    def emit(self, event: str, **fields: object) -> None:
+    def emit(self, event: str, **fields: Unpack[LogFieldsWire]) -> None:
         if self.closed:
             return
-        record = JsonObj(
-            {
-                "v": 1,
-                "elapsed_sec": round(max(0.0, time.monotonic() - self.started_monotonic), 2),
-                "event": event,
-            }
-        )
+        record: LogRecordWire = {
+            "v": 1,
+            "elapsed_sec": round(max(0.0, time.monotonic() - self.started_monotonic), 2),
+            "event": event,
+        }
         if parse_watch_log_event(event) is WatchLogEvent.CANCEL_ITEM:
             # Which watcher cancelled what: with several watchers on one PR the
             # log must say whose cancel this was (#1332).
-            record.update(watcher_pid=os.getpid(), watcher_host=socket.gethostname())
-        record.update(fields)
-        self._write(record)
+            record["watcher_pid"] = os.getpid()
+            record["watcher_host"] = socket.gethostname()
+        self._write({**record, **fields})
 
     def close(self) -> None:
         if self.closed:
@@ -672,6 +871,7 @@ class MergeState(Enum):
     HAS_HOOKS = "HAS_HOOKS"
     DRAFT = "DRAFT"
     UNKNOWN = "UNKNOWN"
+    OTHER = "other"  # a state GitHub added later; only `parse_merge_state` reports it
 
     # stringly: edge
     def to_wire(self) -> str:
@@ -685,6 +885,12 @@ class MergeState(Enum):
             if member.value == raw:
                 return member
         return cls.UNKNOWN
+
+def parse_merge_state(raw: str | None) -> MergeState:
+    for member in MergeState:
+        if member.value == raw:
+            return member
+    return MergeState.OTHER
 
 class CheckRowState(Enum):
     SUCCESS = "SUCCESS"
@@ -719,6 +925,32 @@ class CheckRowState(Enum):
                 return member
         return cls.UNKNOWN
 
+class Mergeability(Enum):
+    MERGEABLE = "MERGEABLE"
+    CONFLICTING = "CONFLICTING"
+    UNKNOWN = "UNKNOWN"
+    OTHER = "other"
+
+
+def parse_mergeability(raw: str | None) -> Mergeability:
+    for member in Mergeability:
+        if member.value == raw:
+            return member
+    return Mergeability.OTHER
+
+
+class NoChecksReason(Enum):
+    """Why an empty check rollup will stay empty."""
+
+    NO_WORKFLOWS = "no_workflows"
+    NO_TRIGGER_FOR_BASE = "no_trigger_for_base"
+    SKIP_CI_MARKER = "skip_ci_marker"
+    EMPTY_AFTER_GRACE = "empty_after_grace"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
 class JudgmentState(Enum):
     PASS = "pass"
     FAIL = "fail"
@@ -734,6 +966,7 @@ class RunStatus(Enum):
     WAITING = "waiting"
     REQUESTED = "requested"
     PENDING = "pending"
+    CANCELLED = "cancelled"
     NONE = ""
 
     # stringly: edge
@@ -744,6 +977,15 @@ class RunStatus(Enum):
             if member.value == raw:
                 return member
         return cls.NONE
+
+QUEUED_STATUSES = {
+    RunStatus.QUEUED,
+    RunStatus.WAITING,
+    RunStatus.PENDING,
+    RunStatus.REQUESTED,
+}
+
+ACTIVE_RUN_STATUSES = QUEUED_STATUSES | {RunStatus.IN_PROGRESS}
 
 class VerdictState(Enum):
     PENDING = "pending"
@@ -1029,17 +1271,22 @@ def _resolve_cancel_options(ns: argparse.Namespace) -> CancelOptions:
         no_retry=ns.no_retry,
     )
 
-# pyrighter: edge
 def _print_triggers(repo: str | None, base: str) -> int:
     repo = repo or _w()._resolve_origin_repo()
     if not repo:
         print("UNRESOLVED  --triggers-for-base needs --repo OWNER/NAME", file=sys.stderr)
         return EXIT_USAGE
-    default = _w().gh_json("api", f"repos/{repo}")
-    ref = default.get("default_branch") if isinstance(default, dict) else None
-    texts = _w().fetch_workflow_texts(repo, str(ref or "HEAD"))
+    info = _w().parse_repo_info(_w().gh_json("api", f"repos/{repo}"))
+    ref = info.default_branch if info is not None else ""
+    texts = _w().fetch_workflow_texts(repo, ref or "HEAD")
     if texts is None:
         print(f"UNREACHABLE  could not read {repo} workflows", file=sys.stderr)
         return EXIT_GITHUB_UNREACHABLE
-    print(json.dumps({"base": base, **_w().triggers_for_base(texts, base)}))
+    triggers: BaseTriggers = _w().triggers_for_base(texts, base)
+    report: TriggersWire = {
+        "base": base,
+        "pr_workflows": triggers["pr_workflows"],
+        "dispatchable": triggers["dispatchable"],
+    }
+    print(json.dumps(report))
     return EXIT_GREEN

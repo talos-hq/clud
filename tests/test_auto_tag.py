@@ -24,7 +24,7 @@ def workflow(name):
 
 def test_2764_post_merge_ci_hands_off_to_release():
     from ci.ci_plan import CiMode, CiPlanInput, compute_ci_ok_plan, compute_ci_plan
-    from ci.workflow_plan_dsl import serialize_typed_plan
+    from ci.workflow_plan_dsl import parse_needs, serialize_typed_plan
 
     jobs = workflow("ci.yml")["jobs"]
     tag = jobs["auto-tag"]
@@ -59,7 +59,7 @@ def test_2764_post_merge_ci_hands_off_to_release():
         needs = {
             "static": {"result": "success", "outputs": {"plan": serialize_typed_plan(ci_plan)}}
         }
-        return compute_ci_ok_plan(needs, verified=verified).allow_auto_tag
+        return compute_ci_ok_plan(parse_needs(needs), verified=verified).allow_auto_tag
 
     assert _ok_plan(event_name="push", ref="refs/heads/main", candidate_sha="", verified=True)
     assert not _ok_plan(
@@ -107,7 +107,7 @@ def test_bursts_retain_main_runs_and_retry_without_blind_post_retries():
     assert preflight["steps"][0]["with"]["ref"] == "${{ github.sha }}"
 
 
-def cargo(version):
+def cargo(version) -> auto_tag.CargoDocDict:
     return {"workspace": {"package": {"version": version}}}
 
 
@@ -206,7 +206,9 @@ def remote(monkeypatch):
 
 
 def push_event(**changes):
-    return {"ref": "refs/heads/main", "before": BEFORE, "after": LANDED, **changes}
+    return auto_tag.parse_push_event(
+        {"ref": "refs/heads/main", "before": BEFORE, "after": LANDED, **changes}
+    )
 
 
 def test_bump_creates_one_annotated_tag_and_dispatches_landed_sha(remote):

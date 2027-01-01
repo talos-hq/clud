@@ -57,7 +57,7 @@ def is_hook_config(rel: str) -> bool:
     return any(rel == suffix or rel.endswith("/" + suffix) for suffix in HOOK_CONFIG_SUFFIXES)
 
 
-def _commands(value: object) -> list[str]:
+def parse_commands(value: object) -> list[str]:
     found: list[str] = []
     if isinstance(value, dict):
         mapping = cast(dict[object, object], value)
@@ -65,15 +65,19 @@ def _commands(value: object) -> list[str]:
         if isinstance(command, str):
             found.append(command)
         for child in mapping.values():
-            found.extend(_commands(child))
+            found.extend(parse_commands(child))
     elif isinstance(value, list):
         for child in cast(list[object], value):
-            found.extend(_commands(child))
+            found.extend(parse_commands(child))
     return found
 
 
 def is_banned_command(command: str) -> bool:
     return bool(ABSOLUTE_CLUD_BINARY.search(command) or TARGET_DIR.search(command))
+
+
+def parse_config_commands(text: str) -> list[str]:
+    return parse_commands(json.loads(text))
 
 
 def scan(text: str) -> list[str]:
@@ -83,7 +87,7 @@ def scan(text: str) -> list[str]:
     a pinned path.
     """
     try:
-        commands = _commands(json.loads(text))
+        commands = parse_config_commands(text)
     except ValueError:
         commands = text.splitlines()
     return [command for command in commands if is_banned_command(command)]

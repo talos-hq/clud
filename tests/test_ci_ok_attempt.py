@@ -4,17 +4,33 @@ from __future__ import annotations
 
 import io
 import json
+from collections.abc import Callable
 from email.message import Message
 from pathlib import Path
+from typing import TypeVar
 from urllib.error import HTTPError
 
 import pytest
 
 from ci import ci_ok_attempt as attempt
-from ci.ci_types import JsonValue
-from ci.queue_proof import verify_queue_proof
+from ci.ci_types import JsonObject, parse_object
+from ci.queue_proof import parse_reuse_proof, verify_queue_proof
+from tests.json_types import JsonValue
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+
+
+T = TypeVar("T")
+
+
+class _Replies:
+    """Feeds canned GitHub JSON through the caller's parser."""
+
+    def __init__(self, reply: Callable[[str], JsonValue]) -> None:
+        self._reply = reply
+
+    def __call__(self, path: str, parse: Callable[[JsonObject], T], /) -> T:
+        return parse(parse_object(self._reply(path)))
 
 
 def test_ci_ok_wires_attempt_verifier_without_github_script() -> None:
@@ -66,14 +82,14 @@ def test_all_green_jobs_pass() -> None:
             ]
         }
 
-    verdict = attempt.evaluate_attempt(cfg, fetch)
+    verdict = attempt.evaluate_attempt(cfg, _Replies(fetch))
     assert verdict.ok
     assert verdict.errors == ()
     assert verdict.notices == ()
 
 
 def test_empty_jobs_fails() -> None:
-    verdict = attempt.evaluate_attempt(_config(), lambda _path: {"jobs": []})
+    verdict = attempt.evaluate_attempt(_config(), _Replies(lambda _path: {"jobs": []}))
     assert not verdict.ok
     assert verdict.errors == ("No jobs returned for run 1000 attempt 1",)
 
@@ -107,7 +123,7 @@ def test_hard_failures_always_fail_even_when_superseded(conclusion: str) -> None
             return {"workflow_runs": [{"id": 1000}, {"id": 1005}]}
         raise AssertionError(f"unexpected path: {path}")
 
-    verdict = attempt.evaluate_attempt(cfg, fetch)
+    verdict = attempt.evaluate_attempt(cfg, _Replies(fetch))
     assert not verdict.ok
     assert verdict.errors == (
         f"Build linux-x64: {conclusion} (run 1000 attempt 1; https://example/fail)",
@@ -136,7 +152,7 @@ def test_cancelled_without_newer_run_fails_as_uncovered() -> None:
             return {"workflow_runs": [{"id": 999}, {"id": 1000}]}
         raise AssertionError(f"unexpected path: {path}")
 
-    verdict = attempt.evaluate_attempt(cfg, fetch)
+    verdict = attempt.evaluate_attempt(cfg, _Replies(fetch))
     assert not verdict.ok
     assert verdict.notices == ()
     assert verdict.errors == (
@@ -164,7 +180,7 @@ def test_cancelled_with_newer_run_passes_with_notice() -> None:
             return {"workflow_runs": [{"id": 1000}, {"id": 1002}, {"id": 1003}]}
         raise AssertionError(f"unexpected path: {path}")
 
-    verdict = attempt.evaluate_attempt(cfg, fetch)
+    verdict = attempt.evaluate_attempt(cfg, _Replies(fetch))
     assert verdict.ok
     assert verdict.errors == ()
     assert verdict.notices == (
@@ -188,7 +204,7 @@ def test_release_mode_never_queries_other_runs() -> None:
             ]
         }
 
-    verdict = attempt.evaluate_attempt(cfg, fetch)
+    verdict = attempt.evaluate_attempt(cfg, _Replies(fetch))
     assert not verdict.ok
     assert verdict.notices == ()
     assert verdict.errors == (
@@ -206,7 +222,7 @@ def test_paginate_items_fetches_all_pages() -> None:
         page = int(path.rsplit("page=", 1)[1])
         return pages[page]
 
-    verdict = attempt.evaluate_attempt(_config(), fetch)
+    verdict = attempt.evaluate_attempt(_config(), _Replies(fetch))
     assert not verdict.ok
     assert verdict.errors == ("j100: failure (run 1000 attempt 1; https://example/100)",)
 
@@ -237,7 +253,7 @@ def test_fetch_repo_json_retries_transient_502(monkeypatch: pytest.MonkeyPatch) 
     sleeps: list[float] = []
     monkeypatch.setattr(attempt, "urlopen", fake_urlopen)
     data = attempt.fetch_repo_json(
-        _config(), "actions/runs/1000", retries=3, sleep_fn=sleeps.append
+        _config(), "actions/runs/1000", lambda raw: raw.members, retries=3, sleep_fn=sleeps.append
     )
     assert data == {"ok": True}
     assert calls == 2
@@ -272,10 +288,12 @@ def test_queue_proof_binds_live_jobs_to_one_run() -> None:
     from datetime import datetime
 
     now = datetime.fromisoformat("2026-12-30T11:00:00Z")
-    verify_queue_proof(proof, sha, "org/repo", fetch, now)
+    verify_queue_proof(parse_reuse_proof(proof), sha, "org/repo", _Replies(fetch), now)
     for invalid in (rows[:-1], rows + rows[:1], [{**rows[0], "run_id": 42}, *rows[1:]]):
         with pytest.raises(ValueError, match="queue"):
-            verify_queue_proof({**proof, "jobs": invalid}, sha, "org/repo", fetch, now)
+            verify_queue_proof(
+                parse_reuse_proof({**proof, "jobs": invalid}), sha, "org/repo", _Replies(fetch), now
+            )
     for change in (
         {"conclusion": "failure"},
         {"head_sha": "b" * 40},
@@ -285,18 +303,18 @@ def test_queue_proof_binds_live_jobs_to_one_run() -> None:
     ):
         live[-1] = {**live[-1], **change}
         with pytest.raises(ValueError, match="queue"):
-            verify_queue_proof(proof, sha, "org/repo", fetch, now)
+            verify_queue_proof(parse_reuse_proof(proof), sha, "org/repo", _Replies(fetch), now)
         live[-1] = {**rows[-1], "id": 4, "head_sha": sha, "completed_at": "2026-12-30T10:25:00Z"}
 
     # CI OK binds the selected lanes. Also reject any failed or unrelated
     # live job even if the four core job IDs still match.
     native = {**live[0], "name": "Test Windows x64", "id": 101}
     live.append(native)
-    verify_queue_proof(proof, sha, "org/repo", fetch, now)
+    verify_queue_proof(parse_reuse_proof(proof), sha, "org/repo", _Replies(fetch), now)
     for change in ({"conclusion": "failure"}, {"run_id": 42}, {"head_sha": "b" * 40}):
         live[-1] = {**native, **change}
         with pytest.raises(ValueError, match="queue"):
-            verify_queue_proof(proof, sha, "org/repo", fetch, now)
+            verify_queue_proof(parse_reuse_proof(proof), sha, "org/repo", _Replies(fetch), now)
 
 
 def test_queue_routes_using_the_merge_group_and_reads_labels_only_in_queue() -> None:

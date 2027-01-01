@@ -25,7 +25,8 @@ pub enum RowStatus {
 pub struct Row {
     pub id: u32,
     pub label: String,
-    pub phase: String,
+    /// The script's own phase title.
+    pub phase_title: String,
     pub status: RowStatus,
     pub detail: String,
 }
@@ -65,7 +66,7 @@ pub fn render_board(title: &str, rows: &[Row]) -> String {
             "| {:>3} | {:<LABEL$} | {:<PHASE$} | {:<7} | {:<DETAIL$} |\n",
             row.id,
             cut(&row.label, LABEL),
-            cut(&row.phase, PHASE),
+            cut(&row.phase_title, PHASE),
             status,
             cut(&row.detail, DETAIL)
         ));
@@ -81,7 +82,7 @@ fn row_for(req: &AgentRequest) -> Row {
             .label
             .clone()
             .unwrap_or_else(|| req.prompt.lines().next().unwrap_or_default().to_string()),
-        phase: req.phase.clone().unwrap_or_default(),
+        phase_title: req.phase_title.clone().unwrap_or_default(),
         status: RowStatus::Running,
         detail: String::new(),
     }

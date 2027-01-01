@@ -18,11 +18,14 @@ from installer.catalog import TARGETS
 from installer.releases_manifest import (
     RELEASES_MANIFEST_URL,
     PackageKind,
+    ReleasesManifestWire,
     classify_asset,
+    parse_verified_packages,
     releases_manifest_from_releases,
     render_releases_page,
 )
-from installer.site import build_site, published_paths
+from installer.site import build_site, download_path, published_paths, select_native_downloads
+from installer.wire import CatalogWire, GithubRelease, parse_github_release
 
 
 def _wheel(executable: str, data: bytes) -> bytes:
@@ -84,6 +87,10 @@ class _FullRelease:
     url_map: StrBytesMap
 
 
+def _parsed(*releases: dict) -> list[GithubRelease]:
+    return [parse_github_release(release) for release in releases]
+
+
 def _full_release(tag: str) -> _FullRelease:
     ver = tag.removeprefix("v")
     blobs: dict[str, bytes] = {
@@ -115,6 +122,20 @@ def _full_release(tag: str) -> _FullRelease:
         "assets": assets,
     }
     return _FullRelease(rel, url_map)
+
+
+def _site_manifest(
+    catalog: CatalogWire, releases: list[GithubRelease], blobs: dict[str, bytes]
+) -> ReleasesManifestWire:
+    """The releases manifest `build_site` publishes next to `catalog`."""
+    return releases_manifest_from_releases(
+        releases,
+        catalog["channels"]["latest-stable"],
+        lambda url: blobs[url],
+        same_origin_downloads={
+            row.filename: download_path(row) for row in select_native_downloads(catalog)
+        },
+    )
 
 
 def test_classify_asset_covers_all_package_types() -> None:
@@ -149,7 +170,7 @@ def test_build_site_publishes_full_releases_manifest_and_history(tmp_path: Path)
     pre.release["prerelease"] = True
     blobs = {**old.url_map, **new.url_map, **pre.url_map}
 
-    build_site(tmp_path, [pre.release, new.release, old.release], lambda url: blobs[url])
+    build_site(tmp_path, _parsed(pre.release, new.release, old.release), lambda url: blobs[url])
 
     assert verify_site.verify(tmp_path) == "2.8.77"
     assert "releases/manifest.json" in published_paths()
@@ -187,12 +208,14 @@ def test_build_site_publishes_full_releases_manifest_and_history(tmp_path: Path)
 
 def test_releases_manifest_reuses_verified_universal_darwin() -> None:
     full = _full_release("2.8.77")
-    first = releases_manifest_from_releases([full.release], "2.8.77", lambda url: full.url_map[url])
+    first = releases_manifest_from_releases(
+        _parsed(full.release), "2.8.77", lambda url: full.url_map[url]
+    )
     second = releases_manifest_from_releases(
-        [full.release],
+        _parsed(full.release),
         "2.8.77",
         lambda _url: pytest.fail("should reuse previously verified universal-apple-darwin"),
-        verified_manifest=first,
+        verified_packages=parse_verified_packages(json.dumps(first)),
     )
     assert second == first
 
@@ -206,12 +229,15 @@ def test_releases_manifest_rejects_invalid_universal_darwin_binary() -> None:
             asset["digest"] = "sha256:" + hashlib.sha256(bad).hexdigest()
             full.url_map[asset["browser_download_url"]] = bad
     with pytest.raises(ValueError, match="fat Mach-O"):
-        releases_manifest_from_releases([full.release], "2.8.77", lambda url: full.url_map[url])
+        releases_manifest_from_releases(
+            _parsed(full.release), "2.8.77", lambda url: full.url_map[url]
+        )
 
 
 def test_verify_site_rejects_tampered_releases_page_or_manifest(tmp_path: Path) -> None:
     full = _full_release("2.8.77")
-    build_site(tmp_path, [full.release], lambda url: full.url_map[url])
+    releases = _parsed(full.release)
+    catalog = build_site(tmp_path, releases, lambda url: full.url_map[url])
     assert verify_site.verify(tmp_path) == "2.8.77"
 
     releases_html = tmp_path / "releases" / "index.html"
@@ -234,14 +260,12 @@ def test_verify_site_rejects_tampered_releases_page_or_manifest(tmp_path: Path) 
     # Restore and verify missing package link is rejected.
     manifest["channels"]["latest-stable"] = "2.8.77"
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-    truncated = {
-        **manifest,
-        "releases": [
-            {
-                **manifest["releases"][0],
-                "packages": manifest["releases"][0]["packages"][:1],
-            }
-        ],
+    built = _site_manifest(catalog, releases, full.url_map)
+    assert built == manifest
+    latest = built["releases"][0]
+    truncated: ReleasesManifestWire = {
+        **built,
+        "releases": [{**latest, "packages": latest["packages"][:1]}],
     }
     releases_html.write_text(render_releases_page(truncated), encoding="utf-8")
     with pytest.raises(ValueError, match="omits release or package links"):
@@ -253,7 +277,7 @@ def test_rollback_does_not_reuse_unverified_historical_universal_darwin() -> Non
     old = _full_release("2.8.77")
     blobs = {**old.url_map, **new.url_map}
     prior = releases_manifest_from_releases(
-        [new.release, old.release], "2.8.78", lambda url: blobs[url]
+        _parsed(new.release, old.release), "2.8.78", lambda url: blobs[url]
     )
 
     fetched: list[str] = []
@@ -263,7 +287,10 @@ def test_rollback_does_not_reuse_unverified_historical_universal_darwin() -> Non
         return blobs[url]
 
     rolled_back = releases_manifest_from_releases(
-        [old.release], "2.8.77", track_fetch, verified_manifest=prior
+        _parsed(old.release),
+        "2.8.77",
+        track_fetch,
+        verified_packages=parse_verified_packages(json.dumps(prior)),
     )
     assert rolled_back["channels"] == {"latest-stable": "2.8.77"}
     assert any(url.endswith("clud-2.8.77-universal-apple-darwin") for url in fetched)
@@ -301,7 +328,10 @@ def test_rollback_does_not_reuse_unverified_historical_universal_darwin() -> Non
 def test_corrupt_cached_manifest_falls_back_cleanly(corrupt: dict) -> None:
     full = _full_release("2.8.77")
     built = releases_manifest_from_releases(
-        [full.release], "2.8.77", lambda url: full.url_map[url], verified_manifest=corrupt
+        _parsed(full.release),
+        "2.8.77",
+        lambda url: full.url_map[url],
+        verified_packages=parse_verified_packages(json.dumps(corrupt)),
     )
     assert built["channels"] == {"latest-stable": "2.8.77"}
 
@@ -310,7 +340,7 @@ def test_releases_manifest_handles_null_assets_and_rejects_duplicates() -> None:
     full = _full_release("2.8.77")
     broken = {"tag_name": "2.8.76", "published_at": "2026-12-01T00:00:00Z", "assets": None}
     built = releases_manifest_from_releases(
-        [broken, full.release], "2.8.77", lambda url: full.url_map[url]
+        _parsed(broken, full.release), "2.8.77", lambda url: full.url_map[url]
     )
     releases = built["releases"]
     assert isinstance(releases, list)
@@ -318,7 +348,7 @@ def test_releases_manifest_handles_null_assets_and_rejects_duplicates() -> None:
 
     dup = {**full.release, "assets": [*full.release["assets"], full.release["assets"][0]]}
     with pytest.raises(ValueError, match="duplicate release asset"):
-        releases_manifest_from_releases([dup], "2.8.77", lambda url: full.url_map[url])
+        releases_manifest_from_releases(_parsed(dup), "2.8.77", lambda url: full.url_map[url])
 
 
 def test_verify_site_rejects_foreign_pages_url_bad_header_and_missing_history(
@@ -327,7 +357,8 @@ def test_verify_site_rejects_foreign_pages_url_bad_header_and_missing_history(
     new = _full_release("2.8.77")
     old = _full_release("2.8.75")
     blobs = {**old.url_map, **new.url_map}
-    build_site(tmp_path, [new.release, old.release], lambda url: blobs[url])
+    releases = _parsed(new.release, old.release)
+    catalog = build_site(tmp_path, releases, lambda url: blobs[url])
     assert verify_site.verify(tmp_path) == "2.8.77"
 
     manifest_path = tmp_path / "releases" / "manifest.json"
@@ -363,7 +394,9 @@ def test_verify_site_rejects_foreign_pages_url_bad_header_and_missing_history(
 
     # Omitted historical release links on releases/index.html rejected.
     manifest_path.write_text(json.dumps(orig_manifest), encoding="utf-8")
-    only_latest = {**orig_manifest, "releases": [orig_manifest["releases"][0]]}
+    built = _site_manifest(catalog, releases, blobs)
+    assert built == orig_manifest
+    only_latest: ReleasesManifestWire = {**built, "releases": built["releases"][:1]}
     releases_html.write_text(render_releases_page(only_latest), encoding="utf-8")
     with pytest.raises(ValueError, match="omits release or package links"):
         verify_site.verify(tmp_path)

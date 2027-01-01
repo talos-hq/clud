@@ -91,7 +91,8 @@ def api_upstreams():
     import threading
     from dataclasses import dataclass
 
-    from ci.ci_types import JsonValue, StrMap
+    from ci.ci_types import StrMap
+    from tests.json_types import JsonValue
 
     @dataclass(frozen=True)
     class RecordedRequest:

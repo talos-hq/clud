@@ -13,7 +13,7 @@ fn apply_purge_completion_drops_row_on_success_keeps_on_failure() {
     std::fs::create_dir_all(&fail_path).unwrap();
     registry
         .insert_if_new(&InsertInput {
-            kind: "cache".to_string(),
+            kind: "cache".into(),
             path: ok_path.to_string_lossy().to_string(),
             repo_root: None,
             branch: None,
@@ -23,7 +23,7 @@ fn apply_purge_completion_drops_row_on_success_keeps_on_failure() {
         .unwrap();
     registry
         .insert_if_new(&InsertInput {
-            kind: "cache".to_string(),
+            kind: "cache".into(),
             path: fail_path.to_string_lossy().to_string(),
             repo_root: None,
             branch: None,
@@ -43,7 +43,7 @@ fn apply_purge_completion_drops_row_on_success_keeps_on_failure() {
         PurgeCompletion {
             id: ok_id,
             path: ok_path.to_string_lossy().to_string(),
-            kind: "cache".to_string(),
+            kind: "cache".into(),
             result: Ok(()),
             spared: None,
         },
@@ -54,7 +54,7 @@ fn apply_purge_completion_drops_row_on_success_keeps_on_failure() {
         PurgeCompletion {
             id: fail_id,
             path: fail_path.to_string_lossy().to_string(),
-            kind: "cache".to_string(),
+            kind: "cache".into(),
             result: Err("locked".to_string()),
             spared: None,
         },
@@ -88,7 +88,7 @@ fn bulk_purge_keeps_serving_list_while_pool_grinds_through() {
         call(
             &tx,
             GcOp::Insert {
-                kind: "cache".to_string(),
+                kind: "cache".into(),
                 path: p.to_string_lossy().to_string(),
                 repo_root: None,
                 branch: None,

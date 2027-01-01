@@ -41,9 +41,10 @@ pub(crate) struct AgentCard {
     /// Canonical checkout root (git worktree top-level, else normalized `cwd`).
     #[serde(default)]
     pub worktree: String,
-    /// `claude`, `codex`, a Claude Code subagent type, ...; informational.
-    #[serde(default)]
-    pub kind: String,
+    /// `claude`, `codex`, or a subagent type, which users name freely in
+    /// `.claude/agents`; informational, never matched on.
+    #[serde(default, rename = "kind")]
+    pub agent_type: String,
     /// GitHub `owner/repo` of the agent's checkout, when it has one.
     #[serde(default)]
     pub repo: String,
@@ -108,7 +109,7 @@ impl AgentCard {
             parent: self.parent.clone(),
             cwd: self.cwd.clone(),
             worktree: self.worktree.clone(),
-            kind: self.kind.clone(),
+            agent_type: self.agent_type.clone(),
             repo: self.repo.clone(),
             branch: self.branch.clone(),
             working_on: self.working_on.clone(),
@@ -116,13 +117,22 @@ impl AgentCard {
             last_active_ms: self.last_active_ms,
             lease_expires_ms: self.lease_expires_ms,
             state: if active {
-                "active".to_string()
+                LeaseState::Active
             } else {
-                "idle".to_string()
+                LeaseState::Idle
             },
             lease_remaining_ms,
             idle_ms: self.idle_ms(now_ms),
         }
+    }
+}
+
+crate::wire_enum::wire_enum! {
+    /// Whether an agent's board lease is current. A daemon older than leases
+    /// sends none, which decodes to the empty default.
+    pub enum LeaseState {
+        Active = "active",
+        Idle = "idle",
     }
 }
 
@@ -136,8 +146,8 @@ pub struct AgentCardView {
     pub cwd: String,
     #[serde(default)]
     pub worktree: String,
-    #[serde(default)]
-    pub kind: String,
+    #[serde(default, rename = "kind")]
+    pub agent_type: String,
     #[serde(default)]
     pub repo: String,
     #[serde(default)]
@@ -151,7 +161,7 @@ pub struct AgentCardView {
     #[serde(default)]
     pub lease_expires_ms: u64,
     #[serde(default)]
-    pub state: String,
+    pub state: LeaseState,
     #[serde(default)]
     pub lease_remaining_ms: u64,
     #[serde(default)]
@@ -195,8 +205,8 @@ pub(crate) struct AgentUpdate {
     pub cwd: Option<String>,
     #[serde(default)]
     pub worktree: Option<String>,
-    #[serde(default)]
-    pub kind: Option<String>,
+    #[serde(default, rename = "kind")]
+    pub agent_type: Option<String>,
     #[serde(default)]
     pub repo: Option<String>,
     #[serde(default)]
@@ -276,7 +286,7 @@ fn validate_update(update: &AgentUpdate) -> Result<&str, &'static str> {
         return Err("cannot acquire a lease while clearing `working_on`");
     }
     if too_long(update.parent.as_ref(), MAX_NAME_CHARS)
-        || too_long(update.kind.as_ref(), MAX_NAME_CHARS)
+        || too_long(update.agent_type.as_ref(), MAX_NAME_CHARS)
         || too_long(update.repo.as_ref(), MAX_NAME_CHARS)
         || too_long(update.branch.as_ref(), MAX_NAME_CHARS)
         || too_long(update.cwd.as_ref(), MAX_CWD_CHARS)
@@ -313,7 +323,7 @@ fn resolve_lease_intent(update: &AgentUpdate) -> LeaseIntent {
 fn has_metadata(update: &AgentUpdate) -> bool {
     update.cwd.is_some()
         || update.worktree.is_some()
-        || update.kind.is_some()
+        || update.agent_type.is_some()
         || update.repo.is_some()
         || update.branch.is_some()
         || update.working_on.is_some()
@@ -375,7 +385,7 @@ fn apply_metadata(card: &mut AgentCard, update: AgentUpdate) {
 
     let simple_fields = [
         (&mut card.parent, update.parent),
-        (&mut card.kind, update.kind),
+        (&mut card.agent_type, update.agent_type),
         (&mut card.repo, update.repo),
         (&mut card.branch, update.branch),
         (&mut card.working_on, update.working_on),
@@ -389,8 +399,8 @@ fn apply_metadata(card: &mut AgentCard, update: AgentUpdate) {
 
 fn sort_views(views: &mut [AgentCardView]) {
     views.sort_by(|a, b| {
-        let a_active = a.state == "active";
-        let b_active = b.state == "active";
+        let a_active = a.state == LeaseState::Active;
+        let b_active = b.state == LeaseState::Active;
         b_active
             .cmp(&a_active)
             .then_with(|| b.last_active_ms.cmp(&a.last_active_ms))
@@ -612,7 +622,10 @@ impl Agents {
             .map(|card| card.view(now_ms))
             .collect();
         sort_views(&mut views);
-        let active_count = views.iter().filter(|v| v.state == "active").count();
+        let active_count = views
+            .iter()
+            .filter(|v| v.state == LeaseState::Active)
+            .count();
         let idle_count = views.len().saturating_sub(active_count);
         (views, active_count, idle_count)
     }
@@ -655,7 +668,10 @@ impl Agents {
 fn build_repo_row(cards: &[&AgentCard], now_ms: u64) -> RepoOccupancy {
     let mut views: Vec<AgentCardView> = cards.iter().map(|c| c.view(now_ms)).collect();
     sort_views(&mut views);
-    let active_count = views.iter().filter(|v| v.state == "active").count();
+    let active_count = views
+        .iter()
+        .filter(|v| v.state == LeaseState::Active)
+        .count();
     let idle_count = views.len().saturating_sub(active_count);
     let repo = views
         .iter()
@@ -733,6 +749,20 @@ mod tests {
             format!("[remote \"origin\"]\n\turl = https://github.com/{slug}.git\n"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn agent_type_is_still_kind_on_the_wire() {
+        let sent = serde_json::json!({"id": "a", "kind": "my-reviewer"});
+        let update: AgentUpdate = serde_json::from_value(sent).unwrap();
+        assert_eq!(update.agent_type.as_deref(), Some("my-reviewer"));
+        let card = AgentCard {
+            agent_type: "my-reviewer".to_string(),
+            ..AgentCard::default()
+        };
+        let stored = serde_json::to_value(&card).unwrap();
+        assert_eq!(stored["kind"], "my-reviewer");
+        assert!(stored.get("agent_type").is_none());
     }
 
     #[test]

@@ -19,7 +19,8 @@ use crate::process_identity::ProcessIdentity;
 use crate::win_creation_flags::invisible_helper_creationflags;
 
 use super::api_sessions::{
-    ApiSessionBackend, ApiSessionStore, ApiSessionStoreError, ApiTurnRecord, ApiTurnState,
+    ApiEventKind, ApiSessionBackend, ApiSessionStore, ApiSessionStoreError, ApiTurnRecord,
+    ApiTurnState,
 };
 use super::headless_adapter::{parse_backend_event, BackendEvent, ManagedTurnPlan};
 use super::paths::api_turn_log_path;
@@ -425,7 +426,7 @@ fn observe_line_with_resurrect(
         let _ = store.append_event(
             session_id,
             Some(turn_id.to_string()),
-            "backend_diagnostic".to_string(),
+            ApiEventKind::BackendDiagnostic,
             json!({"line": raw}),
         );
         return None;
@@ -433,7 +434,7 @@ fn observe_line_with_resurrect(
     let _ = store.append_event(
         session_id,
         Some(turn_id.to_string()),
-        "raw_jsonl".to_string(),
+        ApiEventKind::RawJsonl,
         json!({"line": raw}),
     );
     match parse_backend_event(backend, &line) {
@@ -454,7 +455,7 @@ fn observe_line_with_resurrect(
             let _ = store.append_event(
                 session_id,
                 Some(turn_id.to_string()),
-                "backend_event".to_string(),
+                ApiEventKind::BackendEvent,
                 bounded_value(value),
             );
         }
@@ -469,7 +470,7 @@ fn observe_line_with_resurrect(
             let _ = store.append_event(
                 session_id,
                 Some(turn_id.to_string()),
-                "backend_result".to_string(),
+                ApiEventKind::BackendResult,
                 bounded_antigravity_result(payload),
             );
             return Some(failed);
@@ -478,7 +479,7 @@ fn observe_line_with_resurrect(
             let _ = store.append_event(
                 session_id,
                 Some(turn_id.to_string()),
-                "backend_malformed".to_string(),
+                ApiEventKind::BackendMalformed,
                 json!({"line": truncate(&line), "error": error}),
             );
         }
@@ -494,7 +495,7 @@ fn observe_identity(store: &ApiSessionStore, session_id: &str, turn_id: &str, id
         let _ = store.append_event(
             session_id,
             Some(turn_id.to_string()),
-            "provider_identity".to_string(),
+            ApiEventKind::ProviderIdentity,
             json!({"provider_session_id": id}),
         );
     }

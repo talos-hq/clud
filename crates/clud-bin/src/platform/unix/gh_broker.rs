@@ -88,7 +88,7 @@ mod service_tests {
             .ledger()
             .unwrap()
             .into_iter()
-            .map(|e| e.outcome)
+            .map(|e| e.outcome.as_str().to_string())
             .collect();
         assert_eq!(outcomes, ["full", "cache", "304"]);
     }

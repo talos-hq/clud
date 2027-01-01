@@ -93,12 +93,12 @@ pub(crate) enum RepoWorktreeState {
     Dangling,
 }
 
-impl RepoWorktreeState {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Reclaimable => "reclaimable",
-            Self::Pinned => "pinned",
-            Self::Dangling => "dangling",
+impl From<RepoWorktreeState> for crate::daemon::GcRowState {
+    fn from(state: RepoWorktreeState) -> Self {
+        match state {
+            RepoWorktreeState::Reclaimable => Self::Reclaimable,
+            RepoWorktreeState::Pinned => Self::Pinned,
+            RepoWorktreeState::Dangling => Self::Dangling,
         }
     }
 }
@@ -106,18 +106,18 @@ impl RepoWorktreeState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RepoWorktreeVerdict {
     pub(crate) state: RepoWorktreeState,
-    pub(crate) reason: String,
+    pub(crate) reason: VerdictReason,
 }
 
 impl RepoWorktreeVerdict {
-    fn pinned(reason: impl Into<String>) -> Self {
+    fn pinned(reason: impl Into<VerdictReason>) -> Self {
         Self {
             state: RepoWorktreeState::Pinned,
             reason: reason.into(),
         }
     }
 
-    fn reclaimable(reason: impl Into<String>) -> Self {
+    fn reclaimable(reason: impl Into<VerdictReason>) -> Self {
         Self {
             state: RepoWorktreeState::Reclaimable,
             reason: reason.into(),
@@ -162,7 +162,7 @@ pub(crate) fn repo_worktree_verdict(facts: &RepoWorktreeFacts) -> RepoWorktreeVe
     if !facts.path_exists {
         return RepoWorktreeVerdict {
             state: RepoWorktreeState::Dangling,
-            reason: "path missing".to_string(),
+            reason: "path missing".into(),
         };
     }
     if facts.is_main_checkout {
@@ -181,10 +181,10 @@ pub(crate) fn repo_worktree_verdict(facts: &RepoWorktreeFacts) -> RepoWorktreeVe
         return RepoWorktreeVerdict::pinned("detached");
     }
     let (Some(dirty), Some(untracked)) = (facts.dirty, facts.untracked) else {
-        return RepoWorktreeVerdict::pinned("unverifiable");
+        return RepoWorktreeVerdict::pinned(VerdictReason::Unverifiable);
     };
     if dirty {
-        return RepoWorktreeVerdict::pinned("dirty");
+        return RepoWorktreeVerdict::pinned(VerdictReason::Dirty);
     }
     if untracked {
         return RepoWorktreeVerdict::pinned("untracked");
@@ -192,7 +192,7 @@ pub(crate) fn repo_worktree_verdict(facts: &RepoWorktreeFacts) -> RepoWorktreeVe
     let patch_landed = facts.patch_landed == Some(true);
     match facts.pr {
         PrFact::Open { .. } if facts.under_worktree_root && facts.published => {
-            idle_verdict(facts.age_secs, IDLE_PUBLISHED)
+            idle_verdict(facts.age_secs, VerdictReason::IdlePublished)
         }
         PrFact::Open { number } => RepoWorktreeVerdict::pinned(format!("open PR #{number}")),
         PrFact::Merged {
@@ -211,7 +211,7 @@ pub(crate) fn repo_worktree_verdict(facts: &RepoWorktreeFacts) -> RepoWorktreeVe
         } => RepoWorktreeVerdict::pinned("commits after merge"),
         PrFact::Merged {
             tip_covered: None, ..
-        } => RepoWorktreeVerdict::pinned("unverifiable"),
+        } => RepoWorktreeVerdict::pinned(VerdictReason::Unverifiable),
         PrFact::NoPr | PrFact::Unavailable | PrFact::Closed { .. } if patch_landed => {
             RepoWorktreeVerdict::reclaimable("landed by patch match")
         }
@@ -219,23 +219,23 @@ pub(crate) fn repo_worktree_verdict(facts: &RepoWorktreeFacts) -> RepoWorktreeVe
             if facts.under_worktree_root && (facts.commits_ahead == Some(0) || facts.published) =>
         {
             let reason = if facts.commits_ahead == Some(0) {
-                ABANDONED_EMPTY
+                VerdictReason::AbandonedEmpty
             } else {
-                IDLE_PUBLISHED
+                VerdictReason::IdlePublished
             };
             idle_verdict(facts.age_secs, reason)
         }
         PrFact::NoPr => RepoWorktreeVerdict::pinned("no PR"),
         PrFact::Closed { number } => RepoWorktreeVerdict::pinned(format!("closed PR #{number}")),
-        PrFact::Unavailable => RepoWorktreeVerdict::pinned("unverifiable"),
+        PrFact::Unavailable => RepoWorktreeVerdict::pinned(VerdictReason::Unverifiable),
     }
 }
 
-fn idle_verdict(age: Option<u64>, reason: &'static str) -> RepoWorktreeVerdict {
+fn idle_verdict(age: Option<u64>, reason: VerdictReason) -> RepoWorktreeVerdict {
     if age.is_some_and(|age| age >= ABANDONED_EMPTY_GRACE_SECS) {
         RepoWorktreeVerdict::reclaimable(reason)
     } else {
-        RepoWorktreeVerdict::pinned("grace")
+        RepoWorktreeVerdict::pinned(VerdictReason::Grace)
     }
 }
 
@@ -275,7 +275,7 @@ pub(crate) fn reserved_dir_verdict(facts: &ReservedDirFacts) -> RepoWorktreeVerd
     if !facts.path_exists {
         return RepoWorktreeVerdict {
             state: RepoWorktreeState::Dangling,
-            reason: "path missing".to_string(),
+            reason: "path missing".into(),
         };
     }
     if facts.process_inside {
@@ -288,25 +288,43 @@ pub(crate) fn reserved_dir_verdict(facts: &ReservedDirFacts) -> RepoWorktreeVerd
         return RepoWorktreeVerdict::pinned("unlisted checkout");
     }
     match facts.empty {
-        None => RepoWorktreeVerdict::pinned("unverifiable"),
-        Some(false) => RepoWorktreeVerdict::pinned("not empty"),
+        None => RepoWorktreeVerdict::pinned(VerdictReason::Unverifiable),
+        Some(false) => RepoWorktreeVerdict::pinned(VerdictReason::NotEmpty),
         Some(true) => match facts.age_secs {
             Some(age) if age >= ABANDONED_EMPTY_GRACE_SECS => {
-                RepoWorktreeVerdict::reclaimable(RESERVED_UNUSED)
+                RepoWorktreeVerdict::reclaimable(VerdictReason::ReservedUnused)
             }
-            _ => RepoWorktreeVerdict::pinned("grace"),
+            _ => RepoWorktreeVerdict::pinned(VerdictReason::Grace),
         },
     }
 }
 
-/// The `gc list` reason for a reclaimable unused reservation (#1486).
-pub(crate) const RESERVED_UNUSED: &str = "reserved-unused";
-pub(crate) const IDLE_PUBLISHED: &str = "idle-published";
-pub(crate) const ABANDONED_EMPTY: &str = "abandoned-empty";
+crate::wire_enum::wire_enum! {
+    /// Why a worktree has its verdict, as `gc list` and the audit log print it.
+    /// The variants are the reasons later steps branch on; every other reason
+    /// is prose, often with a PR number or an error in it.
+    pub(crate) enum VerdictReason {
+        /// Too young, or of unknown age, to reclaim yet.
+        Grace = "grace",
+        /// An unused reservation (#1486).
+        ReservedUnused = "reserved-unused",
+        IdlePublished = "idle-published",
+        AbandonedEmpty = "abandoned-empty",
+        /// A fact the verdict needs could not be read.
+        Unverifiable = "unverifiable",
+        Dirty = "dirty",
+        NotEmpty = "not empty",
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verdict_reasons_keep_their_text() {
+        crate::wire_enum::assert_wire_round_trip(VerdictReason::known());
+    }
 
     /// An empty, idle reservation two days old. Each test flips one fact.
     fn reservation() -> ReservedDirFacts {
@@ -325,7 +343,7 @@ mod tests {
             reserved_dir_verdict(&facts),
             RepoWorktreeVerdict {
                 state,
-                reason: reason.to_string()
+                reason: reason.into()
             },
             "facts: {facts:?}"
         );
@@ -406,7 +424,7 @@ mod tests {
 
     #[test]
     fn an_empty_idle_reservation_past_grace_is_reserved_unused() {
-        assert_reserved(reservation(), Reclaimable, RESERVED_UNUSED);
+        assert_reserved(reservation(), Reclaimable, "reserved-unused");
         assert_reserved(
             ReservedDirFacts {
                 age_secs: Some(DAY),
@@ -464,7 +482,7 @@ mod tests {
             repo_worktree_verdict(&facts),
             RepoWorktreeVerdict {
                 state,
-                reason: reason.to_string()
+                reason: reason.into()
             },
             "facts: {facts:?}"
         );
@@ -504,7 +522,7 @@ mod tests {
                 ..facts
             },
             Reclaimable,
-            IDLE_PUBLISHED,
+            "idle-published",
         );
     }
 
@@ -940,8 +958,8 @@ mod tests {
 
     #[test]
     fn state_names_match_gc_list_json() {
-        assert_eq!(Reclaimable.as_str(), "reclaimable");
-        assert_eq!(Pinned.as_str(), "pinned");
-        assert_eq!(Dangling.as_str(), "dangling");
+        assert_eq!(crate::daemon::GcRowState::from(Reclaimable), "reclaimable");
+        assert_eq!(crate::daemon::GcRowState::from(Pinned), "pinned");
+        assert_eq!(crate::daemon::GcRowState::from(Dangling), "dangling");
     }
 }

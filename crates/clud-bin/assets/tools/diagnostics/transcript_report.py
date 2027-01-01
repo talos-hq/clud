@@ -54,6 +54,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import enum
 import hashlib
 import hmac
 import json
@@ -62,12 +63,10 @@ import re
 import secrets
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeAlias
-
-JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+from typing import NewType, TypedDict
 
 # Bounded stdout (#1676, docs/architecture/bounded-output.md): a result over
 # STDOUT_CAP_BYTES prints its head, a truncation notice, and the path of an
@@ -117,20 +116,215 @@ PREMIUM_HINT_TOKENS = 5_000_000
 # Must match `launch_context::HASH_DOMAIN` in crates/clud-bin/src/launch_context.rs.
 LAUNCH_CONTEXT_HASH_DOMAIN = "clud-launch-context-v1\0"
 UNAVAILABLE = "unavailable: a transcript does not record the child environment"
-_SOURCES = {"ambient", "catalog", "served", "unset", "unknown"}
-_ROUTES = {"direct", "unified_gateway", "codex_bridge", "native"}
 _WORD = re.compile(r"[a-z0-9_-]{1,32}")
 _MODEL = re.compile(r"[A-Za-z0-9._/:@\[\]~+-]{1,128}")
 _VERSION = re.compile(r"[A-Za-z0-9._+-]{1,40}")
 
+# The provider's own stop word, passed through to the report unchanged.
+StopWord = NewType("StopWord", str)
+
+
+class SettingSource(enum.Enum):
+    AMBIENT = "ambient"
+    CATALOG = "catalog"
+    SERVED = "served"
+    UNSET = "unset"
+    UNKNOWN = "unknown"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class Route(enum.Enum):
+    DIRECT = "direct"
+    UNIFIED_GATEWAY = "unified_gateway"
+    CODEX_BRIDGE = "codex_bridge"
+    NATIVE = "native"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class ContextError(enum.Enum):
+    AUTOCOMPACT_THRASHING = "autocompact_thrashing"
+    CONTEXT_LIMIT_REACHED = "context_limit_reached"
+    PROMPT_TOO_LONG = "prompt_too_long"
+    CONTEXT_WINDOW_EXCEEDED = "context_window_exceeded"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
 # Lower-cased markers of a terminal context failure. Only the marker name is
 # reported, never the surrounding text.
 CONTEXT_ERROR_MARKERS = (
-    ("autocompact is thrashing", "autocompact_thrashing"),
-    ("context limit reached", "context_limit_reached"),
-    ("prompt is too long", "prompt_too_long"),
-    ("context window exceeded", "context_window_exceeded"),
+    ("autocompact is thrashing", ContextError.AUTOCOMPACT_THRASHING),
+    ("context limit reached", ContextError.CONTEXT_LIMIT_REACHED),
+    ("prompt is too long", ContextError.PROMPT_TOO_LONG),
+    ("context window exceeded", ContextError.CONTEXT_WINDOW_EXCEEDED),
 )
+
+
+class SettingWire(TypedDict):
+    value: int | None
+    source: str
+
+
+class LaunchWire(TypedDict):
+    clud_version: str | None
+    harness: str | None
+    harness_version: str | None
+    route: str
+    provider: str | None
+    wire_model: str | None
+    max_context_tokens: SettingWire
+    auto_compact_window: SettingWire | None
+    autocompact_pct_override: int | None
+
+
+class SustainedWire(TypedDict):
+    floor_tokens: int
+    responses: int
+    responses_over_floor: int
+    median_context_tokens: int
+    p90_context_tokens: int
+    peak_context_tokens: int
+    premium_tokens: int
+
+
+class BurstWire(TypedDict):
+    response: str
+    tool: str
+    call_fingerprint: str
+    copies: int
+    longest_streak: int
+    output_tokens: int
+    first_timestamp: str | None
+    last_timestamp: str | None
+
+
+class CompactionWire(TypedDict):
+    timestamp: str | None
+    trigger: str | None
+    pre_tokens: int | None
+
+
+# Functional form because `from` is a keyword.
+JumpWire = TypedDict(
+    "JumpWire", {"response": str, "timestamp": str | None, "from": int, "to": int}
+)
+
+
+class ContextErrorWire(TypedDict):
+    timestamp: str | None
+    kind: str
+
+
+class ToolResultsWire(TypedDict):
+    count: int
+    total_bytes: int
+    max_bytes: int
+
+
+class ResponseWire(TypedDict):
+    response: str
+    first_timestamp: str | None
+    output_tokens: int
+    context_tokens: int
+    stop_reason: StopWord | None
+    tool_calls: int
+
+
+class TranscriptReport(TypedDict):
+    rows: int
+    malformed_rows: int
+    responses: int
+    output_tokens_total: int
+    max_output_tokens_single_response: int
+    tool_calls_total: int
+    repeated_call_bursts: list[BurstWire]
+    compactions: list[CompactionWire]
+    context_jumps: list[JumpWire]
+    context_errors: list[ContextErrorWire]
+    sustained_context: SustainedWire
+    tool_results: ToolResultsWire
+    max_context_tokens: SettingWire
+    launch_context: LaunchWire | None
+    per_response: list[ResponseWire]
+
+
+@dataclass(frozen=True)
+class Setting:
+    value: int | None
+    source: SettingSource
+
+    def to_wire(self) -> SettingWire:
+        return {"value": self.value, "source": self.source.to_wire()}
+
+
+@dataclass(frozen=True)
+class LaunchContext:
+    clud_version: str | None
+    harness: str | None
+    harness_version: str | None
+    route: Route
+    provider: str | None
+    wire_model: str | None
+    max_context_tokens: Setting
+    auto_compact_window: Setting | None
+    autocompact_pct_override: int | None
+
+    def to_wire(self) -> LaunchWire:
+        window = self.auto_compact_window
+        return {
+            "clud_version": self.clud_version,
+            "harness": self.harness,
+            "harness_version": self.harness_version,
+            "route": self.route.to_wire(),
+            "provider": self.provider,
+            "wire_model": self.wire_model,
+            "max_context_tokens": self.max_context_tokens.to_wire(),
+            "auto_compact_window": None if window is None else window.to_wire(),
+            "autocompact_pct_override": self.autocompact_pct_override,
+        }
+
+
+@dataclass(frozen=True)
+class ToolUse:
+    """One tool call; `canonical_input` is its input as key-sorted JSON."""
+
+    tool: str
+    canonical_input: str
+
+
+@dataclass(frozen=True)
+class CompactionRow:
+    trigger: str | None
+    pre_tokens: int | None
+
+
+@dataclass(frozen=True)
+class AssistantRow:
+    message_id: str | None
+    output_tokens: int
+    input_tokens: int
+    cache_read_tokens: int
+    cache_creation_tokens: int
+    finish_cause: StopWord | None
+    calls: tuple[ToolUse, ...]
+
+
+@dataclass(frozen=True)
+class ToolResultsRow:
+    sizes: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Row:
+    session_id: str | None
+    timestamp: str | None
+    errors: tuple[ContextError, ...]
+    body: CompactionRow | AssistantRow | ToolResultsRow | None
 
 
 @dataclass(frozen=True)
@@ -148,12 +342,36 @@ class Response:
     input_tokens: int = 0
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
-    finish_cause: str | None = None
+    finish_cause: StopWord | None = None
     calls: list[ToolCall] = field(default_factory=list)
 
     @property
     def context_tokens(self) -> int:
         return self.input_tokens + self.cache_read_tokens + self.cache_creation_tokens
+
+    def absorb(self, row: AssistantRow, ts: str | None, salt: bytes) -> None:
+        self.last_ts = ts or self.last_ts
+        # Usage repeats on every row of one response: keep the maximum,
+        # never the sum.
+        self.output_tokens = max(self.output_tokens, row.output_tokens)
+        self.input_tokens = max(self.input_tokens, row.input_tokens)
+        self.cache_read_tokens = max(self.cache_read_tokens, row.cache_read_tokens)
+        self.cache_creation_tokens = max(self.cache_creation_tokens, row.cache_creation_tokens)
+        if row.finish_cause is not None:
+            self.finish_cause = row.finish_cause
+        for call in row.calls:
+            fp = _fingerprint(salt, call.tool + "\0" + call.canonical_input)
+            self.calls.append(ToolCall(call.tool, fp))
+
+    def to_wire(self) -> ResponseWire:
+        return {
+            "response": self.message_id_fp,
+            "first_timestamp": self.first_ts,
+            "output_tokens": self.output_tokens,
+            "context_tokens": self.context_tokens,
+            "stop_reason": self.finish_cause,
+            "tool_calls": len(self.calls),
+        }
 
 
 def _fingerprint(salt: bytes, value: str) -> str:
@@ -170,46 +388,63 @@ def launch_context_key(session_id: str) -> str:
     return hashlib.sha256(data).hexdigest()[:16]
 
 
-def _setting(v: Any) -> dict[str, JsonValue] | None:
-    if not isinstance(v, dict) or v.get("source") not in _SOURCES:
+def parse_setting(v: object) -> Setting | None:
+    if not isinstance(v, dict):
+        return None
+    try:
+        source = SettingSource(v.get("source"))
+    except ValueError:
         return None
     value = v.get("value")
     if value is not None and (not isinstance(value, int) or isinstance(value, bool)):
         return None
-    return {"value": value, "source": v["source"]}
+    return Setting(value, source)
 
 
-def _match(pattern: re.Pattern[str], v: Any) -> str | None:
+def parse_allowed(pattern: re.Pattern[str], v: object) -> str | None:
     return v if isinstance(v, str) and pattern.fullmatch(v) else None
 
 
-def load_launch_context(state_dir: Path, session_id: str) -> dict[str, JsonValue] | None:
+def parse_launch_context(text: str, key: str) -> LaunchContext | None:
+    """Allowlist one launch-context record; None when it is bad or not ``key``'s."""
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(raw, dict) or raw.get("session") != key:
+        return None
+    max_ctx = parse_setting(raw.get("max_context_tokens"))
+    try:
+        route = Route(raw.get("route"))
+    except ValueError:
+        return None
+    if max_ctx is None:
+        return None
+    pct = raw.get("autocompact_pct_override")
+    return LaunchContext(
+        clud_version=parse_allowed(_VERSION, raw.get("clud_version")),
+        harness=parse_allowed(_WORD, raw.get("harness")),
+        harness_version=parse_allowed(_VERSION, raw.get("harness_version")),
+        route=route,
+        provider=parse_allowed(_WORD, raw.get("provider")),
+        wire_model=parse_allowed(_MODEL, raw.get("wire_model")),
+        max_context_tokens=max_ctx,
+        auto_compact_window=parse_setting(raw.get("auto_compact_window")),
+        autocompact_pct_override=pct
+        if isinstance(pct, int) and not isinstance(pct, bool)
+        else None,
+    )
+
+
+def load_launch_context(state_dir: Path, session_id: str) -> LaunchContext | None:
     """Read and allowlist the record for ``session_id``; None when absent or bad."""
     key = launch_context_key(session_id)
     path = state_dir / "launch-context" / (key + ".json")
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
     except (OSError, ValueError):
         return None
-    if not isinstance(raw, dict) or raw.get("session") != key:
-        return None
-    max_ctx = _setting(raw.get("max_context_tokens"))
-    if max_ctx is None or raw.get("route") not in _ROUTES:
-        return None
-    pct = raw.get("autocompact_pct_override")
-    return {
-        "clud_version": _match(_VERSION, raw.get("clud_version")),
-        "harness": _match(_WORD, raw.get("harness")),
-        "harness_version": _match(_VERSION, raw.get("harness_version")),
-        "route": raw["route"],
-        "provider": _match(_WORD, raw.get("provider")),
-        "wire_model": _match(_MODEL, raw.get("wire_model")),
-        "max_context_tokens": max_ctx,
-        "auto_compact_window": _setting(raw.get("auto_compact_window")),
-        "autocompact_pct_override": pct
-        if isinstance(pct, int) and not isinstance(pct, bool)
-        else None,
-    }
+    return parse_launch_context(text, key)
 
 
 def default_state_dir() -> Path | None:
@@ -221,32 +456,92 @@ def default_state_dir() -> Path | None:
     return Path(home) / ".clud" / "state" if home else None
 
 
-def _int(v: Any) -> int:
+def parse_count(v: object) -> int:
     return v if isinstance(v, int) and not isinstance(v, bool) else 0
 
 
-def _text_of(obj: Any) -> str:
+def parse_text(obj: object) -> str:
     """Flatten the text in a row's message content (for marker matching only)."""
     if isinstance(obj, str):
         return obj
     if isinstance(obj, list):
-        return " ".join(_text_of(x) for x in obj)
+        return " ".join(parse_text(x) for x in obj)
     if isinstance(obj, dict):
-        parts = []
-        for key in ("text", "content", "message"):
-            if key in obj:
-                parts.append(_text_of(obj[key]))
-        return " ".join(parts)
+        return " ".join(parse_text(obj[k]) for k in ("text", "content", "message") if k in obj)
     return ""
 
 
-def _result_bytes(block: dict[str, JsonValue]) -> int:
-    content = block.get("content")
+def parse_result_size(content: object) -> int:
     if isinstance(content, str):
         return len(content.encode("utf-8"))
     if isinstance(content, list):
-        return sum(len(_text_of(c).encode("utf-8")) for c in content)
+        return sum(len(parse_text(c).encode("utf-8")) for c in content)
     return 0
+
+
+def parse_tool_uses(content: object) -> tuple[ToolUse, ...]:
+    return tuple(
+        ToolUse(
+            block["name"] if isinstance(block.get("name"), str) else "?",
+            json.dumps(block.get("input"), sort_keys=True, default=str),
+        )
+        for block in (content if isinstance(content, list) else [])
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+    )
+
+
+def parse_result_sizes(content: object) -> tuple[int, ...]:
+    return tuple(
+        parse_result_size(block.get("content"))
+        for block in (content if isinstance(content, list) else [])
+        if isinstance(block, dict) and block.get("type") == "tool_result"
+    )
+
+
+def parse_compaction(meta: object) -> CompactionRow:
+    if not isinstance(meta, dict):
+        return CompactionRow(None, None)
+    trigger = meta.get("trigger")
+    return CompactionRow(
+        trigger=trigger if isinstance(trigger, str) else None,
+        pre_tokens=parse_count(meta.get("preTokens")) or None,
+    )
+
+
+def parse_assistant(raw: object) -> AssistantRow:
+    msg = raw if isinstance(raw, dict) else {}
+    mid, stop = msg.get("id"), msg.get("stop_reason")
+    raw_usage = msg.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
+    return AssistantRow(
+        message_id=mid if isinstance(mid, str) and mid else None,
+        output_tokens=parse_count(usage.get("output_tokens")),
+        input_tokens=parse_count(usage.get("input_tokens")),
+        cache_read_tokens=parse_count(usage.get("cache_read_input_tokens")),
+        cache_creation_tokens=parse_count(usage.get("cache_creation_input_tokens")),
+        finish_cause=StopWord(stop) if isinstance(stop, str) else None,
+        calls=parse_tool_uses(msg.get("content")),
+    )
+
+
+def parse_row(raw: object) -> Row | None:
+    """One transcript row; None when it is not a JSON object."""
+    if not isinstance(raw, dict):
+        return None
+    sid, ts, rtype = raw.get("sessionId"), raw.get("timestamp"), raw.get("type")
+    session_id = sid if isinstance(sid, str) and sid else None
+    timestamp = ts if isinstance(ts, str) else None
+    if rtype == "system" and raw.get("subtype") == "compact_boundary":
+        return Row(session_id, timestamp, (), parse_compaction(raw.get("compactMetadata")))
+    raw_msg = raw.get("message")
+    msg = raw_msg if isinstance(raw_msg, dict) else {}
+    if rtype == "user":
+        sizes = ToolResultsRow(parse_result_sizes(msg.get("content")))
+        return Row(session_id, timestamp, (), sizes)
+    haystack = (parse_text(raw.get("content")) + " " + parse_text(msg.get("content"))).lower()
+    errors = tuple(error for needle, error in CONTEXT_ERROR_MARKERS if needle in haystack)
+    body = parse_assistant(msg) if rtype == "assistant" else None
+    return Row(session_id, timestamp, errors, body)
 
 
 def _percentile(values: list[int], pct: int) -> int:
@@ -261,7 +556,7 @@ def _percentile(values: list[int], pct: int) -> int:
     return ordered[min(max(rank, 1), len(ordered)) - 1]
 
 
-def sustained_context(contexts: list[int], floor: int) -> dict[str, JsonValue]:
+def sustained_context(contexts: list[int], floor: int) -> SustainedWire:
     """The tokens one session re-sent above ``floor`` (#2233).
 
     ``premium_tokens`` is ``sum(context - floor)`` over every response that
@@ -282,148 +577,101 @@ def sustained_context(contexts: list[int], floor: int) -> dict[str, JsonValue]:
     }
 
 
-def analyze(  # noqa: C901
-    rows: Sequence[JsonValue],
+@dataclass
+class _Tally:
+    """What the rows of one transcript add up to."""
+
+    salt: bytes
+    session_id: str | None = None
+    responses: dict[str, Response] = field(default_factory=dict)
+    compactions: list[CompactionWire] = field(default_factory=list)
+    errors: list[ContextErrorWire] = field(default_factory=list)
+    result_sizes: list[int] = field(default_factory=list)
+    malformed: int = 0
+
+    def add(self, row: Row | None) -> None:
+        if row is None:
+            self.malformed += 1
+            return
+        if self.session_id is None:
+            self.session_id = row.session_id
+        ts, body = row.timestamp, row.body
+        for error in row.errors:
+            self.errors.append({"timestamp": ts, "kind": error.to_wire()})
+        if isinstance(body, CompactionRow):
+            self.compactions.append(
+                {"timestamp": ts, "trigger": body.trigger, "pre_tokens": body.pre_tokens}
+            )
+        elif isinstance(body, ToolResultsRow):
+            self.result_sizes.extend(body.sizes)
+        elif isinstance(body, AssistantRow):
+            self.add_assistant(body, ts)
+
+    def add_assistant(self, row: AssistantRow, ts: str | None) -> None:
+        mid = row.message_id
+        if mid is None:
+            self.malformed += 1
+            return
+        if mid not in self.responses:
+            self.responses[mid] = Response(_fingerprint(self.salt, "msg:" + mid), ts, ts)
+        self.responses[mid].absorb(row, ts, self.salt)
+
+
+def _bursts(r: Response, threshold: int) -> list[BurstWire]:
+    """Identical calls repeated at least ``threshold`` times, most copies first."""
+    counts: dict[ToolCall, int] = {}
+    longest: dict[ToolCall, int] = {}
+    run_key: ToolCall | None = None
+    run_len = 0
+    for call in r.calls:
+        counts[call] = counts.get(call, 0) + 1
+        run_len = run_len + 1 if call == run_key else 1
+        run_key = call
+        longest[call] = max(longest.get(call, 0), run_len)
+    return [
+        {
+            "response": r.message_id_fp,
+            "tool": call.tool,
+            "call_fingerprint": call.fingerprint,
+            "copies": n,
+            "longest_streak": longest[call],
+            "output_tokens": r.output_tokens,
+            "first_timestamp": r.first_ts,
+            "last_timestamp": r.last_ts,
+        }
+        for call, n in sorted(counts.items(), key=lambda kv: -kv[1])
+        if n >= threshold
+    ]
+
+
+def _context_jumps(responses: Iterable[Response], threshold: int) -> list[JumpWire]:
+    jumps: list[JumpWire] = []
+    prev: int | None = None
+    for r in responses:
+        ctx = r.context_tokens
+        if prev is not None and ctx - prev >= threshold:
+            jumps.append(
+                {"response": r.message_id_fp, "timestamp": r.first_ts, "from": prev, "to": ctx}
+            )
+        if ctx:
+            prev = ctx
+    return jumps
+
+
+def analyze(
+    rows: Sequence[Row | None],
     *,
     burst_threshold: int = DEFAULT_BURST_THRESHOLD,
     jump_threshold: int = DEFAULT_JUMP_THRESHOLD,
     context_floor: int = DEFAULT_CONTEXT_FLOOR,
     salt: bytes | None = None,
     state_dir: Path | None = None,
-) -> dict[str, JsonValue]:
-    salt = salt if salt is not None else secrets.token_bytes(16)
-    session_id: str | None = None
-    responses: dict[str, Response] = {}
-    order: list[str] = []
-    compactions: list[JsonValue] = []
-    errors: list[JsonValue] = []
-    result_count = 0
-    result_total = 0
-    result_max = 0
-    malformed = 0
-
+) -> TranscriptReport:
+    tally = _Tally(salt if salt is not None else secrets.token_bytes(16))
     for row in rows:
-        if not isinstance(row, dict):
-            malformed += 1
-            continue
-        raw_sid = row.get("sessionId")
-        if session_id is None and isinstance(raw_sid, str) and raw_sid:
-            session_id = raw_sid
-        raw_ts = row.get("timestamp")
-        ts: str | None = raw_ts if isinstance(raw_ts, str) else None
-        rtype = row.get("type")
-        raw_msg = row.get("message")
-        msg = raw_msg if isinstance(raw_msg, dict) else {}
-
-        if rtype == "system" and row.get("subtype") == "compact_boundary":
-            meta = row.get("compactMetadata")
-            meta = meta if isinstance(meta, dict) else {}
-            trigger = meta.get("trigger")
-            compactions.append(
-                {
-                    "timestamp": ts,
-                    "trigger": trigger if isinstance(trigger, str) else None,
-                    "pre_tokens": _int(meta.get("preTokens")) or None,
-                }
-            )
-            continue
-
-        haystack = (_text_of(row.get("content")) + " " + _text_of(msg.get("content"))).lower()
-        for needle, kind in CONTEXT_ERROR_MARKERS:
-            if needle in haystack and rtype != "user":
-                errors.append({"timestamp": ts, "kind": kind})
-
-        if rtype == "assistant":
-            mid = msg.get("id")
-            if not isinstance(mid, str) or not mid:
-                malformed += 1
-                continue
-            resp = responses.get(mid)
-            if resp is None:
-                resp = Response(_fingerprint(salt, "msg:" + mid), ts, ts)
-                responses[mid] = resp
-                order.append(mid)
-            resp.last_ts = ts or resp.last_ts
-            raw_usage = msg.get("usage")
-            usage = raw_usage if isinstance(raw_usage, dict) else {}
-            # Usage repeats on every row of one response: keep the maximum,
-            # never the sum.
-            resp.output_tokens = max(resp.output_tokens, _int(usage.get("output_tokens")))
-            resp.input_tokens = max(resp.input_tokens, _int(usage.get("input_tokens")))
-            resp.cache_read_tokens = max(
-                resp.cache_read_tokens, _int(usage.get("cache_read_input_tokens"))
-            )
-            resp.cache_creation_tokens = max(
-                resp.cache_creation_tokens, _int(usage.get("cache_creation_input_tokens"))
-            )
-            stop_reason = msg.get("stop_reason")
-            if isinstance(stop_reason, str):
-                resp.finish_cause = stop_reason
-            content = msg.get("content")
-            for block in content if isinstance(content, list) else []:
-                if isinstance(block, dict) and block.get("type") == "tool_use":
-                    raw_name = block.get("name")
-                    name = raw_name if isinstance(raw_name, str) else "?"
-                    canon = json.dumps(block.get("input"), sort_keys=True, default=str)
-                    resp.calls.append(ToolCall(name, _fingerprint(salt, name + "\0" + canon)))
-        elif rtype == "user":
-            content = msg.get("content")
-            for block in content if isinstance(content, list) else []:
-                if isinstance(block, dict) and block.get("type") == "tool_result":
-                    n = _result_bytes(block)
-                    result_count += 1
-                    result_total += n
-                    result_max = max(result_max, n)
-
-    resp_out: list[JsonValue] = []
-    resp_contexts: list[int] = []
-    bursts: list[JsonValue] = []
-    jumps: list[JsonValue] = []
-    prev_ctx: int | None = None
-    for mid in order:
-        r = responses[mid]
-        counts: dict[ToolCall, int] = {}
-        longest: dict[ToolCall, int] = {}
-        run_key: ToolCall | None = None
-        run_len = 0
-        for call in r.calls:
-            counts[call] = counts.get(call, 0) + 1
-            run_len = run_len + 1 if call == run_key else 1
-            run_key = call
-            longest[call] = max(longest.get(call, 0), run_len)
-        for call_key, n in sorted(counts.items(), key=lambda kv: -kv[1]):
-            if n >= burst_threshold:
-                bursts.append(
-                    {
-                        "response": r.message_id_fp,
-                        "tool": call_key.tool,
-                        "call_fingerprint": call_key.fingerprint,
-                        "copies": n,
-                        "longest_streak": longest[call_key],
-                        "output_tokens": r.output_tokens,
-                        "first_timestamp": r.first_ts,
-                        "last_timestamp": r.last_ts,
-                    }
-                )
-        ctx = r.context_tokens
-        if prev_ctx is not None and ctx - prev_ctx >= jump_threshold:
-            jumps.append(
-                {"response": r.message_id_fp, "timestamp": r.first_ts, "from": prev_ctx, "to": ctx}
-            )
-        if ctx:
-            prev_ctx = ctx
-        resp_contexts.append(ctx)
-        resp_out.append(
-            {
-                "response": r.message_id_fp,
-                "first_timestamp": r.first_ts,
-                "output_tokens": r.output_tokens,
-                "context_tokens": ctx,
-                "stop_reason": r.finish_cause,
-                "tool_calls": len(r.calls),
-            }
-        )
-
+        tally.add(row)
+    responses = list(tally.responses.values())
+    session_id = tally.session_id
     launch = (
         load_launch_context(state_dir, session_id)
         if state_dir is not None and session_id is not None
@@ -431,59 +679,45 @@ def analyze(  # noqa: C901
     )
     return {
         "rows": len(rows),
-        "malformed_rows": malformed,
-        "responses": len(order),
-        "output_tokens_total": sum(r.output_tokens for r in responses.values()),
-        "max_output_tokens_single_response": max(
-            (r.output_tokens for r in responses.values()), default=0
+        "malformed_rows": tally.malformed,
+        "responses": len(responses),
+        "output_tokens_total": sum(r.output_tokens for r in responses),
+        "max_output_tokens_single_response": max((r.output_tokens for r in responses), default=0),
+        "tool_calls_total": sum(len(r.calls) for r in responses),
+        "repeated_call_bursts": [b for r in responses for b in _bursts(r, burst_threshold)],
+        "compactions": tally.compactions,
+        "context_jumps": _context_jumps(responses, jump_threshold),
+        "context_errors": tally.errors,
+        "sustained_context": sustained_context(
+            [r.context_tokens for r in responses], max(0, context_floor)
         ),
-        "tool_calls_total": sum(len(r.calls) for r in responses.values()),
-        "repeated_call_bursts": bursts,
-        "compactions": compactions,
-        "context_jumps": jumps,
-        "context_errors": errors,
-        "sustained_context": sustained_context(resp_contexts, max(0, context_floor)),
         "tool_results": {
-            "count": result_count,
-            "total_bytes": result_total,
-            "max_bytes": result_max,
+            "count": len(tally.result_sizes),
+            "total_bytes": sum(tally.result_sizes),
+            "max_bytes": max(tally.result_sizes, default=0),
         },
-        "max_context_tokens": launch["max_context_tokens"]
+        "max_context_tokens": launch.max_context_tokens.to_wire()
         if launch
         else {"value": None, "source": UNAVAILABLE},
-        "launch_context": launch,
-        "per_response": resp_out,
+        "launch_context": launch.to_wire() if launch else None,
+        "per_response": [r.to_wire() for r in responses],
     }
 
 
-def _as_dict(value: JsonValue) -> dict[str, JsonValue]:
-    return value if isinstance(value, dict) else {}
+def _max_context_line(report: TranscriptReport) -> str:
+    mc = report["max_context_tokens"]
+    if report["launch_context"] is None:
+        return f"max context: {mc['source']}"
+    return f"max context: {mc['value']} (source: {mc['source']})"
 
 
-def _as_dicts(value: JsonValue) -> list[dict[str, JsonValue]]:
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, dict)]
-
-
-def _max_context_line(report: dict[str, JsonValue]) -> str:
-    mc = _as_dict(report.get("max_context_tokens"))
-    if report.get("launch_context") is None:
-        return f"max context: {mc.get('source')}"
-    return f"max context: {mc.get('value')} (source: {mc.get('source')})"
-
-
-def sustained_context_lines(s: dict[str, JsonValue]) -> list[str]:
+def sustained_context_lines(s: SustainedWire) -> list[str]:
     """The history-premium summary, plus the lever when the premium is large."""
-    floor_tokens = _int(s.get("floor_tokens"))
-    median_tokens = _int(s.get("median_context_tokens"))
-    p90_tokens = _int(s.get("p90_context_tokens"))
-    peak_tokens = _int(s.get("peak_context_tokens"))
-    premium_tokens = _int(s.get("premium_tokens"))
+    premium_tokens = s["premium_tokens"]
     lines = [
-        f"sustained context: {s.get('responses_over_floor')}/{s.get('responses')} responses at or"
-        f" above {floor_tokens // 1000}k, median {median_tokens // 1000}k,"
-        f" p90 {p90_tokens // 1000}k, peak {peak_tokens // 1000}k,"
+        f"sustained context: {s['responses_over_floor']}/{s['responses']} responses at or"
+        f" above {s['floor_tokens'] // 1000}k, median {s['median_context_tokens'] // 1000}k,"
+        f" p90 {s['p90_context_tokens'] // 1000}k, peak {s['peak_context_tokens'] // 1000}k,"
         f" premium {premium_tokens / 1e6:.1f}M tokens"
     ]
     if premium_tokens >= PREMIUM_HINT_TOKENS:
@@ -495,23 +729,33 @@ def sustained_context_lines(s: dict[str, JsonValue]) -> list[str]:
     return lines
 
 
-def render_text(report: dict[str, JsonValue]) -> str:
-    tool_results = _as_dict(report.get("tool_results"))
-    bursts = _as_dicts(report.get("repeated_call_bursts"))
-    compactions = _as_dicts(report.get("compactions"))
-    jumps = _as_dicts(report.get("context_jumps"))
-    errors = _as_dicts(report.get("context_errors"))
+def _launch_line(launch: LaunchWire) -> str:
+    compact = launch["auto_compact_window"]
+    value, source = (compact["value"], compact["source"]) if compact else (None, None)
+    return (
+        f"launch: route: {launch['route']} provider: {launch['provider']}"
+        f" model: {launch['wire_model']} clud: {launch['clud_version']}"
+        f" auto-compact window: {value} (source: {source})"
+    )
+
+
+def render_text(report: TranscriptReport) -> str:
+    tool_results = report["tool_results"]
+    bursts = report["repeated_call_bursts"]
+    compactions = report["compactions"]
+    jumps = report["context_jumps"]
+    errors = report["context_errors"]
     lines = [
         f"rows: {report['rows']} (malformed: {report['malformed_rows']})",
         f"responses (by message id): {report['responses']}",
         f"output tokens (once per response): {report['output_tokens_total']}"
         f" (max single response: {report['max_output_tokens_single_response']})",
         f"tool calls: {report['tool_calls_total']}",
-        f"tool results: {tool_results.get('count')} totaling"
-        f" {tool_results.get('total_bytes')} bytes"
-        f" (largest {tool_results.get('max_bytes')})",
+        f"tool results: {tool_results['count']} totaling"
+        f" {tool_results['total_bytes']} bytes"
+        f" (largest {tool_results['max_bytes']})",
         _max_context_line(report),
-        *sustained_context_lines(_as_dict(report.get("sustained_context"))),
+        *sustained_context_lines(report["sustained_context"]),
         f"repeated tool-call bursts: {len(bursts)}",
     ]
     for b in bursts:
@@ -520,14 +764,9 @@ def render_text(report: dict[str, JsonValue]) -> str:
             f" {b['response']} (streak {b['longest_streak']}, {b['output_tokens']} output"
             f" tokens, {b['first_timestamp']} .. {b['last_timestamp']})"
         )
-    raw_launch = report.get("launch_context")
-    if isinstance(raw_launch, dict):
-        compact = _as_dict(raw_launch.get("auto_compact_window"))
-        lines.append(
-            f"launch: route: {raw_launch['route']} provider: {raw_launch['provider']}"
-            f" model: {raw_launch['wire_model']} clud: {raw_launch['clud_version']}"
-            f" auto-compact window: {compact.get('value')} (source: {compact.get('source')})"
-        )
+    launch = report["launch_context"]
+    if launch is not None:
+        lines.append(_launch_line(launch))
     lines.append(f"compaction boundaries: {len(compactions)}")
     for c in compactions:
         lines.append(f"  {c['timestamp']} trigger={c['trigger']} pre_tokens={c['pre_tokens']}")
@@ -540,17 +779,21 @@ def render_text(report: dict[str, JsonValue]) -> str:
     return "\n".join(lines)
 
 
-def load_rows(path: Path) -> list[Any]:
-    rows: list[Any] = []
+def parse_line(line: str) -> Row | None:
+    try:
+        raw = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return parse_row(raw)
+
+
+def load_rows(path: Path) -> list[Row | None]:
+    rows: list[Row | None] = []
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             line = line.strip()
-            if not line:
-                continue
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
-                rows.append(None)
+            if line:
+                rows.append(parse_line(line))
     return rows
 
 

@@ -4,14 +4,21 @@
 from __future__ import annotations
 
 import os
+from enum import Enum
 
 
-# stringly: edge
-def _is_windows() -> bool:
-    return os.name == "nt"
+class HostOs(Enum):
+    """Host families the package distinguishes, as ``os.name`` reports them."""
+
+    WINDOWS = "nt"
+    OTHER = "other"
 
 
-IS_WINDOWS: bool = _is_windows()
+def parse_host_os(os_name: str) -> HostOs:
+    return HostOs.WINDOWS if os_name == "nt" else HostOs.OTHER
+
+
+IS_WINDOWS: bool = parse_host_os(os.name) is HostOs.WINDOWS
 
 
 def exe_name(name: str) -> str:

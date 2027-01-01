@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
+use crate::backend::{HarnessName, ProviderName};
 use crate::sqlite_open::{
     describe_sqlite_error, is_absent_empty_or_sqlite, open_wal_read_write, WalReadWriteConn,
     DEFAULT_BUSY_TIMEOUT,
@@ -24,9 +25,25 @@ const LEGACY_REDB_LOCK: &str = "data.redb.lock";
 const META_SCHEMA_VERSION: &str = "schema_version";
 const META_NEXT_ID: &str = "next_id";
 
-pub const WORKTREE_KIND: &str = "worktree";
-pub const EXTERN_REPO_KIND: &str = "extern-repo";
-pub const SIBLING_CLONE_KIND: &str = "sibling-clone";
+crate::wire_enum::wire_enum! {
+    /// What a `clud gc` row, request or `--kind` argument names. Rows in the
+    /// registry and daemon requests may come from another clud version, so an
+    /// unknown kind is carried, listed and purged by its own name.
+    pub enum GcKind {
+        Worktree = "worktree",
+        ExternRepo = "extern-repo",
+        SiblingClone = "sibling-clone",
+        Trash = "trash",
+        /// `clud gc list` only. No registry row backs it, so no purge path
+        /// can select it.
+        RepoWorktree = "repo-worktree",
+        WorktreeRegistrations = "worktree-registrations",
+        Tmp = "tmp",
+        UvCache = "uv-cache",
+        /// Pseudo-kind for every managed kind (#506).
+        All = "all",
+    }
+}
 
 const LOCK_BUDGET: Duration = Duration::from_secs(30);
 
@@ -109,7 +126,7 @@ impl From<serde_json::Error> for GcError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackedEntry {
     pub id: i64,
-    pub kind: String,
+    pub kind: GcKind,
     pub path: String,
     pub repo_root: Option<String>,
     pub branch: Option<String>,
@@ -122,7 +139,7 @@ pub struct TrackedEntry {
 /// (and its `created_unix`) untouched.
 #[derive(Debug, Clone)]
 pub struct InsertInput {
-    pub kind: String,
+    pub kind: GcKind,
     pub path: String,
     pub repo_root: Option<String>,
     pub branch: Option<String>,
@@ -264,9 +281,9 @@ pub struct TerminalHint {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalSessionBinding {
     pub token: String,
-    pub harness: String,
+    pub harness: HarnessName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
+    pub provider: Option<ProviderName>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,7 +343,7 @@ fn prepare_legacy_redb(path: &Path) {
 fn row_to_tracked(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackedEntry> {
     Ok(TrackedEntry {
         id: row.get(0)?,
-        kind: row.get(1)?,
+        kind: GcKind::from(row.get::<_, String>(1)?),
         path: row.get(2)?,
         repo_root: row.get(3)?,
         branch: row.get(4)?,
@@ -371,7 +388,7 @@ fn merge_conversation_update(
     token: &str,
     conversation_id: &str,
     cwd: Option<&str>,
-    harness: Option<&str>,
+    harness: Option<&HarnessName>,
     title: Option<&str>,
     now_unix: i64,
 ) -> (bool, TerminalSessionBinding) {
@@ -386,9 +403,9 @@ fn merge_conversation_update(
             if let Some(new_title) = title.filter(|t| !t.trim().is_empty()) {
                 prev.title = Some(new_title.to_string());
             }
-            if prev.harness.is_empty() {
-                if let Some(h) = harness.filter(|h| !h.trim().is_empty()) {
-                    prev.harness = h.to_string();
+            if prev.harness.wire().is_empty() {
+                if let Some(h) = harness.filter(|h| !h.wire().trim().is_empty()) {
+                    prev.harness = h.clone();
                 }
             }
             prev.updated_unix = prev.updated_unix.max(now_unix);
@@ -398,7 +415,7 @@ fn merge_conversation_update(
             true,
             TerminalSessionBinding {
                 token: token.to_string(),
-                harness: harness.unwrap_or("antigravity").to_string(),
+                harness: harness.cloned().unwrap_or(HarnessName::Antigravity),
                 provider: None,
                 model: None,
                 effort: None,
@@ -653,7 +670,7 @@ impl Registry {
         token: &str,
         conversation_id: &str,
         cwd: Option<&str>,
-        harness: Option<&str>,
+        harness: Option<&HarnessName>,
         title: Option<&str>,
         now_unix: i64,
     ) -> Result<bool, GcError> {
@@ -791,7 +808,7 @@ impl Registry {
             let exists: Option<i64> = tx
                 .query_row(
                     "SELECT 1 FROM tracked_entries WHERE kind = ?1 AND path = ?2",
-                    rusqlite::params![input.kind.as_str(), input.path.as_str()],
+                    rusqlite::params![input.kind.wire(), input.path.as_str()],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -804,7 +821,7 @@ impl Registry {
                     (kind, path, id, repo_root, branch, agent_id, created_unix)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 rusqlite::params![
-                    input.kind.as_str(),
+                    input.kind.wire(),
                     input.path.as_str(),
                     id,
                     input.repo_root.as_deref(),
@@ -824,7 +841,7 @@ impl Registry {
     }
 
     /// Return every row, newest first. Optionally filter by kind.
-    pub fn list(&self, filter_kind: Option<&str>) -> Result<Vec<TrackedEntry>, GcError> {
+    pub fn list(&self, filter_kind: Option<&GcKind>) -> Result<Vec<TrackedEntry>, GcError> {
         let mut rows = self.collect_all(filter_kind)?;
         rows.sort_by_key(|row| std::cmp::Reverse(row.created_unix));
         Ok(rows)
@@ -836,7 +853,7 @@ impl Registry {
     pub fn select_older_than(
         &self,
         cutoff: i64,
-        filter_kind: Option<&str>,
+        filter_kind: Option<&GcKind>,
     ) -> Result<Vec<TrackedEntry>, GcError> {
         let mut rows = self.collect_all(filter_kind)?;
         rows.retain(|r| r.created_unix < cutoff);
@@ -862,7 +879,7 @@ impl Registry {
         Ok(count)
     }
 
-    fn collect_all(&self, filter_kind: Option<&str>) -> Result<Vec<TrackedEntry>, GcError> {
+    fn collect_all(&self, filter_kind: Option<&GcKind>) -> Result<Vec<TrackedEntry>, GcError> {
         let conn = self.lock_conn()?;
         match filter_kind {
             Some(kind) => {
@@ -871,7 +888,7 @@ impl Registry {
                      FROM tracked_entries
                      WHERE kind = ?1",
                 )?;
-                let rows = stmt.query_map([kind], row_to_tracked)?;
+                let rows = stmt.query_map([kind.wire()], row_to_tracked)?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(GcError::from)
             }
@@ -904,14 +921,14 @@ pub(in crate::gc) fn now_unix() -> i64 {
 
 pub(in crate::gc) fn registry_has_entry(
     registry: &Registry,
-    kind: &str,
+    kind: &GcKind,
     path: &str,
 ) -> Result<bool, GcError> {
     let conn = registry.lock_conn()?;
     let exists: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM tracked_entries WHERE kind = ?1 AND path = ?2",
-            rusqlite::params![kind, path],
+            rusqlite::params![kind.wire(), path],
             |row| row.get(0),
         )
         .optional()?;

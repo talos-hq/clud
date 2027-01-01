@@ -60,7 +60,7 @@ pub fn verify_file(file: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_runtime::capture::capture;
+    use crate::test_runtime::capture::{capture, CaptureState};
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
@@ -79,7 +79,7 @@ mod tests {
             "printf 'a\\r\\n\\377'; printf 'err' >&2; exit 7".into(),
         ];
         let result = capture(root.path(), Some(Duration::from_secs(5)), &command).unwrap();
-        assert_eq!(result.state, "complete");
+        assert_eq!(result.state, CaptureState::Complete);
         assert_eq!(result.exit_code, Some(7));
         assert_eq!(fs::read(result.artifact).unwrap(), b"a\r\n\xfferr");
     }
@@ -103,7 +103,7 @@ mod tests {
             5,
         )
         .unwrap();
-        assert_eq!(result.state, "output_limit");
+        assert_eq!(result.state, CaptureState::OutputLimit);
         assert_eq!(result.bytes, Some(5));
         assert_eq!(fs::read(result.artifact).unwrap(), b"12345");
         assert_eq!(result.tree_cleanup, "unverified");
@@ -132,7 +132,7 @@ mod tests {
             assert_eq!(result.exit_code, Some(expected));
             assert!(result.pipe_eof);
             assert_eq!(result.termination_requested, None);
-            assert_eq!(result.state, "output_limit");
+            assert_eq!(result.state, CaptureState::OutputLimit);
             assert_eq!(result.bytes, Some(5));
         }
     }
@@ -175,7 +175,7 @@ mod tests {
             )
             .unwrap();
             assert!(marker.exists());
-            assert_eq!(result.state, "write_error");
+            assert_eq!(result.state, CaptureState::WriteError);
             assert_eq!(
                 result.evidence_state,
                 Some(crate::test_runtime::capture::EvidenceState::WriteError)
@@ -203,7 +203,7 @@ mod tests {
             5,
         )
         .unwrap();
-        assert_eq!(result.state, "timeout");
+        assert_eq!(result.state, CaptureState::Timeout);
         assert_eq!(
             result.evidence_state,
             Some(crate::test_runtime::capture::EvidenceState::OutputLimit)
@@ -221,7 +221,7 @@ mod tests {
             &["sh".into(), "-c".into(), "printf done".into()],
         )
         .unwrap();
-        assert_eq!(result.state, "complete");
+        assert_eq!(result.state, CaptureState::Complete);
         assert_eq!(result.exit_code, Some(0));
         assert!(result.pipe_eof);
         assert_eq!(result.termination_requested, None);
@@ -261,7 +261,7 @@ mod tests {
             "setsid sh -c 'sleep 30' & printf ready".into(),
         ];
         let result = capture(root.path(), Some(Duration::from_secs(2)), &command).unwrap();
-        assert_eq!(result.state, "timeout");
+        assert_eq!(result.state, CaptureState::Timeout);
         assert!(!result.pipe_eof);
         assert_eq!(result.tree_cleanup, "unverified");
         assert_eq!(fs::read(result.artifact).unwrap(), b"ready");
@@ -272,7 +272,7 @@ mod tests {
         let root = private_root();
         let command = vec!["sh".into(), "-c".into(), "(sleep 30) & printf ready".into()];
         let result = capture(root.path(), Some(Duration::from_secs(2)), &command).unwrap();
-        assert_eq!(result.state, "timeout");
+        assert_eq!(result.state, CaptureState::Timeout);
         assert_eq!(fs::read(result.artifact).unwrap(), b"ready");
     }
 }

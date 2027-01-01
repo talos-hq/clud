@@ -25,12 +25,16 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import cast
 
 from ci import process
+from ci.ci_types import parse_object
 
 ROOT = Path(__file__).resolve().parent.parent
 WATCHED = ("Cargo.lock", "uv.lock", "rust-toolchain.toml")
+
+
+def parse_before_sha(event: str) -> str | None:
+    return parse_object(json.loads(event)).text("before")
 
 
 def push_base() -> str | None:
@@ -38,13 +42,10 @@ def push_base() -> str | None:
     if not event_path:
         return None
     try:
-        event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        before = parse_before_sha(Path(event_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(event, dict):
-        return None
-    before = cast(dict[object, object], event).get("before")
-    if not isinstance(before, str) or not re.fullmatch(r"[0-9a-f]{40}", before):
+    if before is None or not re.fullmatch(r"[0-9a-f]{40}", before):
         return None
     return before if before != "0" * 40 else None
 

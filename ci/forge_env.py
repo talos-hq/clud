@@ -36,6 +36,8 @@ from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
+from ci.ci_types import parse_object
+
 CONTRACT_VERSION = "1"
 FORGE_ZCCACHE_MAX_BYTES = 50 * 1024 * 1024 * 1024  # 50 GiB (#3176, #3177)
 MIN_NODE_CACHE_FREE_BYTES = 5 * 1024 * 1024 * 1024  # 5 GiB headroom guard (#3174)
@@ -236,10 +238,21 @@ def _parse_labels(raw: str) -> tuple[str, ...]:
     return tuple(token for token in re.split(r"[\s,]+", text) if token)
 
 
-def _dict_get(mapping: object, key: str) -> object:
-    if isinstance(mapping, dict):
-        return cast(dict[object, object], mapping).get(key)
-    return None
+@dataclass(frozen=True)
+class EventRepositories:
+    """The repositories a pull-request event names; "" where it names none."""
+
+    head: str
+    base: str
+
+
+def parse_event_repositories(text: str) -> EventRepositories:
+    event = parse_object(json.loads(text))
+    head = event.child("pull_request").child("head").child("repo")
+    base = event.child("repository")
+    return EventRepositories(
+        head=(head.text("full_name") or "").strip(), base=base.text("full_name") or ""
+    )
 
 
 def _fork_from_event_payload(env: Mapping[str, str]) -> bool:
@@ -247,23 +260,15 @@ def _fork_from_event_payload(env: Mapping[str, str]) -> bool:
     if not event_path:
         return False
     try:
-        payload: object = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        event = parse_event_repositories(Path(event_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return True
-    pr = _dict_get(payload, "pull_request")
-    head = _dict_get(pr, "head")
-    head_repo = _dict_get(head, "repo")
-    head_full = _dict_get(head_repo, "full_name")
-    if not isinstance(head_full, str) or not head_full.strip():
+    if not event.head:
         return True
-    repo = _dict_get(payload, "repository")
-    repo_full = _dict_get(repo, "full_name")
-    base_full = env.get("GITHUB_REPOSITORY", "").strip() or (
-        repo_full if isinstance(repo_full, str) else ""
-    )
-    if not base_full.strip():
+    base = (env.get("GITHUB_REPOSITORY", "").strip() or event.base).strip()
+    if not base:
         return True
-    return head_full.strip().casefold() != base_full.strip().casefold()
+    return event.head.casefold() != base.casefold()
 
 
 def _is_fork_pr(env: Mapping[str, str]) -> bool:
@@ -395,14 +400,17 @@ def _relocate_full_tool_homes(env: Mapping[str, str]) -> tuple[EnvEntry, ...]:
 
 def _relocate_cargo_home_fallback(
     env: Mapping[str, str],
-    reason: str,
+    failed_src: Path | None,
 ) -> EnvEntry | None:
     tool_cache = _writable_dir(env.get("RUNNER_TOOL_CACHE"))
     if tool_cache is None or not _has_disk_headroom(tool_cache):
         return None
     dest = tool_cache / "clud-cargo"
     dest.mkdir(parents=True, exist_ok=True)
-    print(f"::warning::forge_env: {reason}; relocating CARGO_HOME to {dest}")
+    print(
+        f"::warning::forge_env: CARGO_HOME registry at {failed_src} is unwritable; "
+        f"relocating CARGO_HOME to {dest}"
+    )
     return EnvEntry("CARGO_HOME", str(dest))
 
 
@@ -546,7 +554,7 @@ def _heal_cargo_registry(
         return relocations
     fallback = _relocate_cargo_home_fallback(
         env,
-        f"CARGO_HOME registry at {failed_src} is unwritable",
+        failed_src,
     )
     if fallback is None:
         return relocations

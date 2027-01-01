@@ -51,7 +51,7 @@ import sys
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import NewType, TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     from tree_sitter import Language, Node
@@ -93,8 +93,21 @@ class OutlineKind(Enum):
         return cls(value)
 
 
-class ItemWire(dict[str, object]):
-    """JSON wire dictionary for ``outline --json`` output."""
+class ItemWire(TypedDict):
+    """One item of the ``outline --json`` output."""
+
+    kind: str
+    name: str
+    start: int
+    end: int
+    children: list[ItemWire]
+
+
+class FileWire(TypedDict):
+    """The object ``outline --json`` prints per file."""
+
+    path: str
+    items: list[ItemWire]
 
 
 @dataclass
@@ -105,17 +118,14 @@ class Item:
     end: int
     children: list[Item] = field(default_factory=list)
 
-    # stringly: edge
     def to_dict(self) -> ItemWire:
-        return ItemWire(
-            {
-                "kind": self.kind.to_wire(),
-                "name": self.name,
-                "start": self.start,
-                "end": self.end,
-                "children": [child.to_dict() for child in self.children],
-            }
-        )
+        return {
+            "kind": self.kind.to_wire(),
+            "name": self.name,
+            "start": self.start,
+            "end": self.end,
+            "children": [child.to_dict() for child in self.children],
+        }
 
 
 @dataclass(frozen=True)
@@ -175,15 +185,6 @@ _FN_EXPR_KINDS = frozenset(
 )
 _C_FAMILY = frozenset({SourceLang.C, SourceLang.CPP})
 _JS_FAMILY = frozenset({SourceLang.JAVASCRIPT, SourceLang.TYPESCRIPT, SourceLang.TSX})
-
-
-def parse_source_lang(raw: SourceLang | str) -> SourceLang:
-    if isinstance(raw, SourceLang):
-        return raw
-    for member in SourceLang:
-        if member.value == raw:
-            return member
-    return SourceLang.CPP
 
 
 def parse_ts_node_kind(raw: str) -> TsNodeKind:
@@ -278,10 +279,9 @@ SUFFIXES: dict[str, SourceLang] = {
 }
 
 
-def language(name: SourceLang | str) -> Language:
+def language(lang: SourceLang) -> Language:
     from tree_sitter import Language
 
-    lang = parse_source_lang(name)
     if lang is SourceLang.RUST:
         import tree_sitter_rust as mod
 
@@ -459,7 +459,8 @@ def main(argv: list[str]) -> int:
             status = 2
             continue
         if args.json:
-            print(json.dumps({"path": str(path), "items": [i.to_dict() for i in items]}))
+            wire: FileWire = {"path": str(path), "items": [i.to_dict() for i in items]}
+            print(json.dumps(wire))
         else:
             print(path)
             print("\n".join(render(items)))

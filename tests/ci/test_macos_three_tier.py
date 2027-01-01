@@ -288,8 +288,13 @@ def test_zero_step_provisioning_cancellation_is_detected_precisely() -> None:
             ),
         }
     ]
-    assert retry_mod.is_zero_step_provisioning_cancellation(cancelled_zero_step)
-    assert retry_mod.is_zero_step_provisioning_cancellation(cancelled_zero_step, annotations)
+    messages = retry_mod.parse_annotations(json.dumps(annotations).encode())
+    assert retry_mod.is_zero_step_provisioning_cancellation(
+        retry_mod.parse_job(cancelled_zero_step)
+    )
+    assert retry_mod.is_zero_step_provisioning_cancellation(
+        retry_mod.parse_job(cancelled_zero_step), messages
+    )
 
     # A job that actually started on a runner and failed a step is NEVER a provisioning error.
     real_failure = {
@@ -299,7 +304,7 @@ def test_zero_step_provisioning_cancellation_is_detected_precisely() -> None:
         "runner_name": "GitHub Actions 14",
         "steps": [{"name": "Fetch anonymous HTTPS catalog", "conclusion": "failure"}],
     }
-    assert not retry_mod.is_zero_step_provisioning_cancellation(real_failure)
+    assert not retry_mod.is_zero_step_provisioning_cancellation(retry_mod.parse_job(real_failure))
 
     # A job cancelled mid-execution (with runner_name or steps) is NOT a zero-step acquisition fail.
     mid_run_cancel = {
@@ -309,7 +314,12 @@ def test_zero_step_provisioning_cancellation_is_detected_precisely() -> None:
         "runner_name": "GitHub Actions 14",
         "steps": [{"name": "Checkout", "conclusion": "success"}],
     }
-    assert not retry_mod.is_zero_step_provisioning_cancellation(mid_run_cancel)
+    assert not retry_mod.is_zero_step_provisioning_cancellation(retry_mod.parse_job(mid_run_cancel))
+
+
+def _classify(jobs: list[dict], **kwargs) -> retry_mod.ProvisioningDiagnosis:
+    raw = json.dumps({"jobs": jobs}).encode()
+    return retry_mod.classify_jobs(retry_mod.parse_jobs(raw), **kwargs)
 
 
 def test_classify_jobs_and_bounded_retry_never_excuse_real_failures() -> None:
@@ -337,7 +347,7 @@ def test_classify_jobs_and_bounded_retry_never_excuse_real_failures() -> None:
     }
 
     # Provisioning-only cancellation -> retry eligible while under bound.
-    diag = retry_mod.classify_jobs([prov_job, green_job], scope_prefix=scope)
+    diag = _classify([prov_job, green_job], scope_prefix=scope)
     assert diag.retry_eligible
     assert len(diag.provisioning_cancellations) == 1
     assert diag.real_failures == ()
@@ -351,7 +361,7 @@ def test_classify_jobs_and_bounded_retry_never_excuse_real_failures() -> None:
     assert exhausted.should_rollback
 
     # Mixed (1 provisioning + 1 real failure) -> NEVER retry; rollback immediately!
-    mixed = retry_mod.classify_jobs([prov_job, real_fail, green_job], scope_prefix=scope)
+    mixed = _classify([prov_job, real_fail, green_job], scope_prefix=scope)
     assert not mixed.retry_eligible
     assert len(mixed.real_failures) == 1
     mixed_decision = retry_mod.decide_retry(mixed, attempt=1, max_attempts=2)
@@ -359,7 +369,7 @@ def test_classify_jobs_and_bounded_retry_never_excuse_real_failures() -> None:
     assert mixed_decision.should_rollback
 
     # No failed jobs found (e.g. skipped matrix) -> fail closed, do not excuse rollback.
-    empty = retry_mod.classify_jobs([green_job], scope_prefix=scope)
+    empty = _classify([green_job], scope_prefix=scope)
     assert not empty.retry_eligible
 
 
@@ -627,7 +637,7 @@ def test_no_runner_also_fails_the_coverage_aggregate() -> None:
         "steps": [{"name": "Reject missing, skipped, or failed coverage", "conclusion": "failure"}],
     }
     for jobs in ([coverage, mac], [mac, coverage]):
-        diag = retry_mod.classify_jobs(jobs, scope_prefix=scope)
+        diag = _classify(jobs, scope_prefix=scope)
         assert retry_mod.decide_retry(diag, attempt=1).should_retry
         assert retry_mod.decide_retry(diag, attempt=2).should_rollback
 
@@ -642,5 +652,5 @@ def test_no_runner_also_fails_the_coverage_aggregate() -> None:
         [mac, coverage, failure],
     ):
         assert retry_mod.decide_retry(
-            retry_mod.classify_jobs(jobs, scope_prefix=scope), attempt=1
+            _classify(jobs, scope_prefix=scope), attempt=1
         ).should_rollback

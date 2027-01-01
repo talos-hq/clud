@@ -1,0 +1,22 @@
+error: enum variant field `kind` names the closed set `kind` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_enum_variants.rs:7:9
+   |
+LL |         kind: String,
+   |         ^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_stringly_closed_set_struct_field)]` on by default
+
+error: enum variant field `backend` names the closed set `backend` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_enum_variants.rs:10:9
+   |
+LL |         backend: Option<String>,
+   |         ^^^^^^^^^^^^^^^^^^^^^^^
+
+error: enum variant field `launch_mode` names the closed set `mode` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_enum_variants.rs:11:9
+   |
+LL |         launch_mode: &'static str,
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 3 previous errors
+

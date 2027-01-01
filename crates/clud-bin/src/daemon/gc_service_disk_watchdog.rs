@@ -46,7 +46,7 @@ pub(super) fn purge_old_reclaimable_entries_for_roots(
     };
     let candidates = candidates
         .into_iter()
-        .filter(|entry| entry.kind == WORKTREE_KIND || entry.kind == SIBLING_CLONE_KIND)
+        .filter(|entry| entry.kind == GcKind::Worktree || entry.kind == GcKind::SiblingClone)
         .filter(|entry| tracked_entry_matches_any_root(entry, roots))
         .collect();
     dispatch_purge_entries(
@@ -155,7 +155,7 @@ fn disk_probe_path(path: &Path) -> Result<PathBuf, String> {
 
 /// Log a periodic purge reply and report how many jobs it dispatched. See
 /// [`log_disk_watchdog_purge_reply`] for why the count is returned.
-pub(super) fn log_periodic_purge_reply(kind: &str, reply: GcReply) -> usize {
+pub(super) fn log_periodic_purge_reply(kind: &GcKind, reply: GcReply) -> usize {
     match reply {
         GcReply::PurgeStarted {
             dispatched,

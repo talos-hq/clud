@@ -116,8 +116,8 @@ impl TargetTriple {
 
     /// Parse a Rust target triple strictly, rejecting ABI variants such as
     /// `-gnullvm` or `-gnux32` instead of collapsing them onto `-gnu`.
-    pub fn parse(triple: &str) -> Result<Self, TargetTripleError> {
-        let triple = triple.trim();
+    pub fn parse(text: &str) -> Result<Self, TargetTripleError> {
+        let triple = text.trim();
         let (arch, rest) = if let Some(rest) = triple.strip_prefix("x86_64-") {
             (Arch::X86_64, rest)
         } else if let Some(rest) = triple.strip_prefix("aarch64-") {
@@ -233,11 +233,27 @@ impl TargetTriple {
     }
 
     #[must_use]
-    pub const fn archive_ext(self) -> &'static str {
+    pub const fn archive_ext(self) -> ArchiveExt {
         match self.os {
-            Os::Windows => "zip",
-            Os::Linux | Os::MacOs => "tar.gz",
+            Os::Windows => ArchiveExt::Zip,
+            Os::Linux | Os::MacOs => ArchiveExt::TarGz,
         }
+    }
+}
+
+/// The archive format releases use on a target. `Display` is the file extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveExt {
+    Zip,
+    TarGz,
+}
+
+impl fmt::Display for ArchiveExt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Zip => "zip",
+            Self::TarGz => "tar.gz",
+        })
     }
 }
 
@@ -316,12 +332,12 @@ mod tests {
         let win = TargetTriple::X86_64_PC_WINDOWS_MSVC;
         assert!(win.is_windows() && win.is_windows_msvc() && !win.is_linux() && !win.is_darwin());
         assert_eq!(win.exe_suffix(), ".exe");
-        assert_eq!(win.archive_ext(), "zip");
+        assert_eq!(win.archive_ext().to_string(), "zip");
 
         let linux = TargetTriple::AARCH64_UNKNOWN_LINUX_MUSL;
         assert!(linux.is_linux() && linux.is_linux_musl() && linux.is_aarch64());
         assert_eq!(linux.exe_suffix(), "");
-        assert_eq!(linux.archive_ext(), "tar.gz");
+        assert_eq!(linux.archive_ext().to_string(), "tar.gz");
 
         let json = serde_json::to_string(&linux).unwrap();
         assert_eq!(json, "\"aarch64-unknown-linux-musl\"");

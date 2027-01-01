@@ -9,8 +9,8 @@ from pathlib import Path
 import psutil
 import pytest
 
-from ci.ci_types import JsonValue
 from tests import process
+from tests.json_types import JsonValue
 
 from ._daemon_helpers import (
     managed_env,

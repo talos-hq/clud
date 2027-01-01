@@ -83,20 +83,6 @@ const ERROR_BODY_PREFIX_LIMIT: usize = 8 * 1024;
 /// start on a token that dies mid-flight.
 const TOKEN_EXPIRY_SKEW: Duration = Duration::from_secs(60);
 
-/// The one credential failure a user can fix without reading a log.
-///
-/// Shared rather than duplicated because [`crate::codex_pipeline`] matches on
-/// it to decide that this reason — unlike the others, which name environment
-/// variables — is safe and useful to forward to the harness.
-pub const CREDENTIALS_EXPIRED: &str = "the Codex login has expired -- run `codex login`";
-/// Expiry guidance for clud's separately-managed subscription credential.
-pub const CLUD_CREDENTIALS_EXPIRED: &str =
-    "the Codex login has expired -- run `clud auth login codex`";
-/// Transport reason when an HTTP 200 SSE stream closes before emitting a
-/// terminal response event (`response.completed`, `response.incomplete`, or an
-/// in-band failure).
-pub const STREAM_ENDED_BEFORE_TERMINAL: &str = "stream ended before a terminal response event";
-
 /// Per-attempt streaming lifecycle hooks for [`UpstreamClient::stream_with_commit`].
 ///
 /// Separating attempt start, chunk delivery, and EOF validation lets the
@@ -536,11 +522,65 @@ fn truncate_chars(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect::<String>() + "..."
 }
 
+/// Why the bridge has no usable upstream credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CredentialFailure {
+    #[error("{}", crate::codex_auth::REFRESH_TEMPORARY)]
+    RefreshTemporary,
+    #[error("{}", crate::codex_auth::REFRESH_MALFORMED)]
+    RefreshMalformed,
+    #[error("{}", crate::codex_auth::REFRESH_REJECTED)]
+    RefreshRejected,
+    /// clud's separately-managed subscription login has expired.
+    #[error("the Codex login has expired -- run `clud auth login codex`")]
+    CludLoginExpired,
+    /// The Codex CLI's own login has expired.
+    #[error("the Codex login has expired -- run `codex login`")]
+    CodexLoginExpired,
+    #[error("{}", crate::codex_auth::NO_SUBSCRIPTION_LOGIN)]
+    NoSubscriptionLogin,
+    /// The metered `OPENAI_API_KEY` fallback, refused unless the operator set
+    /// both metered overrides for Codex. A missing subscription never silently
+    /// becomes pay-per-token billing.
+    #[error("no clud ChatGPT subscription login; OPENAI_API_KEY is metered and needs CLUD_ALLOW_METERED=1 and CLUD_METERED_PROVIDER=codex")]
+    MeteredApiKeyRefused,
+    /// Operator-log detail no caller branches on. It may name an environment
+    /// variable, so it never reaches the harness.
+    #[error("{0}")]
+    Other(&'static str),
+}
+
+/// How the connection to an upstream failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TransportFailure {
+    #[error("connection failed")]
+    ConnectionFailed,
+    #[error("read failed")]
+    ReadFailed,
+    #[error("read timed out")]
+    ReadTimedOut,
+    #[error("stream ended before a terminal response event")]
+    StreamEndedBeforeTerminal,
+    #[error("images response could not be read")]
+    ImagesUnreadable,
+    #[error("images stream could not be read")]
+    ImagesStreamUnreadable,
+    #[error("compact response could not be read")]
+    CompactUnreadable,
+    #[error("search response could not be read")]
+    SearchUnreadable,
+    /// The harness closed its side while clud was relaying the response.
+    #[error("client went away")]
+    ClientWentAway,
+    #[error("invalid request for secret redaction")]
+    RedactionRequestInvalid,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UpstreamError {
     /// No usable credentials. Deliberately never names the variable's value.
     #[error("upstream credentials unavailable: {0}")]
-    Credentials(&'static str),
+    Credentials(CredentialFailure),
     /// Upstream returned a non-2xx status, reduced to a classified summary.
     /// The raw body is never carried: it can contain account identifiers and
     /// key fragments.
@@ -549,7 +589,7 @@ pub enum UpstreamError {
     /// Classified transport failure. A fixed string, never the library's
     /// message, which embeds the URL.
     #[error("upstream transport failure: {0}")]
-    Transport(&'static str),
+    Transport(TransportFailure),
     /// The compact endpoint returned a JSON body that does not match its typed contract.
     #[error("upstream compact response was malformed")]
     CompactMalformed,
@@ -580,20 +620,23 @@ pub enum CredentialErrorKind {
 }
 
 impl UpstreamError {
-    /// Classify a [`Self::Credentials`] error via structured constants rather
-    /// than prose substring matching (#3553).
+    /// Classify a [`Self::Credentials`] error.
     #[must_use]
     pub fn credential_error_kind(&self) -> Option<CredentialErrorKind> {
         let Self::Credentials(reason) = self else {
             return None;
         };
-        Some(match *reason {
-            crate::codex_auth::REFRESH_TEMPORARY => CredentialErrorKind::TemporaryRefresh,
-            crate::codex_auth::REFRESH_MALFORMED => CredentialErrorKind::MalformedRefresh,
-            crate::codex_auth::REFRESH_REJECTED => CredentialErrorKind::RejectedRefresh,
-            CLUD_CREDENTIALS_EXPIRED | CREDENTIALS_EXPIRED => CredentialErrorKind::Expired,
-            crate::codex_auth::NO_SUBSCRIPTION_LOGIN => CredentialErrorKind::Missing,
-            _ => CredentialErrorKind::Other,
+        Some(match reason {
+            CredentialFailure::RefreshTemporary => CredentialErrorKind::TemporaryRefresh,
+            CredentialFailure::RefreshMalformed => CredentialErrorKind::MalformedRefresh,
+            CredentialFailure::RefreshRejected => CredentialErrorKind::RejectedRefresh,
+            CredentialFailure::CludLoginExpired | CredentialFailure::CodexLoginExpired => {
+                CredentialErrorKind::Expired
+            }
+            CredentialFailure::NoSubscriptionLogin => CredentialErrorKind::Missing,
+            CredentialFailure::MeteredApiKeyRefused | CredentialFailure::Other(_) => {
+                CredentialErrorKind::Other
+            }
         })
     }
 
@@ -840,10 +883,10 @@ pub trait CredentialSource: Send + Sync {
 #[path = "codex_upstream_credentials.rs"]
 mod codex_upstream_credentials;
 #[cfg(test)]
+pub(crate) use codex_upstream_credentials::subscription_upstream_error;
+#[cfg(test)]
 use codex_upstream_credentials::{base64url_decode, resolve_api_key_target};
 use codex_upstream_credentials::{new_session_id, RetryObserver};
-#[cfg(test)]
-pub(crate) use codex_upstream_credentials::{subscription_upstream_error, METERED_API_KEY_REFUSED};
 pub use codex_upstream_credentials::{
     ApiKeyCredentials, CludSubscriptionCredentials, CodexBridgeCredentialError,
     CodexCliCredentials, ResolvedCredentials, StreamOutcome, UpstreamConfig,
@@ -1055,7 +1098,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
         );
         session
             .redact_body(body)
-            .map_err(|_| UpstreamError::Transport("invalid request for secret redaction"))
+            .map_err(|_| UpstreamError::Transport(TransportFailure::RedactionRequestInvalid))
     }
 
     pub fn session_id(&self) -> &str {
@@ -1139,7 +1182,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                     let err = if is_timeout_transport(&error) {
                         UpstreamError::Timeout
                     } else {
-                        UpstreamError::Transport("connection failed")
+                        UpstreamError::Transport(TransportFailure::ConnectionFailed)
                     };
                     attempt = self.finish_compact_failure(
                         err,
@@ -1200,7 +1243,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             .into_reader()
             .take(self.config.max_response_bytes.saturating_add(1) as u64);
         if reader.read_to_end(&mut raw).is_err() {
-            let err = UpstreamError::Transport("read failed");
+            let err = UpstreamError::Transport(TransportFailure::ReadFailed);
             self.notify_attempt(UpstreamEndpoint::ResponsesCompact, &err, attempt, 1, None);
             return Err(err);
         }
@@ -1485,7 +1528,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                         if error.kind() == std::io::ErrorKind::TimedOut {
                             UpstreamError::Timeout
                         } else {
-                            UpstreamError::Transport("images response could not be read")
+                            UpstreamError::Transport(TransportFailure::ImagesUnreadable)
                         }
                     })?;
                 Ok(ImagesReply {
@@ -1506,7 +1549,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             Err(ureq::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
                 UpstreamError::Timeout
             } else {
-                UpstreamError::Transport("connection failed")
+                UpstreamError::Transport(TransportFailure::ConnectionFailed)
             }),
         }
     }
@@ -1552,7 +1595,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                         if error.kind() == std::io::ErrorKind::TimedOut {
                             UpstreamError::Timeout
                         } else {
-                            UpstreamError::Transport("compact response could not be read")
+                            UpstreamError::Transport(TransportFailure::CompactUnreadable)
                         }
                     })?;
                 Ok(CompactDoorReply {
@@ -1573,7 +1616,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             Err(ureq::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
                 UpstreamError::Timeout
             } else {
-                UpstreamError::Transport("connection failed")
+                UpstreamError::Transport(TransportFailure::ConnectionFailed)
             }),
         }
     }
@@ -1615,7 +1658,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                     if error.kind() == std::io::ErrorKind::TimedOut {
                         UpstreamError::Timeout
                     } else {
-                        UpstreamError::Transport("search response could not be read")
+                        UpstreamError::Transport(TransportFailure::SearchUnreadable)
                     }
                 })?;
             Ok(SearchReply {
@@ -1637,7 +1680,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
             Err(ureq::Error::Transport(error)) => Err(if is_timeout_transport(&error) {
                 UpstreamError::Timeout
             } else {
-                UpstreamError::Transport("connection failed")
+                UpstreamError::Transport(TransportFailure::ConnectionFailed)
             }),
         }
     }
@@ -1682,7 +1725,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                         if error.kind() == std::io::ErrorKind::TimedOut {
                             UpstreamError::Timeout
                         } else {
-                            UpstreamError::Transport("images response could not be read")
+                            UpstreamError::Transport(TransportFailure::ImagesUnreadable)
                         }
                     })?;
                 Ok(ImagesReply {
@@ -1704,7 +1747,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                 return Err(if is_timeout_transport(&error) {
                     UpstreamError::Timeout
                 } else {
-                    UpstreamError::Transport("connection failed")
+                    UpstreamError::Transport(TransportFailure::ConnectionFailed)
                 });
             }
         };
@@ -1722,7 +1765,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                     return Err(if error.kind() == std::io::ErrorKind::TimedOut {
                         UpstreamError::Timeout
                     } else {
-                        UpstreamError::Transport("images stream could not be read")
+                        UpstreamError::Transport(TransportFailure::ImagesStreamUnreadable)
                     });
                 }
             };
@@ -1793,7 +1836,7 @@ impl<C: CredentialSource> UpstreamClient<C> {
                     if Instant::now() >= send_deadline && is_timeout_transport(&error) {
                         UpstreamError::Timeout
                     } else {
-                        UpstreamError::Transport("connection failed")
+                        UpstreamError::Transport(TransportFailure::ConnectionFailed)
                     },
                 );
             }
@@ -1831,11 +1874,11 @@ impl<C: CredentialSource> UpstreamClient<C> {
                         return Err(UpstreamError::Timeout);
                     }
                     if idle_since.elapsed() >= self.config.read_timeout {
-                        return Err(UpstreamError::Transport("read timed out"));
+                        return Err(UpstreamError::Transport(TransportFailure::ReadTimedOut));
                     }
                     continue;
                 }
-                Err(_) => return Err(UpstreamError::Transport("read failed")),
+                Err(_) => return Err(UpstreamError::Transport(TransportFailure::ReadFailed)),
             };
             total += count;
             if total > self.config.max_response_bytes {
@@ -2460,7 +2503,7 @@ mod tests {
                 resolve_api_key_target(missing, None).expect_err("missing key must not resolve");
             assert_eq!(
                 error,
-                UpstreamError::Credentials("OPENAI_API_KEY is not set")
+                UpstreamError::Credentials(CredentialFailure::Other("OPENAI_API_KEY is not set"))
             );
         }
 
@@ -2489,12 +2532,16 @@ mod tests {
     #[test]
     fn expired_subscription_never_falls_back_to_an_api_key() {
         let result = ResolvedCredentials::resolve_with(
-            Err(UpstreamError::Credentials(CLUD_CREDENTIALS_EXPIRED)),
+            Err(UpstreamError::Credentials(
+                CredentialFailure::CludLoginExpired,
+            )),
             || panic!("an expired subscription must not select OPENAI_API_KEY"),
         );
         assert!(matches!(
             result,
-            Err(UpstreamError::Credentials(CLUD_CREDENTIALS_EXPIRED))
+            Err(UpstreamError::Credentials(
+                CredentialFailure::CludLoginExpired
+            ))
         ));
     }
 
@@ -2512,10 +2559,11 @@ mod tests {
         assert!(!format!("{client:?}").contains("sk-secret-abc"));
 
         // Errors carry a classification, not the library's message.
-        assert!(
-            !format!("{}", UpstreamError::Transport("connection failed"))
-                .contains("secret.example")
-        );
+        assert!(!format!(
+            "{}",
+            UpstreamError::Transport(TransportFailure::ConnectionFailed)
+        )
+        .contains("secret.example"));
     }
 
     #[test]
@@ -2636,7 +2684,7 @@ mod tests {
         let mut seen = Vec::new();
         let mut last_error = None;
         // A loaded shared macOS runner can refuse a fresh loopback SYN
-        // (`Transport("connection failed")`, #994) — the property under test
+        // (`Transport(TransportFailure::ConnectionFailed)`, #994) — the property under test
         // is the healthy-frame success path, not first-SYN luck, so retry
         // the connection a bounded number of times.
         for attempt in 0..5 {
@@ -2831,7 +2879,9 @@ mod tests {
                 if self.buffered == b"complete" {
                     Ok(())
                 } else {
-                    Err(UpstreamError::Transport(STREAM_ENDED_BEFORE_TERMINAL))
+                    Err(UpstreamError::Transport(
+                        TransportFailure::StreamEndedBeforeTerminal,
+                    ))
                 }
             }
         }
@@ -2881,7 +2931,7 @@ mod tests {
             .expect_err("post-commit premature EOF must not retry");
         assert_eq!(
             error,
-            UpstreamError::Transport(STREAM_ENDED_BEFORE_TERMINAL)
+            UpstreamError::Transport(TransportFailure::StreamEndedBeforeTerminal)
         );
         assert_eq!(sink.starts, 1);
         assert_eq!(server.hits(), 1);
@@ -3228,9 +3278,9 @@ mod tests {
             assert_eq!(failure.class(), FailureClass::Permanent, "{status}");
             assert!(!UpstreamError::Status(failure).is_retryable(), "{status}");
         }
-        assert!(UpstreamError::Transport("connection failed").is_retryable());
+        assert!(UpstreamError::Transport(TransportFailure::ConnectionFailed).is_retryable());
         for error in [
-            UpstreamError::Credentials("x"),
+            UpstreamError::Credentials(CredentialFailure::Other("x")),
             UpstreamError::TooLarge,
             UpstreamError::Cancelled,
             UpstreamError::Downstream("x"),
@@ -3672,7 +3722,7 @@ mod tests {
         let error = CodexCliCredentials::from_auth_json(expired.as_bytes()).unwrap_err();
         assert_eq!(
             error,
-            UpstreamError::Credentials("the Codex login has expired -- run `codex login`")
+            UpstreamError::Credentials(CredentialFailure::CodexLoginExpired)
         );
 
         // A live token still resolves.
@@ -3749,7 +3799,10 @@ mod tests {
         let error = client
             .stream(b"{}", &AtomicBool::new(false), &mut |_| Ok(()))
             .unwrap_err();
-        assert_eq!(error, UpstreamError::Transport("connection failed"));
+        assert_eq!(
+            error,
+            UpstreamError::Transport(TransportFailure::ConnectionFailed)
+        );
     }
 
     #[test]

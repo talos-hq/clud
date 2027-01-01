@@ -9770,3 +9770,32 @@ prompt. Crush's permissions are its own, outside clud's hooks. The pins need a
 manual bump. macOS, Windows and arm64 archives are checked only against the
 release digests, and a live model reply has not been tested on any platform. See
 [crush.md](architecture/crush.md).
+
+## DD-264: Stringly and dictly Python has no baseline
+
+**Context.** The forge-ci policy (`docs/policy-python.md`, STR001-005, DICT001,
+PY-002) asks for enums and typed records inside, strings and dicts only at the
+edge. clud ran the lints, but 263 `lint_stringly` hits and about 2,400 pyrighter
+findings sat in shrink-only baselines, and several patterns passed unseen.
+
+**Decision.** Every finding of these rules fails, and there is no baseline to
+raise. The docstring of `.github/scripts/lint_stringly.py` lists them. Beyond the
+fleet rules it rejects the usual ways around them: closed sets spelled as named
+constants (STR006) or `NewType`, dict subclasses (DICT001) and dict-like wrappers
+(DICT002), edge markers on functions that decide instead of decode (EDGE001),
+keyed JSON reads outside `parse_*` (EDGE002), and findings hidden in the pyrighter
+baseline (BASE001). It fails rather than skipping a file it cannot read or parse.
+pyrighter enforces the type-aware half, including `reportUntypedObjectSignature`.
+In Rust, the Dylint covers struct fields, struct-like enum variants and function
+parameters whose name is a closed-set word or ends in one, and functions so named
+that return `&'static str`.
+
+**Limits.** These are syntactic checks. They do not prove that a `parse_*`
+function only parses, that a string under an unusual name is free text, or that a
+`TypedDict` read was validated; review still has to. `# stringly-ok: <reason>` is
+for open vocabularies only.
+
+**Not part of this policy.** `reportArgparseNamespace` (new in pyrighter 0.6.0)
+starts from a baseline and may only shrink. `serde_json::Value` decodes keep the
+`ci/banned_untyped_json.py` ratchet. `ci_lint`'s CMD001/CMD002 command-launcher
+rules are not enforced here.

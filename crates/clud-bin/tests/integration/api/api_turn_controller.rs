@@ -124,11 +124,11 @@ fn mock_claude_capture_persists_identity_raw_unknown_and_malformed_before_idle()
     assert!(record
         .events
         .iter()
-        .any(|event| event.kind == "backend_event"));
+        .any(|event| event.kind.wire() == "backend_event"));
     assert!(record
         .events
         .iter()
-        .any(|event| event.kind == "backend_malformed"));
+        .any(|event| event.kind.wire() == "backend_malformed"));
     let raw = temp
         .path()
         .join("logs")

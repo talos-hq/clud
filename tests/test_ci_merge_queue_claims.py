@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from ci.ci_matrix import Mode, resolve_tier
+from ci.ci_matrix import Mode, parse_dispatch_tier, resolve_tier
 
 ROOT = Path(__file__).resolve().parent.parent
 FILES = [
@@ -29,7 +29,7 @@ STALE_CLAIM = re.compile(
 
 
 def test_merge_group_runs_the_minimal_tier() -> None:
-    assert resolve_tier("merge_group", "", "") is Mode.MINIMAL
+    assert resolve_tier("merge_group", parse_dispatch_tier(""), "") is Mode.MINIMAL
 
 
 def test_no_stale_merge_queue_claims() -> None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import base64
 import hashlib
 import stat
@@ -143,7 +142,9 @@ def test_cmd_wheel_dev_soldr_packages_prebuilt_binaries_without_soldr_wheel(
     monkeypatch.setattr(xbuild, "_project_version", lambda: "2.8.90")
     monkeypatch.setattr(xbuild, "run", fake_run)
 
-    args = argparse.Namespace(target=target, strategy="soldr", profile="dev")
+    args = xbuild.XbuildArgs(
+        target=target, strategy=xbuild.CrossStrategy.SOLDR, profile=xbuild.BuildProfile.DEV
+    )
     assert xbuild.cmd_wheel(args) == 0
 
     assert not any(len(argv) > 1 and argv[1] == "wheel" for argv in commands)
@@ -176,7 +177,11 @@ def test_cmd_wheel_dev_soldr_fails_closed_when_prebuilt_binary_missing(
     monkeypatch.setattr(xbuild, "_project_version", lambda: "2.8.90")
     monkeypatch.setattr(xbuild, "run", lambda argv, _env: calls.append(argv) or 0)
 
-    args = argparse.Namespace(target="x86_64-unknown-linux-gnu", strategy="soldr", profile="dev")
+    args = xbuild.XbuildArgs(
+        target="x86_64-unknown-linux-gnu",
+        strategy=xbuild.CrossStrategy.SOLDR,
+        profile=xbuild.BuildProfile.DEV,
+    )
     assert xbuild.cmd_wheel(args) == 1
     assert calls == []
     assert not (tmp_path / "dist").exists()

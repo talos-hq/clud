@@ -58,18 +58,25 @@ pub struct ResolvedPath {
     pub path: String,
 }
 
+/// Tag on a response that carries no path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolveStatus {
+    NotAvailable,
+}
+
 /// Response when no usable interpreter exists. `reason` is a stable
 /// stderr string the shim renders verbatim.
 #[derive(Debug, Clone, Serialize)]
 pub struct NotAvailable {
-    pub status: &'static str,
+    pub status: ResolveStatus,
     pub reason: String,
 }
 
 impl NotAvailable {
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
-            status: "not_available",
+            status: ResolveStatus::NotAvailable,
             reason: reason.into(),
         }
     }

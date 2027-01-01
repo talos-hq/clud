@@ -98,7 +98,7 @@ def test_resolver_ignores_the_stale_tracking_ref(rr, rebased_branch, monkeypatch
     # The trap: the tracking ref is stale, so its three-dot range swallows the rebase delta.
     stale = _git(rebased_branch, "diff", "--numstat", "@{upstream}...HEAD")
     assert len(stale.splitlines()) > 50
-    out = rr.resolve(fetch=False)
+    out = rr.resolve(fetch=False).to_wire()
     assert out["source"] == "local"
     assert out["files"] == 1
     assert out["insertions"] == 2
@@ -115,7 +115,7 @@ def test_oversize_range_that_is_not_the_prs_own_diffstat_is_flagged(
     # Force a wrong, huge range: the original main (before the 60 commits) is not
     # what HEAD sits on, so diff HEAD against the root commit.
     root = _git(rebased_branch, "rev-list", "--max-parents=0", "HEAD")
-    out = rr.resolve(base=root, fetch=False, max_files=50)
+    out = rr.resolve(base=root, fetch=False, max_files=50).to_wire()
     assert out["merge_base"] == root
     assert out["files"] > 50
     assert out["oversize"] is True

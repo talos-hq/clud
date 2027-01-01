@@ -518,7 +518,7 @@ pub(super) fn tracked_source_purge_verdict(
     entry: &TrackedEntry,
     stale_after: Duration,
 ) -> PurgeDecision {
-    if entry.kind == crate::gc::WORKTREE_KIND {
+    if entry.kind == crate::gc::GcKind::Worktree {
         let path = Path::new(&entry.path);
         extern_repo_purge_decision(path.is_dir(), true, true, git_work_state(path))
     } else {

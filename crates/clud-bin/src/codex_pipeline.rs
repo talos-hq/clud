@@ -17,7 +17,6 @@ use std::time::Duration;
 use std::{collections::BTreeMap, collections::HashMap, collections::HashSet};
 
 use crate::cache_health::TokenUsage;
-use crate::codex_auth::{REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY};
 use crate::codex_history::{ConversationHistory, HistoryError};
 use crate::codex_model::ModelSpec;
 use crate::codex_sse::{
@@ -29,8 +28,8 @@ use crate::codex_translate::{
     SystemPlacement, TranslateError, TranslateOptions,
 };
 use crate::codex_upstream::{
-    CredentialSource, FailureClass, StreamSink, UpstreamClient, UpstreamError, UpstreamFailure,
-    UpstreamTarget, CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED, STREAM_ENDED_BEFORE_TERMINAL,
+    CredentialFailure, CredentialSource, FailureClass, StreamSink, TransportFailure,
+    UpstreamClient, UpstreamError, UpstreamFailure, UpstreamTarget,
 };
 
 /// "Client Closed Request". Not in the RFC status registry, but the
@@ -155,7 +154,7 @@ pub struct ProviderFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContinuationInvariantFailure {
     pub input_count: usize,
-    pub input_kinds: BTreeMap<&'static str, usize>,
+    pub input_kinds: BTreeMap<InputKind, usize>,
     pub function_call_count: usize,
     pub function_call_output_count: usize,
     pub unmatched_call_count: usize,
@@ -217,8 +216,8 @@ impl PipelineError {
             Self::Translate(TranslateError::Invalid(_)) => 400,
             Self::ContinuationInvariant(_) => 400,
             Self::Compaction(_) => 502,
-            Self::Upstream(UpstreamError::Credentials(REFRESH_TEMPORARY)) => 503,
-            Self::Upstream(UpstreamError::Credentials(REFRESH_MALFORMED)) => 502,
+            Self::Upstream(UpstreamError::Credentials(CredentialFailure::RefreshTemporary)) => 503,
+            Self::Upstream(UpstreamError::Credentials(CredentialFailure::RefreshMalformed)) => 502,
             // The caller already authenticated to the bridge. Its bearer is
             // not invalid just because the bridge cannot authenticate upstream.
             Self::Upstream(UpstreamError::Credentials(_)) => 502,
@@ -288,7 +287,7 @@ impl PipelineError {
     /// act on personally; everything else is the bridge's problem.
     pub fn is_terminal_account_failure(&self) -> bool {
         matches!(self.failure_class(), Some(FailureClass::Exhausted))
-            || matches!(self, Self::Upstream(UpstreamError::Credentials(what)) if *what != REFRESH_TEMPORARY && *what != REFRESH_MALFORMED)
+            || matches!(self, Self::Upstream(UpstreamError::Credentials(what)) if !matches!(what, CredentialFailure::RefreshTemporary | CredentialFailure::RefreshMalformed))
             || matches!(self, Self::Provider(failure) if failure.kind == ProviderKind::AuthenticationError)
     }
 
@@ -329,12 +328,12 @@ impl PipelineError {
             // names an environment variable and stays behind the generic text.
             Self::Upstream(UpstreamError::Credentials(what))
                 if matches!(
-                    *what,
-                    CLUD_CREDENTIALS_EXPIRED
-                        | CREDENTIALS_EXPIRED
-                        | REFRESH_TEMPORARY
-                        | REFRESH_REJECTED
-                        | REFRESH_MALFORMED
+                    what,
+                    CredentialFailure::CludLoginExpired
+                        | CredentialFailure::CodexLoginExpired
+                        | CredentialFailure::RefreshTemporary
+                        | CredentialFailure::RefreshRejected
+                        | CredentialFailure::RefreshMalformed
                 ) =>
             {
                 what.to_string()
@@ -792,7 +791,9 @@ impl StreamSink for AttemptStream<'_> {
         if self.translator.has_in_band_provider_failure() {
             return Ok(());
         }
-        Err(UpstreamError::Transport(STREAM_ENDED_BEFORE_TERMINAL))
+        Err(UpstreamError::Transport(
+            TransportFailure::StreamEndedBeforeTerminal,
+        ))
     }
 }
 
@@ -949,17 +950,6 @@ fn is_developer_item(item: &serde_json::Value) -> bool {
         && item.get("role").and_then(serde_json::Value::as_str) == Some("developer")
 }
 
-fn response_item_kind(item: &serde_json::Value) -> &'static str {
-    match item.get("type").and_then(serde_json::Value::as_str) {
-        Some("message") => "message",
-        Some("function_call") => "function_call",
-        Some("function_call_output") => "function_call_output",
-        Some("reasoning") => "reasoning",
-        Some("compaction") => "compaction",
-        _ => "other",
-    }
-}
-
 fn call_id(item: &serde_json::Value) -> Option<&str> {
     item.get("call_id").and_then(serde_json::Value::as_str)
 }
@@ -968,7 +958,7 @@ fn consume_matching_output(
     unresolved: &mut HashMap<String, usize>,
     item: &serde_json::Value,
 ) -> bool {
-    if response_item_kind(item) != "function_call_output" {
+    if response_item_kind(item) != InputKind::FunctionCallOutput {
         return false;
     }
     let Some(id) = call_id(item) else {
@@ -1002,12 +992,12 @@ fn recover_pending_outputs(
     let mut unresolved = HashMap::<String, usize>::new();
     for item in history {
         match response_item_kind(item) {
-            "function_call" => {
+            InputKind::FunctionCall => {
                 if let Some(id) = call_id(item) {
                     *unresolved.entry(id.to_string()).or_insert(0) += 1;
                 }
             }
-            "function_call_output" => {
+            InputKind::FunctionCallOutput => {
                 consume_matching_output(&mut unresolved, item);
             }
             _ => {}
@@ -1074,14 +1064,14 @@ pub(crate) fn repair_orphaned_outputs(
     let known: HashSet<&str> = context
         .iter()
         .chain(pending.iter())
-        .filter(|item| response_item_kind(item) == "function_call")
+        .filter(|item| response_item_kind(item) == InputKind::FunctionCall)
         .filter_map(call_id)
         .collect();
 
     let orphans: Vec<usize> = pending
         .iter()
         .enumerate()
-        .filter(|(_, item)| response_item_kind(item) == "function_call_output")
+        .filter(|(_, item)| response_item_kind(item) == InputKind::FunctionCallOutput)
         .filter(|(_, item)| call_id(item).is_none_or(|id| !known.contains(id)))
         .map(|(index, _)| index)
         .collect();
@@ -1122,7 +1112,7 @@ fn validate_continuation_input(
     for item in upstream_input {
         *input_kinds.entry(response_item_kind(item)).or_insert(0) += 1;
         match response_item_kind(item) {
-            "function_call" => {
+            InputKind::FunctionCall => {
                 function_call_count += 1;
                 if let Some(id) = call_id(item) {
                     *unresolved.entry(id).or_insert(0) += 1;
@@ -1130,7 +1120,7 @@ fn validate_continuation_input(
                     unidentified_calls += 1;
                 }
             }
-            "function_call_output" => {
+            InputKind::FunctionCallOutput => {
                 function_call_output_count += 1;
                 // An output only ever *decremented* here, so one with no call
                 // at all was silently accepted and sent upstream, which is
@@ -1157,7 +1147,7 @@ fn validate_continuation_input(
     let source = if unidentified_calls == 0
         && unresolved.keys().any(|missing_id| {
             translated_input.iter().any(|item| {
-                response_item_kind(item) == "function_call_output"
+                response_item_kind(item) == InputKind::FunctionCallOutput
                     && call_id(item) == Some(*missing_id)
             })
         }) {
@@ -1192,12 +1182,12 @@ fn resolved_call_ids_in_history(history: &[serde_json::Value]) -> HashSet<&str> 
     let mut output_counts = HashMap::<&str, usize>::new();
     for item in history {
         match response_item_kind(item) {
-            "function_call" => {
+            InputKind::FunctionCall => {
                 if let Some(id) = call_id(item) {
                     *call_counts.entry(id).or_insert(0) += 1;
                 }
             }
-            "function_call_output" => {
+            InputKind::FunctionCallOutput => {
                 if let Some(id) = call_id(item) {
                     *output_counts.entry(id).or_insert(0) += 1;
                 }
@@ -1231,10 +1221,12 @@ fn filter_resolved_tool_items(
     let mut dropped_outputs = 0;
     for item in pending_input {
         let kind = response_item_kind(item);
-        if matches!(kind, "function_call" | "function_call_output")
-            && call_id(item).is_some_and(|id| resolved.contains(id))
+        if matches!(
+            kind,
+            InputKind::FunctionCall | InputKind::FunctionCallOutput
+        ) && call_id(item).is_some_and(|id| resolved.contains(id))
         {
-            if kind == "function_call_output" {
+            if kind == InputKind::FunctionCallOutput {
                 dropped_outputs += 1;
             }
             continue;
@@ -1321,6 +1313,20 @@ pub enum InputKind {
     Other,
 }
 
+impl InputKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::FunctionCall => "function_call",
+            Self::FunctionCallOutput => "function_call_output",
+            Self::Reasoning => "reasoning",
+            Self::Compaction => "compaction",
+            Self::Other => "other",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RequestShape {
     #[serde(skip_deserializing)]
@@ -1335,13 +1341,13 @@ pub struct RequestShape {
     has_service_tier: bool,
 }
 
-fn input_kind_from_value(item: &serde_json::Value) -> InputKind {
-    match response_item_kind(item) {
-        "message" => InputKind::Message,
-        "function_call" => InputKind::FunctionCall,
-        "function_call_output" => InputKind::FunctionCallOutput,
-        "reasoning" => InputKind::Reasoning,
-        "compaction" => InputKind::Compaction,
+fn response_item_kind(item: &serde_json::Value) -> InputKind {
+    match item.get("type").and_then(serde_json::Value::as_str) {
+        Some("message") => InputKind::Message,
+        Some("function_call") => InputKind::FunctionCall,
+        Some("function_call_output") => InputKind::FunctionCallOutput,
+        Some("reasoning") => InputKind::Reasoning,
+        Some("compaction") => InputKind::Compaction,
         _ => InputKind::Other,
     }
 }
@@ -1352,7 +1358,7 @@ fn request_shape_for_input(
 ) -> RequestShape {
     let mut input_kinds = BTreeMap::new();
     for item in upstream_input {
-        *input_kinds.entry(input_kind_from_value(item)).or_insert(0) += 1;
+        *input_kinds.entry(response_item_kind(item)).or_insert(0) += 1;
     }
     RequestShape {
         top_level_fields: &[
@@ -1443,7 +1449,7 @@ fn is_already_compacted_history(
     history.compaction_retry_failed()
         || snapshot
             .iter()
-            .all(|item| response_item_kind(item) == "compaction")
+            .all(|item| response_item_kind(item) == InputKind::Compaction)
 }
 
 fn earliest_unresolved_call_index(items: &[serde_json::Value]) -> Option<usize> {
@@ -1451,14 +1457,14 @@ fn earliest_unresolved_call_index(items: &[serde_json::Value]) -> Option<usize> 
     let mut earliest_unidentified: Option<usize> = None;
     for (idx, item) in items.iter().enumerate() {
         match response_item_kind(item) {
-            "function_call" => {
+            InputKind::FunctionCall => {
                 if let Some(id) = call_id(item) {
                     unresolved.entry(id).or_default().push_back(idx);
                 } else {
                     earliest_unidentified.get_or_insert(idx);
                 }
             }
-            "function_call_output" => {
+            InputKind::FunctionCallOutput => {
                 if let Some(id) = call_id(item) {
                     if let Some(positions) = unresolved.get_mut(id) {
                         positions.pop_front();
@@ -2630,7 +2636,9 @@ mod tests {
         struct NoCredentials;
         impl CredentialSource for NoCredentials {
             fn resolve(&self) -> Result<UpstreamTarget, UpstreamError> {
-                Err(UpstreamError::Credentials("OPENAI_API_KEY is not set"))
+                Err(UpstreamError::Credentials(CredentialFailure::Other(
+                    "OPENAI_API_KEY is not set",
+                )))
             }
         }
         let pipeline = Pipeline::new(UpstreamClient::new(
@@ -2689,11 +2697,15 @@ mod tests {
         assert_eq!(error.http_status(), 502);
         assert!(!error.client_message().contains("secret-token"));
 
-        let rejected = PipelineError::Upstream(UpstreamError::Credentials(REFRESH_REJECTED));
+        let rejected = PipelineError::Upstream(UpstreamError::Credentials(
+            CredentialFailure::RefreshRejected,
+        ));
         assert_eq!(rejected.http_status(), 502);
         assert!(rejected.client_message().contains("clud auth login codex"));
 
-        let transient = PipelineError::Upstream(UpstreamError::Credentials(REFRESH_TEMPORARY));
+        let transient = PipelineError::Upstream(UpstreamError::Credentials(
+            CredentialFailure::RefreshTemporary,
+        ));
         assert_eq!(transient.http_status(), 503);
     }
 
@@ -2707,7 +2719,10 @@ mod tests {
             (UpstreamError::Downstream("client hung up"), 499),
             (UpstreamError::Timeout, 504),
             // These two genuinely are gateway failures and keep 502.
-            (UpstreamError::Transport("connection failed"), 502),
+            (
+                UpstreamError::Transport(TransportFailure::ConnectionFailed),
+                502,
+            ),
         ];
         for (error, expected) in cases {
             let rendered = PipelineError::Upstream(error.clone());
@@ -2786,13 +2801,16 @@ mod tests {
 
     #[test]
     fn an_expired_login_is_the_one_credential_reason_forwarded_verbatim() {
-        let expired = PipelineError::Upstream(UpstreamError::Credentials(CREDENTIALS_EXPIRED));
+        let expired = PipelineError::Upstream(UpstreamError::Credentials(
+            CredentialFailure::CodexLoginExpired,
+        ));
         assert_eq!(expired.http_status(), 502);
         assert!(expired.client_message().contains("codex login"));
 
         // Every other reason stays generic: they name environment variables.
-        let missing =
-            PipelineError::Upstream(UpstreamError::Credentials("OPENAI_API_KEY is not set"));
+        let missing = PipelineError::Upstream(UpstreamError::Credentials(
+            CredentialFailure::Other("OPENAI_API_KEY is not set"),
+        ));
         assert!(!missing.client_message().contains("OPENAI_API_KEY"));
     }
 
@@ -3017,12 +3035,12 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
     fn orphan_count(items: &[serde_json::Value]) -> usize {
         let known: std::collections::HashSet<&str> = items
             .iter()
-            .filter(|item| response_item_kind(item) == "function_call")
+            .filter(|item| response_item_kind(item) == InputKind::FunctionCall)
             .filter_map(call_id)
             .collect();
         items
             .iter()
-            .filter(|item| response_item_kind(item) == "function_call_output")
+            .filter(|item| response_item_kind(item) == InputKind::FunctionCallOutput)
             .filter(|item| call_id(item).is_none_or(|id| !known.contains(id)))
             .count()
     }
@@ -3058,7 +3076,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
         // And it is now a plain message, so no pairing rule applies to it.
         assert!(turn_input
             .iter()
-            .all(|item| response_item_kind(item) != "function_call_output"));
+            .all(|item| response_item_kind(item) != InputKind::FunctionCallOutput));
     }
 
     #[test]
@@ -3073,7 +3091,10 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
 
         assert_eq!(recovered, 0);
         // Untouched: it is still a function_call_output, matched by its call.
-        assert_eq!(response_item_kind(&turn_input[0]), "function_call_output");
+        assert_eq!(
+            response_item_kind(&turn_input[0]),
+            InputKind::FunctionCallOutput
+        );
         assert_eq!(orphan_count(&upstream_input), 0);
         validate_continuation_input(&upstream_input, &[]).expect("paired input stays valid");
     }
@@ -3252,7 +3273,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
                 assert!(prepared
                     .upstream_input
                     .iter()
-                    .all(|item| response_item_kind(item) != "function_call"));
+                    .all(|item| response_item_kind(item) != InputKind::FunctionCall));
                 Ok(())
             })
             .unwrap();
@@ -3359,7 +3380,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
         .unwrap()
     }
 
-    fn count_call_items(items: &[serde_json::Value], kind: &str, id: &str) -> usize {
+    fn count_call_items(items: &[serde_json::Value], kind: InputKind, id: &str) -> usize {
         items
             .iter()
             .filter(|item| response_item_kind(item) == kind && call_id(item) == Some(id))
@@ -3412,22 +3433,22 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
                 );
                 for id in ["call_hist_1", "call_hist_2"] {
                     assert_eq!(
-                        count_call_items(&prepared.upstream_input, "function_call", id),
+                        count_call_items(&prepared.upstream_input, InputKind::FunctionCall, id),
                         1,
                         "duplicate function_call {id} in upstream_input"
                     );
                     assert_eq!(
-                        count_call_items(&prepared.upstream_input, "function_call_output", id),
+                        count_call_items(&prepared.upstream_input, InputKind::FunctionCallOutput, id),
                         1,
                         "duplicate function_call_output {id} in upstream_input"
                     );
                     assert_eq!(
-                        count_call_items(&prepared.turn_input, "function_call", id),
+                        count_call_items(&prepared.turn_input, InputKind::FunctionCall, id),
                         0,
                         "historical function_call {id} leaked into turn_input"
                     );
                     assert_eq!(
-                        count_call_items(&prepared.turn_input, "function_call_output", id),
+                        count_call_items(&prepared.turn_input, InputKind::FunctionCallOutput, id),
                         0,
                         "historical function_call_output {id} leaked into turn_input"
                     );
@@ -3459,8 +3480,8 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
                 assert!(!record_successful_turn(history, &prepared.turn_input, &reply).unwrap());
                 let snapshot = history.snapshot();
                 for id in ["call_hist_1", "call_hist_2"] {
-                    assert_eq!(count_call_items(&snapshot, "function_call", id), 1);
-                    assert_eq!(count_call_items(&snapshot, "function_call_output", id), 1);
+                    assert_eq!(count_call_items(&snapshot, InputKind::FunctionCall, id), 1);
+                    assert_eq!(count_call_items(&snapshot, InputKind::FunctionCallOutput, id), 1);
                 }
                 Ok(())
             })
@@ -3497,11 +3518,15 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
                 assert_eq!(prepared.pending_outputs_recovered, 0);
                 for id in ["call_hist_1", "call_hist_2"] {
                     assert_eq!(
-                        count_call_items(&prepared.upstream_input, "function_call", id),
+                        count_call_items(&prepared.upstream_input, InputKind::FunctionCall, id),
                         1
                     );
                     assert_eq!(
-                        count_call_items(&prepared.upstream_input, "function_call_output", id),
+                        count_call_items(
+                            &prepared.upstream_input,
+                            InputKind::FunctionCallOutput,
+                            id
+                        ),
                         1
                     );
                 }
@@ -3535,23 +3560,27 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
 
         assert_eq!(recovered, 0);
         assert_eq!(
-            count_call_items(&upstream_input, "function_call", "call_resolved"),
+            count_call_items(&upstream_input, InputKind::FunctionCall, "call_resolved"),
             1
         );
         assert_eq!(
-            count_call_items(&upstream_input, "function_call_output", "call_resolved"),
+            count_call_items(
+                &upstream_input,
+                InputKind::FunctionCallOutput,
+                "call_resolved"
+            ),
             1
         );
         assert_eq!(
-            count_call_items(&turn_input, "function_call", "call_resolved"),
+            count_call_items(&turn_input, InputKind::FunctionCall, "call_resolved"),
             0
         );
         assert_eq!(
-            count_call_items(&turn_input, "function_call_output", "call_resolved"),
+            count_call_items(&turn_input, InputKind::FunctionCallOutput, "call_resolved"),
             0
         );
         assert_eq!(
-            count_call_items(&turn_input, "function_call_output", "call_open"),
+            count_call_items(&turn_input, InputKind::FunctionCallOutput, "call_open"),
             1
         );
         validate_continuation_input(&upstream_input, &[])
@@ -3589,19 +3618,23 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
                 assert_eq!(prepared.pending_outputs_recovered, 0);
                 for id in ["call_hist_1", "call_hist_2"] {
                     assert_eq!(
-                        count_call_items(&prepared.upstream_input, "function_call", id),
+                        count_call_items(&prepared.upstream_input, InputKind::FunctionCall, id),
                         1
                     );
                     assert_eq!(
-                        count_call_items(&prepared.upstream_input, "function_call_output", id),
+                        count_call_items(
+                            &prepared.upstream_input,
+                            InputKind::FunctionCallOutput,
+                            id
+                        ),
                         1
                     );
                     assert_eq!(
-                        count_call_items(&prepared.turn_input, "function_call", id),
+                        count_call_items(&prepared.turn_input, InputKind::FunctionCall, id),
                         0
                     );
                     assert_eq!(
-                        count_call_items(&prepared.turn_input, "function_call_output", id),
+                        count_call_items(&prepared.turn_input, InputKind::FunctionCallOutput, id),
                         0
                     );
                 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -66,7 +67,7 @@ def test_a_file_outside_the_task_refuses_the_whole_patch(tmp_path: Path) -> None
     (tmp_path / "mine.rs").write_bytes(b"a\n")
     (tmp_path / "theirs.rs").write_bytes(b"a\n")
     facts = {"tasks": [{"worktree": str(tmp_path), "files": ["mine.rs"]}]}
-    allowed = patch.task_files(facts, tmp_path.resolve())
+    allowed = patch.task_files(patch.parse_facts(json.dumps(facts)), tmp_path.resolve())
     text = _block("mine.rs", "a\n", "b\n") + _block("theirs.rs", "a\n", "b\n")
     with pytest.raises(patch.PatchError, match=r"theirs\.rs: not in this task's files"):
         patch.plan(patch.parse(text), tmp_path, allowed)
@@ -88,7 +89,7 @@ def test_a_line_feed_search_still_must_match_once_in_a_crlf_file(tmp_path: Path)
 
 def test_tasks_in_other_checkouts_do_not_restrict(tmp_path: Path) -> None:
     facts = {"repos": [{"tasks": [{"worktree": str(tmp_path / "other"), "files": ["x"]}]}]}
-    assert patch.task_files(facts, tmp_path.resolve()) is None
+    assert patch.task_files(patch.parse_facts(json.dumps(facts)), tmp_path.resolve()) is None
 
 
 def test_line_endings_are_kept(tmp_path: Path) -> None:

@@ -153,7 +153,7 @@ def test_linux_x64_unit_shards_require_the_bundle_producer_to_pass() -> None:
         evaluate_post_linux_build_gate,
         evaluate_pre_build_gate,
     )
-    from ci.workflow_plan_dsl import serialize_typed_plan
+    from ci.workflow_plan_dsl import parse_needs, serialize_typed_plan
 
     jobs = _ci_jobs()
     assert jobs["test-linux-x64-unit"]["needs"] == "post-linux-build-gate"
@@ -179,27 +179,33 @@ def test_linux_x64_unit_shards_require_the_bundle_producer_to_pass() -> None:
     )
     pre_build_json = serialize_typed_plan(
         evaluate_pre_build_gate(
-            {
-                "static": {"result": "success", "outputs": {"plan": static_json}},
-                "cache-maint": {"result": "skipped", "outputs": {}},
-                "pool-builds": {"result": "skipped", "outputs": {}},
-            },
+            parse_needs(
+                {
+                    "static": {"result": "success", "outputs": {"plan": static_json}},
+                    "cache-maint": {"result": "skipped", "outputs": {}},
+                    "pool-builds": {"result": "skipped", "outputs": {}},
+                }
+            ),
             forge_pool_labels="",
         )
     )
     assert evaluate_post_linux_build_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": static_json}},
-            "pre-build-gate": {"result": "success", "outputs": {"plan": pre_build_json}},
-            "build-linux-x64": {"result": "success", "outputs": {}},
-        }
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": static_json}},
+                "pre-build-gate": {"result": "success", "outputs": {"plan": pre_build_json}},
+                "build-linux-x64": {"result": "success", "outputs": {}},
+            }
+        )
     ).allow_unit
     assert not evaluate_post_linux_build_gate(
-        {
-            "static": {"result": "success", "outputs": {"plan": static_json}},
-            "pre-build-gate": {"result": "success", "outputs": {"plan": pre_build_json}},
-            "build-linux-x64": {"result": "failure", "outputs": {}},
-        }
+        parse_needs(
+            {
+                "static": {"result": "success", "outputs": {"plan": static_json}},
+                "pre-build-gate": {"result": "success", "outputs": {"plan": pre_build_json}},
+                "build-linux-x64": {"result": "failure", "outputs": {}},
+            }
+        )
     ).allow_unit
 
 
@@ -358,6 +364,7 @@ def test_queue_cache_python_avoids_download_when_available(tmp_path: Path, avail
         "FORGE_TARGET": "x86_64-unknown-linux-gnu",
         "GITHUB_WORKSPACE": str(tmp_path),
         "LOG": str(log),
+        "BASH_ENV": "",  # clud's agent shells preload `set -u`; GitHub's do not
     }
     process.run([bash, "-ec", detect["run"]], check=True, env=_env.child_env(env))
     if available:

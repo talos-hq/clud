@@ -22,10 +22,10 @@ from enum import Enum
 
 from ci.workflow_plan_dsl import (
     NeedResult,
-    NeedsMap,
+    Needs,
     WorkflowEvent,
-    need_plan,
     need_result,
+    parse_need_plan,
     parse_needs_json,
     write_typed_plan,
 )
@@ -39,6 +39,17 @@ class InstallerMode(Enum):
 class InstallerGateStage(Enum):
     CANDIDATE_BUILD = "candidate-build"
     CANDIDATE_CATALOG = "candidate-catalog"
+
+
+class InstallerJob(Enum):
+    """The `installer-check.yml` jobs the gates read."""
+
+    PLAN = "plan"
+    CANDIDATE_BUILD = "candidate-build"
+    CANDIDATE_CATALOG = "candidate-catalog"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 def parse_installer_mode(raw: str) -> InstallerMode:
@@ -120,15 +131,32 @@ def compute_installer_plan(inp: InstallerPlanInput) -> InstallerPlan:
     )
 
 
-def evaluate_candidate_build_gate(needs: NeedsMap) -> CandidateGatePlan:
-    plan = need_plan(needs, "plan")
+#: What a gate assumes about each field the `plan` job did not publish.
+_ABSENT_INSTALLER_PLAN = InstallerPlan(
+    mode=InstallerMode.RELEASED,
+    release_tag="",
+    source_ref="",
+    source_repo="",
+    run_candidate_lanes=False,
+    run_public_lanes=False,
+    run_public_macos=False,
+    run_catalog_unit_suite=False,
+)
+
+
+def _upstream_plan(needs: Needs) -> InstallerPlan:
+    return parse_need_plan(needs.of(InstallerJob.PLAN), _ABSENT_INSTALLER_PLAN)
+
+
+def evaluate_candidate_build_gate(needs: Needs) -> CandidateGatePlan:
+    plan = _upstream_plan(needs)
     ok = (
-        need_result(needs, "plan") is NeedResult.SUCCESS
-        and need_result(needs, "candidate-build") is NeedResult.SUCCESS
-        and bool(plan.get("run_candidate_lanes", False))
+        need_result(needs, InstallerJob.PLAN) is NeedResult.SUCCESS
+        and need_result(needs, InstallerJob.CANDIDATE_BUILD) is NeedResult.SUCCESS
+        and plan.run_candidate_lanes
     )
-    source_ref = str(plan.get("source_ref") or "")
-    source_repo = str(plan.get("source_repo") or "")
+    source_ref = plan.source_ref
+    source_repo = plan.source_repo
     return CandidateGatePlan(
         allow_candidate_catalog=ok,
         allow_candidate_dsh=ok,
@@ -137,15 +165,15 @@ def evaluate_candidate_build_gate(needs: NeedsMap) -> CandidateGatePlan:
     )
 
 
-def evaluate_candidate_catalog_gate(needs: NeedsMap) -> CandidateCatalogGatePlan:
-    plan = need_plan(needs, "plan")
+def evaluate_candidate_catalog_gate(needs: Needs) -> CandidateCatalogGatePlan:
+    plan = _upstream_plan(needs)
     ok = (
-        need_result(needs, "plan") is NeedResult.SUCCESS
-        and need_result(needs, "candidate-catalog") is NeedResult.SUCCESS
-        and bool(plan.get("run_candidate_lanes", False))
+        need_result(needs, InstallerJob.PLAN) is NeedResult.SUCCESS
+        and need_result(needs, InstallerJob.CANDIDATE_CATALOG) is NeedResult.SUCCESS
+        and plan.run_candidate_lanes
     )
-    source_ref = str(plan.get("source_ref") or "")
-    source_repo = str(plan.get("source_repo") or "")
+    source_ref = plan.source_ref
+    source_repo = plan.source_repo
     return CandidateCatalogGatePlan(
         allow_candidate_hosts=ok,
         source_ref=source_ref,

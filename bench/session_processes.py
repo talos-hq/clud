@@ -4,8 +4,50 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, replace
+from enum import Enum
 from pathlib import Path
+from typing import TypedDict
+
+
+class ProcState(Enum):
+    """State letters of ``/proc/<pid>/stat`` (proc_pid_stat(5))."""
+
+    RUNNING = "R"
+    SLEEPING = "S"
+    DISK_SLEEP = "D"
+    ZOMBIE = "Z"
+    STOPPED = "T"
+    TRACING_STOP = "t"
+    PAGING = "W"
+    DEAD = "X"
+    DEAD_LEGACY = "x"
+    WAKEKILL = "K"
+    PARKED = "P"
+    IDLE = "I"
+    OTHER = "?"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+def parse_proc_state(letter: str) -> ProcState:
+    try:
+        return ProcState(letter)
+    except ValueError:
+        return ProcState.OTHER
+
+
+class MatchedProcessWire(TypedDict):
+    pid: int
+    parent: int
+    session: int
+    start: int
+    state: str
+    name: str
+    origin: int | None
+    matched_by: str
+    zombie: bool
 
 
 @dataclass(frozen=True)
@@ -14,16 +56,31 @@ class Process:
     parent: int
     session: int
     start: int
-    state: str
+    state: ProcState
     name: str
     origin: int | None = None
+
+    def to_wire(self, matched_by: str) -> MatchedProcessWire:
+        return {
+            "pid": self.pid,
+            "parent": self.parent,
+            "session": self.session,
+            "start": self.start,
+            "state": self.state.to_wire(),
+            "name": self.name,
+            "origin": self.origin,
+            "matched_by": matched_by,
+            "zombie": self.state is ProcState.ZOMBIE,
+        }
 
 
 def read_stat(path: Path) -> Process:
     prefix, fields = path.read_text(errors="replace").rsplit(") ", 1)
     pid, name = prefix.split(" (", 1)
     state, parent, _, session, *rest = fields.split()
-    return Process(int(pid), int(parent), int(session), int(rest[15]), state, name)
+    return Process(
+        int(pid), int(parent), int(session), int(rest[15]), parse_proc_state(state), name
+    )
 
 
 def read_process(path: Path) -> Process:
@@ -43,15 +100,7 @@ def read_process(path: Path) -> Process:
     last = read_stat(path / "stat")
     if first.start != last.start:
         raise ValueError("process changed while sampling")
-    return Process(
-        last.pid,
-        last.parent,
-        last.session,
-        last.start,
-        last.state,
-        last.name,
-        int(value) if value.isdigit() and len(value) <= 10 else None,
-    )
+    return replace(last, origin=int(value) if value.isdigit() and len(value) <= 10 else None)
 
 
 def snapshot(proc: Path) -> dict[int, Process]:
@@ -72,7 +121,7 @@ def match_session(
     owner_start: int,
     *,
     next_owner_start: int | None = None,
-) -> list[dict]:
+) -> list[MatchedProcessWire]:
     """Use start ticks from this boot, including for an exited launch's owner."""
     root = processes.get(owner)
     root_matches = root is not None and root.start == owner_start
@@ -102,11 +151,7 @@ def match_session(
             ):
                 matched[row.pid] = "parent chain"
                 changed = True
-    return [
-        {**asdict(row), "matched_by": matched[row.pid], "zombie": row.state == "Z"}
-        for row in ordered
-        if row.pid in matched
-    ]
+    return [row.to_wire(matched[row.pid]) for row in ordered if row.pid in matched]
 
 
 def main() -> None:
@@ -119,7 +164,7 @@ def main() -> None:
     root = processes.get(args.owner)
     start = args.owner_start
     if start is None:
-        if root is None or root.name != "clud" or root.state == "Z":
+        if root is None or root.name != "clud" or root.state is ProcState.ZOMBIE:
             parser.error("provide the original owner's start ticks for an exited launch")
         start = root.start
     print(

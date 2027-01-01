@@ -114,7 +114,7 @@ fn test_gc_list_kind_filter() {
         }) => {
             let crate::args::GcListArgs { json, kind, .. } = *options;
             assert!(!json);
-            assert_eq!(kind.as_deref(), Some("trash"));
+            assert_eq!(kind.as_ref().map(|k| k.wire()), Some("trash"));
         }
         _ => panic!("expected Gc::List --kind trash"),
     }
@@ -135,7 +135,7 @@ fn test_gc_prune_kind_filter() {
             } = *options;
             assert!(!dry_run);
             assert!(kind_pos.is_none());
-            assert_eq!(kind.as_deref(), Some("worktree"));
+            assert_eq!(kind.as_ref().map(|k| k.wire()), Some("worktree"));
         }
         _ => panic!("expected Gc::Prune"),
     }
@@ -183,7 +183,7 @@ fn test_gc_purge_dry_run_yes_kind() {
             assert!(dry_run);
             assert!(yes);
             assert!(kind_pos.is_none());
-            assert_eq!(kind.as_deref(), Some("worktree"));
+            assert_eq!(kind.as_ref().map(|k| k.wire()), Some("worktree"));
         }
         _ => panic!("expected Gc::Purge with flags"),
     }
@@ -201,7 +201,7 @@ fn test_gc_purge_legacy_duration_positional_parses_as_kind() {
             subcommand: Some(GcSubcommand::Purge(options)),
         }) => {
             let crate::args::GcPurgeArgs { ref kind_pos, .. } = *options;
-            assert_eq!(kind_pos.as_deref(), Some("7d"))
+            assert_eq!(kind_pos.as_ref().map(|k| k.wire()), Some("7d"))
         }
         _ => panic!("expected Gc::Purge with positional kind"),
     }
@@ -220,7 +220,7 @@ fn test_gc_purge_positional_all_parses() {
                 yes, ref kind_pos, ..
             } = *options;
             assert!(yes);
-            assert_eq!(kind_pos.as_deref(), Some("all"));
+            assert_eq!(kind_pos.as_ref().map(|k| k.wire()), Some("all"));
         }
         _ => panic!("expected Gc::Purge with positional `all`"),
     }
@@ -234,7 +234,7 @@ fn test_gc_prune_positional_kind_parses() {
             subcommand: Some(GcSubcommand::Prune(options)),
         }) => {
             let crate::args::GcPruneArgs { ref kind_pos, .. } = *options;
-            assert_eq!(kind_pos.as_deref(), Some("worktree"))
+            assert_eq!(kind_pos.as_ref().map(|k| k.wire()), Some("worktree"))
         }
         _ => panic!("expected Gc::Prune with positional kind"),
     }

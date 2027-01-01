@@ -221,11 +221,33 @@ def test_notarytool_commands() -> None:
 
 def test_notary_result_parses_the_final_json_record() -> None:
     record = {"id": "sub-1", "status": "Accepted", "message": "Processing complete"}
-    assert sign.notary_result(json.dumps(record))["status"] == "Accepted"
+    assert sign.parse_notary_result(json.dumps(record)) == sign.NotaryRecord(
+        "sub-1", sign.NotaryStatus.ACCEPTED, "Accepted", "Processing complete"
+    )
     noisy = "Conducting pre-submission checks...\n" + json.dumps(record) + "\n"
-    assert sign.notary_result(noisy)["id"] == "sub-1"
+    assert sign.parse_notary_result(noisy).submission_id == "sub-1"
     with pytest.raises(sign.SigningError, match="no JSON"):
-        sign.notary_result("Error: HTTP status code: 401")
+        sign.parse_notary_result("Error: HTTP status code: 401")
+
+
+@pytest.mark.parametrize(
+    ("wheel", "machine", "expected"),
+    [
+        ("macosx_11_0_arm64", "arm64", True),
+        ("macosx_11_0_arm64", "x86_64", False),
+        ("macosx_10_15_x86_64", "AMD64", True),
+        ("macosx_10_15_x86_64", "aarch64", False),
+        ("macosx_10_15_x86_64", "riscv64", True),
+        ("macosx_11_0_universal2", "arm64", True),
+    ],
+)
+def test_host_and_wheel_architectures_decide_execution(
+    monkeypatch: pytest.MonkeyPatch, wheel: str, machine: str, expected: bool
+) -> None:
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    # No Rosetta: an x86_64 wheel cannot run on an Apple silicon host.
+    monkeypatch.setattr(sign, "_output", lambda _command: sign.CommandOutput(1, ""))
+    assert sign._can_execute_wheel(f"clud-1-py3-none-{wheel}.whl") is expected
 
 
 def _signed_wheel(tmp_path: Path) -> Path:

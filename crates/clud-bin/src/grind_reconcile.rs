@@ -113,14 +113,34 @@ pub fn last_marker<'a>(comments: impl IntoIterator<Item = &'a str>) -> Option<Ma
     comments.into_iter().filter_map(parse_marker).last()
 }
 
+/// What a reconcile comment reports. The text is persisted in issue comments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileKind {
+    Resolved,
+    Unmerged,
+    Stale,
+    Reopen,
+}
+
+impl std::fmt::Display for ReconcileKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(match self {
+            Self::Resolved => "resolved",
+            Self::Unmerged => "unmerged",
+            Self::Stale => "stale",
+            Self::Reopen => "reopen",
+        })
+    }
+}
+
 /// The hidden tag on each comment reconcile posts, so a later pass can tell
-/// it has already said something (`kind` is `reopen`, `unmerged` or `stale`).
-pub fn reconcile_tag(kind: &str, feature_pr: u64) -> String {
+/// it has already said something.
+pub fn reconcile_tag(kind: ReconcileKind, feature_pr: u64) -> String {
     format!("<!-- grind:reconcile {kind} feature-pr=#{feature_pr} -->")
 }
 
 /// The hidden tag on each comment reconcile posts for a stacked rollup PR (#3163).
-pub fn stack_reconcile_tag(kind: &str, rollup_pr: u64) -> String {
+pub fn stack_reconcile_tag(kind: ReconcileKind, rollup_pr: u64) -> String {
     format!("<!-- grind:reconcile {kind} rollup-pr=#{rollup_pr} -->")
 }
 
@@ -243,7 +263,7 @@ pub fn decide_stack_issue(facts: &StackIssueFacts, default_branch: &str) -> Vec<
                 body: format!(
                     "Stacked rollup PR #{n} was closed without merging: the fix is not on \
                      `{default_branch}`. Its commits remain at `refs/pull/{n}/head`.\n\n{}",
-                    stack_reconcile_tag("unmerged", n)
+                    stack_reconcile_tag(ReconcileKind::Unmerged, n)
                 ),
             });
             out
@@ -259,7 +279,7 @@ pub fn decide_stack_issue(facts: &StackIssueFacts, default_branch: &str) -> Vec<
                     body: format!(
                         "Reopened by `clud grind reconcile`: {reason}. The fix is tracked by \
                          stacked rollup PR #{n} and has not reached `{default_branch}`.\n\n{}",
-                        stack_reconcile_tag("reopen", n)
+                        stack_reconcile_tag(ReconcileKind::Reopen, n)
                     ),
                 });
             }
@@ -280,7 +300,7 @@ pub struct CommentFacts {
 
 /// Is the issue's latest marker already answered by a later `resolved` tag?
 pub fn marker_resolved(comments: &[CommentFacts], feature_pr: u64) -> bool {
-    let tag = reconcile_tag("resolved", feature_pr);
+    let tag = reconcile_tag(ReconcileKind::Resolved, feature_pr);
     let last_marker = comments
         .iter()
         .rposition(|c| parse_marker(&c.body).is_some());
@@ -315,7 +335,7 @@ pub fn closing_refs(body: &str) -> Vec<u64> {
 /// comments list. A tagged comment without a timestamp counts as `now`.
 pub fn last_tagged(
     comments: &[CommentFacts],
-    kind: &str,
+    kind: ReconcileKind,
     feature_pr: u64,
     now: i64,
 ) -> Option<i64> {
@@ -407,7 +427,7 @@ pub fn decide(facts: &IssueFacts, default_branch: &str) -> Vec<Action> {
                     body: format!(
                         "Feature PR #{n} was closed without merging: the fix is not on \
                          `{default_branch}`. Its commits remain at `refs/pull/{n}/head`.\n\n{}",
-                        reconcile_tag("unmerged", n)
+                        reconcile_tag(ReconcileKind::Unmerged, n)
                     ),
                 });
             }
@@ -436,7 +456,7 @@ pub fn decide(facts: &IssueFacts, default_branch: &str) -> Vec<Action> {
                         body: format!(
                             "Feature PR #{n} needs attention: {why}. Its fixes have not reached \
                              `{default_branch}`.\n\n{}",
-                            reconcile_tag("stale", n)
+                            reconcile_tag(ReconcileKind::Stale, n)
                         ),
                     });
                 }
@@ -460,7 +480,7 @@ fn reopen_actions(closer: &Closer, feature_pr: u64, default_branch: &str) -> Vec
             body: format!(
                 "Reopened by `clud grind reconcile`: {reason}. The fix is tracked by feature \
                  PR #{feature_pr} and has not reached `{default_branch}`.\n\n{}",
-                reconcile_tag("reopen", feature_pr)
+                reconcile_tag(ReconcileKind::Reopen, feature_pr)
             ),
         },
     ]
@@ -888,7 +908,7 @@ fn apply(cwd: &Path, number: u64, feature_pr: u64, action: &Action) -> Result<()
     let n: &str = owned.as_str();
     let resolved = format!(
         "Tracking for feature PR #{feature_pr} is complete.\n\n{}",
-        reconcile_tag("resolved", feature_pr)
+        reconcile_tag(ReconcileKind::Resolved, feature_pr)
     );
     let (args, line): (Vec<&str>, String) = match action {
         Action::Reopen { reason } => (
@@ -995,8 +1015,9 @@ fn reconcile_issue(
         feature_pr: marker.feature_pr,
         feature: feature.state.clone(),
         is_meta,
-        recovery_noted: last_tagged(&comments, "unmerged", marker.feature_pr, now).is_some(),
-        stale_noted_at: last_tagged(&comments, "stale", marker.feature_pr, now),
+        recovery_noted: last_tagged(&comments, ReconcileKind::Unmerged, marker.feature_pr, now)
+            .is_some(),
+        stale_noted_at: last_tagged(&comments, ReconcileKind::Stale, marker.feature_pr, now),
         now,
     };
     let actions = decide(&facts, default_branch);
@@ -1314,7 +1335,7 @@ fn reconcile_stack_issue(
         fetch_closer(cwd, issue_num, default_branch)?
     };
     let recovery_noted = if matches!(rollup_state, FeaturePrState::ClosedUnmerged) {
-        let tag = stack_reconcile_tag("unmerged", rollup_pr);
+        let tag = stack_reconcile_tag(ReconcileKind::Unmerged, rollup_pr);
         fetch_comments(cwd, issue_num)?
             .iter()
             .any(|c| c.body.contains(&tag))
@@ -1386,6 +1407,25 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn reconcile_tags_keep_their_persisted_text() {
+        for (kind, text) in [
+            (ReconcileKind::Resolved, "resolved"),
+            (ReconcileKind::Unmerged, "unmerged"),
+            (ReconcileKind::Stale, "stale"),
+            (ReconcileKind::Reopen, "reopen"),
+        ] {
+            assert_eq!(
+                reconcile_tag(kind, 7),
+                format!("<!-- grind:reconcile {text} feature-pr=#7 -->")
+            );
+            assert_eq!(
+                stack_reconcile_tag(kind, 7),
+                format!("<!-- grind:reconcile {text} rollup-pr=#7 -->")
+            );
+        }
+    }
+
     const NOW: i64 = 1_790_000_000; // 2026-09-21
 
     fn closer_json(closer: Value) -> Value {
@@ -1421,7 +1461,7 @@ mod tests {
             && acts.iter().any(|a| {
                 matches!(
                     a,
-                    Action::Comment { body } if body.contains(&reconcile_tag("reopen", 812))
+                    Action::Comment { body } if body.contains(&reconcile_tag(ReconcileKind::Reopen, 812))
                 )
             })
     }
@@ -1437,10 +1477,10 @@ mod tests {
                 Action::Close { .. } => f.open = false,
                 Action::Resolve => *labelled = false,
                 Action::Comment { body } => {
-                    if body.contains(&reconcile_tag("unmerged", f.feature_pr)) {
+                    if body.contains(&reconcile_tag(ReconcileKind::Unmerged, f.feature_pr)) {
                         f.recovery_noted = true;
                     }
-                    if body.contains(&reconcile_tag("stale", f.feature_pr)) {
+                    if body.contains(&reconcile_tag(ReconcileKind::Stale, f.feature_pr)) {
                         f.stale_noted_at = Some(f.now);
                     }
                 }
@@ -1619,7 +1659,7 @@ mod tests {
         let acts = decide(&meta, "main");
         assert!(acts.iter().any(|a| matches!(
             a,
-            Action::Comment { body } if body.contains(&reconcile_tag("stale", 812))
+            Action::Comment { body } if body.contains(&reconcile_tag(ReconcileKind::Stale, 812))
         )));
         meta.stale_noted_at = Some(NOW - 86_400);
         let acts = decide(&meta, "main");
@@ -1729,13 +1769,13 @@ mod tests {
             created_at: None,
         };
         let marker = "<!-- grind:v1 feature-pr=#9 branch=grind/meta-1-r goal-pr=#5 run=r -->";
-        let resolved = reconcile_tag("resolved", 9);
+        let resolved = reconcile_tag(ReconcileKind::Resolved, 9);
         assert!(!marker_resolved(&[c(marker)], 9));
         assert!(marker_resolved(&[c(marker), c(&resolved)], 9));
         // A later landing re-opens tracking.
         assert!(!marker_resolved(&[c(marker), c(&resolved), c(marker)], 9));
         assert!(!marker_resolved(
-            &[c(marker), c(&reconcile_tag("resolved", 8))],
+            &[c(marker), c(&reconcile_tag(ReconcileKind::Resolved, 8))],
             9
         ));
     }
@@ -1787,23 +1827,35 @@ mod tests {
     fn tagged_comments_are_found_by_kind_and_pr() {
         let comments = vec![
             CommentFacts {
-                body: format!("x\n{}", reconcile_tag("stale", 812)),
+                body: format!("x\n{}", reconcile_tag(ReconcileKind::Stale, 812)),
                 created_at: Some(NOW - 10),
             },
             CommentFacts {
-                body: reconcile_tag("stale", 900),
+                body: reconcile_tag(ReconcileKind::Stale, 900),
                 created_at: Some(NOW),
             },
             CommentFacts {
-                body: reconcile_tag("unmerged", 812),
+                body: reconcile_tag(ReconcileKind::Unmerged, 812),
                 created_at: None,
             },
         ];
-        assert_eq!(last_tagged(&comments, "stale", 812, NOW), Some(NOW - 10));
-        assert_eq!(last_tagged(&comments, "unmerged", 812, NOW), Some(NOW));
-        assert_eq!(last_tagged(&comments, "reopen", 812, NOW), None);
+        assert_eq!(
+            last_tagged(&comments, ReconcileKind::Stale, 812, NOW),
+            Some(NOW - 10)
+        );
+        assert_eq!(
+            last_tagged(&comments, ReconcileKind::Unmerged, 812, NOW),
+            Some(NOW)
+        );
+        assert_eq!(
+            last_tagged(&comments, ReconcileKind::Reopen, 812, NOW),
+            None
+        );
         // A reconcile tag is never mistaken for a grind marker.
-        assert_eq!(parse_marker(&reconcile_tag("stale", 812)), None);
+        assert_eq!(
+            parse_marker(&reconcile_tag(ReconcileKind::Stale, 812)),
+            None
+        );
     }
 
     #[test]
@@ -1909,7 +1961,7 @@ mod tests {
         assert!(acts.iter().any(|a| matches!(
             a,
             Action::Comment { body } if body.contains("refs/pull/500/head")
-                && body.contains(&stack_reconcile_tag("unmerged", 500))
+                && body.contains(&stack_reconcile_tag(ReconcileKind::Unmerged, 500))
         )));
 
         // Already noted -> idempotent no-op.

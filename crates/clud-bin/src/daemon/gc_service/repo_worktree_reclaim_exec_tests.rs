@@ -21,7 +21,7 @@ fn job(repo_root: &str, path: &str) -> ReclaimJob {
             mtime_unix: 0,
             verdict: RepoWorktreeVerdict {
                 state: RepoWorktreeState::Reclaimable,
-                reason: "landed".to_string(),
+                reason: "landed".into(),
             },
             reservation: false,
         },

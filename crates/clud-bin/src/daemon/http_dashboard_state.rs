@@ -53,7 +53,7 @@ pub(super) fn build_dashboard_state(
 
     let mut gc_by_kind: HashMap<String, usize> = HashMap::new();
     for row in &gc_rows {
-        *gc_by_kind.entry(row.kind.clone()).or_insert(0) += 1;
+        *gc_by_kind.entry(row.kind.to_string()).or_insert(0) += 1;
     }
 
     let ctrl_c_events =
@@ -134,8 +134,8 @@ fn read_session_views(state_dir: &Path) -> io::Result<Vec<SessionView>> {
         out.push(SessionView {
             id: snap.id,
             kind: match snap.kind {
-                SessionKind::Subprocess => "subprocess".to_string(),
-                SessionKind::Pty => "pty".to_string(),
+                SessionKind::Subprocess => SessionViewKind::Subprocess,
+                SessionKind::Pty => SessionViewKind::Pty,
             },
             source: "daemon".to_string(),
             backend: snap.backend,
@@ -179,9 +179,9 @@ fn merge_api_sessions(sessions: &mut Vec<SessionView>, state_dir: &Path) {
         );
         sessions.push(SessionView {
             id: record.id,
-            kind: "api".to_string(),
+            kind: SessionViewKind::Api,
             source: "api".to_string(),
-            backend: Some(record.backend.as_str().to_string()),
+            backend: Some(record.backend.as_str().into()),
             launch_mode: Some(crate::backend::LaunchMode::Subprocess),
             name: record.name,
             cwd: Some(record.cwd.display().to_string()),
@@ -228,14 +228,14 @@ fn merge_registry_sessions(sessions: &mut Vec<SessionView>, live_sessions: Vec<L
         let id = format!("direct-{}", row.pid);
         sessions.push(SessionView {
             id,
-            kind: "direct".to_string(),
+            kind: SessionViewKind::Direct,
             source: "registry".to_string(),
             backend: row.backend.clone(),
             launch_mode: row.launch_mode,
             // Surface the backend selection (`claude` / `codex`) under the
             // session name column so users can tell which agent each
             // direct-runner row corresponds to.
-            name: row.backend.clone(),
+            name: row.backend.as_ref().map(ToString::to_string),
             cwd: row.cwd,
             repo_root: None,
             command: Vec::new(),
@@ -278,11 +278,11 @@ fn merge_launch_records(sessions: &mut Vec<SessionView>, records: Vec<LaunchReco
         let duration_ms = record.duration_ms();
         sessions.push(SessionView {
             id: format!("launch-{}", record.id),
-            kind: record.source.clone(),
+            kind: record.source.clone().into(),
             source: record.source,
             backend: Some(record.backend.clone()),
             launch_mode: Some(record.launch_mode),
-            name: Some(record.backend),
+            name: Some(record.backend.to_string()),
             cwd: record.cwd,
             repo_root: record.repo_root,
             command: record.command,

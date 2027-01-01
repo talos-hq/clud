@@ -46,10 +46,12 @@ import argparse
 import json
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeAlias
+from typing import TypeAlias, TypedDict
 
-JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+# Human-readable text, not a closed set.
+FreeText: TypeAlias = str
 
 EXIT_OK = 0
 EXIT_USAGE = 1
@@ -61,6 +63,8 @@ SOLDR_OWNED = (
     re.compile(r"^(x86_64|aarch64)-unknown-linux-(gnu|musl)$"),
 )
 
+NOT_OWNED = "not a triple soldr owns a cross toolchain for"
+
 _TRIPLE = re.compile(
     r"\b((?:x86_64|aarch64|i686|i586|armv7|arm|riscv64gc|wasm32|powerpc64le|s390x)"
     r"-[a-z0-9_]+-[a-z0-9_]+(?:-[a-z0-9_]+)?)\b"
@@ -69,7 +73,47 @@ _TRIPLE = re.compile(
 _RUNNER = re.compile(r"(?<![\w-])((?:ubuntu|windows|macos)-[a-z0-9.]+(?:-[a-z0-9.]+)*)\b", re.I)
 
 
-def runner_triple(runner: str) -> str | None:
+class TargetWire(TypedDict):
+    triple: str
+    source: FreeText
+
+
+class SkippedWire(TypedDict):
+    triple: str
+    reason: FreeText
+
+
+class DiscoveryWire(TypedDict):
+    rust: bool
+    targets: list[TargetWire]
+    skipped: list[SkippedWire]
+
+
+@dataclass(frozen=True)
+class Target:
+    triple: str
+    source: FreeText
+
+    @property
+    def soldr_owned(self) -> bool:
+        return any(pattern.match(self.triple) for pattern in SOLDR_OWNED)
+
+
+@dataclass(frozen=True)
+class Discovery:
+    rust: bool
+    targets: tuple[Target, ...] = ()
+    skipped: tuple[Target, ...] = ()
+
+    def to_wire(self) -> DiscoveryWire:
+        return {
+            "rust": self.rust,
+            "targets": [{"triple": t.triple, "source": t.source} for t in self.targets],
+            "skipped": [{"triple": t.triple, "reason": NOT_OWNED} for t in self.skipped],
+        }
+
+
+def parse_runner_triple(runner: str) -> str | None:
     """The target a GitHub-hosted runner name implies, or `None` for an unknown one."""
     name = runner.lower()
     arm = "arm" in name
@@ -97,40 +141,42 @@ def _toolchain_targets(root: Path) -> list[str]:
     return found
 
 
-def discover(root: Path, host: str | None = None) -> dict[str, JsonValue]:  # noqa: C901
-    if not (root / "Cargo.toml").is_file():
-        return {"rust": False, "targets": [], "skipped": []}
-    seen: dict[str, str] = {}
+def parse_workflow_line(filename: str, line: str) -> list[Target]:
+    """The targets one workflow line names: runner labels, then explicit triples."""
+    code = line.split("#", 1)[0]
+    found: list[Target] = []
+    for runner in _RUNNER.findall(code):
+        triple = parse_runner_triple(runner)
+        if triple:
+            found.append(Target(triple, f"{filename}: runs-on {runner}"))
+    if "target" in code:
+        for triple in _TRIPLE.findall(code):
+            found.append(Target(triple, f"{filename}: {code.strip()[:60]}"))
+    return found
 
-    def add(triple: str, source: str) -> None:
-        seen.setdefault(triple, source)
+
+def discover(root: Path, host: str | None = None) -> Discovery:
+    if not (root / "Cargo.toml").is_file():
+        return Discovery(rust=False)
+    # First source wins for each triple.
+    seen: dict[str, Target] = {}
 
     workflows = root / ".github" / "workflows"
     files = sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]) if workflows.is_dir() else []
     for path in files:
         text = path.read_text(encoding="utf-8", errors="replace")
         for line in text.splitlines():
-            code = line.split("#", 1)[0]
-            for runner in _RUNNER.findall(code):
-                triple = runner_triple(runner)
-                if triple:
-                    add(triple, f"{path.name}: runs-on {runner}")
-            if "target" in code:
-                for triple in _TRIPLE.findall(code):
-                    add(triple, f"{path.name}: {code.strip()[:60]}")
+            for target in parse_workflow_line(path.name, line):
+                seen.setdefault(target.triple, target)
     for triple in _toolchain_targets(root):
-        add(triple, "rust-toolchain")
+        seen.setdefault(triple, Target(triple, "rust-toolchain"))
 
-    targets: list[JsonValue] = []
-    skipped: list[JsonValue] = []
-    for triple, source in seen.items():
-        if triple == host:
-            continue
-        if any(pattern.match(triple) for pattern in SOLDR_OWNED):
-            targets.append({"triple": triple, "source": source})
-        else:
-            skipped.append({"triple": triple, "reason": "not a triple soldr owns a cross toolchain for"})
-    return {"rust": True, "targets": targets, "skipped": skipped}
+    found = [target for target in seen.values() if target.triple != host]
+    return Discovery(
+        rust=True,
+        targets=tuple(t for t in found if t.soldr_owned),
+        skipped=tuple(t for t in found if not t.soldr_owned),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -142,10 +188,10 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exit_:
         return EXIT_USAGE if exit_.code not in (0, None) else EXIT_OK
     result = discover(Path(ns.root), ns.host)
-    if not result["rust"]:
+    if not result.rust:
         print("not a Rust project")
         return EXIT_OK
-    print(json.dumps(result))
+    print(json.dumps(result.to_wire()))
     return EXIT_OK
 
 

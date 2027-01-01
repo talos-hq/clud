@@ -51,7 +51,7 @@ pub(super) fn run_worker(
     // Retag the crash reporter for the worker process so crashes here get
     // written under role="worker" instead of inheriting the foreground tag.
     // Native-crash handling is installed at the same time.
-    crate::crash_report::install_native("worker");
+    crate::crash_report::install_native(&crate::crash_report::CrashRole::Worker);
     let spec = match read_json_file::<WorkerLaunchSpec>(spec_file) {
         Ok(spec) => spec,
         Err(err) => {
@@ -88,7 +88,7 @@ pub(super) fn run_worker(
     let snapshot = SessionSnapshot {
         id: session_id.to_string(),
         kind: spec.kind.clone(),
-        backend: Some(spec.plan.backend.executable_name().to_string()),
+        backend: Some(spec.plan.backend.executable_name().into()),
         launch_mode: Some(spec.plan.launch_mode),
         repo_root: spec
             .plan
@@ -291,7 +291,7 @@ fn start_worker_session_with_board(
         state_dir,
         &board_identity,
         spec.plan.cwd.as_deref(),
-        spec.plan.backend.executable_name(),
+        &crate::backend::HarnessName::from(spec.plan.backend.executable_name()),
     );
     let board_lease = board_presence.handle();
     let launch_runtime = start_worker_runtime(
@@ -362,7 +362,7 @@ fn run_repeat_worker(
     let snapshot = SessionSnapshot {
         id: session_id.to_string(),
         kind: SessionKind::Subprocess,
-        backend: Some(spec.plan.backend.executable_name().to_string()),
+        backend: Some(spec.plan.backend.executable_name().into()),
         launch_mode: Some(spec.plan.launch_mode),
         repo_root: spec
             .plan

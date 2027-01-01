@@ -22,15 +22,56 @@ impl Lane {
             Self::Both => "both",
         }
     }
+
+    fn selects(self, kind: ElementKind) -> bool {
+        match self {
+            Self::Lint => kind == ElementKind::Lint,
+            Self::Test => kind == ElementKind::Test,
+            Self::Both => true,
+        }
+    }
+}
+
+/// Which lane an element belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ElementKind {
+    Lint,
+    Test,
+}
+
+/// How an element, or the whole run, came out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum GateStatus {
+    Pass,
+    Fail,
+}
+
+impl GateStatus {
+    const fn new(failed: bool) -> Self {
+        if failed {
+            Self::Fail
+        } else {
+            Self::Pass
+        }
+    }
+}
+
+/// One gate run: the JSON line it prints and the status its exit code follows.
+#[derive(Debug)]
+struct Report {
+    status: GateStatus,
+    payload: Value,
 }
 
 #[derive(Debug)]
 struct Element {
     id: &'static str,
-    kind: &'static str,
+    kind: ElementKind,
     argv: Vec<String>,
 }
-fn element(id: &'static str, kind: &'static str, argv: &[&str]) -> Element {
+fn element(id: &'static str, kind: ElementKind, argv: &[&str]) -> Element {
     Element {
         id,
         kind,
@@ -100,19 +141,19 @@ fn detect(repo: &Path) -> Vec<Element> {
         let soldr = crate::tools::soldr::SoldrClient::ambient();
         let lint_argv = rust_lint_argv(lint_table.is_some());
         let lint_refs: Vec<&str> = lint_argv.iter().map(String::as_str).collect();
-        items.push(element("soldr-lint", "lint", &lint_refs));
+        items.push(element("soldr-lint", ElementKind::Lint, &lint_refs));
         items.push(if which::which("cargo-nextest").is_ok() {
             let argv = soldr
                 .render(crate::tools::soldr::SoldrRequest::CargoNextestWorkspace)
                 .to_argv();
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            element("nextest", "test", &refs)
+            element("nextest", ElementKind::Test, &refs)
         } else {
             let argv = soldr
                 .render(crate::tools::soldr::SoldrRequest::CargoTestWorkspaceQuiet)
                 .to_argv();
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            element("cargo-test", "test", &refs)
+            element("cargo-test", ElementKind::Test, &refs)
         });
     }
     if repo.join("pyproject.toml").is_file() {
@@ -120,16 +161,16 @@ fn detect(repo: &Path) -> Vec<Element> {
         // command also enforces formatting, import order and basedpyright.
         if !lint_table.as_ref().is_some_and(table_runs_ruff_check) {
             let argv = &["ruff", "check", "."]; // ci-lint: allow GEN-039 runs in users' repos
-            items.push(element("ruff", "lint", argv));
+            items.push(element("ruff", ElementKind::Lint, argv));
         }
-        items.push(element("pytest", "test", &["pytest", "-q"]));
+        items.push(element("pytest", ElementKind::Test, &["pytest", "-q"]));
     }
     if let Ok(text) = fs::read_to_string(repo.join("package.json")) {
         if let Ok(package) = serde_json::from_str::<Value>(&text) {
             for (id, kind, args) in [
-                ("eslint", "lint", vec!["."]),
-                ("vitest", "test", vec!["run"]),
-                ("jest", "test", vec!["--runInBand"]),
+                ("eslint", ElementKind::Lint, vec!["."]),
+                ("vitest", ElementKind::Test, vec!["run"]),
+                ("jest", ElementKind::Test, vec!["--runInBand"]),
             ] {
                 if ["dependencies", "devDependencies"]
                     .iter()
@@ -148,7 +189,7 @@ fn detect(repo: &Path) -> Vec<Element> {
         }
     }
     // Complete the lint lane before running any tests, including mixed-language repos.
-    items.sort_by_key(|item| item.kind != "lint");
+    items.sort_by_key(|item| item.kind != ElementKind::Lint);
     items
 }
 
@@ -209,7 +250,7 @@ fn evaluate(
     log_dir: &Path,
     run_id: &str,
     selected: &[Element],
-) -> io::Result<Value> {
+) -> io::Result<Report> {
     fs::create_dir_all(log_dir)?;
     let started = Instant::now();
     let fast_fail = matches!(lane, Lane::Both) && !no_fast_fail;
@@ -217,10 +258,7 @@ fn evaluate(
     let mut passed = Vec::new();
     let mut skipped = Vec::new();
     let mut failed = false;
-    for item in selected
-        .iter()
-        .filter(|item| matches!(lane, Lane::Both) || item.kind == lane.name())
-    {
+    for item in selected.iter().filter(|item| lane.selects(item.kind)) {
         if failed && fast_fail {
             skipped.push(json!({"id": item.id, "reason": "fast_fail: previous element failed"}));
             continue;
@@ -228,7 +266,7 @@ fn evaluate(
         let log_path = log_dir.join(format!("{}.log", item.id));
         let begin = Instant::now();
         let (code, output) = execute(item, repo, &log_path)?;
-        let mut record = json!({"id": item.id, "kind": item.kind, "status": if code == 0 { "pass" } else { "fail" }, "ms": begin.elapsed().as_millis(), "log_path": log_path});
+        let mut record = json!({"id": item.id, "kind": item.kind, "status": GateStatus::new(code != 0), "ms": begin.elapsed().as_millis(), "log_path": log_path});
         if code == 0 {
             passed.push(item.id);
         } else {
@@ -242,9 +280,11 @@ fn evaluate(
     if !failed {
         elements.clear();
     }
-    Ok(
-        json!({"lane": lane.name(), "fast_fail": fast_fail, "run_id": run_id, "status": if failed { "fail" } else { "pass" }, "duration_ms": started.elapsed().as_millis(), "elements": elements, "passed_elements": passed, "skipped": skipped}),
-    )
+    let status = GateStatus::new(failed);
+    Ok(Report {
+        status,
+        payload: json!({"lane": lane.name(), "fast_fail": fast_fail, "run_id": run_id, "status": status, "duration_ms": started.elapsed().as_millis(), "elements": elements, "passed_elements": passed, "skipped": skipped}),
+    })
 }
 
 pub fn run(lane: Lane, repo: &Path, no_fast_fail: bool) -> i32 {
@@ -267,9 +307,9 @@ pub fn run(lane: Lane, repo: &Path, no_fast_fail: bool) -> i32 {
         )
     })();
     match result {
-        Ok(payload) => {
-            println!("{payload}");
-            i32::from(payload["status"] == "fail")
+        Ok(report) => {
+            println!("{}", report.payload);
+            i32::from(report.status == GateStatus::Fail)
         }
         Err(error) => {
             eprintln!("clud gate: {error}");

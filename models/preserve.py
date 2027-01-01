@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import sys
 import urllib.error
 from pathlib import Path
 
-from models.manifest import validate_manifest
+from models.manifest import parse_manifest_text
 from models.publish import PAGES, fetch
 
 
@@ -18,8 +17,7 @@ def preserve(destination: Path) -> bool:
         if exc.code == 404:
             return False
         raise
-    document = json.loads(body)
-    validate_manifest(document)
+    parse_manifest_text(body)
     path = destination / "models" / "manifest.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(body)

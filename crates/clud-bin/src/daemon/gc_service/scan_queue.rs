@@ -123,7 +123,7 @@ pub(super) fn run_pass(
                 previous_rows(previous, &item.paths).map(|row| RepoWorktreeRow {
                     verdict: RepoWorktreeVerdict {
                         state: RepoWorktreeState::Pinned,
-                        reason: reason.clone(),
+                        reason: reason.clone().into(),
                     },
                     ..row.clone()
                 }),
@@ -222,7 +222,7 @@ mod tests {
             mtime_unix: 0,
             verdict: RepoWorktreeVerdict {
                 state,
-                reason: "fresh".to_string(),
+                reason: "fresh".into(),
             },
             reservation: false,
         }
@@ -279,7 +279,7 @@ mod tests {
             let rows = run_pass(&mut q, &previous, &mut probe, &mut || false, &mut |_| {});
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].verdict.state, RepoWorktreeState::Pinned);
-            assert_eq!(rows[0].verdict.reason, timed_out_reason(expected));
+            assert_eq!(rows[0].verdict.reason, timed_out_reason(expected).as_str());
         }
         let rows = run_pass(
             &mut q,

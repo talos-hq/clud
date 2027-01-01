@@ -6,8 +6,10 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::hook_event::HookEvent;
 use serde_json::Value;
 
+use super::block_bad_cmd_grind_caps::GrindRole;
 use super::{block_bad_cmd_gate, block_bad_cmd_grind_caps, HookPayloadView};
 
 const MAX_METADATA_BYTES: u64 = 8192;
@@ -34,11 +36,9 @@ pub(super) fn rewrite(payload: &HookPayloadView) -> Result<String, String> {
     evidence::rewrite(payload, facts.facts().ok_or("missing valid run facts")?)
 }
 
-pub(super) fn observe(event: &str, raw: &Value, payload: &HookPayloadView) {
+pub(super) fn observe(event: &HookEvent, raw: &Value, payload: &HookPayloadView) {
     resume::observe(event, raw, payload);
-    if payload.agent_type.as_deref() != Some(block_bad_cmd_grind_caps::GATE)
-        || payload.tool_name != "Bash"
-    {
+    if payload.grind_role() != Some(GrindRole::Gate) || payload.tool_name != "Bash" {
         return;
     }
     let facts = crate::grind_facts::lookup(payload.session_id.as_deref());
@@ -48,7 +48,7 @@ pub(super) fn observe(event: &str, raw: &Value, payload: &HookPayloadView) {
 }
 
 pub(super) fn reason(payload: &HookPayloadView) -> Option<String> {
-    let role = block_bad_cmd_grind_caps::GATE;
+    let role = GrindRole::Gate;
     if let Some(reason) = block_bad_cmd_grind_caps::tool_reason(
         role,
         &payload.tool_name,
@@ -268,7 +268,8 @@ fn read_label_scan(path: &Path) -> LabelScan {
         Ok(value) => value,
         Err(error) => return LabelScan::Retry(error.to_string()),
     };
-    if value.get("agentType").and_then(Value::as_str) != Some(block_bad_cmd_grind_caps::GATE) {
+    let recorded = value.get("agentType").and_then(Value::as_str);
+    if recorded.and_then(GrindRole::from_agent_type) != Some(GrindRole::Gate) {
         return LabelScan::Fatal("native metadata role differs from grind-gate".into());
     }
     match value
@@ -358,7 +359,7 @@ mod tests {
                 cwd: root.path().into(),
                 tool_input: None,
                 agent_id: Some("left-agent".into()),
-                agent_type: Some(block_bad_cmd_grind_caps::GATE.into()),
+                agent_type: Some(GrindRole::Gate.agent_type().into()),
                 session_id: Some("session".into()),
                 transcript_path: Some(transcript),
             };
@@ -390,7 +391,7 @@ mod tests {
             std::fs::write(
                 &path,
                 json!({
-                    "agentType": block_bad_cmd_grind_caps::GATE, "description": label
+                    "agentType": GrindRole::Gate.agent_type(), "description": label
                 })
                 .to_string(),
             )
@@ -420,7 +421,13 @@ mod tests {
         let nonce = state["nonce"].as_str().unwrap();
         let response = json!({"tool_response": {"interrupted": false,
             "stdout": format!("actual output\nCLUD_GATE_EXIT_{nonce}:0\n")}});
-        evidence::observe("PostToolUse", &response, &fixture.payload, &fixture.facts).unwrap();
+        evidence::observe(
+            &HookEvent::PostToolUse,
+            &response,
+            &fixture.payload,
+            &fixture.facts,
+        )
+        .unwrap();
         assert!(evidence::report(&report, &fixture.facts).is_ok());
         fixture.facts["orchestration"]["goals"][0]["blockers"][0]["check"] = json!("echo CHANGED");
         assert!(evidence::report(&report, &fixture.facts).is_err());
@@ -429,12 +436,12 @@ mod tests {
     #[test]
     fn failed_interrupted_and_unknown_outcomes_cannot_release_a_gate() {
         for (event, response) in [
-            ("PostToolUseFailure", json!({})),
+            (&HookEvent::PostToolUseFailure, json!({})),
             (
-                "PostToolUse",
+                &HookEvent::PostToolUse,
                 json!({"tool_response": {"interrupted": true}}),
             ),
-            ("PostToolUse", json!({})),
+            (&HookEvent::PostToolUse, json!({})),
         ] {
             let fixture = Fixture::new();
             evidence::claim(&fixture.payload, &fixture.facts).unwrap();
@@ -476,7 +483,7 @@ mod tests {
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
             evidence::observe(
-                "PostToolUse",
+                &HookEvent::PostToolUse,
                 &json!({"tool_response": response}),
                 &fixture.payload,
                 &fixture.facts,
@@ -649,7 +656,7 @@ mod tests {
             std::fs::write(
                 target,
                 json!({
-                    "agentType": block_bad_cmd_grind_caps::GATE,
+                    "agentType": GrindRole::Gate.agent_type(),
                     "description": "gate:downstream:0"
                 })
                 .to_string(),
@@ -672,7 +679,7 @@ mod tests {
             std::fs::write(
                 target,
                 json!({
-                    "agentType": block_bad_cmd_grind_caps::GATE,
+                    "agentType": GrindRole::Gate.agent_type(),
                     "description": "gate:downstream:0"
                 })
                 .to_string(),

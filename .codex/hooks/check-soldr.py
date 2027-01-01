@@ -25,12 +25,23 @@ import shutil
 import sys
 import threading
 import time
+from enum import Enum
 
-GUARDED = ("cargo", "rustc", "rustfmt")
+CARGO = "cargo"
+GUARDED = (CARGO, "rustc", "rustfmt")
 # cargo subcommands that are validation runs: an agent harness reads their whole
 # pass/cache stream back into its transcript, so they are the ones worth pointing
 # at Soldr's bounded `--porcelain` mode (forge-ci/soldr#3924).
-VALIDATION_VERBS = ("build", "check", "clippy", "doc", "nextest", "run", "test")
+class ValidationVerb(Enum):
+    BUILD = "build"
+    CHECK = "check"
+    CLIPPY = "clippy"
+    DOC = "doc"
+    NEXTEST = "nextest"
+    RUN = "run"
+    TEST = "test"
+
+
 PORCELAIN_HINT = (
     "\nAgent validation runs: SOLDR_PORCELAIN=1 soldr cargo test ... prints "
     "ONE JSON line (verdict/exit_code/counts) plus a durable log_path instead "
@@ -72,7 +83,7 @@ def cargo_verb(cmd: str) -> str | None:
     """
     tokens = cmd.split()
     for index, token in enumerate(tokens):
-        if normalize(token) == "cargo":
+        if normalize(token) == CARGO:
             rest = tokens[index + 1 :]
             break
     else:
@@ -91,14 +102,19 @@ def cargo_verb(cmd: str) -> str | None:
     return None
 
 
-def porcelain_hint(cmd: str) -> str:
+def parse_validation_verb(cmd: str) -> ValidationVerb | None:
+    """The validation run `cmd` starts, else None for any other cargo verb."""
     verb = cargo_verb(cmd)
-    if verb in VALIDATION_VERBS:
-        return PORCELAIN_HINT
-    return ""
+    return next((known for known in ValidationVerb if known.value == verb), None)
 
 
-def extract_command(payload: dict) -> str | None:
+def porcelain_hint(cmd: str) -> str:
+    return "" if parse_validation_verb(cmd) is None else PORCELAIN_HINT
+
+
+def parse_command(raw: str) -> str | None:
+    """The shell command of a hook payload, else None."""
+    payload = json.loads(raw)
     tool_input = payload.get("tool_input") or payload.get("toolInput") or {}
     if isinstance(tool_input, dict):
         command = tool_input.get("command")
@@ -112,8 +128,9 @@ def extract_command(payload: dict) -> str | None:
     return None
 
 
-def deny(reason: str) -> int:
-    print(reason, file=sys.stderr)
+def deny(message: str) -> int:
+    """Refuse the command, telling the agent why on stderr."""
+    print(message, file=sys.stderr)
     return 2
 
 
@@ -168,12 +185,11 @@ def main() -> int:
         raw = read_stdin_bounded()
         if not raw.strip():
             return 0
-        payload = json.loads(raw)
+        command = parse_command(raw)
     except Exception:
         return 0
 
-    command = extract_command(payload)
-    if not isinstance(command, str):
+    if command is None:
         return 0
 
     head = first_command(command)
@@ -186,8 +202,7 @@ def main() -> int:
     if base == "soldr":
         if not soldr_present:
             return deny(
-                "soldr is not installed but the command requires it.\n"
-                + INSTALL_HINT
+                "soldr is not installed but the command requires it.\n" + INSTALL_HINT
             )
         return 0
 

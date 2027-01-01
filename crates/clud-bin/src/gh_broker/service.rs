@@ -37,7 +37,35 @@ pub const DEFAULT_TTL_MS: u64 = 60_000;
 /// Bodies above this are served but not cached.
 const MAX_CACHED_BODY: usize = 2 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+/// An [`Outcome`] as read back from the ledger or a daemon reply, where
+/// another clud version may have written one this build does not know.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum ReportedOutcome {
+    Known(Outcome),
+    Other(String),
+}
+
+impl ReportedOutcome {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Known(outcome) => outcome.as_str(),
+            Self::Other(other) => other,
+        }
+    }
+}
+
+impl From<Outcome> for ReportedOutcome {
+    fn from(outcome: Outcome) -> Self {
+        Self::Known(outcome)
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// Served from the store within its TTL, or by joining another
     /// request's upstream fetch: no upstream request of its own.
@@ -45,6 +73,7 @@ pub enum Outcome {
     Cache,
     /// Revalidated with `If-None-Match` / `If-Modified-Since`; `304`.
     #[strum(serialize = "304")]
+    #[serde(rename = "304")]
     NotModified,
     /// A merged collection where at least one page was re-sent (`200`);
     /// the ledger records the objects it added or changed and removed.
@@ -78,6 +107,8 @@ pub enum ReadError {
     Deferred,
     TimedOut,
     Synchronization(WaitError),
+    /// The collection cannot be merged; the caller falls back to `gh`.
+    Unmergeable,
     Failed(String),
 }
 
@@ -86,9 +117,10 @@ impl ReadError {
         match self {
             ReadError::Passthrough(_) => Outcome::Passthrough,
             ReadError::Deferred => Outcome::Deferred,
-            ReadError::TimedOut | ReadError::Synchronization(_) | ReadError::Failed(_) => {
-                Outcome::Error
-            }
+            ReadError::TimedOut
+            | ReadError::Synchronization(_)
+            | ReadError::Unmergeable
+            | ReadError::Failed(_) => Outcome::Error,
         }
     }
 }
@@ -517,7 +549,7 @@ impl GhBroker {
                 ts_ms: (self.clock)(),
                 session_id: read.session_id.map(str::to_string),
                 key: read.label(),
-                outcome: served.outcome.as_str().to_string(),
+                outcome: served.outcome.into(),
                 upstream_requests: served.upstream_requests,
                 rate_remaining: served.rate,
                 changed: served.changed,
@@ -698,7 +730,7 @@ impl GhBroker {
                     status: response.status,
                     headers: response.headers,
                     body_b64: base64::engine::general_purpose::STANDARD.encode(&*response.body),
-                    outcome: "ok".to_string(),
+                    outcome: super::ReplyOutcome::Ok,
                     stale: stale.map(|stale| super::StaleNote {
                         age_ms: (self.clock)().saturating_sub(stale.fetched_at_ms),
                         remaining: stale.remaining,
@@ -720,6 +752,7 @@ impl GhBroker {
             ),
             (Err(ReadError::TimedOut), _) => (504, error_json("gh broker flight timed out")),
             (Err(ReadError::Synchronization(error)), _) => (503, error_json(&error.to_string())),
+            (Err(ReadError::Unmergeable), _) => (502, error_json("collection cannot be merged")),
             (Err(ReadError::Failed(error)), _) => (502, error_json(&error)),
         }
     }

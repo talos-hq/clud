@@ -50,7 +50,7 @@ fn merge_adds_context_beside_an_existing_decision() {
             "additionalContext": "earlier note",
         }
     });
-    let merged = merge(allow, "PreToolUse", "hook note");
+    let merged = merge(allow, &HookEvent::PreToolUse, "hook note");
     let specific = &merged["hookSpecificOutput"];
     assert_eq!(specific["permissionDecision"], "allow");
     assert_eq!(specific["additionalContext"], "earlier note\n\nhook note");
@@ -58,7 +58,7 @@ fn merge_adds_context_beside_an_existing_decision() {
 
 #[test]
 fn merge_into_nothing_builds_a_context_document_for_the_event() {
-    let merged = merge(Value::Null, "PostToolUse", "hook note");
+    let merged = merge(Value::Null, &HookEvent::PostToolUse, "hook note");
     assert_eq!(merged["hookSpecificOutput"]["hookEventName"], "PostToolUse");
     assert_eq!(
         merged["hookSpecificOutput"]["additionalContext"],

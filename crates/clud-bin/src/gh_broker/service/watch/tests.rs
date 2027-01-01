@@ -166,7 +166,7 @@ impl World {
             .ledger()
             .unwrap()
             .into_iter()
-            .map(|e| e.outcome)
+            .map(|e| e.outcome.as_str().to_string())
             .collect()
     }
 }

@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -29,13 +30,44 @@ from typing import Any
 from running_process import RunningProcess
 
 from bench.codex_context_3361.fixtures import FIXTURE_SCHEMA_VERSION
-from ci.ci_types import JsonValue, StrIntMap
+from bench.codex_context_3361.wire import (
+    BridgeEventWire,
+    ClaudeScenarioWire,
+    CompactReply,
+    ErrorBody,
+    FileArguments,
+    LifecycleReportWire,
+    ProtocolDriverWire,
+    ProtocolScenarioWire,
+    ResponsesFrame,
+    SwitchDriverWire,
+    SwitchScenarioWire,
+    UpstreamRecordWire,
+)
+from ci.ci_types import EnvDict, StrIntMap
 
 SENTINEL_ORIGIN = "SENTINEL_ORIGIN_PRE_COMPACT_3361"
 SENTINEL_PROVIDER_COMPACT = "SENTINEL_PROVIDER_COMPACT_OPAQUE_3361"
 SENTINEL_CLAUDE_SUMMARY = "SENTINEL_CLAUDE_SUMMARY_TEXT_3361"
 SENTINEL_POST_TURN_1 = "SENTINEL_POST_COMPACT_TURN_1_3361"
 SENTINEL_POST_TURN_2 = "SENTINEL_POST_COMPACT_TURN_2_3361"
+
+
+SENTINELS = (
+    SENTINEL_ORIGIN,
+    SENTINEL_PROVIDER_COMPACT,
+    SENTINEL_CLAUDE_SUMMARY,
+    SENTINEL_POST_TURN_1,
+    SENTINEL_POST_TURN_2,
+)
+
+
+class UpstreamScript(Enum):
+    """Which conversation the synthetic Responses upstream plays."""
+
+    REAL_CLAUDE_C3 = "real_claude_c3"
+    IDLE_TICKS_C6 = "idle_ticks_c6"
+    PROTOCOL_DRIVER = "protocol_driver"
 
 
 @dataclass(frozen=True)
@@ -57,10 +89,65 @@ class UpstreamRequestRecord:
     sentinels_present: list[str]
     has_compact_prompt_hint: bool
 
+    def to_wire(self) -> UpstreamRecordWire:
+        return {
+            "seq": self.seq,
+            "path": self.path,
+            "model": self.model,
+            "input_count": self.input_count,
+            "input_kinds": self.input_kinds,
+            "body_bytes": self.body_bytes,
+            "scope": self.scope,
+            "sentinels_present": self.sentinels_present,
+            "has_compact_prompt_hint": self.has_compact_prompt_hint,
+        }
+
+
+@dataclass(frozen=True)
+class ResponsesRequest:
+    """The parts of a Responses body the study records; never its text."""
+
+    model: str
+    cache_key: str | None
+    input_count: int
+    input_kinds: StrIntMap
+    body_bytes: int
+    sentinels_present: list[str]
+    has_compact_prompt_hint: bool
+
+
+def parse_input_kind(item: object) -> str:
+    raw = item.get("type", "other") if isinstance(item, dict) else "other"
+    return raw if isinstance(raw, str) else "other"
+
+
+def parse_responses_request(raw: bytes) -> ResponsesRequest:
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("expected a JSON object")
+    inp = payload.get("input") or []
+    items = inp if isinstance(inp, list) else []
+    kinds = StrIntMap()
+    for kind in map(parse_input_kind, items):
+        kinds[kind] = kinds.get(kind, 0) + 1
+    blob = json.dumps(inp)
+    key = payload.get("prompt_cache_key")
+    return ResponsesRequest(
+        model=str(payload.get("model", "")),
+        cache_key=key if isinstance(key, str) and key else None,
+        input_count=len(items),
+        input_kinds=kinds,
+        body_bytes=len(raw),
+        sentinels_present=[s for s in SENTINELS if s in blob],
+        has_compact_prompt_hint="CRITICAL:" in blob
+        or "summarize" in blob.lower()
+        or "compact" in blob.lower(),
+    )
+
 
 @dataclass
 class ResponsesServerState:
-    mode: str
+    script: UpstreamScript
     fixture_file: str
     compact_status: int = 200
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -75,49 +162,26 @@ class ResponsesServerState:
     context_exceeded_fired: bool = False
     delay_first_main_s: float = 0.0
 
-    def record_request(
-        self, path: str, payload: dict[str, JsonValue], raw_bytes: int
-    ) -> UpstreamRequestRecord:
+    def record_request(self, path: str, request: ResponsesRequest) -> UpstreamRequestRecord:
         self.seq += 1
-        inp = payload.get("input") or []
-        kinds = StrIntMap()
-        for item in inp if isinstance(inp, list) else []:
-            raw_type = item.get("type", "other") if isinstance(item, dict) else "other"
-            k = raw_type if isinstance(raw_type, str) else "other"
-            kinds[k] = kinds.get(k, 0) + 1
-        blob = json.dumps(inp)
-        sentinels = [
-            s
-            for s in (
-                SENTINEL_ORIGIN,
-                SENTINEL_PROVIDER_COMPACT,
-                SENTINEL_CLAUDE_SUMMARY,
-                SENTINEL_POST_TURN_1,
-                SENTINEL_POST_TURN_2,
-            )
-            if s in blob
-        ]
-        hint = "CRITICAL:" in blob or "summarize" in blob.lower() or "compact" in blob.lower()
-        key = payload.get("prompt_cache_key")
+        key = request.cache_key
         rec = UpstreamRequestRecord(
             seq=self.seq,
             path=path,
-            model=str(payload.get("model", "")),
-            input_count=len(inp) if isinstance(inp, list) else 0,
-            input_kinds=kinds,
-            body_bytes=raw_bytes,
-            scope=self.scopes.setdefault(key, len(self.scopes) + 1)
-            if isinstance(key, str) and key
-            else None,
-            sentinels_present=sentinels,
-            has_compact_prompt_hint=hint,
+            model=request.model,
+            input_count=request.input_count,
+            input_kinds=request.input_kinds,
+            body_bytes=request.body_bytes,
+            scope=self.scopes.setdefault(key, len(self.scopes) + 1) if key else None,
+            sentinels_present=request.sentinels_present,
+            has_compact_prompt_hint=request.has_compact_prompt_hint,
         )
         self.records.append(rec)
         return rec
 
 
-def _sse(event: str, payload: dict[str, JsonValue]) -> bytes:
-    return f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode()
+def _sse(payload: ResponsesFrame) -> bytes:
+    return f"event: {payload['type']}\ndata: {json.dumps(payload)}\n\n".encode()
 
 
 def _responses_sse_text(
@@ -129,12 +193,11 @@ def _responses_sse_text(
     output_tokens: int = 300,
     include_reasoning: bool = True,
 ) -> bytes:
-    frames = [_sse("response.created", {"type": "response.created", "response": {"id": resp_id}})]
+    frames = [_sse({"type": "response.created", "response": {"id": resp_id}})]
     out_idx = 0
     if include_reasoning:
         frames.append(
             _sse(
-                "response.output_item.done",
                 {
                     "type": "response.output_item.done",
                     "output_index": out_idx,
@@ -150,7 +213,6 @@ def _responses_sse_text(
         out_idx += 1
     frames.append(
         _sse(
-            "response.output_text.delta",
             {
                 "type": "response.output_text.delta",
                 "output_index": out_idx,
@@ -161,7 +223,6 @@ def _responses_sse_text(
     )
     frames.append(
         _sse(
-            "response.output_item.done",
             {
                 "type": "response.output_item.done",
                 "output_index": out_idx,
@@ -176,7 +237,6 @@ def _responses_sse_text(
     )
     frames.append(
         _sse(
-            "response.completed",
             {
                 "type": "response.completed",
                 "response": {
@@ -199,16 +259,15 @@ def _responses_sse_tool(
     resp_id: str,
     call_id: str,
     tool_name: str,
-    arguments: dict[str, JsonValue],
+    arguments: FileArguments,
     input_tokens: int,
     cached_tokens: int,
     output_tokens: int = 350,
 ) -> bytes:
     arg_str = json.dumps(arguments)
     frames = [
-        _sse("response.created", {"type": "response.created", "response": {"id": resp_id}}),
+        _sse({"type": "response.created", "response": {"id": resp_id}}),
         _sse(
-            "response.output_item.done",
             {
                 "type": "response.output_item.done",
                 "output_index": 0,
@@ -221,7 +280,6 @@ def _responses_sse_tool(
             },
         ),
         _sse(
-            "response.output_item.added",
             {
                 "type": "response.output_item.added",
                 "output_index": 1,
@@ -235,7 +293,6 @@ def _responses_sse_tool(
             },
         ),
         _sse(
-            "response.function_call_arguments.delta",
             {
                 "type": "response.function_call_arguments.delta",
                 "output_index": 1,
@@ -244,7 +301,6 @@ def _responses_sse_tool(
             },
         ),
         _sse(
-            "response.output_item.done",
             {
                 "type": "response.output_item.done",
                 "output_index": 1,
@@ -258,7 +314,6 @@ def _responses_sse_tool(
             },
         ),
         _sse(
-            "response.completed",
             {
                 "type": "response.completed",
                 "response": {
@@ -277,36 +332,32 @@ def _responses_sse_tool(
 
 
 def _handle_compact_post(
-    state: ResponsesServerState, path: str, payload: dict[str, JsonValue], raw_len: int
+    state: ResponsesServerState, path: str, request: ResponsesRequest
 ) -> HttpPayload:
     with state.lock:
         state.compact_calls += 1
         state.saw_compact_request = True
-        state.record_request(path, payload, raw_len)
+        state.record_request(path, request)
         status = state.compact_status
     if status != 200:
-        err = json.dumps(
-            {"error": {"type": "server_error", "message": "synthetic compact error"}}
-        ).encode()
-        return HttpPayload(status, "application/json", err)
-    body = json.dumps(
-        {
-            "output": [
-                {
-                    "type": "compaction",
-                    "encrypted_content": f"opaque::{SENTINEL_PROVIDER_COMPACT}",
-                }
-            ]
-        }
-    ).encode()
-    return HttpPayload(200, "application/json", body)
+        error: ErrorBody = {"error": {"type": "server_error", "message": "synthetic compact error"}}
+        return HttpPayload(status, "application/json", json.dumps(error).encode())
+    reply: CompactReply = {
+        "output": [
+            {
+                "type": "compaction",
+                "encrypted_content": f"opaque::{SENTINEL_PROVIDER_COMPACT}",
+            }
+        ]
+    }
+    return HttpPayload(200, "application/json", json.dumps(reply).encode())
 
 
 def _handle_responses_post(
-    state: ResponsesServerState, path: str, payload: dict[str, JsonValue], raw_len: int
+    state: ResponsesServerState, path: str, request: ResponsesRequest
 ) -> HttpPayload:
     with state.lock:
-        rec = state.record_request(path, payload, raw_len)
+        rec = state.record_request(path, request)
         delay = state.delay_first_main_s if rec.seq == 1 else 0.0
         if (
             state.inject_context_exceeded_once
@@ -314,26 +365,25 @@ def _handle_responses_post(
             and rec.input_count >= 3
         ):
             state.context_exceeded_fired = True
-            err = json.dumps(
-                {
-                    "error": {
-                        "type": "invalid_request_error",
-                        "code": "context_length_exceeded",
-                        "message": "synthetic context length exceeded",
-                    }
+            error: ErrorBody = {
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded",
+                    "message": "synthetic context length exceeded",
                 }
-            ).encode()
-            return HttpPayload(400, "application/json", err)
+            }
+            return HttpPayload(400, "application/json", json.dumps(error).encode())
         turn = state.responses_turn
         state.responses_turn += 1
         saw_compact = state.saw_compact_request
         post_turn = state.post_compact_turn
         if saw_compact:
             state.post_compact_turn += 1
-        mode = state.mode
     if delay > 0:
         time.sleep(delay)
-    body = _dispatch_responses_body(mode, turn, post_turn, rec, saw_compact, state.fixture_file)
+    body = _dispatch_responses_body(
+        state.script, turn, post_turn, rec, saw_compact, state.fixture_file
+    )
     return HttpPayload(200, "text/event-stream", body)
 
 
@@ -345,11 +395,11 @@ def _make_responses_handler(state: ResponsesServerState) -> type[BaseHTTPRequest
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length > 0 else b"{}"
-            payload = json.loads(raw.decode("utf-8"))
+            request = parse_responses_request(raw)
             if self.path.endswith("/compact"):
-                res = _handle_compact_post(state, self.path, payload, len(raw))
+                res = _handle_compact_post(state, self.path, request)
             elif self.path.endswith("/responses"):
-                res = _handle_responses_post(state, self.path, payload, len(raw))
+                res = _handle_responses_post(state, self.path, request)
             else:
                 res = HttpPayload(404, "application/json", b'{"error":"not_found"}')
             self._send(res.status, res.content_type, res.body)
@@ -366,14 +416,14 @@ def _make_responses_handler(state: ResponsesServerState) -> type[BaseHTTPRequest
 
 
 def _dispatch_responses_body(
-    mode: str,
+    script: UpstreamScript,
     turn: int,
     post_turn: int,
     rec: UpstreamRequestRecord,
     saw_compact: bool,
     fixture_file: str,
 ) -> bytes:
-    if mode == "real_claude_c3":
+    if script is UpstreamScript.REAL_CLAUDE_C3:
         # The fourth request follows the fixed trigger even if HTTP hooks fail.
         if not saw_compact and turn >= 3:
             saw_compact, post_turn = True, turn - 3
@@ -426,7 +476,7 @@ def _dispatch_responses_body(
             cached_tokens=22_000,
         )
 
-    if mode == "idle_ticks_c6":
+    if script is UpstreamScript.IDLE_TICKS_C6:
         # 8 no-op ticks with slowly growing input usage (below trigger) vs work burst.
         inp = 20_000 + turn * 2_000
         if turn < 5:
@@ -454,9 +504,33 @@ def _dispatch_responses_body(
     )
 
 
+def parse_bridge_event(line: str) -> BridgeEventWire:
+    event: BridgeEventWire = json.loads(line)
+    return event
+
+
+def _bridge_events(state_dir: Path) -> list[BridgeEventWire]:
+    return [
+        parse_bridge_event(line)
+        for path in state_dir.rglob("bridge.jsonl")
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if line.strip()
+    ]
+
+
+def parse_switch_results(raw: str) -> SwitchDriverWire:
+    results: SwitchDriverWire = json.loads(raw)
+    return results
+
+
+def parse_protocol_results(raw: str) -> ProtocolDriverWire:
+    results: ProtocolDriverWire = json.loads(raw)
+    return results
+
+
 def run_real_claude_bridge_c3(
     clud_bin: str, claude_bin: str, compact_status: int
-) -> dict[str, JsonValue]:
+) -> ClaudeScenarioWire:
     """Run REAL `clud --codex --harness claude` + REAL `claude` through auto-compact."""
     tmp = Path(tempfile.mkdtemp(prefix=f"clud3361-c3-{compact_status}-"))
     try:
@@ -471,28 +545,32 @@ def run_real_claude_bridge_c3(
         fixture_file.write_text(f"fixture payload with {SENTINEL_ORIGIN}\n", encoding="utf-8")
 
         state = ResponsesServerState(
-            mode="real_claude_c3", fixture_file=str(fixture_file), compact_status=compact_status
+            script=UpstreamScript.REAL_CLAUDE_C3,
+            fixture_file=str(fixture_file),
+            compact_status=compact_status,
         )
         server = ThreadingHTTPServer(("127.0.0.1", 0), _make_responses_handler(state))
         upstream_url = f"http://127.0.0.1:{server.server_address[1]}"
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
-        env = {
-            "PATH": f"{Path(claude_bin).parent}:{os.environ.get('PATH', '')}",
-            "HOME": str(tmp),
-            "USER": os.environ.get("USER", "bench"),
-            "TERM": "xterm-256color",
-            "CLAUDE_CONFIG_DIR": str(config_dir),
-            "CLUD_DAEMON_STATE_DIR": str(state_dir),
-            "CLUD_INTEGRATION_TESTS": "1",
-            "CLUD_TEST_CODEX_BRIDGE_UPSTREAM_URL": upstream_url,
-            "OPENAI_API_KEY": "synthetic-local-test-key",
-            "CLUD_ALLOW_METERED": "1",
-            "CLUD_METERED_PROVIDER": "codex",
-            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-            "DISABLE_TELEMETRY": "1",
-            "DISABLE_ERROR_REPORTING": "1",
-        }
+        env = EnvDict(
+            {
+                "PATH": f"{Path(claude_bin).parent}:{os.environ.get('PATH', '')}",
+                "HOME": str(tmp),
+                "USER": os.environ.get("USER", "bench"),
+                "TERM": "xterm-256color",
+                "CLAUDE_CONFIG_DIR": str(config_dir),
+                "CLUD_DAEMON_STATE_DIR": str(state_dir),
+                "CLUD_INTEGRATION_TESTS": "1",
+                "CLUD_TEST_CODEX_BRIDGE_UPSTREAM_URL": upstream_url,
+                "OPENAI_API_KEY": "synthetic-local-test-key",
+                "CLUD_ALLOW_METERED": "1",
+                "CLUD_METERED_PROVIDER": "codex",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+                "DISABLE_TELEMETRY": "1",
+                "DISABLE_ERROR_REPORTING": "1",
+            }
+        )
         cmd = [
             clud_bin,
             "--codex",
@@ -516,26 +594,19 @@ def run_real_claude_bridge_c3(
         server.shutdown()
         server.server_close()
 
-        bridge_logs = list(state_dir.rglob("bridge.jsonl"))
-        bridge_events = []
-        for p in bridge_logs:
-            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.strip():
-                    bridge_events.append(json.loads(line))
-
         return {
             "scenario": f"real_clud_bridge_c3_compact_http_{compact_status}",
             "exit_code": rc,
             "compact_calls": state.compact_calls,
             "responses_calls": state.responses_turn,
-            "upstream_records": [r.__dict__ for r in state.records],
-            "bridge_events": bridge_events,
+            "upstream_records": [r.to_wire() for r in state.records],
+            "bridge_events": _bridge_events(state_dir),
         }
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def run_a5_switch_and_reactive(clud_bin: str) -> dict[str, JsonValue]:
+def run_a5_switch_and_reactive(clud_bin: str) -> SwitchScenarioWire:
     """Prove A5 PreCompact model mismatch on Astra->Sol switch + reactive 400 recovery."""
     tmp = Path(tempfile.mkdtemp(prefix="clud3361-a5-"))
     try:
@@ -549,7 +620,7 @@ def run_a5_switch_and_reactive(clud_bin: str) -> dict[str, JsonValue]:
         drv.chmod(drv.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
         st = ResponsesServerState(
-            mode="protocol_driver",
+            script=UpstreamScript.PROTOCOL_DRIVER,
             fixture_file=str(tmp / "f.txt"),
             inject_context_exceeded_once=True,
         )
@@ -557,18 +628,20 @@ def run_a5_switch_and_reactive(clud_bin: str) -> dict[str, JsonValue]:
         url = f"http://127.0.0.1:{srv.server_address[1]}"
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-        env = {
-            "PATH": f"{fake}:{os.environ.get('PATH', '')}",
-            "HOME": str(tmp),
-            "USER": os.environ.get("USER", "bench"),
-            "CLUD_DAEMON_STATE_DIR": str(state_dir),
-            "CLUD_INTEGRATION_TESTS": "1",
-            "CLUD_TEST_CODEX_BRIDGE_UPSTREAM_URL": url,
-            "OPENAI_API_KEY": "synthetic-local-test-key",
-            "CLUD_ALLOW_METERED": "1",
-            "CLUD_METERED_PROVIDER": "codex",
-            "CLUD3361_A5_OUT": str(out_json),
-        }
+        env = EnvDict(
+            {
+                "PATH": f"{fake}:{os.environ.get('PATH', '')}",
+                "HOME": str(tmp),
+                "USER": os.environ.get("USER", "bench"),
+                "CLUD_DAEMON_STATE_DIR": str(state_dir),
+                "CLUD_INTEGRATION_TESTS": "1",
+                "CLUD_TEST_CODEX_BRIDGE_UPSTREAM_URL": url,
+                "OPENAI_API_KEY": "synthetic-local-test-key",
+                "CLUD_ALLOW_METERED": "1",
+                "CLUD_METERED_PROVIDER": "codex",
+                "CLUD3361_A5_OUT": str(out_json),
+            }
+        )
         cmd = [
             clud_bin,
             "--codex",
@@ -587,20 +660,20 @@ def run_a5_switch_and_reactive(clud_bin: str) -> dict[str, JsonValue]:
         rc = raw_rc if isinstance(raw_rc, int) else -1
         srv.shutdown()
         srv.server_close()
-        driver_results: JsonValue = (
-            json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
+        driver_results: SwitchDriverWire = (
+            parse_switch_results(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
         )
         return {
             "scenario": "a5_mid_session_switch_and_reactive_recovery",
             "exit_code": rc,
             "driver_results": driver_results,
-            "upstream_records": [r.__dict__ for r in st.records],
+            "upstream_records": [r.to_wire() for r in st.records],
         }
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def run_idle_ticks_c6(clud_bin: str, claude_bin: str) -> dict[str, JsonValue]:
+def run_idle_ticks_c6(clud_bin: str, claude_bin: str) -> ClaudeScenarioWire:
     """Replay repeated low-growth no-op ticks through real clud + Claude (C6)."""
     tmp = Path(tempfile.mkdtemp(prefix="clud3361-c6-"))
     try:
@@ -614,27 +687,29 @@ def run_idle_ticks_c6(clud_bin: str, claude_bin: str) -> dict[str, JsonValue]:
         ff = tmp / "tick.txt"
         ff.write_text("no-op tick status: idle\n", encoding="utf-8")
 
-        st = ResponsesServerState(mode="idle_ticks_c6", fixture_file=str(ff))
+        st = ResponsesServerState(script=UpstreamScript.IDLE_TICKS_C6, fixture_file=str(ff))
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_responses_handler(st))
         url = f"http://127.0.0.1:{srv.server_address[1]}"
         threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-        env = {
-            "PATH": f"{Path(claude_bin).parent}:{os.environ.get('PATH', '')}",
-            "HOME": str(tmp),
-            "USER": os.environ.get("USER", "bench"),
-            "TERM": "xterm-256color",
-            "CLAUDE_CONFIG_DIR": str(config_dir),
-            "CLUD_DAEMON_STATE_DIR": str(state_dir),
-            "CLUD_INTEGRATION_TESTS": "1",
-            "CLUD_TEST_CODEX_BRIDGE_UPSTREAM_URL": url,
-            "OPENAI_API_KEY": "synthetic-local-test-key",
-            "CLUD_ALLOW_METERED": "1",
-            "CLUD_METERED_PROVIDER": "codex",
-            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-            "DISABLE_TELEMETRY": "1",
-            "DISABLE_ERROR_REPORTING": "1",
-        }
+        env = EnvDict(
+            {
+                "PATH": f"{Path(claude_bin).parent}:{os.environ.get('PATH', '')}",
+                "HOME": str(tmp),
+                "USER": os.environ.get("USER", "bench"),
+                "TERM": "xterm-256color",
+                "CLAUDE_CONFIG_DIR": str(config_dir),
+                "CLUD_DAEMON_STATE_DIR": str(state_dir),
+                "CLUD_INTEGRATION_TESTS": "1",
+                "CLUD_TEST_CODEX_BRIDGE_UPSTREAM_URL": url,
+                "OPENAI_API_KEY": "synthetic-local-test-key",
+                "CLUD_ALLOW_METERED": "1",
+                "CLUD_METERED_PROVIDER": "codex",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+                "DISABLE_TELEMETRY": "1",
+                "DISABLE_ERROR_REPORTING": "1",
+            }
+        )
         cmd = [
             clud_bin,
             "--codex",
@@ -662,13 +737,13 @@ def run_idle_ticks_c6(clud_bin: str, claude_bin: str) -> dict[str, JsonValue]:
             "exit_code": rc,
             "compact_calls": st.compact_calls,
             "responses_calls": st.responses_turn,
-            "upstream_records": [r.__dict__ for r in st.records],
+            "upstream_records": [r.to_wire() for r in st.records],
         }
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def run_protocol_driver_suite(clud_bin: str, status: int = 200) -> dict[str, JsonValue]:
+def run_protocol_driver_suite(clud_bin: str, status: int = 200) -> ProtocolScenarioWire:
     """Spawn REAL `clud --codex --harness claude` with a synthetic `claude` driver script.
 
     Exercises A5 (model switching + PreCompact model mismatch), B3 (concurrency +
@@ -682,7 +757,9 @@ def run_protocol_driver_suite(clud_bin: str, status: int = 200) -> dict[str, Jso
         out_json = tmp / "driver-results.json"
 
         state = ResponsesServerState(
-            mode="protocol_driver", fixture_file=str(tmp / "f.txt"), compact_status=status
+            script=UpstreamScript.PROTOCOL_DRIVER,
+            fixture_file=str(tmp / "f.txt"),
+            compact_status=status,
         )
         state.inject_context_exceeded_once = True
         server = ThreadingHTTPServer(("127.0.0.1", 0), _make_responses_handler(state))
@@ -697,19 +774,21 @@ def run_protocol_driver_suite(clud_bin: str, status: int = 200) -> dict[str, Jso
             driver_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
         )
 
-        env = {
-            "PATH": f"{fake_bin_dir}:{os.environ.get('PATH', '')}",
-            "HOME": str(tmp),
-            "USER": os.environ.get("USER", "bench"),
-            "TERM": "xterm-256color",
-            "CLUD_DAEMON_STATE_DIR": str(state_dir),
-            "CLUD_INTEGRATION_TESTS": "1",
-            "CLUD_TEST_CODEX_BRIDGE_UPSTREAM_URL": upstream_url,
-            "OPENAI_API_KEY": "synthetic-local-test-key",
-            "CLUD_ALLOW_METERED": "1",
-            "CLUD_METERED_PROVIDER": "codex",
-            "CLUD3361_DRIVER_OUT": str(out_json),
-        }
+        env = EnvDict(
+            {
+                "PATH": f"{fake_bin_dir}:{os.environ.get('PATH', '')}",
+                "HOME": str(tmp),
+                "USER": os.environ.get("USER", "bench"),
+                "TERM": "xterm-256color",
+                "CLUD_DAEMON_STATE_DIR": str(state_dir),
+                "CLUD_INTEGRATION_TESTS": "1",
+                "CLUD_TEST_CODEX_BRIDGE_UPSTREAM_URL": upstream_url,
+                "OPENAI_API_KEY": "synthetic-local-test-key",
+                "CLUD_ALLOW_METERED": "1",
+                "CLUD_METERED_PROVIDER": "codex",
+                "CLUD3361_DRIVER_OUT": str(out_json),
+            }
+        )
         cmd = [
             clud_bin,
             "--codex",
@@ -725,21 +804,18 @@ def run_protocol_driver_suite(clud_bin: str, status: int = 200) -> dict[str, Jso
         server.shutdown()
         server.server_close()
 
-        driver_data: JsonValue = (
-            json.loads(out_json.read_text(encoding="utf-8")) if out_json.exists() else {}
+        driver_data: ProtocolDriverWire = (
+            parse_protocol_results(out_json.read_text(encoding="utf-8"))
+            if out_json.exists()
+            else {}
         )
-        bridge_events = []
-        for p in state_dir.rglob("bridge.jsonl"):
-            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.strip():
-                    bridge_events.append(json.loads(line))
 
         return {
             "scenario": "real_clud_bridge_protocol_driver",
             "exit_code": rc,
             "driver_results": driver_data,
-            "upstream_records": [r.__dict__ for r in state.records],
-            "bridge_events": bridge_events,
+            "upstream_records": [r.to_wire() for r in state.records],
+            "bridge_events": _bridge_events(state_dir),
         }
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1042,7 +1118,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
 
-    out = {
+    out: LifecycleReportWire = {
         "schema": FIXTURE_SCHEMA_VERSION,
         "c3_provider_compact_200": run_real_claude_bridge_c3(
             args.clud, args.claude, compact_status=200

@@ -22,7 +22,7 @@ pub const ALLOW_METERED_ENV: &str = "CLUD_ALLOW_METERED";
 /// The metered provider being acknowledged; must equal `CLUD_PROVIDER`.
 pub const METERED_PROVIDER_ENV: &str = "CLUD_METERED_PROVIDER";
 
-/// Typed value read from `CLUD_SUBSCRIPTION_PROVIDER`, preserving unrecognised
+/// Typed value read from `CLUD_SUBSCRIPTION_PROVIDER` or `CLUD_PROVIDER`, preserving unrecognised
 /// tokens so [`resolve`] can surface [`PolicyError::UnknownProvider`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubscriptionProvider {
@@ -42,12 +42,12 @@ impl SubscriptionProvider {
         }
     }
 
-    fn resolve(&self) -> Result<ModelProvider, PolicyError> {
+    fn resolve(&self, var: &'static str) -> Result<ModelProvider, PolicyError> {
         match self {
             Self::Known(provider) => Ok(*provider),
             Self::Native => Ok(ModelProvider::Claude),
             Self::Unknown(raw) => Err(PolicyError::UnknownProvider {
-                var: SUBSCRIPTION_PROVIDER_ENV,
+                var,
                 value: raw.clone(),
             }),
         }
@@ -162,7 +162,7 @@ impl<'de> serde::Deserialize<'de> for MeteredProvider {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvSnapshot {
     pub subscription_provider: Option<SubscriptionProvider>,
-    pub provider: Option<String>,
+    pub provider: Option<SubscriptionProvider>,
     pub allow_metered: Option<String>,
     pub metered_provider: Option<MeteredProvider>,
 }
@@ -178,7 +178,7 @@ impl EnvSnapshot {
         Self {
             subscription_provider: read(SUBSCRIPTION_PROVIDER_ENV)
                 .map(|value| SubscriptionProvider::from_env_str(&value)),
-            provider: read(PROVIDER_ENV),
+            provider: read(PROVIDER_ENV).map(|value| SubscriptionProvider::from_env_str(&value)),
             allow_metered: read(ALLOW_METERED_ENV),
             metered_provider: read(METERED_PROVIDER_ENV)
                 .map(|value| MeteredProvider::from_env_str(&value)),
@@ -252,7 +252,7 @@ pub enum PolicyError {
     MeteredWithoutAllow(ModelProvider),
     AllowWithoutMeteredProvider,
     MeteredProviderMismatch {
-        provider: String,
+        provider: ModelProvider,
         metered: String,
     },
     AllowWithSubscriptionProvider(ModelProvider),
@@ -336,7 +336,7 @@ pub fn resolve(env: &EnvSnapshot) -> Result<EnvPolicy, PolicyError> {
         Some(value) => {
             // An always-metered provider here is simply the default provider,
             // like a saved setting (#2747, DD-209).
-            (value.resolve()?, false)
+            (value.resolve(SUBSCRIPTION_PROVIDER_ENV)?, false)
         }
         None => (ModelProvider::Claude, true),
     };
@@ -353,8 +353,8 @@ pub fn resolve(env: &EnvSnapshot) -> Result<EnvPolicy, PolicyError> {
         .unwrap_or_default();
     let selected = env
         .provider
-        .as_deref()
-        .map(|value| parse_provider(PROVIDER_ENV, value))
+        .as_ref()
+        .map(|value| value.resolve(PROVIDER_ENV))
         .transpose()?;
     if listed.contains(&ModelProvider::Claude) {
         return Err(PolicyError::AllowWithSubscriptionProvider(
@@ -439,7 +439,7 @@ fn check_overrides(
     };
     if listed.len() > 1 {
         return Err(PolicyError::MeteredProviderMismatch {
-            provider: provider.as_str().to_string(),
+            provider,
             metered: listed
                 .iter()
                 .map(|named| named.as_str())
@@ -463,7 +463,7 @@ fn check_overrides(
         (false, Some(named)) => Err(PolicyError::MeteredWithoutAllow(named)),
         (true, None) => Err(PolicyError::AllowWithoutMeteredProvider),
         (true, Some(named)) if named != provider => Err(PolicyError::MeteredProviderMismatch {
-            provider: provider.as_str().to_string(),
+            provider,
             metered: named.as_str().to_string(),
         }),
         (true, Some(_)) => Ok(vec![provider]),

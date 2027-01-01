@@ -425,7 +425,7 @@ impl<'s> Walker<'s, '_> {
         let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
         let target = children
             .first()
-            .and_then(|left| find_kind(*left, "variable"))
+            .and_then(|left| find_variable(*left))
             .map(|var| self.text(var).to_string());
         let operator = children
             .iter()
@@ -604,15 +604,13 @@ fn script_block(node: Node<'_>) -> Option<Node<'_>> {
     (inner.kind() == "script_block_expression").then_some(inner)
 }
 
-fn find_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
-    if node.kind() == kind {
+fn find_variable(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() == "variable" {
         return Some(node);
     }
     let mut cursor = node.walk();
-    let children: Vec<Node<'t>> = node.named_children(&mut cursor).collect();
-    children
-        .into_iter()
-        .find_map(|child| find_kind(child, kind))
+    let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+    children.into_iter().find_map(find_variable)
 }
 
 fn single(values: Vec<Value>, raw: &str) -> Value {

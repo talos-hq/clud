@@ -15,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from ci.ci_types import JsonValue
+from clud._json_node import parse_json_tree
+from tests.json_types import JsonValue
 
 pytest.importorskip("mcp")
 
@@ -41,10 +42,12 @@ def fake_api(bridge, monkeypatch):
         if method is bridge.HttpMethod.POST:
             message = {**(body or {}), "cursor": len(board) + 1}
             board.append(message)
-            return bridge.ApiResponse(201, message)
+            return bridge.ApiResponse(201, parse_json_tree(message))
         after = int(path.split("after=")[1])
         page = [m for m in board if m["cursor"] > after]
-        return bridge.ApiResponse(200, {"messages": page, "next_cursor": len(board)})
+        return bridge.ApiResponse(
+            200, parse_json_tree({"messages": page, "next_cursor": len(board)})
+        )
 
     monkeypatch.setattr(bridge, "_discover_api", discover)
     monkeypatch.setattr(bridge, "_api", api)
@@ -171,13 +174,15 @@ def _late_message_api(bridge, monkeypatch, bridge_after_polls: int, body: str = 
         if method is bridge.HttpMethod.POST:
             message = {**(body_ or {}), "cursor": len(board) + 1}
             board.append(message)
-            return bridge.ApiResponse(201, message)
+            return bridge.ApiResponse(201, parse_json_tree(message))
         paths.append(path)
         if len(paths) > bridge_after_polls and not board:
             board.append({"cursor": 1, "from": "clud", "to": "sess-1", "body": body})
         after = int(path.split("after=")[1])
         page = [m for m in board if m["cursor"] > after]
-        return bridge.ApiResponse(200, {"messages": page, "next_cursor": len(board)})
+        return bridge.ApiResponse(
+            200, parse_json_tree({"messages": page, "next_cursor": len(board)})
+        )
 
     monkeypatch.setattr(bridge, "_discover_api", discover)
     monkeypatch.setattr(bridge, "_api", api)
@@ -254,7 +259,7 @@ def fake_directory(bridge, fake_api, monkeypatch):
     async def api(endpoint, method, path, body=None, headers=None):
         if path.startswith("/v1/board/repos"):
             fake_api.append(_ApiCall(method, path, body))
-            return bridge.ApiResponse(200, {"repos": []})
+            return bridge.ApiResponse(200, parse_json_tree({"repos": []}))
         if path.startswith("/v1/board/agents"):
             fake_api.append(_ApiCall(method, path, body))
             if method is bridge.HttpMethod.POST:
@@ -270,17 +275,17 @@ def fake_directory(bridge, fake_api, monkeypatch):
                     and other.get("worktree") == card.get("worktree")
                 ]
                 return bridge.ApiResponse(
-                    200, {**card, "conflicts": conflicts} if conflicts else card
+                    200, parse_json_tree({**card, "conflicts": conflicts} if conflicts else card)
                 )
             ident = path.removeprefix("/v1/board/agents").lstrip("/").split("?")[0]
             if ident:
                 found = cards.get(urllib.parse.unquote(ident))
                 return (
-                    bridge.ApiResponse(200, found)
+                    bridge.ApiResponse(200, parse_json_tree(found))
                     if found
-                    else bridge.ApiResponse(404, {"code": "not_found"})
+                    else bridge.ApiResponse(404, parse_json_tree({"code": "not_found"}))
                 )
-            return bridge.ApiResponse(200, {"agents": list(cards.values())})
+            return bridge.ApiResponse(200, parse_json_tree({"agents": list(cards.values())}))
         return await message_api(endpoint, method, path, body, headers)
 
     monkeypatch.setattr(bridge, "_api", api)
@@ -518,13 +523,15 @@ def test_peek_unread_board_hint_reports_unread_without_consuming(bridge, monkeyp
         seen_paths.append(path)
         return bridge.ApiResponse(
             200,
-            {
-                "messages": [
-                    {"cursor": 4, "from": "hermes", "to": "sess-1", "body": "pivot"},
-                    {"cursor": 7, "from": "clud", "to": "sess-1", "body": "status?"},
-                ],
-                "next_cursor": 7,
-            },
+            parse_json_tree(
+                {
+                    "messages": [
+                        {"cursor": 4, "from": "hermes", "to": "sess-1", "body": "pivot"},
+                        {"cursor": 7, "from": "clud", "to": "sess-1", "body": "status?"},
+                    ],
+                    "next_cursor": 7,
+                }
+            ),
         )
 
     monkeypatch.setattr(bridge, "_api", api)
@@ -553,12 +560,14 @@ def test_peek_unread_board_hint_ignores_broadcasts_from_older_daemon(bridge, mon
         del endpoint, method, path, body, headers
         return bridge.ApiResponse(
             200,
-            {
-                "messages": [
-                    {"cursor": 1, "from": "clud", "to": "all", "body": "broadcast only"},
-                ],
-                "next_cursor": 1,
-            },
+            parse_json_tree(
+                {
+                    "messages": [
+                        {"cursor": 1, "from": "clud", "to": "all", "body": "broadcast only"},
+                    ],
+                    "next_cursor": 1,
+                }
+            ),
         )
 
     monkeypatch.setattr(bridge, "_api", api)

@@ -57,8 +57,9 @@ pub fn record(site: &str, path: &Path, rule: &str) {
     record_best_effort("delete", site, path, rule);
 }
 
-pub(crate) fn record_outcome(site: &str, path: &Path, outcome: &str) {
-    record_best_effort("outcome", site, path, outcome);
+/// Record how an audited deletion ended, as the outcome's debug text.
+pub(crate) fn record_outcome(site: &str, path: &Path, outcome: &impl std::fmt::Debug) {
+    record_best_effort("outcome", site, path, &format!("{outcome:?}"));
 }
 
 fn record_best_effort(event: &str, site: &str, path: &Path, rule: &str) {

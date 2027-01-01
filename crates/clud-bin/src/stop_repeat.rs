@@ -33,6 +33,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::hook_event::HookEvent;
+
 /// Identical consecutive continuations before the user is told.
 pub const REPEATS: u32 = 2;
 
@@ -115,8 +117,8 @@ pub fn budget_from(value: Option<&str>) -> u32 {
 /// is seen and the single halt decision once the budget is spent. Best
 /// effort: any failure is silent.
 /// `SessionEnd` drops the session's state file.
-pub fn observe(event: &str, stdin: &str) {
-    if event != "Stop" && event != "SessionEnd" {
+pub fn observe(event: &HookEvent, stdin: &str) {
+    if *event != HookEvent::Stop && *event != HookEvent::SessionEnd {
         return;
     }
     let Ok(payload) = serde_json::from_str::<Value>(stdin) else {
@@ -125,7 +127,7 @@ pub fn observe(event: &str, stdin: &str) {
     let Ok(state_dir) = crate::daemon::default_state_dir() else {
         return;
     };
-    if event == "SessionEnd" {
+    if *event == HookEvent::SessionEnd {
         if let Some(session) = session_of(&payload) {
             let _ = std::fs::remove_file(state_path(&state_dir, session));
         }

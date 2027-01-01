@@ -11,7 +11,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from ci.ci_types import JsonValue
+from tests.json_types import JsonValue
 
 TOOL = Path(__file__).resolve().parents[1] / "crates/clud-bin/assets/tools/github/ci_flake_scan.py"
 
@@ -428,3 +428,11 @@ def test_invalid_repo_and_gh_error_return_nonzero(
     )
     assert scanner.main(["--repo", "talos-hq/clud"]) == 1
     assert "502" in capsys.readouterr().err
+
+
+def test_an_unknown_conclusion_is_reprinted_as_github_spelled_it(scanner: ModuleType) -> None:
+    (run,) = scanner.parse_runs('[{"databaseId": 1, "conclusion": "FAILURE"}]')
+    assert run.conclusion.kind is scanner.ConclusionKind.FAILURE
+    (failure,) = scanner.extract_failures(run, {"conclusion": "Brand_New", "jobs": []})
+    assert failure.conclusion.kind is scanner.ConclusionKind.OTHER
+    assert failure.conclusion.text == "brand_new"

@@ -19,12 +19,13 @@ import re
 import shlex
 import shutil
 
-from clud.backend_protocol import Backend, WirePayload
+from clud._mcp_wire import ToolErrorWire
+from clud.backend_protocol import Backend
 
 #: Claude Code rejects a ``/goal`` condition longer than this (#2372, #2522).
 GOAL_CONDITION_LIMIT = 4000
 
-BACKENDS = tuple(backend.value for backend in Backend)
+BACKENDS = tuple(backend.to_wire() for backend in Backend)
 
 #: Model families whose dotted or spaced spellings the harness rejects.
 _FAMILY_TYPO = re.compile(
@@ -50,28 +51,15 @@ class ToolError(Exception):
         self.fix = fix
         self.candidates = list(candidates or [])
 
-    def payload(self) -> WirePayload:
-        return WirePayload(
-            {
-                "ok": False,
-                "code": self.code,
-                "message": self.message,
-                "fix": self.fix,
-                "candidates": self.candidates,
-                "error": self.message,
-            }
-        )
-
-
-def check_backend(backend: str, tool: str) -> ToolError | None:
-    if backend in BACKENDS:
-        return None
-    return ToolError(
-        "invalid_backend",
-        f"unknown backend '{backend}' (expected claude, codex, or antigravity)",
-        f'Call {tool} again with backend="claude", backend="codex", or backend="antigravity".',
-        list(BACKENDS),
-    )
+    def payload(self) -> ToolErrorWire:
+        return {
+            "ok": False,
+            "code": self.code,
+            "message": self.message,
+            "fix": self.fix,
+            "candidates": self.candidates,
+            "error": self.message,
+        }
 
 
 def check_prompt(prompt: str, tool: str) -> ToolError | None:
@@ -82,6 +70,23 @@ def check_prompt(prompt: str, tool: str) -> ToolError | None:
         "prompt must not be empty: `prompt` is required",
         f'Pass the task text, e.g. {tool}(prompt="Summarize README.md", backend="claude").',
     )
+
+
+def parse_launch_backend(backend: str, prompt: str, tool: str) -> Backend:
+    """The harness a tool call names; raises :class:`ToolError` when the call names none.
+
+    A missing prompt is reported first: it is the more basic mistake.
+    """
+    raise_first(check_prompt(prompt, tool))
+    try:
+        return Backend.from_wire(backend)
+    except ValueError:
+        raise ToolError(
+            "invalid_backend",
+            f"unknown backend '{backend}' (expected claude, codex, or antigravity)",
+            f'Call {tool} again with backend="claude", backend="codex", or backend="antigravity".',
+            list(BACKENDS),
+        ) from None
 
 
 def check_goal_length(prompt: str) -> ToolError | None:
@@ -169,7 +174,7 @@ def check_extra_flags(extra_flags: str) -> ToolError | None:
     return None
 
 
-def check_seconds(name: str, value: object, *, minimum: int, tool: str) -> ToolError | None:
+def check_seconds(name: str, value: int | float, *, minimum: int, tool: str) -> ToolError | None:
     if isinstance(value, int) and not isinstance(value, bool) and value >= minimum:
         return None
     example = 0 if minimum == 0 else 300
@@ -235,23 +240,7 @@ def first_error(*checks: ToolError | None) -> ToolError | None:
     return None
 
 
-# stringly: edge
-def normalize(payload: WirePayload) -> WirePayload:
-    """Give any tool payload the ``{ok, code, message, fix}`` shape."""
-    if "ok" in payload:
-        return WirePayload(payload)
-    if "error" not in payload:
-        return WirePayload({"ok": True, **payload})
-    message = str(payload["error"])
-    return WirePayload(
-        {
-            "ok": False,
-            "code": payload.get("code") or "tool_failed",
-            "message": message,
-            "fix": payload.get("fix")
-            or "Read `message`; if it names a session_id, probe it with session_status "
-            "before retrying instead of relaunching the work.",
-            "candidates": payload.get("candidates", []),
-            **payload,
-        }
-    )
+def raise_first(*checks: ToolError | None) -> None:
+    rejected = first_error(*checks)
+    if rejected is not None:
+        raise rejected

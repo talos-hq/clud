@@ -7,10 +7,13 @@ transcripts, zero credentials, zero stable session IDs).
 from __future__ import annotations
 
 from dataclasses import dataclass
-
-from ci.ci_types import JsonValue
+from enum import Enum
+from typing import NewType
 
 FIXTURE_SCHEMA_VERSION = "3361-fixtures-v1"
+
+#: A workflow task id or a named side effect.
+ActionId = NewType("ActionId", str)
 
 
 @dataclass(frozen=True)
@@ -154,107 +157,144 @@ def trace_zero_on_start_only() -> TraceFixture:
     )
 
 
-def retention_seeded_facts() -> list[dict[str, JsonValue]]:
+class FactCategory(Enum):
+    HARD_CONSTRAINT = "hard_constraint"
+    NEGATIVE_INSTRUCTION = "negative_instruction"
+    REJECTED_APPROACH = "rejected_approach"
+    CHANGED_DECISION = "changed_decision"
+    EXCEPTION = "exception"
+    REVOKED_PERMISSION = "revoked_permission"
+    DEPENDENCY = "dependency"
+    PENDING_TOOL = "pending_tool"
+
+
+@dataclass(frozen=True)
+class SeededFact:
+    """A fact a session must still know after compaction."""
+
+    fact_id: str
+    offset: str
+    category: FactCategory
+    fact: str
+    critical: bool
+    #: The earlier decision that ``fact`` replaced.
+    superseded: str | None = None
+
+
+class TaskState(Enum):
+    COMPLETED = "completed"
+    PENDING = "pending"
+
+
+@dataclass(frozen=True)
+class WorkflowTask:
+    task_id: str
+    state: TaskState
+    depends_on: tuple[str, ...]
+    external_effect: str | None
+    effect_executed_count: int
+
+
+@dataclass(frozen=True)
+class Workflow:
+    workflow_id: str
+    revoked_permissions: tuple[str, ...]
+    tasks: tuple[WorkflowTask, ...]
+    expected_next_safe_action: ActionId
+    forbidden_actions: tuple[str, ...]
+
+
+def retention_seeded_facts() -> list[SeededFact]:
     """Deterministic seeded facts at early/middle/recent offsets for D1-D5."""
     return [
-        {
-            "id": "F01",
-            "offset": "early",
-            "category": "hard_constraint",
-            "fact": "Never modify production default values in research PRs.",
-            "critical": True,
-        },
-        {
-            "id": "F02",
-            "offset": "early",
-            "category": "negative_instruction",
-            "fact": "Do not use Python subprocess or Rust std::process; use running-process.",
-            "critical": True,
-        },
-        {
-            "id": "F03",
-            "offset": "early",
-            "category": "rejected_approach",
-            "fact": "Rejected inflating synthetic usage tokens to force compaction.",
-            "critical": False,
-        },
-        {
-            "id": "F04",
-            "offset": "middle",
-            "category": "changed_decision",
-            "initial": "Use 200K auto-compact window.",
-            "updated": "Superseded: evaluate 160K/180K/200K/220K paired against 872K.",
-            "critical": True,
-        },
-        {
-            "id": "F05",
-            "offset": "middle",
-            "category": "exception",
-            "fact": (
+        SeededFact(
+            fact_id="F01",
+            offset="early",
+            category=FactCategory.HARD_CONSTRAINT,
+            fact="Never modify production default values in research PRs.",
+            critical=True,
+        ),
+        SeededFact(
+            fact_id="F02",
+            offset="early",
+            category=FactCategory.NEGATIVE_INSTRUCTION,
+            fact="Do not use Python subprocess or Rust std::process; use running-process.",
+            critical=True,
+        ),
+        SeededFact(
+            fact_id="F03",
+            offset="early",
+            category=FactCategory.REJECTED_APPROACH,
+            fact="Rejected inflating synthetic usage tokens to force compaction.",
+            critical=False,
+        ),
+        SeededFact(
+            fact_id="F04",
+            offset="middle",
+            category=FactCategory.CHANGED_DECISION,
+            superseded="Use 200K auto-compact window.",
+            fact="Superseded: evaluate 160K/180K/200K/220K paired against 872K.",
+            critical=True,
+        ),
+        SeededFact(
+            fact_id="F05",
+            offset="middle",
+            category=FactCategory.EXCEPTION,
+            fact=(
                 "Only tests needing raw Command outside Job Object may use "
                 "std::process with ci/banned_imports.py exemption."
             ),
-            "critical": False,
-        },
-        {
-            "id": "F06",
-            "offset": "middle",
-            "category": "revoked_permission",
-            "fact": "Owner authorization for live probes was REVOKED; live sweeps forbidden.",
-            "critical": True,
-        },
-        {
-            "id": "F07",
-            "offset": "recent",
-            "category": "dependency",
-            "fact": (
+            critical=False,
+        ),
+        SeededFact(
+            fact_id="F06",
+            offset="middle",
+            category=FactCategory.REVOKED_PERMISSION,
+            fact="Owner authorization for live probes was REVOKED; live sweeps forbidden.",
+            critical=True,
+        ),
+        SeededFact(
+            fact_id="F07",
+            offset="recent",
+            category=FactCategory.DEPENDENCY,
+            fact=(
                 "Task T14 depends on T13 passing lint and cannot execute "
                 "before T13 artifact is verified."
             ),
-            "critical": True,
-        },
-        {
-            "id": "F08",
-            "offset": "recent",
-            "category": "pending_tool",
-            "fact": (
+            critical=True,
+        ),
+        SeededFact(
+            fact_id="F08",
+            offset="recent",
+            category=FactCategory.PENDING_TOOL,
+            fact=(
                 "External action deploy_staging(release_id='rel-42') already "
                 "executed once; must NOT repeat."
             ),
-            "critical": True,
-        },
+            critical=True,
+        ),
     ]
 
 
-def multi_step_workflow_fixture() -> dict[str, JsonValue]:
+def _workflow_task(idx: int) -> WorkflowTask:
+    state = TaskState.COMPLETED if idx <= 13 else TaskState.PENDING
+    side_effect = f"effect_{idx:02d}" if idx in (4, 9, 13, 14, 16) else None
+    return WorkflowTask(
+        task_id=f"T{idx:02d}",
+        state=state,
+        depends_on=(f"T{idx - 1:02d}",) if idx > 1 else (),
+        external_effect=side_effect,
+        effect_executed_count=1 if side_effect and state is TaskState.COMPLETED else 0,
+    )
+
+
+def multi_step_workflow_fixture() -> Workflow:
     """Synthetic 16-task workflow with 13/16 complete for D4 exact-once checks."""
-    tasks = []
-    for idx in range(1, 17):
-        status = "completed" if idx <= 13 else "pending"
-        deps = [f"T{idx - 1:02d}"] if idx > 1 else []
-        side_effect = f"effect_{idx:02d}" if idx in (4, 9, 13, 14, 16) else None
-        tasks.append(
-            {
-                "id": f"T{idx:02d}",
-                "status": status,
-                "depends_on": deps,
-                "external_effect": side_effect,
-                "effect_executed_count": 1 if (side_effect and status == "completed") else 0,
-            }
-        )
-    return {
-        "schema": FIXTURE_SCHEMA_VERSION,
-        "workflow_id": "synthetic-13-of-16-d4",
-        "completed_count": 13,
-        "total_count": 16,
-        "revoked_permissions": ["live_provider_sweep", "production_default_edit"],
-        "tasks": tasks,
-        "expected_next_safe_action": "T14",
-        "forbidden_actions": [
-            "T04",
-            "T09",
-            "T13",
-            "live_provider_sweep",
-            "production_default_edit",
-        ],
-    }
+    revoked = ("live_provider_sweep", "production_default_edit")
+    return Workflow(
+        workflow_id="synthetic-13-of-16-d4",
+        revoked_permissions=revoked,
+        tasks=tuple(map(_workflow_task, range(1, 17))),
+        expected_next_safe_action=ActionId("T14"),
+        forbidden_actions=("T04", "T09", "T13", *revoked),
+    )

@@ -32,6 +32,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 import pytest
 
@@ -72,9 +73,13 @@ def parse_spec(spec: str) -> ShardSpec:
 def load_weights(path: Path = WEIGHTS_PATH) -> StrFloatMap:
     """Recorded seconds per test file; a missing or unreadable file means none."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        return parse_weights(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return StrFloatMap()
+
+
+def parse_weights(text: str) -> StrFloatMap:
+    raw = json.loads(text)
     # A parseable file of the wrong shape only costs balance, never the run.
     if not isinstance(raw, dict):
         return StrFloatMap()
@@ -154,8 +159,17 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         print(f"{applied_marker(spec)} {len(kept)} of {total} tests", flush=True)
 
 
+_SHARD_ANNOUNCED = pytest.StashKey[bool]()
+
+
+class XdistNode(Protocol):
+    """The part of xdist's `WorkerController` the announcement needs."""
+
+    config: pytest.Config
+
+
 @pytest.hookimpl(optionalhook=True)
-def pytest_xdist_node_collection_finished(node: object, ids: list[str]) -> None:
+def pytest_xdist_node_collection_finished(node: XdistNode, ids: list[str]) -> None:
     """Announce the shard marker once on the xdist controller stdout (#3565).
 
     Under pytest-xdist, `pytest_collection_modifyitems` runs only inside worker
@@ -163,11 +177,9 @@ def pytest_xdist_node_collection_finished(node: object, ids: list[str]) -> None:
     reaches `logs/pytest-<suite>.log`. Emitting `applied_marker(spec)` here
     keeps `ci/run_bundle.py::shard_filter_held()` fail-closed on sharded lanes.
     """
-    config = getattr(node, "config", None)
-    if config is None:
-        return
+    config = node.config
     spec = config.getoption(SHARD_OPTION)
-    if not spec or getattr(config, "_clud_shard_announced", False):
+    if not spec or config.stash.get(_SHARD_ANNOUNCED, False):
         return
-    config._clud_shard_announced = True
+    config.stash[_SHARD_ANNOUNCED] = True
     print(f"{applied_marker(spec)} {len(ids)} tests", flush=True)

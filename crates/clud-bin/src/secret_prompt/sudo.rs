@@ -375,7 +375,7 @@ fn open_message(
         host_name()
     };
     super::session::Open {
-        kind: "elevation",
+        kind: super::session::OpenKind::Elevation,
         title: Some("Authentication Required".into()),
         command: Some(kernal_api::arguments::join_posix(&options.command)),
         host: Some(host),
@@ -1212,7 +1212,10 @@ mod tests {
         .unwrap();
         let facts = super::super::sudo_grant::Facts::default();
         let open = open_message(&options, Some("root"), &facts);
-        assert_eq!(open.kind, "elevation");
+        assert_eq!(
+            open.kind,
+            crate::secret_prompt::session::OpenKind::Elevation
+        );
         assert_eq!(open.command.as_deref(), Some("apt-get install"));
         assert_eq!(open.reason.as_deref(), Some("Install foo"));
         assert_eq!(open.account.as_deref(), Some("root"));

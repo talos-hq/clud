@@ -500,20 +500,29 @@ fn commit_with_clock(
     if now().duration_since(prepared.preview.created) > APPROVAL_LIFETIME {
         return Err(Failure::Changed);
     }
-    append_audit(parent, &prepared.preview, "approved")?;
+    append_audit(parent, &prepared.preview, AuditOutcome::Approved)?;
     if super::write_settings(&prepared.snapshot.target, &prepared.updated).is_err() {
-        let _ = append_audit(parent, &prepared.preview, "write_failed");
+        let _ = append_audit(parent, &prepared.preview, AuditOutcome::WriteFailed);
         return Err(Failure::Storage(
             "Could not replace the approved settings document".into(),
         ));
     }
-    if append_audit(parent, &prepared.preview, "saved").is_err() {
+    if append_audit(parent, &prepared.preview, AuditOutcome::Saved).is_err() {
         eprintln!("[clud settings] Settings saved, but the completion audit could not be written");
     }
     Ok(prepared.snapshot.target)
 }
 
-fn append_audit(parent: &Path, preview: &Preview, outcome: &str) -> Result<(), Failure> {
+/// Where an approved change stands, as written to `settings-audit.jsonl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AuditOutcome {
+    Approved,
+    WriteFailed,
+    Saved,
+}
+
+fn append_audit(parent: &Path, preview: &Preview, outcome: AuditOutcome) -> Result<(), Failure> {
     let path = parent.join("settings-audit.jsonl");
     if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err(Failure::Refused(

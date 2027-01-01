@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 from installer import verify_site
@@ -36,7 +37,14 @@ INSTALL_FILES = (
 )
 MODEL_FILE = PageFile("models/manifest.json", "models.json")
 CODEX_MODEL_RE = re.compile(r"gpt-[1-9][0-9]*(?:\.[0-9]+)?-(?:astra|sol|luna|terra)")
-VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+class CodexEffort(Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    XHIGH = "xhigh"
+    MAX = "max"
 
 
 def _fetch_url(url: str, dest: Path, *, retries: int = 3, retry_delay: float = 5.0) -> bool:
@@ -96,15 +104,39 @@ def _verify_install_sh() -> None:
         sys.exit("::error::Public install.sh differs from installer/install.sh")
 
 
-def _verify_model_manifest() -> None:
-    models = json.loads(Path("models.json").read_text(encoding="utf-8"))
+class ModelManifestError(ValueError):
+    """The published model manifest decoded to unexpected defaults."""
+
+
+@dataclass(frozen=True)
+class CodexDefaults:
+    model: str
+    effort: CodexEffort
+
+
+def parse_model_manifest(raw: str) -> CodexDefaults:
+    """Decode the published Codex defaults, naming the first unexpected value."""
+    models = json.loads(raw)
     if models.get("schema_version") != 1:
-        sys.exit(f"::error::Unexpected models schema_version: {models.get('schema_version')!r}")
+        raise ModelManifestError(
+            f"Unexpected models schema_version: {models.get('schema_version')!r}"
+        )
     codex = models["defaults"]["codex"]
-    if not CODEX_MODEL_RE.fullmatch(str(codex.get("model", ""))):
-        sys.exit(f"::error::Unexpected codex default model: {codex.get('model')!r}")
-    if codex.get("effort") not in VALID_EFFORTS:
-        sys.exit(f"::error::Unexpected codex default effort: {codex.get('effort')!r}")
+    model = str(codex.get("model", ""))
+    if not CODEX_MODEL_RE.fullmatch(model):
+        raise ModelManifestError(f"Unexpected codex default model: {codex.get('model')!r}")
+    raw_effort = codex.get("effort")
+    effort = next((known for known in CodexEffort if known.value == raw_effort), None)
+    if effort is None:
+        raise ModelManifestError(f"Unexpected codex default effort: {raw_effort!r}")
+    return CodexDefaults(model=model, effort=effort)
+
+
+def _verify_model_manifest() -> None:
+    try:
+        parse_model_manifest(Path("models.json").read_text(encoding="utf-8"))
+    except ModelManifestError as error:
+        sys.exit(f"::error::{error}")
 
 
 def main(argv: list[str] | None = None) -> int:

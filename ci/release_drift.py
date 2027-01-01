@@ -13,18 +13,43 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from http import HTTPMethod
 from pathlib import Path
+from typing import Literal, TypedDict
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import tomllib
 
+from ci.release_wire import parse_required_int, parse_str
+
 DRIFT_LABEL = "release-drift"
 ISSUE_TITLE = "Release drift: Cargo.toml on main is ahead of latest published stable release"
 DEFAULT_GRACE_HOURS = 4.0
+
+
+class LabelBody(TypedDict):
+    name: str
+    color: str
+    description: str
+
+
+class CommentBody(TypedDict):
+    body: str
+
+
+class IssueBody(TypedDict):
+    title: str
+    labels: list[str]
+    body: str
+
+
+class CloseBody(TypedDict):
+    state: Literal["closed"]
 
 
 @dataclass(frozen=True)
@@ -48,9 +73,56 @@ def normalize_version(tag: str | None) -> str | None:
     return stripped[1:] if stripped.startswith("v") else stripped
 
 
+def parse_workspace_version(text: str) -> str:
+    """Read `[workspace.package].version` from Cargo.toml."""
+    return str(tomllib.loads(text)["workspace"]["package"]["version"]).strip()
+
+
+def parse_commit_date(raw: bytes) -> str:
+    """Date text of the first listed commit, or empty when none is reported."""
+    commits: object = json.loads(raw)
+    first = commits[0] if isinstance(commits, list) and commits else None
+    commit = first.get("commit") if isinstance(first, Mapping) else None
+    if not isinstance(commit, Mapping):
+        return ""
+    for role in ("committer", "author"):
+        person = commit.get(role)
+        if isinstance(person, Mapping) and (date := parse_str(person.get("date"))):
+            return date
+    return ""
+
+
+def parse_stable_tag(raw: bytes) -> str | None:
+    """Tag of a published stable release; drafts and prereleases have none."""
+    release: object = json.loads(raw)
+    if not isinstance(release, Mapping):
+        raise ValueError("latest release must be a mapping")
+    if release.get("draft") or release.get("prerelease"):
+        return None
+    return parse_str(release.get("tag_name")) or None
+
+
+def parse_issue_number(raw: object) -> int:
+    """Number of one issue object."""
+    number = raw.get("number") if isinstance(raw, Mapping) else None
+    return parse_required_int(number, "issue number")
+
+
+def parse_created_issue(raw: bytes) -> int:
+    """Number of a newly created issue response."""
+    return parse_issue_number(json.loads(raw))
+
+
+def parse_open_issues(raw: bytes) -> list[int]:
+    """Issue numbers in a listing; GitHub also lists pull requests there."""
+    rows: object = json.loads(raw)
+    if not isinstance(rows, list):
+        raise ValueError("issue listing must be a list")
+    return [parse_issue_number(row) for row in rows if "pull_request" not in row]
+
+
 def read_main_version(cargo_toml: Path) -> str:
-    data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
-    return str(data["workspace"]["package"]["version"]).strip()
+    return parse_workspace_version(cargo_toml.read_text(encoding="utf-8"))
 
 
 def version_bump_timestamp(sha: str) -> datetime | None:
@@ -61,16 +133,9 @@ def version_bump_timestamp(sha: str) -> datetime | None:
         else urlencode({"path": "Cargo.toml", "per_page": 1})
     )
     try:
-        commits = api(f"commits?{query}")
+        raw = parse_commit_date(api(f"commits?{query}"))
     except HTTPError:
         return None
-    if not commits:
-        return None
-    raw = (
-        commits[0].get("commit", {}).get("committer", {}).get("date")
-        or commits[0].get("commit", {}).get("author", {}).get("date")
-        or ""
-    )
     if not raw:
         return None
     try:
@@ -80,8 +145,13 @@ def version_bump_timestamp(sha: str) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def api(path: str, *, method: str = "GET", body: dict | None = None):
-    """Call the GitHub REST API for the current repository."""
+def api(
+    path: str,
+    *,
+    method: HTTPMethod = HTTPMethod.GET,
+    body: LabelBody | CommentBody | IssueBody | CloseBody | None = None,
+) -> bytes:
+    """Call the GitHub REST API for the current repository and return its body."""
     repo = os.environ["GITHUB_REPOSITORY"]
     request = Request(
         f"https://api.github.com/repos/{repo}/{path}",
@@ -96,21 +166,17 @@ def api(path: str, *, method: str = "GET", body: dict | None = None):
         },
     )
     with urlopen(request, timeout=60) as response:
-        payload = response.read()
-        return json.loads(payload) if payload else {}
+        return response.read()
 
 
-def fetch_latest_stable_release() -> dict | None:
-    """Return GitHub's latest published non-prerelease release, or None on 404."""
+def fetch_latest_stable_tag() -> str | None:
+    """Return the tag of GitHub's latest stable release, or None without one."""
     try:
-        release = api("releases/latest")
+        return parse_stable_tag(api("releases/latest"))
     except HTTPError as exc:
         if exc.code == 404:
             return None
         raise
-    if release.get("draft") or release.get("prerelease"):
-        return None
-    return release
 
 
 def evaluate_drift(
@@ -195,7 +261,7 @@ def _ensure_label() -> None:
     try:
         api(
             "labels",
-            method="POST",
+            method=HTTPMethod.POST,
             body={
                 "name": DRIFT_LABEL,
                 "color": "D93F0B",
@@ -207,10 +273,9 @@ def _ensure_label() -> None:
             raise
 
 
-def _open_drift_issues() -> list[dict]:
+def _open_drift_issues() -> list[int]:
     query = urlencode({"labels": DRIFT_LABEL, "state": "open", "per_page": 10})
-    rows = api(f"issues?{query}")
-    return [row for row in rows if "pull_request" not in row]
+    return parse_open_issues(api(f"issues?{query}"))
 
 
 def reconcile(
@@ -224,11 +289,9 @@ def reconcile(
     run_url: str = "",
 ) -> DriftReport:
     """Evaluate drift against GitHub Releases and reconcile the single alarm issue."""
-    latest = fetch_latest_stable_release()
-    latest_tag = str(latest["tag_name"]) if latest and latest.get("tag_name") else None
     report = evaluate_drift(
         main_version=main_version,
-        latest_release_tag=latest_tag,
+        latest_release_tag=fetch_latest_stable_tag(),
         bump_timestamp=bump_timestamp,
         now=now,
         grace_hours=grace_hours,
@@ -237,11 +300,10 @@ def reconcile(
 
     open_issues = _open_drift_issues()
     if not report.drifted:
-        for issue in open_issues:
-            number = issue["number"]
+        for number in open_issues:
             api(
                 f"issues/{number}/comments",
-                method="POST",
+                method=HTTPMethod.POST,
                 body={
                     "body": (
                         f"Resolved on `{sha}`: `main` (`{report.main_version}`) now matches "
@@ -249,7 +311,7 @@ def reconcile(
                     )
                 },
             )
-            api(f"issues/{number}", method="PATCH", body={"state": "closed"})
+            api(f"issues/{number}", method=HTTPMethod.PATCH, body={"state": "closed"})
         return report
 
     if not report.alarm_due:
@@ -258,18 +320,20 @@ def reconcile(
 
     body = _format_issue_body(report, repo=repo, sha=sha, run_url=run_url)
     if open_issues:
-        number = open_issues[0]["number"]
-        api(f"issues/{number}/comments", method="POST", body={"body": body})
+        number = open_issues[0]
+        api(f"issues/{number}/comments", method=HTTPMethod.POST, body={"body": body})
         print(f"::warning::Updated release-drift issue #{number}: {report.summary}", flush=True)
     else:
         _ensure_label()
-        created = api(
-            "issues",
-            method="POST",
-            body={"title": ISSUE_TITLE, "labels": [DRIFT_LABEL], "body": body},
+        created = parse_created_issue(
+            api(
+                "issues",
+                method=HTTPMethod.POST,
+                body={"title": ISSUE_TITLE, "labels": [DRIFT_LABEL], "body": body},
+            )
         )
         print(
-            f"::warning::Opened release-drift issue #{created['number']}: {report.summary}",
+            f"::warning::Opened release-drift issue #{created}: {report.summary}",
             flush=True,
         )
     return report

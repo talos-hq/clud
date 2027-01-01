@@ -33,7 +33,7 @@ fn evaluate(command: &str, cwd: &str, repo_root: Option<&str>) -> CommandEvaluat
     evaluate_with(command, cwd, repo_root, None)
 }
 
-fn captured(command: &str) -> Vec<(&'static str, PathBuf)> {
+fn captured(command: &str) -> Vec<(GitPathCaptureKind, PathBuf)> {
     let evaluation = evaluate(command, "/w", None);
     assert!(
         evaluation.reason.is_none(),
@@ -47,12 +47,12 @@ fn captured(command: &str) -> Vec<(&'static str, PathBuf)> {
         .collect()
 }
 
-fn worktree(path: &str) -> (&'static str, PathBuf) {
-    (GIT_WORKTREE_ADD_CAPTURE_KIND, PathBuf::from(path))
+fn worktree(path: &str) -> (GitPathCaptureKind, PathBuf) {
+    (GitPathCaptureKind::WorktreeAdd, PathBuf::from(path))
 }
 
-fn clone(path: &str) -> (&'static str, PathBuf) {
-    (GIT_CLONE_CAPTURE_KIND, PathBuf::from(path))
+fn clone(path: &str) -> (GitPathCaptureKind, PathBuf) {
+    (GitPathCaptureKind::Clone, PathBuf::from(path))
 }
 
 #[test]

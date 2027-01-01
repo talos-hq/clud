@@ -62,7 +62,11 @@ def snap(watcher, head="aaa111", base="main", mergeable="MERGEABLE", merge_state
 def gate(watcher, checks=(), *, head="aaa111", runs=None, check_runs=None):
     head_checks = None
     if runs is not None or check_runs is not None:
-        head_checks = watcher.HeadChecks(list(check_runs or []), list(runs or []), [])
+        head_checks = watcher.HeadChecks(
+            watcher.parse_checks(list(check_runs or [])),
+            watcher.parse_workflow_runs(list(runs or [])),
+            [],
+        )
     return watcher.GateSnapshot(
         pr=snap(watcher, head=head),
         checks=list(checks),
@@ -345,7 +349,9 @@ def test_active_workflow_run_blocks_empty_after_grace_until_checks_register(
         monkeypatch.setattr(
             watcher,
             "fetch_head_workflow_runs",
-            lambda _repo, _sha: [active_run] if env["clock"].now - 1000.0 < 120 else [],
+            lambda _repo, _sha: (
+                watcher.parse_workflow_runs([active_run]) if env["clock"].now - 1000.0 < 120 else []
+            ),
         )
 
     def gates(_n):
@@ -381,7 +387,8 @@ def test_active_workflow_run_finishing_with_no_checks_eventually_exits_no_checks
     def fake_runs(_repo, _sha):
         elapsed = env["clock"].now - 1000.0
         status = "in_progress" if elapsed < 100 else "completed"
-        return [{"id": 702, "head_sha": "aaa111", "event": "pull_request", "status": status}]
+        run = {"id": 702, "head_sha": "aaa111", "event": "pull_request", "status": status}
+        return watcher.parse_workflow_runs([run])
 
     monkeypatch.setattr(watcher, "fetch_head_workflow_runs", fake_runs)
     env["set_gates"](lambda _n: gate(watcher))

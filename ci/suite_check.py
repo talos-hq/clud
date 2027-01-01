@@ -16,8 +16,10 @@ import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NewType
 
 from ci.run_bundle import parse_shard
+from ci.run_tests_plan import TestSuite, parse_test_suite
 
 LIBTEST_RESULT_RE = re.compile(
     r"test result:\s*\w+\.\s*"
@@ -27,9 +29,13 @@ LIBTEST_RESULT_RE = re.compile(
 )
 
 
+#: Free text naming the logs a count came from, for messages.
+LogSource = NewType("LogSource", str)
+
+
 @dataclass(frozen=True)
 class SuiteCounts:
-    source: str
+    source: LogSource
     passed: int
     failed: int
     skipped: int
@@ -51,7 +57,7 @@ def parse_cargo_test_log(path: Path) -> SuiteCounts:
     passed = sum(int(m.group("passed")) for m in matches)
     failed = sum(int(m.group("failed")) for m in matches)
     ignored = sum(int(m.group("ignored")) for m in matches)
-    return SuiteCounts(source=str(path), passed=passed, failed=failed, skipped=ignored)
+    return SuiteCounts(source=LogSource(str(path)), passed=passed, failed=failed, skipped=ignored)
 
 
 def _int_attr(elem: ET.Element, name: str) -> int:
@@ -93,7 +99,7 @@ def parse_pytest_junit(path: Path) -> SuiteCounts:
         raise ValueError(
             f"{path}: malformed JUnit totals (tests={tests}, failed={failed}, skipped={skipped})"
         )
-    return SuiteCounts(source=str(path), passed=passed, failed=failed, skipped=skipped)
+    return SuiteCounts(source=LogSource(str(path)), passed=passed, failed=failed, skipped=skipped)
 
 
 def parse_rust_logs(logs_dir: Path) -> SuiteCounts:
@@ -127,7 +133,7 @@ def parse_rust_logs(logs_dir: Path) -> SuiteCounts:
             f"{len(candidates)} Rust log(s)"
         )
     return SuiteCounts(
-        source=f"{logs_dir}/rust-*.log ({matched_files} file(s))",
+        source=LogSource(f"{logs_dir}/rust-*.log ({matched_files} file(s))"),
         passed=passed,
         failed=failed,
         skipped=ignored,
@@ -137,9 +143,10 @@ def parse_rust_logs(logs_dir: Path) -> SuiteCounts:
 def check_suite(suite: str, shard_name: str, logs_dir: Path) -> list[str]:
     """Return a list of violation messages; empty list means the suite passed."""
     shard = parse_shard(shard_name)
+    is_unit = parse_test_suite(suite) is TestSuite.UNIT
     violations: list[str] = []
 
-    if suite == "unit" and shard.rust:
+    if is_unit and shard.rust:
         try:
             counts = parse_rust_logs(logs_dir)
         except ValueError as exc:
@@ -157,7 +164,7 @@ def check_suite(suite: str, shard_name: str, logs_dir: Path) -> list[str]:
                     f"({counts.skipped} ignored) in {counts.source}"
                 )
 
-    if suite != "unit" or shard.python:
+    if not is_unit or shard.python:
         junit_path = logs_dir / f"pytest-{suite}.xml"
         try:
             counts = parse_pytest_junit(junit_path)

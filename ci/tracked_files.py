@@ -15,6 +15,7 @@ a test that further edits an already-modified file is still caught.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -65,6 +66,10 @@ def _digest(path: Path) -> str | None:
         return None
 
 
+# Porcelain XY codes of an entry that also names its source path.
+_MOVED = re.compile("[RC]")
+
+
 def snapshot(root: Path) -> Snapshot | None:
     """Status and content hash of each dirty tracked file under `root`.
 
@@ -83,7 +88,7 @@ def snapshot(root: Path) -> Snapshot | None:
         if len(entry) < 4:
             continue
         status, path = entry[:2], entry[3:]
-        if "R" in status or "C" in status:
+        if _MOVED.search(status):
             index += 1  # the rename/copy source follows as its own entry
         result[path] = FileState(xy=status, digest=_digest(root / path))
     return result

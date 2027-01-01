@@ -83,9 +83,12 @@ def basedpyright_threads(cpu_count: int | None = None) -> int:
     return max(1, min(cores, 8))
 
 
+def parse_linter(text: str) -> str:
+    return str(tomllib.loads(text).get("linter", ""))
+
+
 def _ci_lint_pin() -> str:
-    data = tomllib.loads((ROOT / "ci.toml").read_text(encoding="utf-8"))
-    linter = str(data.get("linter", ""))
+    linter = parse_linter((ROOT / "ci.toml").read_text(encoding="utf-8"))
     match = re.fullmatch(r"(?:forge-ci|zackees)/ci\.yml@[0-9a-f]{40}", linter)
     if match is None:
         raise RuntimeError(f"ci.toml linter pin must be forge-ci/ci.yml@<sha>, got {linter!r}")

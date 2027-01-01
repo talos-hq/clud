@@ -7,6 +7,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::backend::ProviderName;
 use crate::file_lock::FileExt;
 use kernal_api::hash::Sha256Hasher as Sha256;
 use serde::{Deserialize, Serialize};
@@ -116,7 +117,7 @@ pub(super) fn update(
     state_path: &Path,
     launch_nonce: &str,
     transcript: &Path,
-    provider: &str,
+    provider: &ProviderName,
     fallback_model: &str,
     now_ms: u64,
 ) -> Option<StatusUsage> {
@@ -253,7 +254,7 @@ fn scan_file(
     path: &Path,
     ledger: &mut Ledger,
     remaining: &mut u64,
-    provider: &str,
+    provider: &ProviderName,
     fallback_model: &str,
 ) -> io::Result<bool> {
     let mut file = File::open(path)?;
@@ -321,7 +322,7 @@ fn record_usage(
     ledger: &mut Ledger,
     source: &str,
     allow_revision: bool,
-    provider: &str,
+    provider: &ProviderName,
     fallback_model: &str,
 ) {
     let Some(message) = record.get("message") else {
@@ -389,7 +390,7 @@ fn record_usage(
         .take(96)
         .collect();
     let totals = ledger.usage.get_or_insert_with(|| StatusUsage {
-        provider: provider.to_string(),
+        provider: provider.clone(),
         model: model.clone(),
         request_count: 0,
         cached_input_tokens: 0,

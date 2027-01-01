@@ -425,7 +425,7 @@ pub(super) fn attach_to_session(
         match message {
             WorkerServerMessage::Attached { .. } => break (writer, reader),
             WorkerServerMessage::Error { message }
-                if message == "session already has an attached client"
+                if message == super::worker_shared::ALREADY_ATTACHED
                     && !retry_window.remaining().is_zero() =>
             {
                 thread::sleep(Duration::from_millis(100).min(retry_window.remaining()));

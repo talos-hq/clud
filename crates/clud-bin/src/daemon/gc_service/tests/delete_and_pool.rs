@@ -23,7 +23,7 @@ fn delete_by_id_removes_only_the_targeted_row() {
         call(
             &tx,
             GcOp::Insert {
-                kind: "cache".to_string(),
+                kind: "cache".into(),
                 path: p.clone(),
                 repo_root: None,
                 branch: None,
@@ -101,7 +101,7 @@ fn dispatch_purge_entries_returns_purge_started_with_counts() {
     let candidates = vec![
         TrackedEntry {
             id: 1,
-            kind: "cache".to_string(),
+            kind: "cache".into(),
             path: path_a.to_string_lossy().to_string(),
             repo_root: None,
             branch: None,
@@ -110,7 +110,7 @@ fn dispatch_purge_entries_returns_purge_started_with_counts() {
         },
         TrackedEntry {
             id: 2,
-            kind: "cache".to_string(),
+            kind: "cache".into(),
             path: path_b.to_string_lossy().to_string(),
             repo_root: None,
             branch: None,
@@ -120,7 +120,7 @@ fn dispatch_purge_entries_returns_purge_started_with_counts() {
         // path_keep is "live" via the live-cwd filter below.
         TrackedEntry {
             id: 3,
-            kind: "cache".to_string(),
+            kind: "cache".into(),
             path: path_keep.to_string_lossy().to_string(),
             repo_root: None,
             branch: None,

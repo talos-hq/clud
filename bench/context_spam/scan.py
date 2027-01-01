@@ -72,14 +72,6 @@ def normalize(line: str) -> str:
     return re.sub(r"\s+", " ", line)[:160]
 
 
-def result_text(content: object) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(c.get("text", "") for c in content if isinstance(c, dict))
-    return ""
-
-
 SINCE: float = 0.0  # set from --since: skip transcripts last written before it
 
 
@@ -91,21 +83,63 @@ def transcripts(paths: list[str]) -> Iterator[Path]:
                 yield found
 
 
-def content_blocks(path: Path) -> Iterator[dict]:
+@dataclass(frozen=True)
+class BashUse:
+    call_id: str
+    command: str
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    call_id: str
+    text: str
+
+
+def parse_result_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts = (c.get("text", "") for c in content if isinstance(c, dict))
+        return "\n".join(text for text in texts if isinstance(text, str))
+    return ""
+
+
+def parse_block(block: object) -> BashUse | ToolResult | None:
+    """A Bash call or a tool result; every other content block is ignored."""
+    if not isinstance(block, dict):
+        return None
+    if block.get("type") == "tool_use" and block.get("name") == "Bash":
+        tool_input, call_id = block.get("input"), block.get("id", "")
+        command = tool_input.get("command", "") if isinstance(tool_input, dict) else ""
+        if isinstance(command, str) and isinstance(call_id, str):
+            return BashUse(call_id=call_id, command=command)
+    elif block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str):
+        return ToolResult(
+            call_id=block["tool_use_id"], text=parse_result_text(block.get("content"))
+        )
+    return None
+
+
+def parse_event(raw: str) -> list[BashUse | ToolResult]:
+    """The Bash calls and tool results in one transcript line."""
+    try:
+        event = json.loads(raw)
+    except ValueError:
+        return []
+    message = event.get("message") if isinstance(event, dict) else None
+    blocks = message.get("content") if isinstance(message, dict) else None
+    parsed = map(parse_block, blocks if isinstance(blocks, list) else [])
+    return [block for block in parsed if block is not None]
+
+
+def content_blocks(path: Path) -> Iterator[BashUse | ToolResult]:
     try:
         lines = path.open(encoding="utf-8", errors="replace")
     except OSError:
         return
     with lines:
         for raw in lines:
-            try:
-                event = json.loads(raw)
-            except ValueError:
-                continue
-            content = (event.get("message") or {}) if isinstance(event, dict) else {}
-            blocks = content.get("content") if isinstance(content, dict) else None
-            if isinstance(blocks, list):
-                yield from (b for b in blocks if isinstance(b, dict))
+            yield from parse_event(raw)
 
 
 @dataclass(frozen=True)
@@ -138,17 +172,14 @@ def bash_calls(path: Path) -> Iterator[BashCall]:
     """Yield `BashCall` records for each classified Bash call."""
     pending: dict[str, PendingCall] = {}
     for block in content_blocks(path):
-        if block.get("type") == "tool_use" and block.get("name") == "Bash":
-            command = (block.get("input") or {}).get("command", "")
-            name = family(command)
+        if isinstance(block, BashUse):
+            name = family(block.command)
             if name:
-                pending[block.get("id", "")] = PendingCall(family=name, command=command)
-        elif block.get("type") == "tool_result" and block.get("tool_use_id") in pending:
-            call = pending.pop(block["tool_use_id"])
+                pending[block.call_id] = PendingCall(family=name, command=block.command)
+        elif block.call_id in pending:
+            call = pending.pop(block.call_id)
             yield BashCall(
-                family=call.family,
-                command=call.command,
-                output=ANSI.sub("", result_text(block.get("content"))),
+                family=call.family, command=call.command, output=ANSI.sub("", block.text)
             )
 
 

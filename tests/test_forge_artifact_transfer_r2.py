@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from ci.ci_types import JsonValue
+from tests.json_types import JsonValue
 from tests.test_forge_artifact_transfer import MOD
 
 

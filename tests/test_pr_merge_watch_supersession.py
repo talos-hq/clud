@@ -511,7 +511,8 @@ def test_required_check_skipped_by_a_run_that_succeeded_is_green(watcher) -> Non
     assert verdict.state is watcher.VerdictState.PASS
     (full,) = by_name(verdict, FULL_CI)
     assert full.required
-    assert full.conclusion == "skipped"
+    assert full.conclusion is watcher.CheckConclusion.SKIPPED
+    assert full.wire_text == "skipped"
     assert verdict.failing == []
 
 
@@ -568,7 +569,10 @@ def test_1449_stale_failed_check_during_rerun_is_pending_not_cancelled(
         check=_ci_ok(108391482097, "failure", "2026-09-26T10:40:00Z"),
     )
     verdict = watcher.judge_check_runs(
-        stale["check_runs"], stale["workflow_runs"], "48e7b20", {"CI OK"}
+        watcher.parse_checks(stale["check_runs"]),
+        watcher.parse_workflow_runs(stale["workflow_runs"]),
+        "48e7b20",
+        {"CI OK"},
     )
     assert verdict.state is watcher.VerdictState.PENDING
     assert verdict.failing == []
@@ -590,7 +594,10 @@ def test_1449_failure_in_the_current_attempt_still_fails(watcher) -> None:
         check=_ci_ok(108391700000, "failure", "2026-09-26T11:20:00Z"),
     )
     verdict = watcher.judge_check_runs(
-        poll["check_runs"], poll["workflow_runs"], "48e7b20", {"CI OK"}
+        watcher.parse_checks(poll["check_runs"]),
+        watcher.parse_workflow_runs(poll["workflow_runs"]),
+        "48e7b20",
+        {"CI OK"},
     )
     assert verdict.state is watcher.VerdictState.FAIL
 
@@ -605,7 +612,10 @@ def test_1449_no_cancel_when_the_run_was_rerun_after_the_verdict(
     )
     failed["workflow_runs"][0]["conclusion"] = "failure"
     verdict = watcher.judge_check_runs(
-        failed["check_runs"], failed["workflow_runs"], "48e7b20", {"CI OK"}
+        watcher.parse_checks(failed["check_runs"]),
+        watcher.parse_workflow_runs(failed["workflow_runs"]),
+        "48e7b20",
+        {"CI OK"},
     )
     assert verdict.state is watcher.VerdictState.FAIL
     rerun = {**failed["workflow_runs"][0], "run_attempt": 2, "status": "queued"}
@@ -641,7 +651,10 @@ def test_2512_fresh_run_and_latest_jobs_before_cancel(
         check=_ci_ok(108391482097, "failure", "2026-09-26T10:40:00Z"),
     )
     verdict = watcher.judge_check_runs(
-        failed["check_runs"], failed["workflow_runs"], "48e7b20", {"CI OK"}
+        watcher.parse_checks(failed["check_runs"]),
+        watcher.parse_workflow_runs(failed["workflow_runs"]),
+        "48e7b20",
+        {"CI OK"},
     )
     assert verdict.state is watcher.VerdictState.FAIL
     run_id = failed["workflow_runs"][0]["id"]
@@ -690,7 +703,10 @@ def test_2512_rerun_during_diagnosis_is_rechecked(watcher, tmp_path, monkeypatch
         check=_ci_ok(108391482097, "failure", "2026-09-26T10:40:00Z"),
     )
     verdict = watcher.judge_check_runs(
-        failed["check_runs"], failed["workflow_runs"], "48e7b20", {"CI OK"}
+        watcher.parse_checks(failed["check_runs"]),
+        watcher.parse_workflow_runs(failed["workflow_runs"]),
+        "48e7b20",
+        {"CI OK"},
     )
     run = {"run_attempt": 1, "status": "completed"}
     monkeypatch.setattr(watcher, "gh_json", lambda *a: dict(run))
@@ -723,7 +739,10 @@ def test_2512_broker_stale_reads_cannot_authorize_cancel(watcher, monkeypatch, s
         check=_ci_ok(108391482097, "failure", "2026-09-26T10:40:00Z"),
     )
     verdict = watcher.judge_check_runs(
-        failed["check_runs"], failed["workflow_runs"], "48e7b20", {"CI OK"}
+        watcher.parse_checks(failed["check_runs"]),
+        watcher.parse_workflow_runs(failed["workflow_runs"]),
+        "48e7b20",
+        {"CI OK"},
     )
 
     def run(*args):
@@ -870,13 +889,22 @@ def _green_event(state: dict) -> dict:
 def test_coderabbit_status_outcome_reads_the_newest_status(
     watcher, fixture: str, expected: str
 ) -> None:
-    status = watcher.newest_coderabbit_status(CODERABBIT_STATUSES[fixture])
+    status = watcher.newest_coderabbit_status(
+        watcher.parse_commit_statuses(CODERABBIT_STATUSES[fixture])
+    )
     assert status is not None
-    assert watcher.coderabbit_status_outcome(status) == expected
+    note = watcher.coderabbit_status_outcome(status)
+    assert note.outcome is watcher.CodeRabbitOutcome(expected)
+    assert note.text == expected
 
 
 def test_no_coderabbit_status_on_the_head_is_absent(watcher) -> None:
-    assert watcher.newest_coderabbit_status(CODERABBIT_STATUSES["absent"]) is None
+    assert (
+        watcher.newest_coderabbit_status(
+            watcher.parse_commit_statuses(CODERABBIT_STATUSES["absent"])
+        )
+        is None
+    )
 
 
 def test_coderabbit_wait_is_on_by_default(watcher) -> None:

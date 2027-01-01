@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
-from ci.ci_types import JsonValue
+from tests.json_types import JsonValue
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]

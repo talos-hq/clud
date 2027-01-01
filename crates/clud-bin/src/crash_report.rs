@@ -53,9 +53,29 @@ const LAST_SEEN_FILE: &str = "last_seen";
 /// visible in a report rather than failing the build.
 pub const BUILD_TARGET: &str = env!("CLUD_TARGET");
 
-static CURRENT_ROLE: OnceLock<RwLock<String>> = OnceLock::new();
+static CURRENT_ROLE: OnceLock<RwLock<CrashRole>> = OnceLock::new();
 static HOOK_INSTALLED: OnceLock<()> = OnceLock::new();
 static NATIVE_INSTALLED: OnceLock<()> = OnceLock::new();
+
+crate::wire_enum::wire_enum! {
+    /// Which clud process a report came from. `Other` keeps a role read from
+    /// a spool record that a different clud version wrote.
+    pub enum CrashRole {
+        Foreground = "foreground",
+        Daemon = "daemon",
+        Worker = "worker",
+        Unknown = "unknown",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CrashKind {
+    /// The Rust panic hook.
+    Panic,
+    /// A signal or structured exception handler.
+    Native,
+}
 
 /// JSON shape written to `~/.clud/state/crashes/<unix_ms>-<role>-<pid>.json`.
 ///
@@ -74,10 +94,8 @@ struct CrashReport {
     /// such id, which is every non-ELF target today.
     #[serde(skip_serializing_if = "Option::is_none")]
     build_id: Option<&'static str>,
-    role: String,
-    /// `"panic"` (Rust panic hook) or `"native"` (signal / structured
-    /// exception handler).
-    kind: &'static str,
+    role: CrashRole,
+    kind: CrashKind,
     pid: u32,
     cwd: Option<String>,
     args: Vec<String>,
@@ -111,14 +129,14 @@ struct CrashReport {
 /// (`role = "daemon"`), and the worker process entry (`role = "worker"`).
 /// Idempotent: the panic hook itself is installed exactly once per process;
 /// subsequent calls only update the role the hook will tag reports with.
-pub fn install(role: &str) {
+pub fn install(role: &CrashRole) {
     // Resolve the build id while we are still in ordinary startup. The native
     // handler runs in signal context, where the file read this needs is not
     // async-signal-safe; the panic hook is fine either way, but both paths
     // share the report builder so both read the cached value.
     crate::build_id::prime();
 
-    let role = role.to_string();
+    let role = role.clone();
     let lock = CURRENT_ROLE.get_or_init(|| RwLock::new(role.clone()));
     if let Ok(mut current) = lock.write_for(
         Deadline::after(Duration::from_millis(25)),
@@ -161,11 +179,11 @@ pub fn install(role: &str) {
     });
 }
 
-fn current_role() -> String {
+fn current_role() -> CrashRole {
     CURRENT_ROLE
         .get()
         .and_then(RwLock::try_snapshot_in_panic)
-        .unwrap_or_else(|| "unknown".to_string())
+        .unwrap_or(CrashRole::Unknown)
 }
 
 /// Returns `~/.clud/state/crashes/`, creating the directory if missing.
@@ -187,7 +205,7 @@ fn now_unix_ms() -> u128 {
 }
 
 fn write_panic_report(
-    role: &str,
+    role: &CrashRole,
     info: &std::panic::PanicHookInfo<'_>,
 ) -> std::io::Result<PathBuf> {
     let dir = crashes_dir()?;
@@ -209,8 +227,8 @@ fn write_panic_report(
         version: env!("CARGO_PKG_VERSION").to_string(),
         target: BUILD_TARGET,
         build_id: crate::build_id::own_build_id(),
-        role: role.to_string(),
-        kind: "panic",
+        role: role.clone(),
+        kind: CrashKind::Panic,
         pid,
         cwd,
         args,
@@ -249,9 +267,9 @@ pub(crate) fn crash_spool_dir() -> std::io::Result<PathBuf> {
 
 /// The live crash registration. Replaced (new first, then old dropped) when
 /// the role changes, so the record a later crash writes carries the new role.
-static NATIVE_GUARD: Mutex<Option<(String, kernal_api::crash::CrashGuard)>> = Mutex::new(None);
+static NATIVE_GUARD: Mutex<Option<(CrashRole, kernal_api::crash::CrashGuard)>> = Mutex::new(None);
 
-fn crash_metadata(role: &str) -> kernal_api::crash::CrashMetadata {
+fn crash_metadata(role: &CrashRole) -> kernal_api::crash::CrashMetadata {
     kernal_api::crash::CrashMetadata {
         app_class: "cli".to_string(),
         app_name: "clud".to_string(),
@@ -281,7 +299,7 @@ fn crash_metadata(role: &str) -> kernal_api::crash::CrashMetadata {
 /// No clud code runs in the crash context: kernal-api writes one fixed-size
 /// binary record, and [`collect_spooled_crashes`] converts it into the usual
 /// JSON report on the next clud start (docs/DESIGN_DECISIONS.md, DD-240).
-pub fn install_native(role: &str) {
+pub fn install_native(role: &CrashRole) {
     install(role);
     let Ok(mut slot) = NATIVE_GUARD.lock_for(
         Deadline::after(Duration::from_millis(250)),
@@ -314,7 +332,7 @@ pub fn install_native(role: &str) {
         Ok(guard) => {
             // Drop the old registration only after the new one exists, so
             // there is never a window without an armed handler.
-            let old = slot.replace((role.to_string(), guard));
+            let old = slot.replace((role.clone(), guard));
             drop(old);
         }
         Err(err) => {
@@ -383,9 +401,9 @@ pub fn collect_spooled_crashes(spool: &Path, crashes: &Path) -> Vec<PathBuf> {
 fn report_from_record(raw: &kernal_api::crash::spool::RawCrashReport) -> CrashReport {
     let meta = crate::platform::crash_report::decode_fault(raw.fault_code, raw.fault_address);
     let role = if raw.metadata.instance_name.is_empty() {
-        "unknown".to_string()
+        CrashRole::Unknown
     } else {
-        raw.metadata.instance_name.clone()
+        CrashRole::from(raw.metadata.instance_name.clone())
     };
     let version = if raw.metadata.app_version.is_empty() {
         env!("CARGO_PKG_VERSION").to_string()
@@ -397,7 +415,7 @@ fn report_from_record(raw: &kernal_api::crash::spool::RawCrashReport) -> CrashRe
         target: BUILD_TARGET,
         build_id: crate::build_id::own_build_id(),
         role,
-        kind: "native",
+        kind: CrashKind::Native,
         pid: raw.pid,
         cwd: (!raw.metadata.cwd.is_empty()).then(|| raw.metadata.cwd.clone()),
         // Captured by kernal-api at install time (record format v3); older
@@ -1024,12 +1042,12 @@ mod tests {
     /// one most likely to need symbolicating.
     #[test]
     fn both_report_kinds_record_the_target() {
-        for kind in ["panic", "native"] {
+        for kind in [CrashKind::Panic, CrashKind::Native] {
             let report = CrashReport {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 target: BUILD_TARGET,
                 build_id: crate::build_id::own_build_id(),
-                role: "test".to_string(),
+                role: "test".into(),
                 kind,
                 pid: 1,
                 cwd: None,
@@ -1047,7 +1065,7 @@ mod tests {
             let json = serde_json::to_value(&report).expect("serialize");
             assert_eq!(
                 json["target"], BUILD_TARGET,
-                "{kind} report must carry the triple"
+                "{kind:?} report must carry the triple"
             );
         }
     }
@@ -1066,8 +1084,8 @@ mod tests {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 target: BUILD_TARGET,
                 build_id: crate::build_id::own_build_id(),
-                role: "test".to_string(),
-                kind: "panic",
+                role: "test".into(),
+                kind: CrashKind::Panic,
                 pid: 1,
                 cwd: None,
                 args: Vec::new(),

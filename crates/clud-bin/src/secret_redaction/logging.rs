@@ -117,7 +117,7 @@ fn contextual_patterns() -> &'static Vec<(&'static str, regex::Regex)> {
 fn redact_plain(text: &str) -> String {
     let mut ranges: Vec<_> = super::detect::detect(text, std::iter::empty())
         .into_iter()
-        .map(|m| (m.start, m.end, m.kind))
+        .map(|m| (m.start, m.end, m.kind.label()))
         .collect();
     for (kind, pattern) in contextual_patterns() {
         for captures in pattern.captures_iter(text) {

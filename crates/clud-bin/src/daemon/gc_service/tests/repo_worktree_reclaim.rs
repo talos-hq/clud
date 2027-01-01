@@ -334,7 +334,7 @@ fn state_for(spare_reasons: &SpareReasons, path: &Path) -> (RepoWorktreeState, S
         .iter()
         .find(|r| same_path(&r.path, path))
         .unwrap_or_else(|| panic!("no row for {}: {rows:?}", path.display()));
-    (row.verdict.state, row.verdict.reason.clone())
+    (row.verdict.state, row.verdict.reason.to_string())
 }
 
 /// After a squash merge, a real tick removes the landed worktree and its
@@ -525,7 +525,7 @@ fn observe_mode_never_dispatches() {
             mtime_unix: 0,
             verdict: RepoWorktreeVerdict {
                 state: RepoWorktreeState::Reclaimable,
-                reason: "merged via PR #1".to_string(),
+                reason: "merged via PR #1".into(),
             },
             reservation: false,
         }],
@@ -789,7 +789,7 @@ fn spared_and_failed_batches_refresh_before_the_next_reclaim() {
                 mtime_unix: 0,
                 verdict: RepoWorktreeVerdict {
                     state: RepoWorktreeState::Reclaimable,
-                    reason: "reserved-unused".to_string(),
+                    reason: "reserved-unused".into(),
                 },
                 reservation: true,
             }],

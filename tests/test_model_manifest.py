@@ -7,7 +7,21 @@ import pytest
 
 from models import preserve as installer_preserve
 from models import publish, refresh_openrouter, refresh_server_settings
-from models.manifest import build_manifest, merge_manifest, should_publish, validate_manifest
+from models.manifest import (
+    CodexDefault,
+    CodexEffort,
+    CodexFamily,
+    FamilyMap,
+    PublishedManifest,
+    PublishTrigger,
+    build_manifest,
+    merge_manifest,
+    parse_codex_effort,
+    parse_manifest,
+    parse_manifest_text,
+    should_publish,
+    validate_manifest,
+)
 
 
 def test_latest_stable_sol_and_luna_are_selected() -> None:
@@ -43,8 +57,8 @@ def test_developer_can_override_default_family_model_and_effort() -> None:
     low_astra = build_manifest(
         ids,
         checked_at="2026-12-15T00:00:00Z",
-        default_family="astra",
-        default_effort="low",
+        default_family=CodexFamily.ASTRA,
+        default_effort=CodexEffort.LOW,
     )
     assert low_astra["defaults"] == {"codex": {"model": "gpt-6.3-astra", "effort": "low"}}
     validate_manifest(low_astra)
@@ -53,18 +67,18 @@ def test_developer_can_override_default_family_model_and_effort() -> None:
         ids,
         checked_at="2026-12-15T00:00:00Z",
         default_model="gpt-6.2-sol",
-        default_effort="high",
+        default_effort=CodexEffort.HIGH,
     )
     assert pinned_sol["defaults"] == {"codex": {"model": "gpt-6.2-sol", "effort": "high"}}
     validate_manifest(pinned_sol)
 
-    # Empty effort with explicit default_family="astra" keeps Astra's medium default,
+    # Empty effort with explicit default_family=CodexFamily.ASTRA keeps Astra's medium default,
     # and pinning an older stable checkpoint (gpt-6.2-astra) validates cleanly.
     astra_default_effort = build_manifest(
         ids,
         checked_at="2026-12-15T00:00:00Z",
-        default_family="astra",
-        default_effort="",
+        default_family=CodexFamily.ASTRA,
+        default_effort=parse_codex_effort(""),
     )
     assert astra_default_effort["defaults"] == {
         "codex": {
@@ -76,7 +90,7 @@ def test_developer_can_override_default_family_model_and_effort() -> None:
         ids,
         checked_at="2026-12-15T00:00:00Z",
         default_model="gpt-6.2-astra",
-        default_effort="low",
+        default_effort=CodexEffort.LOW,
     )
     assert older_pin["defaults"] == {"codex": {"model": "gpt-6.2-astra", "effort": "low"}}
     validate_manifest(older_pin)
@@ -96,27 +110,27 @@ def test_equal_numeric_versions_choose_deterministically() -> None:
 
 def test_additive_future_fields_are_valid() -> None:
     document = build_manifest(["gpt-7-sol", "gpt-7-luna"], checked_at="2026-09-26T21:00:00Z")
-    document["future"] = {"publisher": "example"}
-    families = document["families"]
-    defaults = document["defaults"]
-    assert isinstance(families, dict)
-    assert isinstance(defaults, dict)
-    codex = defaults["codex"]
-    assert isinstance(codex, dict)
-    families["future"] = "gpt-7-terra"
-    codex["future"] = True
-    validate_manifest(document)
+    families, codex = document["families"], document["defaults"]["codex"]
+    published = {
+        **document,
+        "future": {"publisher": "example"},
+        "families": {**families, "future": "gpt-7-terra"},
+        "defaults": {"codex": {**codex, "future": True}},
+    }
+    parse_manifest_text(json.dumps(published))
 
 
 def test_recent_manual_publication_skips_nightly_only() -> None:
     now = datetime(2026, 9, 26, 21, tzinfo=timezone.utc)
-    previous = {
-        "checked_at": "2026-09-26T18:00:00Z",
-        "trigger": "manual",
-        "families": {"sol": "gpt-6-sol", "luna": "gpt-6-luna"},
-    }
-    assert not should_publish(previous, now=now, trigger="nightly")
-    assert should_publish(previous, now=now, trigger="manual")
+    previous = PublishedManifest(
+        checked_at=datetime(2026, 9, 26, 18, tzinfo=timezone.utc),
+        trigger=PublishTrigger.MANUAL,
+        families=FamilyMap({"sol": "gpt-6-sol", "luna": "gpt-6-luna"}),
+        codex_default=CodexDefault(model="gpt-6-sol", effort=CodexEffort.LOW),
+        has_unknown_entries=False,
+    )
+    assert not should_publish(previous, now=now, trigger=PublishTrigger.NIGHTLY)
+    assert should_publish(previous, now=now, trigger=PublishTrigger.MANUAL)
 
 
 def test_public_sources_merge_new_models_and_retain_missing_family(
@@ -135,16 +149,19 @@ def test_public_sources_merge_new_models_and_retain_missing_family(
         },
     )
 
-    def catalog(url: str) -> dict:
+    def catalog(url: str) -> bytes:
         if url == publish.OPENROUTER_MODELS:
-            return {"data": [{"id": "openai/gpt-7-sol"}, {"id": "openai/gpt-6.4-astra"}]}
+            return b'{"data": [{"id": "openai/gpt-7-sol"}, {"id": "openai/gpt-6.4-astra"}]}'
         assert url == publish.MODELS_DEV
-        return {"openai": {"models": {"gpt-7-sol": {}, "gpt-6.4-astra": {}}}}
+        return b'{"openai": {"models": {"gpt-7-sol": {}, "gpt-6.4-astra": {}}}}'
 
-    monkeypatch.setattr(publish, "fetch_json", catalog)
+    monkeypatch.setattr(publish, "fetch", catalog)
     previous = build_manifest(["gpt-6-sol", "gpt-6-luna"], checked_at="2026-09-25T21:00:00Z")
     document = merge_manifest(
-        previous, publish.observed_model_ids(), checked_at="2026-09-26T21:00:00Z", trigger="manual"
+        previous["families"],
+        publish.observed_model_ids(),
+        checked_at="2026-09-26T21:00:00Z",
+        trigger=PublishTrigger.MANUAL,
     )
     assert document["families"] == {
         "astra": "gpt-6.4-astra",
@@ -177,23 +194,28 @@ def test_source_outages_never_remove_published_families(
     previous_families = previous["families"]
     assert isinstance(previous_families, dict)
 
-    def one_source(url: str) -> dict:
+    def one_source(url: str) -> bytes:
         if url == publish.OPENROUTER_MODELS:
             raise OSError("offline")
-        return {"openai": {"models": {"gpt-6-sol": {}, "gpt-6-luna": {}}}}
+        return b'{"openai": {"models": {"gpt-6-sol": {}, "gpt-6-luna": {}}}}'
 
-    monkeypatch.setattr(publish, "fetch_json", one_source)
+    monkeypatch.setattr(publish, "fetch", one_source)
     merged = merge_manifest(
-        previous, publish.observed_model_ids(), checked_at="2026-09-26T21:00:00Z", trigger="manual"
+        previous["families"],
+        publish.observed_model_ids(),
+        checked_at="2026-09-26T21:00:00Z",
+        trigger=PublishTrigger.MANUAL,
     )
     assert merged["families"] == {**previous_families, "terra": "gpt-6.1-terra"}
 
-    def both_offline(url: str) -> dict:
+    def both_offline(url: str) -> bytes:
         raise OSError("offline")
 
-    monkeypatch.setattr(publish, "fetch_json", both_offline)
+    monkeypatch.setattr(publish, "fetch", both_offline)
     assert publish.observed_model_ids() == set()
-    retained = merge_manifest(previous, [], checked_at="2026-09-26T21:00:00Z", trigger="manual")
+    retained = merge_manifest(
+        previous["families"], [], checked_at="2026-09-26T21:00:00Z", trigger=PublishTrigger.MANUAL
+    )
     assert retained["families"] == {**previous_families, "terra": "gpt-6.1-terra"}
 
 
@@ -216,13 +238,13 @@ def test_blocked_chatgpt_model_rolls_back_even_when_catalogs_and_previous_list_i
         ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"], checked_at="2026-09-30T11:13:37Z"
     )
     document = merge_manifest(
-        previous,
+        previous["families"],
         ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"],
         checked_at="2026-10-03T21:00:00Z",
-        trigger="manual",
+        trigger=PublishTrigger.MANUAL,
         blocked_ids=["gpt-6.2-sol", "gpt-6.1-sol"],
-        default_family="sol",
-        default_effort="low",
+        default_family=CodexFamily.SOL,
+        default_effort=CodexEffort.LOW,
     )
     assert document["families"] == {
         "astra": "gpt-6.3-astra",
@@ -239,8 +261,8 @@ def test_model_stage_applies_server_policy_and_publishes_default_only_changes(
     previous = build_manifest(
         ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
         checked_at="2026-09-30T11:13:37Z",
-        default_family="astra",
-        default_effort="medium",
+        default_family=CodexFamily.ASTRA,
+        default_effort=CodexEffort.MEDIUM,
     )
     policy = tmp_path / "policy.json"
     policy.write_text(
@@ -253,14 +275,16 @@ def test_model_stage_applies_server_policy_and_publishes_default_only_changes(
         )
     )
     monkeypatch.setattr(publish, "POLICY_PATH", policy)
-    monkeypatch.setattr(publish, "_previous_document", lambda: previous)
+    monkeypatch.setattr(publish, "_previous_document", lambda: parse_manifest(previous))
     monkeypatch.setattr(
         publish, "observed_model_ids", lambda: {"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"}
     )
     monkeypatch.setattr(publish, "fetch", lambda _: b"preserved installer")
     assert (
         publish.stage_site(
-            tmp_path, trigger="manual", now=datetime(2026, 10, 3, 21, tzinfo=timezone.utc)
+            tmp_path,
+            trigger=PublishTrigger.MANUAL,
+            now=datetime(2026, 10, 3, 21, tzinfo=timezone.utc),
         )
         == "publish"
     )
@@ -285,7 +309,9 @@ def test_reviewed_baseline_upgrades_legacy_family_during_outage(
         },
     )
     previous = build_manifest(["gpt-5.6-sol", "gpt-5.6-luna"], checked_at="2026-09-25T21:00:00Z")
-    merged = merge_manifest(previous, [], checked_at="2026-09-26T21:00:00Z", trigger="manual")
+    merged = merge_manifest(
+        previous["families"], [], checked_at="2026-09-26T21:00:00Z", trigger=PublishTrigger.MANUAL
+    )
     assert merged["families"] == {
         "astra": "gpt-6.3-astra",
         "sol": "gpt-6.2-sol",
@@ -306,7 +332,7 @@ def test_model_only_stage_preserves_installer_bytes(
         for name in publish.published_paths()
     }
     monkeypatch.setattr(publish, "fetch", lambda url: original[url])
-    assert publish.stage_site(tmp_path, trigger="manual", now=now) == "publish"
+    assert publish.stage_site(tmp_path, trigger=PublishTrigger.MANUAL, now=now) == "publish"
     for url, body in original.items():
         assert (tmp_path / url.removeprefix(f"{publish.PAGES}/")).read_bytes() == body
     assert (tmp_path / "models" / "manifest.json").exists()
@@ -328,7 +354,7 @@ def test_issue_1480_model_stage_preserves_added_installer_asset(
 
     monkeypatch.setattr(publish, "fetch", fake_fetch)
     now = datetime(2026, 9, 26, 21, tzinfo=timezone.utc)
-    assert publish.stage_site(tmp_path, trigger="manual", now=now) == "publish"
+    assert publish.stage_site(tmp_path, trigger=PublishTrigger.MANUAL, now=now) == "publish"
     assert (tmp_path / "install" / "site.css").read_bytes() == b"body {}"
     assert f"{publish.PAGES}/install/site.css" in copied
 
@@ -374,15 +400,15 @@ def test_recent_manual_and_unchanged_do_not_stage(
     previous = build_manifest(
         ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-6.1-terra"],
         checked_at="2026-09-26T20:00:00Z",
-        default_family="astra",
-        default_effort="medium",
+        default_family=CodexFamily.ASTRA,
+        default_effort=CodexEffort.MEDIUM,
     )
-    monkeypatch.setattr(publish, "_previous_document", lambda: previous)
+    monkeypatch.setattr(publish, "_previous_document", lambda: parse_manifest(previous))
     monkeypatch.setattr(publish, "observed_model_ids", lambda: set())
     site_dir = tmp_path / "site"
     site_dir.mkdir()
-    assert publish.stage_site(site_dir, trigger="nightly", now=now) == "recent-manual"
-    assert publish.stage_site(site_dir, trigger="manual", now=now) == "unchanged"
+    assert publish.stage_site(site_dir, trigger=PublishTrigger.NIGHTLY, now=now) == "recent-manual"
+    assert publish.stage_site(site_dir, trigger=PublishTrigger.MANUAL, now=now) == "unchanged"
     assert not list(site_dir.iterdir())
 
 
@@ -532,7 +558,9 @@ def test_model_stage_preserves_same_origin_downloads(monkeypatch, tmp_path) -> N
     monkeypatch.setattr(publish, "fetch", lambda url, **_kwargs: original[url])
     assert (
         publish.stage_site(
-            tmp_path, trigger="manual", now=datetime(2026, 10, 3, 21, tzinfo=timezone.utc)
+            tmp_path,
+            trigger=PublishTrigger.MANUAL,
+            now=datetime(2026, 10, 3, 21, tzinfo=timezone.utc),
         )
         == "publish"
     )
@@ -635,9 +663,9 @@ def test_explicit_default_family_clears_pinned_policy_model_in_refresh_and_publi
         "load_policy",
         lambda: publish.SelectionPolicy(
             blocked_chatgpt_backend_models=(),
-            default_codex_family="astra",
+            default_codex_family=CodexFamily.ASTRA,
             default_codex_model="gpt-6.3-astra",
-            default_codex_effort="medium",
+            default_codex_effort=CodexEffort.MEDIUM,
         ),
     )
     original = {f"{publish.PAGES}/{name}": b"existing" for name in publish.published_paths()}
@@ -645,10 +673,10 @@ def test_explicit_default_family_clears_pinned_policy_model_in_refresh_and_publi
     site_dir = tmp_path / "site"
     status = publish.stage_site(
         site_dir,
-        trigger="manual",
+        trigger=PublishTrigger.MANUAL,
         now=datetime(2026, 12, 20, 12, tzinfo=timezone.utc),
-        default_family="sol",
-        default_effort="low",
+        default_family=CodexFamily.SOL,
+        default_effort=CodexEffort.LOW,
     )
     assert status == "publish"
     staged = json.loads((site_dir / "models" / "manifest.json").read_text(encoding="utf-8"))

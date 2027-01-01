@@ -7,8 +7,14 @@ import pytest
 
 from installer import verify_site
 from installer.catalog import TARGETS
-from installer.releases_manifest import RELEASES_MANIFEST_URL, render_releases_page
+from installer.releases_manifest import (
+    RELEASES_MANIFEST_URL,
+    PackageKind,
+    ReleasesManifestWire,
+    render_releases_page,
+)
 from installer.site import NativeDownload, render_page
+from installer.wire import DownloadFlavor, ReleaseOs, parse_catalog
 
 
 @dataclass(frozen=True, order=True)
@@ -37,7 +43,7 @@ def write_site(destination, targets: set[_SiteTarget]) -> None:
         ],
     }
     (destination / "install" / "manifest.json").write_text(json.dumps(catalog), encoding="utf-8")
-    releases_manifest = {
+    releases_manifest: ReleasesManifestWire = {
         "kind": "ReleaseCatalog",
         "schema_version": 1,
         "tool": "clud",
@@ -53,7 +59,7 @@ def write_site(destination, targets: set[_SiteTarget]) -> None:
                 "packages": [
                     {
                         "name": "clud-2.10.0-x86_64-pc-windows-msvc.exe",
-                        "kind": "native_binary",
+                        "kind": PackageKind.NATIVE_BINARY.to_wire(),
                         "os": "windows",
                         "arch": "x86_64",
                         "variant": "native",
@@ -153,14 +159,16 @@ def test_verify_site_accepts_the_latest_macos_installer(tmp_path, tag) -> None:
     filename = "clud-2.10.0-macos.dmg"
     url = f"https://github.com/talos-hq/clud/releases/download/{tag}/{filename}"
     installer = NativeDownload(
-        os="darwin",
+        os=ReleaseOs.DARWIN,
         arch="universal",
-        flavor="installer",
+        flavor=DownloadFlavor.INSTALLER,
         filename=filename,
         url=url,
     )
     for path in (tmp_path / "index.html", tmp_path / "install" / "index.html"):
-        path.write_text(render_page(catalog, installer), encoding="utf-8")
+        path.write_text(
+            render_page(parse_catalog(json.dumps(catalog)), installer), encoding="utf-8"
+        )
 
     assert verify_site.verify(tmp_path) == "2.10.0"
 
@@ -180,13 +188,13 @@ def test_verify_site_rejects_unverified_macos_installer_links(tmp_path, tamper) 
     elif tamper == "wrong-tag":
         tampered_url = url.replace("/2.10.0/", "/2.9.0/")
     installer = NativeDownload(
-        os="darwin",
+        os=ReleaseOs.DARWIN,
         arch="universal",
-        flavor="installer",
+        flavor=DownloadFlavor.INSTALLER,
         filename=filename,
         url=tampered_url,
     )
-    page = render_page(catalog, installer)
+    page = render_page(parse_catalog(json.dumps(catalog)), installer)
     if tamper == "wrong-dropdown":
         page = page.replace(f'value="{url}"', 'value="https://example.com/wrong.dmg"')
     if tamper == "wrong-button-target":

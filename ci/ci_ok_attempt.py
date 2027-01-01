@@ -25,17 +25,21 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from http.client import HTTPException
-from typing import Protocol, cast
+from typing import Generic, Protocol, TypeVar, cast
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from ci.ci_types import JsonValue
+from ci.ci_types import JsonObject, parse_object
+
+T = TypeVar("T")
 
 
 class JobConclusion(Enum):
     """GitHub Actions job conclusions relevant to attempt verification."""
 
+    SUCCESS = "success"
+    SKIPPED = "skipped"
     FAILURE = "failure"
     TIMED_OUT = "timed_out"
     STARTUP_FAILURE = "startup_failure"
@@ -71,8 +75,25 @@ DEFAULT_RETRIES = 3
 PER_PAGE = 100
 
 
-class ApiObject(dict[str, JsonValue]):
-    """JSON object returned by a repo-scoped GitHub REST API endpoint."""
+@dataclass(frozen=True)
+class WorkflowJob:
+    """One job row of a workflow run; identifiers GitHub omitted are None."""
+
+    name: str
+    conclusion: JobConclusion
+    html_url: str = ""
+    job_id: int | None = None
+    run_id: int | None = None
+    head_sha: str | None = None
+    completed_at: str | None = None
+
+
+@dataclass(frozen=True)
+class ApiPage(Generic[T]):
+    """One page of a list endpoint; `size` counts every row GitHub returned."""
+
+    items: tuple[T, ...]
+    size: int
 
 
 @dataclass(frozen=True)
@@ -109,13 +130,47 @@ class CancelledOutcome:
 
 
 class RepoJsonFetcher(Protocol):
-    def __call__(self, path: str, /) -> JsonValue: ...
+    def __call__(self, path: str, parse: Callable[[JsonObject], T], /) -> T: ...
 
 
-def as_api_object(raw: object) -> ApiObject:
-    if isinstance(raw, dict):
-        return ApiObject(cast(dict[str, JsonValue], raw))
-    return ApiObject()
+def parse_job(row: JsonObject) -> WorkflowJob:
+    return WorkflowJob(
+        name=str(row.members.get("name", "<unknown>")),
+        conclusion=JobConclusion.from_wire(row.members.get("conclusion")),
+        html_url=str(row.members.get("html_url", "")),
+        job_id=row.integer("id"),
+        run_id=row.integer("run_id"),
+        head_sha=row.text("head_sha"),
+        completed_at=row.text("completed_at"),
+    )
+
+
+def parse_page_size(raw_items: object) -> int:
+    return len(cast(list[object], raw_items)) if isinstance(raw_items, list) else 0
+
+
+def parse_jobs_page(payload: JsonObject) -> ApiPage[WorkflowJob]:
+    rows = payload.rows("jobs") or ()
+    size = parse_page_size(payload.members.get("jobs"))
+    return ApiPage(items=tuple(parse_job(row) for row in rows), size=size)
+
+
+def parse_run_ids_page(payload: JsonObject) -> ApiPage[int | None]:
+    rows = payload.rows("workflow_runs") or ()
+    size = parse_page_size(payload.members.get("workflow_runs"))
+    return ApiPage(items=tuple(row.integer("id") for row in rows), size=size)
+
+
+def parse_workflow_id(run: JsonObject) -> str | None:
+    workflow_id = run.members.get("workflow_id")
+    return None if workflow_id is None else str(workflow_id)
+
+
+def parse_response(url: str, body: bytes, parse: Callable[[JsonObject], T]) -> T:
+    payload: object = json.loads(body) if body else {}
+    if not isinstance(payload, dict):
+        raise ValueError(f"Expected JSON object from {url}, got {type(payload).__name__}")
+    return parse(parse_object(cast(object, payload)))
 
 
 def _is_retryable(error: Exception) -> bool:
@@ -127,11 +182,12 @@ def _is_retryable(error: Exception) -> bool:
 def fetch_repo_json(
     config: AttemptConfig,
     repo_path: str,
+    parse: Callable[[JsonObject], T],
     *,
     retries: int = DEFAULT_RETRIES,
     sleep_fn: Callable[[float], None] = time.sleep,
-) -> ApiObject:
-    """GET a repo-scoped GitHub REST API JSON object with bounded retries."""
+) -> T:
+    """GET and parse a repo-scoped GitHub REST API JSON object with bounded retries."""
     url = f"{config.api_base}/repos/{config.repo}/{repo_path.lstrip('/')}"
     headers = {
         "Accept": "application/vnd.github+json",
@@ -147,33 +203,36 @@ def fetch_repo_json(
         try:
             with urlopen(request, timeout=30) as response:
                 body = response.read()
-            payload: JsonValue = cast(JsonValue, json.loads(body)) if body else {}
-            if not isinstance(payload, dict):
-                raise ValueError(f"Expected JSON object from {url}, got {type(payload).__name__}")
-            return ApiObject(payload)
+            return parse_response(url, body, parse)
         except Exception as error:
             if attempt > retries or not _is_retryable(error):
                 raise
             sleep_fn(float(2 ** (attempt - 1)))
 
 
+@dataclass(frozen=True)
+class RepoFetcher:
+    """`fetch_repo_json` bound to one repository and token."""
+
+    config: AttemptConfig
+
+    def __call__(self, path: str, parse: Callable[[JsonObject], T], /) -> T:
+        return fetch_repo_json(self.config, path, parse)
+
+
 def paginate_items(
     repo_path: str,
-    item_key: str,
+    parse: Callable[[JsonObject], ApiPage[T]],
     fetch: RepoJsonFetcher,
-) -> list[ApiObject]:
+) -> list[T]:
     """Paginate a repo-scoped GitHub Actions list endpoint until exhausted."""
     sep = "&" if "?" in repo_path else "?"
-    collected: list[ApiObject] = []
+    collected: list[T] = []
     page = 1
     while True:
-        payload = as_api_object(fetch(f"{repo_path}{sep}per_page={PER_PAGE}&page={page}"))
-        raw_items = payload.get(item_key)
-        if not isinstance(raw_items, list) or not raw_items:
-            break
-        batch = [ApiObject(item) for item in raw_items if isinstance(item, dict)]
-        collected.extend(batch)
-        if len(raw_items) < PER_PAGE:
+        result = fetch(f"{repo_path}{sep}per_page={PER_PAGE}&page={page}", parse)
+        collected.extend(result.items)
+        if result.size < PER_PAGE:
             break
         page += 1
     return collected
@@ -185,24 +244,18 @@ def _find_newer_run_ids(
 ) -> list[int]:
     if not config.allow_superseded or not config.head_sha:
         return []
-    current_run = as_api_object(fetch(f"actions/runs/{config.run_id}"))
-    workflow_id = current_run.get("workflow_id")
+    workflow_id = fetch(f"actions/runs/{config.run_id}", parse_workflow_id)
     if workflow_id is None:
         return []
     encoded_sha = quote(config.head_sha, safe="")
     runs_path = f"actions/workflows/{workflow_id}/runs?head_sha={encoded_sha}"
-    runs = paginate_items(runs_path, "workflow_runs", fetch)
-    newer: list[int] = []
-    for run in runs:
-        run_id = run.get("id")
-        if isinstance(run_id, int) and not isinstance(run_id, bool) and run_id > config.run_id:
-            newer.append(run_id)
-    return newer
+    run_ids = paginate_items(runs_path, parse_run_ids_page, fetch)
+    return [run_id for run_id in run_ids if run_id is not None and run_id > config.run_id]
 
 
 def _classify_cancelled_jobs(
     config: AttemptConfig,
-    cancelled_jobs: list[ApiObject],
+    cancelled_jobs: list[WorkflowJob],
     fetch: RepoJsonFetcher,
 ) -> CancelledOutcome:
     errors: list[str] = []
@@ -211,18 +264,15 @@ def _classify_cancelled_jobs(
     if newer_ids:
         newer_list = ", ".join(str(run_id) for run_id in newer_ids)
         for job in cancelled_jobs:
-            name = str(job.get("name", "<unknown>"))
             notices.append(
-                f"{name}: cancelled in run {config.run_id} attempt {config.attempt}, "
+                f"{job.name}: cancelled in run {config.run_id} attempt {config.attempt}, "
                 f"superseded by newer run(s) [{newer_list}] on {config.head_sha}"
             )
     else:
         for job in cancelled_jobs:
-            name = str(job.get("name", "<unknown>"))
-            html_url = str(job.get("html_url", ""))
             errors.append(
-                f"{name}: uncovered (cancelled in run {config.run_id} attempt "
-                f"{config.attempt}; {html_url})"
+                f"{job.name}: uncovered (cancelled in run {config.run_id} attempt "
+                f"{config.attempt}; {job.html_url})"
             )
     return CancelledOutcome(errors=tuple(errors), notices=tuple(notices))
 
@@ -230,24 +280,21 @@ def _classify_cancelled_jobs(
 def evaluate_attempt(config: AttemptConfig, fetch: RepoJsonFetcher) -> AttemptVerdict:
     """Evaluate all jobs in `config`'s run attempt and return errors/notices."""
     jobs_path = f"actions/runs/{config.run_id}/attempts/{config.attempt}/jobs"
-    jobs = paginate_items(jobs_path, "jobs", fetch)
+    jobs = paginate_items(jobs_path, parse_jobs_page, fetch)
     errors: list[str] = []
     notices: list[str] = []
     if not jobs:
         errors.append(f"No jobs returned for run {config.run_id} attempt {config.attempt}")
         return AttemptVerdict(tuple(errors), tuple(notices))
 
-    cancelled_jobs: list[ApiObject] = []
+    cancelled_jobs: list[WorkflowJob] = []
     for job in jobs:
-        conclusion = JobConclusion.from_wire(job.get("conclusion"))
-        if conclusion in HARD_FAILURES:
-            name = str(job.get("name", "<unknown>"))
-            html_url = str(job.get("html_url", ""))
+        if job.conclusion in HARD_FAILURES:
             errors.append(
-                f"{name}: {conclusion.to_wire()} "
-                f"(run {config.run_id} attempt {config.attempt}; {html_url})"
+                f"{job.name}: {job.conclusion.to_wire()} "
+                f"(run {config.run_id} attempt {config.attempt}; {job.html_url})"
             )
-        elif conclusion is JobConclusion.CANCELLED:
+        elif job.conclusion is JobConclusion.CANCELLED:
             cancelled_jobs.append(job)
 
     if cancelled_jobs:
@@ -294,7 +341,7 @@ def main(env: Mapping[str, str] | None = None) -> int:
     config = config_from_env(os.environ if env is None else env)
     verdict = evaluate_attempt(
         config,
-        lambda path: fetch_repo_json(config, path),
+        RepoFetcher(config),
     )
     for notice in verdict.notices:
         print(f"::notice::{notice}")

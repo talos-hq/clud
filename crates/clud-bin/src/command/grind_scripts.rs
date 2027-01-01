@@ -45,15 +45,32 @@ pub struct Chosen {
     pub read_for_modes: Vec<String>,
 }
 
-const KINDS: [&str; 2] = ["lint", "test"];
+/// Which gate a repo entry script runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptKind {
+    Lint,
+    Test,
+}
 
-fn candidates(kind: &str, windows: bool) -> Vec<String> {
+impl ScriptKind {
+    const ALL: [Self; 2] = [Self::Lint, Self::Test];
+
+    /// The script's base name, which is also its label in the rendered block.
+    const fn stem(self) -> &'static str {
+        match self {
+            Self::Lint => "lint",
+            Self::Test => "test",
+        }
+    }
+}
+
+fn candidates(kind: ScriptKind, windows: bool) -> Vec<String> {
     let exts: &[&str] = if windows {
         &[".bat", ".ps1", "", ".sh"]
     } else {
         &["", ".sh"]
     };
-    exts.iter().map(|e| format!("{kind}{e}")).collect()
+    exts.iter().map(|e| format!("{}{e}", kind.stem())).collect()
 }
 
 /// The command that runs `file` on this platform, without executing it.
@@ -70,8 +87,8 @@ pub fn run_command(file: &ScriptFile, windows: bool) -> String {
     }
 }
 
-/// Pick the platform-native script for `kind` (`lint` or `test`).
-pub fn choose(facts: &ScriptFacts, kind: &str) -> Option<Chosen> {
+/// Pick the platform-native script for `kind`.
+pub fn choose(facts: &ScriptFacts, kind: ScriptKind) -> Option<Chosen> {
     let file = candidates(kind, facts.windows)
         .into_iter()
         .find_map(|c| facts.files.iter().find(|f| f.name == c))?;
@@ -158,9 +175,9 @@ fn normalize_path(raw: &str) -> Option<String> {
 /// The rendered block for the `/grind` router.
 pub fn render(facts: &ScriptFacts) -> String {
     let mut out = String::from("## Lint and test scripts (rendered by `clud grind-scripts`)\n\n");
-    let found: Vec<(&str, Chosen)> = KINDS
-        .iter()
-        .filter_map(|k| choose(facts, k).map(|c| (*k, c)))
+    let found: Vec<(ScriptKind, Chosen)> = ScriptKind::ALL
+        .into_iter()
+        .filter_map(|k| choose(facts, k).map(|c| (k, c)))
         .collect();
     if found.is_empty() {
         out.push_str(
@@ -169,7 +186,7 @@ pub fn render(facts: &ScriptFacts) -> String {
         return out;
     }
     for (kind, chosen) in &found {
-        out.push_str(&format!("- {kind}: `{}`\n", chosen.command));
+        out.push_str(&format!("- {}: `{}`\n", kind.stem(), chosen.command));
     }
     let mut reads: Vec<String> = Vec::new();
     for (_, chosen) in &found {
@@ -210,7 +227,10 @@ pub fn render(facts: &ScriptFacts) -> String {
         );
     } else {
         let (kind, _) = &found[0];
-        let cap = if *kind == "lint" { "Lint" } else { "Test" };
+        let cap = match kind {
+            ScriptKind::Lint => "Lint",
+            ScriptKind::Test => "Test",
+        };
         out.push_str(&format!(
             "> - {cap}\n> - {cap} `<mode>` (one option per mode found, with its description)\n"
         ));
@@ -231,7 +251,7 @@ use crate::platform::grind_scripts::is_executable;
 /// Gather [`ScriptFacts`] for the repo at `root`. Reads files; runs nothing.
 pub fn gather(root: &Path, windows: bool) -> ScriptFacts {
     let mut files = Vec::new();
-    for kind in KINDS {
+    for kind in ScriptKind::ALL {
         for name in candidates(kind, true) {
             let path = root.join(&name);
             let Ok(meta) = std::fs::metadata(&path) else {
@@ -348,7 +368,10 @@ mod tests {
         assert!(targets.contains(&"ci/x.sh".to_string()));
         // Not in `existing`: not listed.
         let f = facts(vec![file("test", true, "exec ./ci/x.sh\n")], false);
-        assert_eq!(choose(&f, "test").unwrap().read_for_modes, vec!["test"]);
+        assert_eq!(
+            choose(&f, ScriptKind::Test).unwrap().read_for_modes,
+            vec!["test"]
+        );
     }
 
     #[test]
@@ -372,8 +395,14 @@ mod tests {
             ],
             true,
         );
-        assert_eq!(choose(&f, "lint").unwrap().command, "cmd /c lint.bat");
-        assert_eq!(choose(&f, "test").unwrap().command, "pwsh -File test.ps1");
+        assert_eq!(
+            choose(&f, ScriptKind::Lint).unwrap().command,
+            "cmd /c lint.bat"
+        );
+        assert_eq!(
+            choose(&f, ScriptKind::Test).unwrap().command,
+            "pwsh -File test.ps1"
+        );
     }
 
     #[test]
@@ -382,24 +411,27 @@ mod tests {
             vec![file("lint", true, ""), file("test.sh", false, "")],
             true,
         );
-        assert_eq!(choose(&f, "lint").unwrap().command, "bash ./lint");
-        assert_eq!(choose(&f, "test").unwrap().command, "bash ./test.sh");
+        assert_eq!(choose(&f, ScriptKind::Lint).unwrap().command, "bash ./lint");
+        assert_eq!(
+            choose(&f, ScriptKind::Test).unwrap().command,
+            "bash ./test.sh"
+        );
     }
 
     #[test]
     fn sh_fallback_and_extensionless_preferred() {
         let f = facts(vec![file("test.sh", true, "")], false);
-        assert_eq!(choose(&f, "test").unwrap().command, "./test.sh");
+        assert_eq!(choose(&f, ScriptKind::Test).unwrap().command, "./test.sh");
         let f = facts(
             vec![file("test.sh", true, ""), file("test", false, "")],
             false,
         );
-        assert_eq!(choose(&f, "test").unwrap().command, "bash ./test");
+        assert_eq!(choose(&f, ScriptKind::Test).unwrap().command, "bash ./test");
     }
 
     #[test]
     fn never_ps1_on_non_windows() {
         let f = facts(vec![file("lint.ps1", false, "")], false);
-        assert!(choose(&f, "lint").is_none());
+        assert!(choose(&f, ScriptKind::Lint).is_none());
     }
 }

@@ -64,9 +64,13 @@ def inventory() -> Counter[str]:
     return result
 
 
+def parse_budget(text: str) -> Counter[str]:
+    return Counter(json.loads(text))
+
+
 def main() -> int:
-    budget: dict[str, int] = json.loads(BASELINE.read_text(encoding="utf-8"))
-    failures = inventory() - Counter(budget)
+    budget = parse_budget(BASELINE.read_text(encoding="utf-8"))
+    failures = inventory() - budget
     for location, count in sorted(failures.items()):
         print(
             f"{location}: {count} new untyped JSON decode(s); "

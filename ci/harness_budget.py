@@ -21,13 +21,12 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import tomllib
-
 from ci.banned_empty_harnesses import (
     ROOT,
     CargoTargetKind,
     Target,
     package_targets,
+    parse_package,
     workspace_manifests,
 )
 
@@ -45,7 +44,7 @@ REASON = (
 
 
 def _package_name(manifest: Path) -> str:
-    return tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"]
+    return parse_package(manifest.read_text(encoding="utf-8")).name
 
 
 def extra_harnesses(root: Path = ROOT) -> list[Target]:

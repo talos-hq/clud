@@ -10,7 +10,7 @@ use crate::daemon::gc_service::repo_worktree::RepoWorktreeState;
 fn pr(number: u64, state: &str, head: &str, oid: &str) -> PrRecord {
     PrRecord {
         number,
-        state: state.to_string(),
+        state: state.into(),
         head_ref_name: head.to_string(),
         head_ref_oid: oid.to_string(),
     }

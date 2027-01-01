@@ -42,6 +42,7 @@ import re
 import shlex
 import sys
 from dataclasses import dataclass
+from typing import TypeAlias, TypedDict
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
@@ -60,6 +61,29 @@ _GITHUB_REMOTE = re.compile(
     r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$",
     re.IGNORECASE,
 )
+
+
+# GitHub's own text, printed back unchanged.
+WireSpelling: TypeAlias = str
+
+
+class SubIssueWire(TypedDict):
+    number: int
+    state: WireSpelling
+
+
+class IssueWire(TypedDict, total=False):
+    body: str | None
+
+
+class RepoWire(TypedDict):
+    nameWithOwner: str
+
+
+class MetaWire(TypedDict):
+    meta: bool
+    sub_issues: list[SubIssueWire]
+    task_list_refs: list[int | str]
 
 
 class GhError(Exception):
@@ -114,10 +138,10 @@ def _gh_checked(*args: str) -> str:
     return r.stdout or ""
 
 
-def _parse_json_stream(text: str, what: str) -> list[object]:
-    """Parse one or more concatenated JSON documents (`--paginate` output)."""
+def parse_sub_issue_pages(text: str) -> list[list[SubIssueWire]]:
+    """Decode one or more concatenated JSON documents (`--paginate` output)."""
     decoder = json.JSONDecoder()
-    docs: list[object] = []
+    docs: list[list[SubIssueWire]] = []
     idx = 0
     text = text.strip()
     try:
@@ -128,16 +152,16 @@ def _parse_json_stream(text: str, what: str) -> list[object]:
             while idx < len(text) and text[idx].isspace():
                 idx += 1
     except json.JSONDecodeError as exc:
-        raise GhError(f"could not parse {what} JSON from gh: {exc}") from exc
+        raise GhError(f"could not parse sub_issues JSON from gh: {exc}") from exc
     if not docs:
-        raise GhError(f"gh returned no {what} JSON")
+        raise GhError("gh returned no sub_issues JSON")
     return docs
 
 
-def parse_sub_issues(text: str) -> list[dict]:
+def parse_sub_issues(text: str) -> list[SubIssueWire]:
     """Flatten paginated sub_issues output into [{number, state}]."""
-    out: list[dict] = []
-    for doc in _parse_json_stream(text, "sub_issues"):
+    out: list[SubIssueWire] = []
+    for doc in parse_sub_issue_pages(text):
         if not isinstance(doc, list):
             raise GhError("unexpected sub_issues JSON shape from gh")
         for item in doc:
@@ -203,7 +227,7 @@ def _localize(refs: list[int | str], repo: str | None) -> list[int | str]:
     return out
 
 
-def build_result(sub_issues_json: str, body: str | None, repo: str | None = None) -> dict:
+def build_result(sub_issues_json: str, body: str | None, repo: str | None = None) -> MetaWire:
     """Combine gh outputs into the printed verdict."""
     sub_issues = parse_sub_issues(sub_issues_json)
     refs = _localize(parse_task_list_refs(body), repo)
@@ -251,6 +275,20 @@ def _git_origin_url() -> str | None:
     return (res.stdout or "").strip() or None
 
 
+def parse_repo_view(text: str) -> RepoWire:
+    return json.loads(text)
+
+
+def parse_issue(text: str) -> IssueWire:
+    try:
+        issue: IssueWire = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise GhError(f"could not parse issue JSON from gh: {exc}") from exc
+    if not isinstance(issue, dict):
+        raise GhError("unexpected issue JSON shape from gh")
+    return issue
+
+
 def _resolve_repo() -> str:
     """The repo a bare issue number names: origin's, else gh's default."""
     origin = _git_origin_url()
@@ -259,7 +297,7 @@ def _resolve_repo() -> str:
         return repo
     out = _gh_checked("repo", "view", "--json", "nameWithOwner")
     try:
-        name = json.loads(out)["nameWithOwner"]
+        name = parse_repo_view(out)["nameWithOwner"]
     except (json.JSONDecodeError, KeyError, TypeError) as exc:
         raise GhError(f"could not parse `gh repo view` output: {exc}") from exc
     if not isinstance(name, str) or "/" not in name:
@@ -293,12 +331,7 @@ def main(argv: list[str] | None = None) -> int:
         base = f"repos/{repo}/issues/{number}"
         sub_json = _gh_checked("api", f"{base}/sub_issues", "--paginate")
         issue_text = _gh_checked("api", base)
-        try:
-            issue = json.loads(issue_text)
-        except json.JSONDecodeError as exc:
-            raise GhError(f"could not parse issue JSON from gh: {exc}") from exc
-        if not isinstance(issue, dict):
-            raise GhError("unexpected issue JSON shape from gh")
+        issue = parse_issue(issue_text)
         result = build_result(sub_json, issue.get("body"), repo)
     except GhError as exc:
         print(f"error: {exc}", file=sys.stderr)

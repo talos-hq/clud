@@ -39,8 +39,10 @@ import shutil
 import sys
 import tempfile
 from collections.abc import Generator, Mapping, MutableMapping
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import TextIO
+from typing import TextIO, TypedDict
 
 
 def _reject_by_path_invocation() -> None:
@@ -84,16 +86,58 @@ def _reject_by_path_invocation() -> None:
 
 _reject_by_path_invocation()
 
-from ci import cargo_messages, process  # noqa: E402 - must follow the guard above
+from ci import (  # noqa: E402 - must follow the guard above
+    build_target_plan,
+    cargo_messages,
+    platforms,
+    process,
+)
 from ci.ci_types import EnvDict  # noqa: E402 - must follow the guard above
 
 ROOT = Path(__file__).resolve().parent.parent
 
 PACKAGE_MANAGER = "cargo"
 
+BuildProfile = build_target_plan.BuildProfile
+
+#: Outranks RUSTFLAGS and `target.<triple>.rustflags`; `soldr prepare` exports it.
+_ENCODED_RUSTFLAGS = "CARGO_ENCODED_RUSTFLAGS"
+_BUILD_VERB = "build"
+_ARM64_MUSL_TARGET = "aarch64-unknown-linux-musl"
+
+
+class CrossStrategy(Enum):
+    NATIVE = "native"
+    ZIGBUILD = "zigbuild"
+    SOLDR = "soldr"
+
+
+@dataclass(frozen=True)
+class XbuildArgs:
+    target: str
+    strategy: CrossStrategy
+    profile: BuildProfile
+    with_tests: bool = False
+    defer_native_version_check: bool = False
+
+
+class CandidateProvenance(TypedDict):
+    source_sha: str
+    target: str
+    version: str
+    profile: str
+    filename: str
+    size_bytes: int
+    sha256: str
+
+
+def profile_dir(profile: BuildProfile) -> str:
+    """The directory under `target/<triple>/` that Cargo builds this profile into."""
+    return "release" if profile is BuildProfile.RELEASE else "debug"
+
 
 def _is_windows(target: str) -> bool:
-    return "windows" in target
+    return platforms.is_windows_target(target)
 
 
 LINUX_BUILD_AS_LIMIT_BYTES = 13_000_000 * 1024
@@ -109,9 +153,7 @@ def _linux_memory_limit(
     limit_bytes: int = LINUX_BUILD_AS_LIMIT_BYTES,
 ) -> Generator[None, None, None]:
     """Apply Linux's 13 GB virtual-memory cap via ``resource.setrlimit`` without a shell."""
-    from ci.platforms import host_system
-
-    if host_system() != "Linux":
+    if platforms.host_os() is not platforms.OsFamily.LINUX:
         yield
         return
     try:
@@ -151,7 +193,7 @@ def target_env(target: str, env: dict[str, str]) -> EnvDict:
     rustflags_key = f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS"
     generic_rustflags = env.pop("RUSTFLAGS", "").strip()
     target_rustflags = env.get(rustflags_key, "").strip()
-    if "CARGO_ENCODED_RUSTFLAGS" in env:
+    if _ENCODED_RUSTFLAGS in env:
         # soldr >= 0.8.30 exports the prepared MSVC link configuration --
         # `-Clinker-flavor=lld-link` plus the SDK /LIBPATH arguments -- through
         # CARGO_ENCODED_RUSTFLAGS, which outranks both RUSTFLAGS and
@@ -170,7 +212,7 @@ def target_env(target: str, env: dict[str, str]) -> EnvDict:
     return env
 
 
-def _dedupe_soldr_build_env(target: str, strategy: str, env: dict[str, str]) -> EnvDict:
+def _dedupe_soldr_build_env(target: str, strategy: CrossStrategy, env: dict[str, str]) -> EnvDict:
     """Avoid doubling `soldr prepare`'s MSVC RUSTFLAGS under `soldr build`.
 
     `setup-build` runs `soldr prepare --github-env` so plain `cargo` verbs
@@ -180,7 +222,7 @@ def _dedupe_soldr_build_env(target: str, strategy: str, env: dict[str, str]) -> 
     copies of every flag, invalidating all cooked dependency fingerprints and
     doubling `target/` on the shared 48 GiB Dell tmpfs (#3175).
     """
-    if strategy != "soldr" or not _is_windows(target):
+    if strategy is not CrossStrategy.SOLDR or not _is_windows(target):
         return EnvDict(env)
     cleaned = EnvDict(env)
     rustflags_key = f"CARGO_TARGET_{target.upper().replace('-', '_')}_RUSTFLAGS"
@@ -193,7 +235,7 @@ def _dedupe_soldr_build_env(target: str, strategy: str, env: dict[str, str]) -> 
     return cleaned
 
 
-def build_env(target: str, strategy: str) -> EnvDict:
+def build_env(target: str, strategy: CrossStrategy) -> EnvDict:
     from ci.env import build_env as base_env
     from ci.workflow_plan_dsl import BuildTarget
 
@@ -232,7 +274,7 @@ def is_soldr_owned(target: str) -> bool:
     )
 
 
-def cargo_argv(subcommand: list[str], target: str, strategy: str) -> list[str]:
+def cargo_argv(subcommand: list[str], target: str, strategy: CrossStrategy) -> list[str]:
     """Return the cargo argv for this strategy.
 
     Under `soldr`, `build` is `soldr build` and every other verb is setup-
@@ -241,7 +283,7 @@ def cargo_argv(subcommand: list[str], target: str, strategy: str) -> list[str]:
     development only) stays on plain cargo.
     """
     verb = subcommand[0]
-    if strategy == "zigbuild" and is_soldr_owned(target):
+    if strategy is CrossStrategy.ZIGBUILD and is_soldr_owned(target):
         # Every clud triple is soldr-owned (Apple, MSVC, and Linux since
         # soldr#2299), so this covers every real target -- the strategy is not
         # what runs the compiler, this function is, so refuse structurally here
@@ -252,11 +294,11 @@ def cargo_argv(subcommand: list[str], target: str, strategy: str) -> list[str]:
             "(`soldr prepare` / `soldr build`), not the zig cross wrapper, "
             "which is banned for every target. See docs/architecture/ci.md."
         )
-    if strategy == "soldr" and verb == "build":
+    if strategy is CrossStrategy.SOLDR and verb == _BUILD_VERB:
         # The blessed cross surface. Everything else under this strategy rides
         # on the env `soldr prepare` exported -- see the module docstring.
         return ["soldr", "build", *subcommand[1:], "--target", target]
-    if strategy == "soldr":
+    if strategy is CrossStrategy.SOLDR:
         return ["soldr", "cargo", *subcommand, "--target", target]
     return ["cargo", *subcommand, "--target", target]
 
@@ -287,7 +329,7 @@ def _write_terminated(stream: TextIO, text: str) -> None:
         stream.flush()
 
 
-def cmd_compile(args: argparse.Namespace) -> int:
+def cmd_compile(args: XbuildArgs) -> int:
     """Build the workspace binaries and, optionally, the test harnesses.
 
     Both happen in one job against one `target/` directory, so the dependency
@@ -295,7 +337,7 @@ def cmd_compile(args: argparse.Namespace) -> int:
     machines.
     """
     env = build_env(args.target, args.strategy)
-    profile_args = ["--release"] if args.profile == "release" else []
+    profile_args = ["--release"] if args.profile is BuildProfile.RELEASE else []
 
     build = cargo_argv(
         ["build", "--workspace", "--bins", *profile_args], args.target, args.strategy
@@ -346,25 +388,25 @@ def _write_text_atomic(path: Path, text: str) -> None:
         raise
 
 
-def cmd_standalone(args: argparse.Namespace) -> int:
+def cmd_standalone(args: XbuildArgs) -> int:
     """Build one static Linux clud binary without creating a Python wheel."""
     from ci import build_ids, symbols
     from installer.catalog import verify_static_musl_elf
 
     targets = {"x86_64-unknown-linux-musl": "x86_64", "aarch64-unknown-linux-musl": "aarch64"}
-    if args.target not in targets or args.strategy != "soldr":
+    if args.target not in targets or args.strategy is not CrossStrategy.SOLDR:
         raise ValueError("standalone build requires a soldr static-musl target")
-    defer_native_check = getattr(args, "defer_native_version_check", False)
-    if defer_native_check and args.target != "aarch64-unknown-linux-musl":
+    defer_native_check = args.defer_native_version_check
+    if defer_native_check and args.target != _ARM64_MUSL_TARGET:
         raise ValueError("only the ARM64 cross-build can defer native execution")
     env = build_env(args.target, args.strategy)
-    profile_args = ["--release"] if args.profile == "release" else []
+    profile_args = ["--release"] if args.profile is BuildProfile.RELEASE else []
     command = cargo_argv(
         ["build", "-p", "clud", "--bin", "clud", *profile_args], args.target, args.strategy
     )
     if run(command, env) != 0:
         return 1
-    profile = "release" if args.profile == "release" else "debug"
+    profile = profile_dir(args.profile)
     source = cargo_target_dir(env, ROOT / "target") / args.target / profile / "clud"
     version = _project_version()
     destination = ROOT / "standalone" / f"clud-{version}-{args.target}"
@@ -374,11 +416,11 @@ def cmd_standalone(args: argparse.Namespace) -> int:
         shutil.copyfile(source, staged)
         # Release Cargo output retains DWARF for post-link packaging (REL-009).
         # Split into dist-debuginfo/clud-<target>.debug before hashing/staging.
-        if profile == "release":
+        if args.profile is BuildProfile.RELEASE:
             symbols.split_binary(staged, args.target, DEBUGINFO_DIR)
         payload = staged.read_bytes()
         verify_static_musl_elf(payload, targets[args.target])
-        if profile == "release":
+        if args.profile is BuildProfile.RELEASE:
             build_ids.record_binary(args.target, payload, DEBUGINFO_DIR)
         staged.chmod(0o755)
         if not defer_native_check:
@@ -402,12 +444,16 @@ def cmd_standalone(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_candidate(args: argparse.Namespace) -> int:
+def cmd_candidate(args: XbuildArgs) -> int:
     """Build one dev-profile direct executable with exact-source provenance."""
     from ci.installer_candidate import TARGETS, candidate_filename
     from installer.verify_native_assets import verify_format
 
-    if args.target not in TARGETS or args.strategy != "soldr" or args.profile != "dev":
+    if (
+        args.target not in TARGETS
+        or args.strategy is not CrossStrategy.SOLDR
+        or args.profile is not BuildProfile.DEV
+    ):
         raise ValueError("candidate build requires a supported soldr dev target")
     env = build_env(args.target, args.strategy)
     command = cargo_argv(
@@ -417,7 +463,7 @@ def cmd_candidate(args: argparse.Namespace) -> int:
     )
     if run(command, _dedupe_soldr_build_env(args.target, args.strategy, env)) != 0:
         return 1
-    os_name, arch, kind, suffix = TARGETS[args.target]
+    _os_name, arch, kind, suffix = TARGETS[args.target]
     source = cargo_target_dir(env, ROOT / "target") / args.target / "debug" / f"clud{suffix}"
     payload = source.read_bytes()
     verify_format(payload, kind, arch)
@@ -427,39 +473,43 @@ def cmd_candidate(args: argparse.Namespace) -> int:
     destination_dir.mkdir(parents=True, exist_ok=True)
     destination = destination_dir / filename
     destination.write_bytes(payload)
-    if kind == "elf":
+    if platforms.parse_target_os(args.target) is platforms.OsFamily.LINUX:
         from ci.build_wheel import strip_elf_debug
 
         strip_elf_debug(destination, args.target)
         payload = destination.read_bytes()
         verify_format(payload, kind, arch)
-    if os_name != "windows":
+    if not _is_windows(args.target):
         destination.chmod(0o755)
     source_sha = str(
         process.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, timeout=30)
     ).strip()
-    metadata = {
+    sha256 = hashlib.sha256(payload).hexdigest()
+    metadata: CandidateProvenance = {
         "source_sha": source_sha,
         "target": args.target,
         "version": version,
         "profile": "dev",
         "filename": filename,
         "size_bytes": len(payload),
-        "sha256": hashlib.sha256(payload).hexdigest(),
+        "sha256": sha256,
     }
     _write_text_atomic(
         destination_dir / "provenance.json",
         json.dumps(metadata, sort_keys=True, indent=2) + "\n",
     )
-    print(f"staged candidate {filename}: source={source_sha} sha256={metadata['sha256']}")
+    print(f"staged candidate {filename}: source={source_sha} sha256={sha256}")
     return 0
 
 
-def _project_version() -> str:
+def parse_project_version(text: str) -> str:
     import tomllib
 
-    with (ROOT / "pyproject.toml").open("rb") as project:
-        return tomllib.load(project)["project"]["version"]
+    return tomllib.loads(text)["project"]["version"]
+
+
+def _project_version() -> str:
+    return parse_project_version((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
 
 #: Where `cmd_wheel` stages sidecar debug info. Deliberately NOT `dist/`:
@@ -545,7 +595,7 @@ def _package_prebuilt_wheel(
     return 0
 
 
-def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
+def cmd_wheel(args: XbuildArgs) -> int:  # noqa: C901
     """Build the wheel into dist/ for this triple.
 
     Windows builds and all `--profile dev` soldr builds package the
@@ -554,6 +604,7 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
     so shipped PyPI artifacts keep manylinux_2_17 verification, Generator
     stamping, and post-link DWARF splitting.
     """
+    from ci.build_wheel import SOLDR_PORCELAIN_KEY
     from ci.env import soldr_wheel_argv
     from ci.webterm_wheel import (
         add_companion,
@@ -565,7 +616,7 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
     )
 
     env = build_env(args.target, args.strategy)
-    profile = "release" if args.profile == "release" else "debug"
+    profile = profile_dir(args.profile)
     webterm_target_dir = (
         cargo_target_dir(env, ROOT / "clud-webterm" / "target")
         if env.get("CARGO_TARGET_DIR")
@@ -603,9 +654,9 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
                 "--target",
                 args.target,
             ]
-            if args.profile == "release":
+            if args.profile is BuildProfile.RELEASE:
                 command.append("--release")
-            webterm_env = _dedupe_soldr_build_env(args.target, "soldr", env)
+            webterm_env = _dedupe_soldr_build_env(args.target, CrossStrategy.SOLDR, env)
             if not env.get("CARGO_TARGET_DIR") and env.get("CLUD_WEBTERM_TARGET_DIR"):
                 webterm_env = webterm_env | {"CARGO_TARGET_DIR": str(webterm_target_dir)}
             if run(command, webterm_env) != 0:
@@ -623,8 +674,8 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
                         f"stored clud-webterm companion ({webterm_digest}) -> {stored}",
                         flush=True,
                     )
-    is_release = args.profile == "release"
-    if args.strategy == "soldr" and (_is_windows(args.target) or not is_release):
+    is_release = args.profile is BuildProfile.RELEASE
+    if args.strategy is CrossStrategy.SOLDR and (_is_windows(args.target) or not is_release):
         return _package_prebuilt_wheel(
             target=args.target,
             profile=profile,
@@ -633,7 +684,7 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
             companion=companion,
         )
     extra_args = ["--out", str(ROOT / "dist")]
-    if args.profile == "dev":
+    if not is_release:
         # Dev wheels are CI artifacts that ci.bundle re-compresses anyway;
         # deflate level 1 packs the ~hundreds-of-MB debug binaries far faster.
         # Same entries and modes, only the zip compression level differs.
@@ -650,10 +701,10 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
 
     # soldr wheel invokes maturin's `cargo metadata` internally; ensure agent
     # SOLDR_PORCELAIN=1 mode cannot corrupt cargo metadata JSON stdout.
-    wheel_env = {k: v for k, v in env.items() if k != "SOLDR_PORCELAIN"}
+    wheel_env = {k: v for k, v in env.items() if k != SOLDR_PORCELAIN_KEY}
     wheel_cmd = soldr_wheel_argv(
         target=args.target,
-        release=args.profile == "release",
+        release=is_release,
         maturin_args=extra_args,
         env=wheel_env,
     )
@@ -676,9 +727,9 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
     staged: list[Path] = []
     for wheel in wheels:
         prune_nonproduction_scripts(
-            wheel, compresslevel=DEV_WHEEL_COMPRESSLEVEL if args.profile == "dev" else None
+            wheel, compresslevel=None if is_release else DEV_WHEEL_COMPRESSLEVEL
         )
-        if args.profile == "release" and args.target.endswith("-linux-gnu"):
+        if is_release and args.target.endswith("-linux-gnu"):
             # REL-009: split the DWARF into the symbols sidecar post-link
             # (ci/symbols.py), then assert the shipped ELF kept none of it.
             staged.extend(collect_debuginfo(args.target, profile, [wheel]))
@@ -689,7 +740,7 @@ def cmd_wheel(args: argparse.Namespace) -> int:  # noqa: C901
         repair_windows_gnu_wheel(wheel)
         if verify_wheel_scripts(wheel) != 0 or verify_wheel_modes(wheel) != 0:
             return 1
-    if args.profile == "release" and not args.target.endswith("-linux-gnu"):
+    if is_release and not args.target.endswith("-linux-gnu"):
         staged.extend(collect_debuginfo(args.target, profile, env=env))
     if is_release and args.target.endswith("-apple-darwin"):
         from ci.symbols import strip_macos_wheel
@@ -914,6 +965,16 @@ def cross_toolchain_preflight(target: str) -> str | None:
     )
 
 
+def parse_xbuild_args(args: argparse.Namespace) -> XbuildArgs:
+    return XbuildArgs(
+        target=args.target,
+        strategy=CrossStrategy(args.strategy),
+        profile=BuildProfile(args.profile),
+        with_tests=getattr(args, "with_tests", False),
+        defer_native_version_check=getattr(args, "defer_native_version_check", False),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Cross-compile driver for clud CI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -941,16 +1002,17 @@ def main(argv: list[str] | None = None) -> int:
     add_common(candidate)
     candidate.set_defaults(func=cmd_candidate)
 
-    args = parser.parse_args(argv)
+    raw_args = parser.parse_args(argv)
+    args = parse_xbuild_args(raw_args)
 
-    if args.strategy == "soldr":
+    if args.strategy is CrossStrategy.SOLDR:
         prepare_toolchain_locally(args.target)
     problem = cross_toolchain_preflight(args.target)
     if problem is not None:
         print(problem, file=sys.stderr)
         return 1
 
-    return args.func(args)
+    return raw_args.func(args)
 
 
 if __name__ == "__main__":

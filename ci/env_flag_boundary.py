@@ -89,6 +89,7 @@ def hand_rolled_spelling_sets(source: str) -> list[str]:
     return found
 
 
+# stringly-ok: directory names on disk, an open vocabulary
 EXCLUDED_RUST_DIRS = frozenset({"tests", "benches", "examples"})
 
 
@@ -161,41 +162,45 @@ def violations(root: Path = REPO_ROOT) -> list[BoundaryViolation]:
     return found
 
 
-# stringly: edge
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
+_TEXT_CLEANUP_METHODS = frozenset({"strip", "lower", "casefold", "upper"})
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
+_ENV_READ_METHODS = frozenset({"get", "get_key", "require"})
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
+_ENV_RECEIVERS = frozenset({"_env", "env", "environ", "base_env", "source"})
+_OS_MODULE = "os"
+_ENVIRON = "environ"
+# stringly-ok: spellings accepted for an environment flag
+_BOOL_SPELLINGS = frozenset({"true", "false"})
+
+
 def _is_env_read_expr(node: ast.AST) -> bool:
     """True when `node` reads from `_env.get(...)` / `env.get(...)` / `os.environ.get(...)`."""
     cur = node
     while isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
-        if cur.func.attr in ("strip", "lower", "casefold", "upper") and not cur.args:
+        if cur.func.attr in _TEXT_CLEANUP_METHODS and not cur.args:
             cur = cur.func.value
             continue
-        if cur.func.attr in ("get", "get_key", "require"):
+        if cur.func.attr in _ENV_READ_METHODS:
             target = cur.func.value
-            if isinstance(target, ast.Name) and target.id in (
-                "_env",
-                "env",
-                "environ",
-                "base_env",
-                "source",
-            ):
+            if isinstance(target, ast.Name) and target.id in _ENV_RECEIVERS:
                 return True
             if (
                 isinstance(target, ast.Attribute)
-                and target.attr == "environ"
+                and target.attr == _ENVIRON
                 and isinstance(target.value, ast.Name)
-                and target.value.id == "os"
+                and target.value.id == _OS_MODULE
             ):
                 return True
         return False
     return False
 
 
-# stringly: edge
 def _is_bool_literal_str(node: ast.AST) -> bool:
     return (
         isinstance(node, ast.Constant)
         and isinstance(node.value, str)
-        and node.value.strip().lower() in ("true", "false")
+        and node.value.strip().lower() in _BOOL_SPELLINGS
     )
 
 

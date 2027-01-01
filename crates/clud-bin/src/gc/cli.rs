@@ -4,15 +4,10 @@ use std::time::{Duration, SystemTime};
 use super::registry::now_unix;
 use super::{uv_cache, uv_cache_repair};
 use crate::args::{parser_command, Args, GcSubcommand};
-use crate::gc::{EXTERN_REPO_KIND, SIBLING_CLONE_KIND, WORKTREE_KIND};
+use crate::daemon::GcRowState;
+use crate::gc::GcKind;
 use crate::worktrees;
 
-/// Literal value of `--kind` that routes to the filesystem-managed
-/// uv-cache handlers instead of the registry-tracked daemon path.
-const UV_CACHE_KIND: &str = "uv-cache";
-const TRASH_KIND: &str = "trash";
-const TMP_KIND: &str = "tmp";
-const WORKTREE_REGISTRATIONS_KIND: &str = "worktree-registrations";
 const TRACKED_PRUNE_DURATION: &str = "48h";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,9 +20,9 @@ enum GcKindBackend {
     SessionTmp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct GcKindSpec {
-    name: &'static str,
+    name: GcKind,
     summary: &'static str,
     backend: GcKindBackend,
     prune_duration: Option<&'static str>,
@@ -35,43 +30,43 @@ struct GcKindSpec {
 
 const MANAGED_KINDS: &[GcKindSpec] = &[
     GcKindSpec {
-        name: WORKTREE_KIND,
+        name: GcKind::Worktree,
         summary: "agent worktrees tracked in the daemon registry",
         backend: GcKindBackend::Tracked,
         prune_duration: Some(TRACKED_PRUNE_DURATION),
     },
     GcKindSpec {
-        name: SIBLING_CLONE_KIND,
+        name: GcKind::SiblingClone,
         summary: "repo sibling clones tracked in the daemon registry",
         backend: GcKindBackend::Tracked,
         prune_duration: Some(TRACKED_PRUNE_DURATION),
     },
     GcKindSpec {
-        name: EXTERN_REPO_KIND,
+        name: GcKind::ExternRepo,
         summary: "repo-local .extern-repos checkouts",
         backend: GcKindBackend::Tracked,
         prune_duration: None,
     },
     GcKindSpec {
-        name: TRASH_KIND,
+        name: GcKind::Trash,
         summary: "quarantined paths under ~/.clud/trash/",
         backend: GcKindBackend::Tracked,
         prune_duration: None,
     },
     GcKindSpec {
-        name: WORKTREE_REGISTRATIONS_KIND,
+        name: GcKind::WorktreeRegistrations,
         summary: "dead git worktree registrations in repos clud has visited",
         backend: GcKindBackend::WorktreeRegistrations,
         prune_duration: None,
     },
     GcKindSpec {
-        name: TMP_KIND,
+        name: GcKind::Tmp,
         summary: "~/.clud/tmp session scratch, capped by tmp.max_bytes (idle sessions only)",
         backend: GcKindBackend::SessionTmp,
         prune_duration: None,
     },
     GcKindSpec {
-        name: UV_CACHE_KIND,
+        name: GcKind::UvCache,
         summary: "bundled Python tool uv environments under ~/.clud/cache/uv/",
         backend: GcKindBackend::UvCache,
         prune_duration: None,
@@ -87,10 +82,9 @@ const MANAGED_KINDS: &[GcKindSpec] = &[
 // `clud gc` op is an error — there is no
 // read-only fallback.
 
-/// Issue #506: pseudo-kind accepted by `prune`/`purge` (positionally or
-/// via `--kind`) that routes to the every-managed-kind path, so
-/// `clud gc purge all --yes` ≡ `clud gc all --purge --yes`.
-const ALL_KIND: &str = "all";
+// Issue #506: `GcKind::All` is a pseudo-kind accepted by `prune`/`purge`
+// (positionally or via `--kind`) that routes to the every-managed-kind path,
+// so `clud gc purge all --yes` ≡ `clud gc all --purge --yes`.
 
 /// Issue #506: `prune`/`purge` accept the kind both positionally and via
 /// the legacy `--kind` flag (clap enforces mutual exclusion). Collapse the
@@ -100,20 +94,20 @@ const ALL_KIND: &str = "all";
 enum GcAction {
     List {
         json: bool,
-        kind: Option<String>,
+        kind: Option<GcKind>,
         targets: bool,
     },
     Prune {
         dry_run: bool,
         older_than: Option<String>,
-        kind: Option<String>,
+        kind: Option<GcKind>,
         include_recoverable: bool,
     },
     Purge {
         dry_run: bool,
         yes: bool,
         older_than: Option<String>,
-        kind: Option<String>,
+        kind: Option<GcKind>,
     },
     All {
         purge: bool,
@@ -136,7 +130,7 @@ fn normalize(sub: GcSubcommand) -> GcAction {
                 json,
                 targets,
                 // `--kind all` on list means "no filter".
-                kind: kind.filter(|k| k != ALL_KIND),
+                kind: kind.filter(|k| *k != GcKind::All),
             }
         }
         GcSubcommand::Prune(options) => {
@@ -252,30 +246,30 @@ fn run_without_daemon(action: &GcAction) -> Option<i32> {
             json,
             kind: Some(k),
             ..
-        } if k == UV_CACHE_KIND => Some(cmd_list_uv_cache(*json)),
+        } if *k == GcKind::UvCache => Some(cmd_list_uv_cache(*json)),
         GcAction::Purge {
             dry_run,
             yes,
             kind: Some(k),
             ..
-        } if k == UV_CACHE_KIND => Some(cmd_purge_uv_cache(*dry_run, *yes)),
+        } if *k == GcKind::UvCache => Some(cmd_purge_uv_cache(*dry_run, *yes)),
         GcAction::Prune {
             dry_run,
             kind: Some(k),
             ..
-        } if k == UV_CACHE_KIND => Some(cmd_prune_uv_cache(*dry_run)),
+        } if *k == GcKind::UvCache => Some(cmd_prune_uv_cache(*dry_run)),
         GcAction::Prune {
             dry_run,
             kind: Some(k),
             ..
-        } if k == TMP_KIND => Some(cmd_prune_tmp(*dry_run)),
+        } if *k == GcKind::Tmp => Some(cmd_prune_tmp(*dry_run)),
         _ => None,
     }
 }
 
 fn run_with_daemon(action: GcAction, state_dir: &Path) -> i32 {
     match action {
-        GcAction::List { json, kind, .. } => cmd_list(state_dir, json, kind.as_deref()),
+        GcAction::List { json, kind, .. } => cmd_list(state_dir, json, kind.as_ref()),
         GcAction::Prune {
             dry_run,
             older_than,
@@ -283,7 +277,7 @@ fn run_with_daemon(action: GcAction, state_dir: &Path) -> i32 {
             include_recoverable,
         } => {
             let kind = kind.expect("validated kind");
-            if kind == ALL_KIND {
+            if kind == GcKind::All {
                 let older_than = older_than.as_deref();
                 run_all_kinds(
                     state_dir,
@@ -309,7 +303,7 @@ fn run_with_daemon(action: GcAction, state_dir: &Path) -> i32 {
             kind,
         } => {
             let kind = kind.expect("validated kind");
-            if kind == ALL_KIND {
+            if kind == GcKind::All {
                 run_all_kinds(state_dir, true, dry_run, yes, older_than.as_deref(), true)
             } else {
                 let spec = find_kind(&kind).expect("validated kind");
@@ -329,29 +323,48 @@ fn run_with_daemon(action: GcAction, state_dir: &Path) -> i32 {
     }
 }
 
+/// The two subcommands that delete registered rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackedAction {
+    Prune,
+    Purge,
+}
+
+impl std::fmt::Display for TrackedAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Prune => "prune",
+            Self::Purge => "purge",
+        })
+    }
+}
+
 /// Issue #506: every gc error hint must be a full copy-pasteable command,
 /// including `--yes` for destructive ops. A purge invocation missing both
 /// the kind and `--yes` learns both requirements from this one message.
-fn missing_kind_error(action: &str) -> String {
-    let yes = if action == "purge" { " --yes" } else { "" };
+fn missing_kind_error(action: TrackedAction) -> String {
+    let yes = match action {
+        TrackedAction::Prune => "",
+        TrackedAction::Purge => " --yes",
+    };
     format!(
         "error: {action} requires a KIND; e.g. `clud gc {action} worktree{yes}` or `clud gc {action} all{yes}` (kinds: {}, all)",
         managed_kind_names()
     )
 }
 
-fn unsupported_older_than_error(kind: &str) -> String {
+fn unsupported_older_than_error(kind: &GcKind) -> String {
     format!("error: --older-than is not supported for kind {kind}")
 }
 
-fn unknown_kind_error(kind: &str) -> String {
+fn unknown_kind_error(kind: &GcKind) -> String {
     format!(
         "error: unknown gc kind `{kind}`; managed kinds: {}, or `all` for every kind",
         managed_kind_names()
     )
 }
 
-fn missing_yes_error(kind: &str) -> String {
+fn missing_yes_error(kind: &GcKind) -> String {
     format!("error: --yes required (destructive): `clud gc purge {kind} --yes`")
 }
 
@@ -361,20 +374,20 @@ fn validate_pre_daemon(action: &GcAction) -> Option<i32> {
             include_recoverable: true,
             kind: Some(k),
             ..
-        } if k != TRASH_KIND && k != ALL_KIND => {
+        } if *k != GcKind::Trash && *k != GcKind::All => {
             eprintln!("error: --include-recoverable only applies to `trash` or `all`");
             Some(2)
         }
         GcAction::Prune { kind: None, .. } => {
-            eprintln!("{}", missing_kind_error("prune"));
+            eprintln!("{}", missing_kind_error(TrackedAction::Prune));
             Some(2)
         }
         GcAction::Purge { kind: None, .. } => {
-            eprintln!("{}", missing_kind_error("purge"));
+            eprintln!("{}", missing_kind_error(TrackedAction::Purge));
             Some(2)
         }
         GcAction::Prune { kind: Some(k), .. } | GcAction::Purge { kind: Some(k), .. }
-            if k != ALL_KIND && find_kind(k).is_none() =>
+            if *k != GcKind::All && find_kind(k).is_none() =>
         {
             eprintln!("{}", unknown_kind_error(k));
             Some(2)
@@ -493,7 +506,7 @@ fn cmd_prune_uv_cache(dry_run: bool) -> i32 {
 
 fn cmd_purge_uv_cache(dry_run: bool, yes: bool) -> i32 {
     if !dry_run && !yes {
-        eprintln!("{}", missing_yes_error(UV_CACHE_KIND));
+        eprintln!("{}", missing_yes_error(&GcKind::UvCache));
         return 2;
     }
     if dry_run {
@@ -585,14 +598,14 @@ fn print_help_and_exit_zero() -> i32 {
     }
 }
 
-fn find_kind(name: &str) -> Option<GcKindSpec> {
-    MANAGED_KINDS.iter().copied().find(|kind| kind.name == name)
+fn find_kind(name: &GcKind) -> Option<&'static GcKindSpec> {
+    MANAGED_KINDS.iter().find(|kind| kind.name == *name)
 }
 
 fn managed_kind_names() -> String {
     MANAGED_KINDS
         .iter()
-        .map(|kind| kind.name)
+        .map(|kind| kind.name.wire())
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -604,12 +617,12 @@ fn managed_kinds_help() -> String {
     }
     out.push_str(&format!(
         "  {:<14} pseudo-kind: every managed kind above (e.g. `clud gc purge all --yes`)\n",
-        ALL_KIND
+        GcKind::All
     ));
     out
 }
 
-fn cmd_list(state_dir: &Path, json: bool, kind_filter: Option<&str>) -> i32 {
+fn cmd_list(state_dir: &Path, json: bool, kind_filter: Option<&GcKind>) -> i32 {
     let rows = match crate::daemon::gc_client_list(state_dir, kind_filter) {
         Ok(v) => v,
         Err(e) => {
@@ -714,15 +727,18 @@ fn warn_if_worktree_root_oversized() {
 }
 
 /// Kinds whose handlers take no duration (filesystem-managed, not registry rows).
-fn is_older_than_unsupported(kind: &str) -> bool {
-    kind == UV_CACHE_KIND || kind == WORKTREE_REGISTRATIONS_KIND || kind == TMP_KIND
+fn is_older_than_unsupported(kind: &GcKind) -> bool {
+    matches!(
+        kind,
+        GcKind::UvCache | GcKind::WorktreeRegistrations | GcKind::Tmp
+    )
 }
 
 /// Run a filesystem-managed kind that is neither tracked nor uv-cache.
 /// `None` means `spec` is an ordinary tracked kind. These kinds only ever
 /// remove metadata or already-idle data, so `purge` runs the same pass as
 /// `prune` (it never widens what is deleted).
-fn run_fs_kind(state_dir: &Path, spec: GcKindSpec, dry_run: bool) -> Option<i32> {
+fn run_fs_kind(state_dir: &Path, spec: &GcKindSpec, dry_run: bool) -> Option<i32> {
     match spec.backend {
         GcKindBackend::WorktreeRegistrations => {
             Some(cmd_prune_worktree_registrations(state_dir, dry_run))
@@ -828,7 +844,7 @@ fn cmd_reconcile(state_dir: &Path) -> i32 {
 
 fn cmd_prune_tracked(
     state_dir: &Path,
-    spec: GcKindSpec,
+    spec: &GcKindSpec,
     dry_run: bool,
     older_than: Option<&str>,
     include_recoverable: bool,
@@ -840,7 +856,7 @@ fn cmd_prune_tracked(
     run_tracked_gc(
         state_dir,
         spec,
-        "prune",
+        TrackedAction::Prune,
         duration,
         dry_run,
         include_recoverable,
@@ -849,19 +865,26 @@ fn cmd_prune_tracked(
 
 fn cmd_purge_tracked(
     state_dir: &Path,
-    spec: GcKindSpec,
+    spec: &GcKindSpec,
     dry_run: bool,
     yes: bool,
     older_than: Option<&str>,
 ) -> i32 {
     debug_assert_eq!(spec.backend, GcKindBackend::Tracked);
     if !dry_run && !yes {
-        eprintln!("{}", missing_yes_error(spec.name));
+        eprintln!("{}", missing_yes_error(&spec.name));
         return 2;
     }
     maybe_reconcile_current_repo(state_dir);
     // Purge removes everything by default; `--older-than` restricts to a window.
-    run_tracked_gc(state_dir, spec, "purge", older_than, dry_run, true)
+    run_tracked_gc(
+        state_dir,
+        spec,
+        TrackedAction::Purge,
+        older_than,
+        dry_run,
+        true,
+    )
 }
 
 fn cmd_all(
@@ -907,16 +930,21 @@ fn run_all_kinds(
                 let duration = older_than.or(spec.prune_duration);
                 run_tracked_gc(
                     state_dir,
-                    *spec,
-                    "prune",
+                    spec,
+                    TrackedAction::Prune,
                     duration,
                     dry_run,
                     include_recoverable,
                 )
             }
-            (GcKindBackend::Tracked, true) => {
-                run_tracked_gc(state_dir, *spec, "purge", older_than, dry_run, true)
-            }
+            (GcKindBackend::Tracked, true) => run_tracked_gc(
+                state_dir,
+                spec,
+                TrackedAction::Purge,
+                older_than,
+                dry_run,
+                true,
+            ),
         };
         if code != 0 {
             status = 1;
@@ -927,8 +955,8 @@ fn run_all_kinds(
 
 fn run_tracked_gc(
     state_dir: &Path,
-    spec: GcKindSpec,
-    action: &str,
+    spec: &GcKindSpec,
+    action: TrackedAction,
     duration: Option<&str>,
     dry_run: bool,
     include_recoverable: bool,
@@ -943,13 +971,13 @@ fn run_tracked_gc(
     match crate::daemon::gc_client_purge(
         state_dir,
         duration,
-        Some(spec.name),
+        Some(&spec.name),
         dry_run,
         include_recoverable,
     ) {
         Ok((outcome, recoverable_kept)) => {
-            print_tracked_gc_outcome(spec.name, action, dry_run, outcome);
-            if spec.name == TRASH_KIND && !include_recoverable {
+            print_tracked_gc_outcome(&spec.name, action, dry_run, outcome);
+            if spec.name == GcKind::Trash && !include_recoverable {
                 println!("{}", recoverable_note(recoverable_kept));
             }
             0
@@ -973,8 +1001,8 @@ fn recoverable_note(confirmed: Option<usize>) -> &'static str {
 }
 
 fn print_tracked_gc_outcome(
-    kind: &str,
-    action: &str,
+    kind: &GcKind,
+    action: TrackedAction,
     dry_run: bool,
     outcome: crate::daemon::GcPurgeOutcome,
 ) {
@@ -1014,14 +1042,24 @@ fn print_table_from_rows(rows: &[crate::daemon::ListRow]) {
     }
     let now = now_unix();
     let color_mode = ListColor::for_stdout();
-    let kind_w = rows.iter().map(|r| r.kind.len()).max().unwrap_or(0).max(4);
+    let kind_w = rows
+        .iter()
+        .map(|r| r.kind.wire().len())
+        .max()
+        .unwrap_or(0)
+        .max(4);
     let agent_w = rows
         .iter()
         .map(|r| r.agent_id.as_deref().unwrap_or("-").len())
         .max()
         .unwrap_or(0)
         .max(5);
-    let state_w = rows.iter().map(|r| r.state.len()).max().unwrap_or(0).max(5);
+    let state_w = rows
+        .iter()
+        .map(|r| r.state.wire().len())
+        .max()
+        .unwrap_or(0)
+        .max(5);
     println!(
         "{:<kind_w$}  {:>6}  {:<agent_w$}  {:<20}  {:<state_w$}  PATH",
         "KIND",
@@ -1098,13 +1136,13 @@ impl ListColor {
     /// Colour for a row's `state`, or `None` when this mode is plain. An
     /// unrecognized value — a newer daemon sending a state this client does
     /// not know — renders plain rather than being guessed at.
-    fn color_for(self, state: &str) -> Option<&'static str> {
+    fn color_for(self, state: &GcRowState) -> Option<&'static str> {
         if self == Self::Plain {
             return None;
         }
         match state {
-            "pinned" => Some("\x1b[33m"),
-            "dangling" => Some("\x1b[31m"),
+            GcRowState::Pinned => Some("\x1b[33m"),
+            GcRowState::Dangling => Some("\x1b[31m"),
             _ => None,
         }
     }
@@ -1119,7 +1157,7 @@ mod tests {
         let help = managed_kinds_help();
         for kind in MANAGED_KINDS {
             assert!(
-                help.contains(kind.name),
+                help.contains(kind.name.wire()),
                 "help should include managed kind {}",
                 kind.name
             );
@@ -1130,7 +1168,7 @@ mod tests {
     fn managed_kind_names_are_unique() {
         let mut names = MANAGED_KINDS
             .iter()
-            .map(|kind| kind.name)
+            .map(|kind| kind.name.wire())
             .collect::<Vec<_>>();
         names.sort();
         names.dedup();
@@ -1141,7 +1179,7 @@ mod tests {
         GcAction::Prune {
             dry_run: false,
             older_than: None,
-            kind: kind.map(String::from),
+            kind: kind.map(GcKind::from),
             include_recoverable: false,
         }
     }
@@ -1151,7 +1189,7 @@ mod tests {
             dry_run,
             yes,
             older_than: None,
-            kind: kind.map(String::from),
+            kind: kind.map(GcKind::from),
         }
     }
 
@@ -1164,9 +1202,12 @@ mod tests {
             kind: Some(kind.into()),
             include_recoverable: true,
         };
-        assert_eq!(validate_pre_daemon(&flagged(TRASH_KIND)), None);
-        assert_eq!(validate_pre_daemon(&flagged(ALL_KIND)), None);
-        assert_eq!(validate_pre_daemon(&flagged(WORKTREE_KIND)), Some(2));
+        assert_eq!(validate_pre_daemon(&flagged(GcKind::Trash.wire())), None);
+        assert_eq!(validate_pre_daemon(&flagged(GcKind::All.wire())), None);
+        assert_eq!(
+            validate_pre_daemon(&flagged(GcKind::Worktree.wire())),
+            Some(2)
+        );
     }
 
     /// #3494: an older daemon's reply confirms nothing.
@@ -1226,14 +1267,14 @@ mod tests {
 
     #[test]
     fn all_pseudo_kind_is_valid_for_prune_and_purge() {
-        assert_eq!(validate_pre_daemon(&prune(Some(ALL_KIND))), None);
+        assert_eq!(validate_pre_daemon(&prune(Some(GcKind::All.wire()))), None);
         assert_eq!(
-            validate_pre_daemon(&purge(Some(ALL_KIND), false, true)),
+            validate_pre_daemon(&purge(Some(GcKind::All.wire()), false, true)),
             None
         );
         // Like single-kind purge, --dry-run previews without --yes.
         assert_eq!(
-            validate_pre_daemon(&purge(Some(ALL_KIND), true, false)),
+            validate_pre_daemon(&purge(Some(GcKind::All.wire()), true, false)),
             None
         );
     }
@@ -1241,7 +1282,7 @@ mod tests {
     #[test]
     fn purge_all_without_yes_fails_before_daemon() {
         assert_eq!(
-            validate_pre_daemon(&purge(Some(ALL_KIND), false, false)),
+            validate_pre_daemon(&purge(Some(GcKind::All.wire()), false, false)),
             Some(2)
         );
     }
@@ -1339,7 +1380,7 @@ mod tests {
             validate_pre_daemon(&GcAction::Prune {
                 dry_run: false,
                 older_than: Some("2d".into()),
-                kind: Some(UV_CACHE_KIND.into()),
+                kind: Some(GcKind::UvCache),
                 include_recoverable: false,
             }),
             Some(2)
@@ -1349,13 +1390,13 @@ mod tests {
                 dry_run: false,
                 yes: true,
                 older_than: Some("2d".into()),
-                kind: Some(UV_CACHE_KIND.into()),
+                kind: Some(GcKind::UvCache),
             }),
             Some(2)
         );
         // Without the flag, uv-cache is untouched by this rule.
         assert_eq!(
-            validate_pre_daemon(&prune(Some(UV_CACHE_KIND))),
+            validate_pre_daemon(&prune(Some(GcKind::UvCache.wire()))),
             None,
             "uv-cache without --older-than must still be accepted"
         );
@@ -1377,10 +1418,10 @@ mod tests {
     #[test]
     fn only_pinned_and_dangling_states_are_colored() {
         let ansi = ListColor::Ansi;
-        assert_eq!(ansi.color_for("pinned"), Some("\x1b[33m"));
-        assert_eq!(ansi.color_for("dangling"), Some("\x1b[31m"));
-        assert_eq!(ansi.color_for("reclaimable"), None);
-        assert_eq!(ansi.color_for("something-newer"), None);
+        assert_eq!(ansi.color_for(&GcRowState::Pinned), Some("\x1b[33m"));
+        assert_eq!(ansi.color_for(&GcRowState::Dangling), Some("\x1b[31m"));
+        assert_eq!(ansi.color_for(&GcRowState::Reclaimable), None);
+        assert_eq!(ansi.color_for(&"something-newer".into()), None);
     }
 
     /// Redirected output must stay parseable: no escapes when stdout is not
@@ -1391,8 +1432,8 @@ mod tests {
         assert_eq!(ListColor::decide(false, false), ListColor::Plain);
         assert_eq!(ListColor::decide(true, true), ListColor::Plain);
         assert_eq!(ListColor::decide(false, true), ListColor::Plain);
-        assert_eq!(ListColor::Plain.color_for("pinned"), None);
-        assert_eq!(ListColor::Plain.color_for("dangling"), None);
+        assert_eq!(ListColor::Plain.color_for(&GcRowState::Pinned), None);
+        assert_eq!(ListColor::Plain.color_for(&GcRowState::Dangling), None);
     }
 
     #[test]
@@ -1400,7 +1441,7 @@ mod tests {
         let action = normalize(GcSubcommand::List(Box::new(crate::args::GcListArgs {
             targets: false,
             json: false,
-            kind: Some(ALL_KIND.into()),
+            kind: Some(GcKind::All),
         })));
         assert_eq!(
             action,
@@ -1415,18 +1456,18 @@ mod tests {
     #[test]
     fn error_hints_are_copy_pasteable_commands() {
         // Missing kind on purge surfaces both the kind and --yes at once.
-        let msg = missing_kind_error("purge");
+        let msg = missing_kind_error(TrackedAction::Purge);
         assert!(msg.contains("`clud gc purge all --yes`"), "{msg}");
         assert!(msg.contains("`clud gc purge worktree --yes`"), "{msg}");
         // Prune hint omits --yes (non-destructive).
-        let msg = missing_kind_error("prune");
+        let msg = missing_kind_error(TrackedAction::Prune);
         assert!(msg.contains("`clud gc prune all`"), "{msg}");
         assert!(!msg.contains("--yes"), "{msg}");
         // Missing --yes prints the exact command to re-run.
-        let msg = missing_yes_error("trash");
+        let msg = missing_yes_error(&crate::gc::GcKind::Trash);
         assert!(msg.contains("`clud gc purge trash --yes`"), "{msg}");
         // Unknown kind mentions the `all` pseudo-kind.
-        let msg = unknown_kind_error("bogus");
+        let msg = unknown_kind_error(&"bogus".into());
         assert!(msg.contains("`all`"), "{msg}");
     }
 

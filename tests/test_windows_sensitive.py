@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from ci import ci_matrix
-from ci.ci_matrix import Mode, resolve_tier, selected, with_auto_windows
+from ci.ci_matrix import Mode, parse_dispatch_tier, resolve_tier, selected, with_auto_windows
 from ci.ci_types import StrMap
 from ci.windows_sensitive import (
     WINDOWS_SENSITIVE_PATHS,
@@ -140,7 +140,7 @@ def test_each_incident_pr_would_have_selected_windows(number: int) -> None:
     files = INCIDENT_PRS[number]
     reasons = windows_reasons(files, no_files)
     assert reasons, number
-    tier = resolve_tier("pull_request", "", "")
+    tier = resolve_tier("pull_request", parse_dispatch_tier(""), "")
     assert with_auto_windows(tier, "pull_request", reasons) is Mode.WINDOWS
 
 
@@ -177,19 +177,21 @@ def test_the_2827_test_would_have_selected_windows() -> None:
     ],
 )
 def test_auto_windows_decision(event, labels, reasons, expected) -> None:
-    tier = resolve_tier(event, "", labels)
+    tier = resolve_tier(event, parse_dispatch_tier(""), labels)
     assert with_auto_windows(tier, event, reasons) is expected
 
 
 @pytest.mark.parametrize("label", ["ci-full", "ci:full"])
 def test_auto_windows_rejects_banned_ci_full_label(label: str) -> None:
     with pytest.raises(ValueError, match="banned"):
-        resolve_tier("pull_request", "", label)
+        resolve_tier("pull_request", parse_dispatch_tier(""), label)
 
 
 def test_auto_windows_selects_the_same_lanes_as_the_label() -> None:
     auto = with_auto_windows(Mode.MINIMAL, "pull_request", ["x"])
-    assert selected(auto) == selected(resolve_tier("pull_request", "", "ci-windows"))
+    assert selected(auto) == selected(
+        resolve_tier("pull_request", parse_dispatch_tier(""), "ci-windows")
+    )
 
 
 def _run_main(tmp_path, monkeypatch, capsys, changed: list[str]) -> StrMap:

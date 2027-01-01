@@ -37,6 +37,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -47,6 +48,7 @@ from mcp.server.mcpserver.context import Context
 from clud import _mcp_helpers as _h
 from clud import _mcp_sessions as _sessions
 from clud import mcp_validate as v
+from clud._json_node import JsonNode, encode_json, parse_json_text, parse_json_tree
 from clud._mcp_helpers import (
     ApiDiscoveryResult as _ApiDiscoveryResult,
 )
@@ -55,9 +57,15 @@ from clud._mcp_helpers import (
     SessionError,
     TurnWaitResult,
 )
-from clud._mcp_helpers import (
-    dump_payload as _dump,
+from clud._mcp_wire import (
+    BoardUnreadWire,
+    BoardWaitWire,
+    ErrorWire,
+    RunJsonWire,
+    WhoamiWire,
+    dump_page,
 )
+from clud._mcp_wire import dump_payload as _dump
 from clud.backend_protocol import (
     AgentCard,
     AgentUpdate,
@@ -70,13 +78,13 @@ from clud.backend_protocol import (
     InjectionKind,
     InjectionReply,
     InjectTurn,
+    RequestBody,
     SessionRecord,
-    WirePayload,
 )
 from clud.backend_protocol import (
     SessionEvent as SessionEvent,
 )
-from clud.serve_mcp import GatewayManager
+from clud.serve_mcp import GatewayManager, parse_gateway_backend
 
 #: Upper bound on harness output returned to the client, in characters. Hermes'
 #: own MCP client hard-caps a single result at 2,000,000 chars; stay well under
@@ -89,11 +97,15 @@ _logger = logging.getLogger(__name__)
 _gateway = GatewayManager()
 
 
+#: The bridge keeps no per-connection lifespan state.
+_ToolContext = Context[None]
+
+
 @asynccontextmanager
 async def _gateway_lifespan(app):
     del app
     try:
-        yield {}
+        yield None
     finally:
         with anyio.CancelScope(shield=True):
             await _release_fallback_board_lease()
@@ -130,15 +142,15 @@ server = MCPServer(
 )
 
 
-def _build_argv(prompt: str, backend: str, model: str, extra_flags: str) -> list[str]:
+def _build_argv(prompt: str, backend: Backend, model: str, extra_flags: str) -> list[str]:
     return _h.build_argv(os.environ.get("CLUD_BIN", "clud"), prompt, backend, model, extra_flags)
 
 
 @server.tool()
 async def run(
     prompt: str,
-    ctx: Context,
-    backend: str = "claude",
+    ctx: _ToolContext,
+    backend: str = "claude",  # stringly-ok: MCP tool schema
     cwd: str = "",
     model: str = "",
     timeout: int = 1800,
@@ -164,20 +176,20 @@ async def run(
     """
     clud_bin = os.environ.get("CLUD_BIN", "clud")
     workdir = _h.resolve_cwd(cwd, "") if cwd else None
-    rejected = v.first_error(
-        v.check_prompt(prompt, "run"),
-        v.check_backend(backend, "run"),
-        v.check_goal_length(prompt),
-        v.check_model(model),
-        v.check_extra_flags(extra_flags),
-        v.check_cwd(cwd, workdir or ""),
-        v.check_seconds("timeout", timeout, minimum=1, tool="run"),
-        v.check_clud_bin(clud_bin),
-    )
-    if rejected is not None:
+    try:
+        harness = v.parse_launch_backend(backend, prompt, "run")
+        v.raise_first(
+            v.check_goal_length(prompt),
+            v.check_model(model),
+            v.check_extra_flags(extra_flags),
+            v.check_cwd(cwd, workdir or ""),
+            v.check_seconds("timeout", timeout, minimum=1, tool="run"),
+            v.check_clud_bin(clud_bin),
+        )
+    except v.ToolError as rejected:
         return _dump(rejected.payload())
 
-    argv = _build_argv(prompt, backend, model, extra_flags)
+    argv = _build_argv(prompt, harness, model, extra_flags)
 
     try:
         await ctx.info(f"running: {shlex.join(argv)}")
@@ -253,9 +265,6 @@ _CLIENT_TOOL_DEADLINE_S = 600
 _DEFAULT_WAIT_SECONDS = 300
 _SEAL_WATCH_SECONDS = 24 * 60 * 60
 _seal_watchers: set[asyncio.Task[None]] = set()
-#: Session states in which no turn can still be running.
-_TERMINAL_SESSION_STATES = frozenset({"idle", "failed", "terminated"})
-#: Turn states that mean "this turn is over, for good or ill".
 
 
 def _clud_bin() -> str:
@@ -310,14 +319,22 @@ async def _discover_api() -> DaemonEndpoint:
 
 
 async def _api(
-    endpoint: DaemonEndpoint, method: HttpMethod, path: str, body=None, headers=None
+    endpoint: DaemonEndpoint,
+    method: HttpMethod,
+    path: str,
+    body: RequestBody | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> ApiResponse:
     """Off-loop wrapper around :func:`_h.http_json`."""
     return await asyncio.to_thread(_h.http_json, endpoint, method, path, body, headers)
 
 
 async def _board_api(
-    endpoint: DaemonEndpoint, method: HttpMethod, path: str, body=None, headers=None
+    endpoint: DaemonEndpoint,
+    method: HttpMethod,
+    path: str,
+    body: RequestBody | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> ApiResponse:
     """:func:`_api` for board tools: a transport failure becomes a payload.
 
@@ -329,9 +346,8 @@ async def _board_api(
         return await _api(endpoint, method, path, body, headers)
     except Exception as exc:  # any transport failure must reach the caller as text
         detail = _h.describe_exc(exc)
-        return ApiResponse(
-            0, {"error": f"daemon API unreachable: {endpoint.base_url}{path}: {detail}"}
-        )
+        error = ErrorWire(error=f"daemon API unreachable: {endpoint.base_url}{path}: {detail}")
+        return ApiResponse(0, parse_json_tree(error))
 
 
 #: Transport and wire-framing exceptions that daemon HTTP calls can raise on a
@@ -355,7 +371,7 @@ async def _session_record(endpoint: DaemonEndpoint, session_id: str) -> SessionR
     try:
         if status != 200:
             raise ValueError("unexpected session status")
-        return SessionRecord.from_wire(record)
+        return SessionRecord.parse_wire(record)
     except ValueError as exc:
         raise SessionError(
             f"session lookup failed ({status}): {record}", session_id=session_id
@@ -463,7 +479,7 @@ async def _resolve_and_start(*args, **kwargs) -> ResolvedStart:
     return await _sessions.resolve_and_start(_HOST, *args, **kwargs)
 
 
-async def _peek_unread_board_hint(endpoint: DaemonEndpoint) -> WirePayload | None:
+async def _peek_unread_board_hint(endpoint: DaemonEndpoint) -> BoardUnreadWire | None:
     return await _sessions.peek_unread_board_hint(_HOST, endpoint)
 
 
@@ -471,15 +487,15 @@ def _candidate_clud_bins(exclude: str) -> list[str]:
     return _h.candidate_clud_bins(exclude, _daemon_state_dir())
 
 
-def _bound_first_read(page: BoardPage) -> WirePayload:
+def _bound_first_read(page: BoardPage) -> JsonNode:
     return _h.bound_first_read(page, _first_read_broadcast_cap())
 
 
 @server.tool()
 async def session_start(
     prompt: str,
-    ctx: Context,
-    backend: str = "claude",
+    ctx: _ToolContext,
+    backend: str = "claude",  # stringly-ok: MCP tool schema
     cwd: str = "",
     model: str = "",
     safe: bool = False,
@@ -529,8 +545,9 @@ async def session_start(
     if rejected is not None:
         return _dump(rejected.payload())
     try:
+        harness = v.parse_launch_backend(backend, prompt, "session_start")
         started = await _resolve_and_start(
-            prompt, backend, cwd, model, safe, name, resume_session_id
+            prompt, harness, cwd, model, safe, name, resume_session_id
         )
     except (SessionError, v.ToolError) as exc:
         return _dump(exc.payload())
@@ -571,7 +588,7 @@ async def session_start(
 
 
 @server.tool()
-async def session_status(session_id: str, ctx: Context) -> str:
+async def session_status(session_id: str, ctx: _ToolContext) -> str:
     """Probe a clud session: state, active turn, and whether it has sealed.
 
     Cheap, read-only, and safe to call as often as you like — but do not build
@@ -592,14 +609,13 @@ async def session_status(session_id: str, ctx: Context) -> str:
         return _dump(exc.payload())
     except Exception as exc:
         return _dump(v.daemon_unavailable(exc).payload())
-    snapshot.pop("_record", None)
-    return _dump(snapshot)
+    return _dump(snapshot.wire)
 
 
 @server.tool()
 async def session_result(
     session_id: str,
-    ctx: Context,
+    ctx: _ToolContext,
     turn_id: str = "",
     after: int = 0,
     include_events: bool = False,
@@ -643,7 +659,7 @@ async def session_result(
 @server.tool()
 async def session_wait(
     session_id: str,
-    ctx: Context,
+    ctx: _ToolContext,
     wait_seconds: int = _DEFAULT_WAIT_SECONDS,
     turn_id: str = "",
     after: int = 0,
@@ -701,7 +717,7 @@ async def session_wait(
 @server.tool()
 async def session_wait_any(
     session_ids: list[str],
-    ctx: Context,
+    ctx: _ToolContext,
     wait_seconds: int = _DEFAULT_WAIT_SECONDS,
     include_events: bool = False,
 ) -> str:
@@ -771,7 +787,7 @@ async def session_wait_any(
 
 
 @server.tool()
-async def session_kill(session_id: str, ctx: Context) -> str:
+async def session_kill(session_id: str, ctx: _ToolContext) -> str:
     """Terminate a clud session (and any turn it is running).
 
     Args:
@@ -798,11 +814,11 @@ async def session_kill(session_id: str, ctx: Context) -> str:
 async def session_inject(
     session_id: str,
     message: str,
-    ctx: Context,
+    ctx: _ToolContext,
     interrupt: bool = False,
     client_msg_id: str = "",
     ticket: str = "",
-    kind: str = "directive",
+    kind: str = "directive",  # stringly-ok: MCP tool schema
 ) -> str:
     """Inject a user message into a RUNNING clud session (steer it mid-run).
 
@@ -883,10 +899,10 @@ async def session_inject(
     status, payload = resp.status, resp.payload
     if status == 202:
         try:
-            return _dump(InjectionReply.from_wire(payload).to_wire())
+            return _dump(InjectionReply.parse_wire(payload).to_wire())
         except ValueError as exc:
             return _dump({"accepted": False, "session_id": session_id, "error": str(exc)})
-    detail = ApiError.from_wire(payload)
+    detail = ApiError.parse_wire(payload)
     return _dump(
         {
             "accepted": False,
@@ -1041,7 +1057,7 @@ async def board_whoami(agent_id: str = "") -> str:
         card = await _sessions.agent_card(_HOST, endpoint, identity)
     except Exception:
         card = AgentCard()
-    out = {"id": identity, **card.to_summary()}
+    out: WhoamiWire = {"id": identity, **card.to_summary()}
     if not identity:
         out["note"] = "no board id: launch through clud or set CLUD_BOARD_ID"
     return _dump(out)
@@ -1148,9 +1164,9 @@ async def board_agents(
         parent=parent, repo=repo, cwd=cwd, active_only=active_only
     )
     resp = await _board_api(endpoint, HttpMethod.GET, path)
-    if resp.status != 200 or not isinstance(resp.payload, dict):
+    if resp.status != 200 or not resp.payload.is_object:
         return _dump({"error": f"list failed ({resp.status}): {resp.payload}"})
-    return _h.dump_page(resp.payload)
+    return dump_page(resp.payload)
 
 
 @server.tool()
@@ -1175,9 +1191,9 @@ async def board_repos(
         return _dump(v.daemon_unavailable(exc).payload())
     path = "/v1/board/repos" + _h.board_query(repo=repo, cwd=cwd, active_only=active_only)
     resp = await _board_api(endpoint, HttpMethod.GET, path)
-    if resp.status != 200 or not isinstance(resp.payload, dict):
+    if resp.status != 200 or not resp.payload.is_object:
         return _dump({"error": f"repos list failed ({resp.status}): {resp.payload}"})
-    return _h.dump_page(resp.payload)
+    return dump_page(resp.payload)
 
 
 @server.tool()
@@ -1264,22 +1280,23 @@ async def board_read(after: int = -1, wait_seconds: int = 0, agent_id: str = "")
     )
     page, err = poll.page, poll.error
     if err is not None or page is None:
-        return _dump(err or {"error": "board read failed"})
+        return _dump(err or ErrorWire(error="board read failed"))
     payload = _bound_first_read(page) if first_read else page.wire
     _store_cursor(identity, page.next_cursor)
     waited_s = round(time.monotonic() - started, 1)
     if not page.messages:
         payload = _h.format_empty_board_read(payload, waited_s, budget, capped)
     elif waited_s >= _WAIT_TICK_SECONDS:
-        payload = {**payload, "waited_s": waited_s}
-    return _h.dump_page(payload)
+        waited: BoardWaitWire = {"waited_s": waited_s}
+        payload = payload.merged(parse_json_tree(waited))
+    return dump_page(payload)
 
 
 @server.tool()
 async def dry_run(
     prompt: str,
-    ctx: Context,
-    backend: str = "claude",
+    ctx: _ToolContext,
+    backend: str = "claude",  # stringly-ok: MCP tool schema
     model: str = "",
     extra_flags: str = "",
 ) -> str:
@@ -1292,21 +1309,16 @@ async def dry_run(
         extra_flags: Optional space-separated extra clud flags.
     """
     clud_bin = _clud_bin()
-    rejected = v.first_error(
-        v.check_prompt(prompt, "dry_run"),
-        v.check_backend(backend, "dry_run"),
-        v.check_model(model),
-        v.check_extra_flags(extra_flags),
-        v.check_clud_bin(clud_bin),
-    )
-    if rejected is not None:
+    try:
+        harness = v.parse_launch_backend(backend, prompt, "dry_run")
+        v.raise_first(
+            v.check_model(model), v.check_extra_flags(extra_flags), v.check_clud_bin(clud_bin)
+        )
+    except v.ToolError as rejected:
         return _dump(rejected.payload())
     argv = [clud_bin, "--dry-run", "-p", prompt]
-    parsed_backend = Backend.from_wire(backend)
-    if parsed_backend is Backend.CODEX:
-        argv.append("--codex")
-    elif parsed_backend is Backend.ANTIGRAVITY:
-        argv.append("--antigravity")
+    if harness is not Backend.CLAUDE:
+        argv.append(f"--{harness.to_wire()}")
     if model:
         argv.extend(("--model", model))
     if extra_flags:
@@ -1325,8 +1337,7 @@ async def dry_run(
     start, end = raw.find("{"), raw.rfind("}")
     if start != -1 and end > start:
         try:
-            plan = json.loads(raw[start : end + 1])
-            return json.dumps(plan, indent=2)
+            return encode_json(parse_json_text(raw[start : end + 1]), indent=2)
         except json.JSONDecodeError:
             pass
     return raw + (("\n" + err.decode("utf-8", "replace")) if err else "")
@@ -1335,8 +1346,8 @@ async def dry_run(
 @server.tool()
 async def run_json(
     prompt: str,
-    ctx: Context,
-    backend: str = "claude",
+    ctx: _ToolContext,
+    backend: str = "claude",  # stringly-ok: MCP tool schema
     cwd: str = "",
     model: str = "",
     safe: bool = False,
@@ -1364,8 +1375,9 @@ async def run_json(
     if rejected is not None:
         return _dump(rejected.payload())
     try:
+        harness = v.parse_launch_backend(backend, prompt, "run_json")
         started = await _resolve_and_start(
-            prompt, backend, cwd, model, safe, "", resume_session_id, tool="run_json"
+            prompt, harness, cwd, model, safe, "", resume_session_id, tool="run_json"
         )
         endpoint, session_id, turn_id = started.endpoint, started.session_id, started.turn_id
         waited = await _wait_for_turn(endpoint, session_id, turn_id, timeout)
@@ -1385,29 +1397,20 @@ async def run_json(
         collected = await _collect_events(endpoint, session_id, turn_id=turn_id)
     except (SessionError, v.ToolError) as exc:
         return _dump(exc.payload())
-    result = WirePayload(
-        {
-            "session_id": session_id,
-            "turn_id": turn_id,
-            "state": record.state.to_wire(),
-            "text": collected.text,
-            "events": collected.to_wire_events(),
-            "truncated": collected.truncated,
-        }
-    )
-    turn = record.turn(turn_id)
-    _sessions.attach_antigravity_result(
-        result,
-        record,
-        collected,
-        turn_state=turn.state if turn else None,
-        turn_disposition=turn.disposition if turn else None,
-    )
-    return json.dumps(result, indent=2)
+    result: RunJsonWire = {
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "state": record.state,
+        "text": collected.text,
+        "events": collected.to_wire_events(),
+        "truncated": collected.truncated,
+    }
+    _sessions.attach_antigravity_result(result, record, collected, record.turn(turn_id))
+    return encode_json(parse_json_tree(result), indent=2)
 
 
 @server.tool()
-async def list_models(backend: str = "") -> str:
+async def list_models(backend: str = "") -> str:  # stringly-ok: MCP tool schema
     """Return the current server-updated provider models and defaults (e.g. Codex Astra 6.3).
 
     Reads live server-side settings and published model manifests via the clud
@@ -1417,37 +1420,38 @@ async def list_models(backend: str = "") -> str:
     Args:
         backend: Optional backend filter (currently "codex", or "" for all).
     """
-    filter_backend = (backend or "").strip().lower()
-    if filter_backend:
-        try:
-            Backend.from_wire(filter_backend)
-        except ValueError:
-            return _dump(
-                v.ToolError(
-                    "invalid_argument",
-                    f"backend must be '', 'codex', 'claude', or 'antigravity', not {backend!r}",
-                    "Pass backend='codex' or omit backend to inspect all server-updated models.",
-                ).payload()
-            )
-    payload: WirePayload | None = None
+    filter_text = (backend or "").strip().lower()
+    try:
+        provider = Backend.from_wire(filter_text) if filter_text else None
+    except ValueError:
+        return _dump(
+            v.ToolError(
+                "invalid_argument",
+                f"backend must be '', 'codex', 'claude', or 'antigravity', not {backend!r}",
+                "Pass backend='codex' or omit backend to inspect all server-updated models.",
+            ).payload()
+        )
+    payload: JsonNode | None = None
     try:
         endpoint = await _discover_api()
         resp = await _api(endpoint, HttpMethod.GET, "/v1/models")
-        if resp.status == 200 and isinstance(resp.payload, dict):
-            payload = WirePayload(resp.payload)
+        if resp.status == 200 and resp.payload.is_object:
+            payload = resp.payload
     except Exception:
         payload = None
     if payload is None:
-        payload = _h.cached_codex_models_fallback()
-    if filter_backend:
-        if filter_backend in payload:
-            return _dump({filter_backend: payload[filter_backend]})
-        return _dump({filter_backend: {"note": "managed by harness default"}})
+        payload = parse_json_tree(_h.cached_codex_models_fallback())
+    if provider is not None:
+        return _dump(_h.only_provider(payload, provider))
     return _dump(payload)
 
 
 @server.tool()
-async def serve_start(backend: str = "codex", openrouter: bool = False, port: int = 0) -> str:
+async def serve_start(
+    backend: str = "codex",  # stringly-ok: MCP tool schema
+    openrouter: bool = False,
+    port: int = 0,
+) -> str:
     """Start a local Claude/Codex model API and return connection details for Hermes.
 
     Returns base_url, models_url, messages_url, auth_header and client_token.
@@ -1463,7 +1467,11 @@ async def serve_start(backend: str = "codex", openrouter: bool = False, port: in
         openrouter: Add the route configured by clud auth login openrouter.
         port: Loopback port; 0 chooses an available port.
     """
-    return _dump(await _gateway.start(_clud_bin(), backend, openrouter, port))
+    try:
+        provider = parse_gateway_backend(backend)
+    except ValueError as exc:
+        return _dump(ErrorWire(error=str(exc)))
+    return _dump(await _gateway.start(_clud_bin(), provider, openrouter, port))
 
 
 @server.tool()

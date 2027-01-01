@@ -56,7 +56,7 @@ pub fn pending_input_items_as_values(
     let pending_start = request
         .messages
         .iter()
-        .rposition(|message| message.role == "assistant")
+        .rposition(|message| message.role == MessageRole::Assistant)
         .map_or(last, |assistant| {
             if assistant < last {
                 assistant + 1
@@ -194,7 +194,7 @@ fn hash_content_block(hasher: &mut Sha256, block: &ContentBlock) {
 }
 
 fn hash_message(hasher: &mut Sha256, message: &Message) {
-    hash_str(hasher, &message.role);
+    hash_str(hasher, message.role.wire());
     match &message.content {
         Content::Text(text) => {
             hasher.update([1]);
@@ -258,7 +258,7 @@ pub(crate) fn history_replay(
     let normal_start = request
         .messages
         .iter()
-        .rposition(|message| message.role == "assistant")
+        .rposition(|message| message.role == MessageRole::Assistant)
         .map_or(last, |assistant| (assistant + 1).min(last));
     // Compatibility clients or stripped retry variants may send an independent
     // or truncated transcript rather than the recorded failed/proxy replay.
@@ -298,7 +298,7 @@ pub(crate) fn history_replay(
         .enumerate()
         .skip(failed.anchor.pending_start)
     {
-        if message.role == "assistant" && failed.assistant_positions.contains(&index) {
+        if message.role == MessageRole::Assistant && failed.assistant_positions.contains(&index) {
             continue;
         }
         let mut items = Vec::new();
@@ -332,7 +332,7 @@ fn strip_failed_assistants(
     #[derive(Serialize, Deserialize)]
     struct StripFailedMessage {
         #[serde(default)]
-        role: Option<String>,
+        role: Option<MessageRole>,
         #[serde(flatten)]
         rest: serde_json::Map<String, serde_json::Value>,
     }
@@ -346,7 +346,7 @@ fn strip_failed_assistants(
         serde_json::from_slice(body).map_err(|error| invalid(error.to_string()))?;
     let mut index = 0;
     envelope.messages.retain(|message| {
-        let synthetic = message.role.as_deref() == Some("assistant")
+        let synthetic = message.role == Some(MessageRole::Assistant)
             && failed.assistant_positions.contains(&index);
         index += 1;
         !synthetic
@@ -520,6 +520,69 @@ pub struct OutputConfig {
     pub effort: Option<String>,
 }
 
+crate::wire_enum::wire_enum! {
+    /// A transcript speaker, in both the Messages and Responses dialects.
+    pub enum MessageRole {
+        User = "user",
+        Assistant = "assistant",
+        System = "system",
+        Developer = "developer",
+    }
+}
+
+crate::wire_enum::wire_enum! {
+    /// A `system` block's `type`. Only `text` carries an instruction.
+    pub enum SystemBlockKind {
+        Text = "text",
+    }
+}
+
+crate::wire_enum::wire_enum! {
+    /// The precision a client claims for `user_location`.
+    pub enum LocationKind {
+        Approximate = "approximate",
+    }
+}
+
+crate::wire_enum::wire_enum! {
+    /// A tool definition's `type`. Anthropic versions its server tools by
+    /// date, so most of them arrive as `Other`.
+    pub enum ToolKind {
+        Custom = "custom",
+        Function = "function",
+        WebSearch20250305 = "web_search_20250305",
+        WebSearch20260209 = "web_search_20260209",
+    }
+}
+
+crate::wire_enum::wire_enum! {
+    /// The Messages `tool_choice.type`.
+    pub enum ToolChoiceKind {
+        Auto = "auto",
+        Any = "any",
+        Tool = "tool",
+        None = "none",
+    }
+}
+
+crate::wire_enum::wire_enum! {
+    /// The Messages `thinking.type`.
+    pub enum ThinkingKind {
+        Enabled = "enabled",
+        Disabled = "disabled",
+        Adaptive = "adaptive",
+        Auto = "auto",
+    }
+}
+
+/// The `type` of a tool or tool choice sent to the Responses API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponsesToolKind {
+    Function,
+    WebSearch,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum SystemPrompt {
@@ -530,13 +593,13 @@ pub enum SystemPrompt {
 #[derive(Debug, Deserialize)]
 pub struct SystemBlock {
     #[serde(rename = "type")]
-    pub kind: String,
+    pub kind: SystemBlockKind,
     pub text: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Message {
-    pub role: String,
+    pub role: MessageRole,
     pub content: Content,
 }
 
@@ -605,7 +668,7 @@ pub enum ToolResultContent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WebSearchUserLocation {
     #[serde(rename = "type")]
-    pub kind: String,
+    pub kind: LocationKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub city: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -621,7 +684,7 @@ pub struct ToolDefinition {
     #[serde(default)]
     pub name: String,
     #[serde(rename = "type", default)]
-    pub kind: Option<String>,
+    pub kind: Option<ToolKind>,
     pub description: Option<String>,
     pub input_schema: Option<serde_json::Value>,
     #[serde(default)]
@@ -635,7 +698,7 @@ pub struct ToolDefinition {
 #[derive(Debug, Deserialize)]
 pub struct ToolChoice {
     #[serde(rename = "type")]
-    pub kind: String,
+    pub kind: ToolChoiceKind,
     pub name: Option<String>,
     #[serde(default)]
     pub disable_parallel_tool_use: bool,
@@ -644,7 +707,7 @@ pub struct ToolChoice {
 #[derive(Debug, Deserialize)]
 pub struct Thinking {
     #[serde(rename = "type")]
-    pub kind: String,
+    pub kind: ThinkingKind,
     pub budget_tokens: Option<i64>,
 }
 
@@ -820,7 +883,7 @@ fn validated_compact_output(compact: CompactResponse) -> Result<Vec<InputItem>, 
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputItem {
     Message {
-        role: String,
+        role: MessageRole,
         content: Vec<ContentPart>,
     },
     FunctionCall {
@@ -869,7 +932,7 @@ pub enum ContentPart {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ResponsesTool {
     #[serde(rename = "type")]
-    pub kind: &'static str,
+    pub kind: ResponsesToolKind,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -890,11 +953,11 @@ pub enum ResponsesToolChoice {
     Mode(&'static str),
     WebSearch {
         #[serde(rename = "type")]
-        kind: &'static str,
+        kind: ResponsesToolKind,
     },
     Function {
         #[serde(rename = "type")]
-        kind: &'static str,
+        kind: ResponsesToolKind,
         name: String,
     },
 }
@@ -1005,8 +1068,8 @@ fn effort_for_budget(budget: i64) -> Option<Effort> {
 
 fn effort_from_thinking(thinking: Option<&Thinking>) -> Option<Effort> {
     let thinking = thinking?;
-    match thinking.kind.as_str() {
-        "disabled" => Some(Effort::None),
+    match thinking.kind {
+        ThinkingKind::Disabled => Some(Effort::None),
         // "enabled", "adaptive", "auto" and anything else fall through to the
         // budget ladder rather than erroring: an unknown mode is not a reason
         // to fail a request.
@@ -1135,7 +1198,7 @@ fn system_text(system: &SystemPrompt) -> String {
         }
         SystemPrompt::Blocks(blocks) => {
             for block in blocks {
-                if block.kind != "text" {
+                if block.kind != SystemBlockKind::Text {
                     continue;
                 }
                 if let Some(text) = block.text.as_ref() {
@@ -1212,10 +1275,10 @@ fn tool_result_output(content: Option<&ToolResultContent>, is_error: bool) -> Fu
     }
 }
 
-fn push_message(items: &mut Vec<InputItem>, role: &str, parts: Vec<ContentPart>) {
+fn push_message(items: &mut Vec<InputItem>, role: &MessageRole, parts: Vec<ContentPart>) {
     if !parts.is_empty() {
         items.push(InputItem::Message {
-            role: role.to_string(),
+            role: role.clone(),
             content: parts,
         });
     }
@@ -1296,10 +1359,10 @@ fn translate_message(
 ) -> Result<(), TranslateError> {
     // A `system` role inside `messages` is not a Responses role. Wrapping it as
     // a user turn keeps the instruction rather than dropping or rejecting it.
-    let (role, wrap_system) = match message.role.as_str() {
-        "assistant" => ("assistant", false),
-        "user" => ("user", false),
-        _ => ("user", true),
+    let (role, wrap_system) = match message.role {
+        MessageRole::Assistant => (&MessageRole::Assistant, false),
+        MessageRole::User => (&MessageRole::User, false),
+        _ => (&MessageRole::User, true),
     };
     let text_part = |text: String| {
         let text = if wrap_system {
@@ -1307,7 +1370,7 @@ fn translate_message(
         } else {
             text
         };
-        if role == "assistant" {
+        if *role == MessageRole::Assistant {
             ContentPart::OutputText { text }
         } else {
             ContentPart::InputText { text }
@@ -1478,8 +1541,8 @@ fn is_anthropic_server_tool(definition: &ToolDefinition) -> bool {
     if definition.name.trim().is_empty() {
         return true;
     }
-    match definition.kind.as_deref() {
-        None | Some("custom" | "function") => false,
+    match definition.kind {
+        None | Some(ToolKind::Custom | ToolKind::Function) => false,
         Some(_) => definition.input_schema.is_none(),
     }
 }
@@ -1499,7 +1562,7 @@ fn translate_tools(
                 names.insert(short.clone(), def.name.clone());
             }
             tools.push(ResponsesTool {
-                kind: "function",
+                kind: ResponsesToolKind::Function,
                 name: short,
                 description: def.description.clone(),
                 parameters: normalize_tool_parameters(def.input_schema.as_ref()),
@@ -1516,10 +1579,10 @@ fn translate_tool_choice(
     choice: &ToolChoice,
     tool_names: &HashMap<String, String>,
 ) -> (Option<ResponsesToolChoice>, Option<bool>) {
-    let mapped = match choice.kind.as_str() {
-        "any" => ResponsesToolChoice::Mode("required"),
-        "none" => ResponsesToolChoice::Mode("none"),
-        "tool" => match choice.name.as_ref() {
+    let mapped = match choice.kind {
+        ToolChoiceKind::Any => ResponsesToolChoice::Mode("required"),
+        ToolChoiceKind::None => ResponsesToolChoice::Mode("none"),
+        ToolChoiceKind::Tool => match choice.name.as_ref() {
             Some(name) => {
                 let shortened = sanitize_tool_name(name);
                 // Prefer the shortened form we actually sent in `tools`.
@@ -1529,7 +1592,7 @@ fn translate_tool_choice(
                     .map(|(short, _)| short.clone())
                     .unwrap_or(shortened);
                 ResponsesToolChoice::Function {
-                    kind: "function",
+                    kind: ResponsesToolKind::Function,
                     name,
                 }
             }
@@ -1560,7 +1623,7 @@ pub fn translate_request(
         (SystemPlacement::Instructions, false) => Some(system.clone()),
         (SystemPlacement::DeveloperMessage, false) => {
             input.push(InputItem::Message {
-                role: "developer".to_string(),
+                role: MessageRole::Developer,
                 content: vec![ContentPart::InputText { text: system }],
             });
             None
@@ -1576,7 +1639,7 @@ pub fn translate_request(
     let paused = search::pause_client_search(request);
     if paused {
         input.push(InputItem::Message {
-            role: "developer".to_string(),
+            role: MessageRole::Developer,
             content: vec![ContentPart::InputText { text: "WebSearch stopped after repeated attempts this turn. Do not retry. Use verified sources already available or explain the limitation.".to_string() }],
         });
     }
@@ -1588,23 +1651,27 @@ pub fn translate_request(
     let mut include = vec!["reasoning.encrypted_content"];
     let native_search = tools
         .as_ref()
-        .is_some_and(|defs| defs.iter().any(|t| t.kind == "web_search"));
+        .is_some_and(|defs| defs.iter().any(|t| t.kind == ResponsesToolKind::WebSearch));
     if native_search {
         include.push("web_search_call.action.sources");
     }
     let (tool_choice, parallel_tool_calls) = match &request.tool_choice {
         Some(choice)
-            if choice.kind == "tool" && paused && choice.name.as_deref() == Some("WebSearch") =>
+            if choice.kind == ToolChoiceKind::Tool
+                && paused
+                && choice.name.as_deref() == Some("WebSearch") =>
         {
             (None, Some(true))
         }
         Some(choice)
-            if choice.kind == "tool"
+            if choice.kind == ToolChoiceKind::Tool
                 && native_search
                 && choice.name.as_deref() == Some("web_search") =>
         {
             (
-                Some(ResponsesToolChoice::WebSearch { kind: "web_search" }),
+                Some(ResponsesToolChoice::WebSearch {
+                    kind: ResponsesToolKind::WebSearch,
+                }),
                 Some(!choice.disable_parallel_tool_use),
             )
         }
@@ -1822,7 +1889,13 @@ mod tests {
             .unwrap()
             .request;
         assert_eq!(direct.instructions.as_deref(), Some("be brief"));
-        assert!(matches!(direct.input[0], InputItem::Message { ref role, .. } if role == "user"));
+        assert!(matches!(
+            direct.input[0],
+            InputItem::Message {
+                role: MessageRole::User,
+                ..
+            }
+        ));
 
         let codex_backend = translate_bytes(
             body.to_string().as_bytes(),
@@ -1951,7 +2024,9 @@ mod tests {
             json!({"type": "object", "properties": {}})
         );
         assert!(tools.iter().all(|tool| tool.strict == Some(false)));
-        assert!(tools.iter().all(|tool| tool.kind == "function"));
+        assert!(tools
+            .iter()
+            .all(|tool| tool.kind == ResponsesToolKind::Function));
     }
 
     #[test]
@@ -2052,7 +2127,13 @@ mod tests {
             ]
         }));
         assert_eq!(out.input.len(), 4);
-        assert!(matches!(&out.input[1], InputItem::Message { role, .. } if role == "assistant"));
+        assert!(matches!(
+            &out.input[1],
+            InputItem::Message {
+                role: MessageRole::Assistant,
+                ..
+            }
+        ));
         assert!(
             matches!(&out.input[2], InputItem::FunctionCall { call_id, .. } if call_id == "call_1")
         );
@@ -2140,7 +2221,7 @@ mod tests {
         assert_eq!(
             ok(base(json!({"type": "tool", "name": "lookup"}))).tool_choice,
             Some(ResponsesToolChoice::Function {
-                kind: "function",
+                kind: ResponsesToolKind::Function,
                 name: "lookup".into()
             })
         );
@@ -2600,7 +2681,7 @@ mod tests {
         );
         assert!(
             matches!(&retry.input[1], InputItem::Message { role, content }
-            if role == "user" && matches!(&content[..], [ContentPart::InputText { text }] if text == "pending"))
+            if *role == MessageRole::User && matches!(&content[..], [ContentPart::InputText { text }] if text == "pending"))
         );
     }
 

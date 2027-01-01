@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sysinfo::Signal;
 
 use crate::command::LaunchPlan;
+use crate::gc::GcKind;
 pub use crate::gc::RepoVisit;
 use crate::process_identity::ProcessIdentity;
 
@@ -99,7 +100,7 @@ pub(super) struct SessionSnapshot {
     pub(super) id: String,
     pub(super) kind: SessionKind,
     #[serde(default)]
-    pub(super) backend: Option<String>,
+    pub(super) backend: Option<crate::backend::HarnessName>,
     #[serde(default)]
     pub(super) launch_mode: Option<crate::backend::LaunchMode>,
     #[serde(default)]
@@ -498,21 +499,21 @@ pub(crate) enum GcOp {
     /// Registration is idempotent; the daemon canonicalizes and deduplicates
     /// roots shared by concurrent foreground clients.
     Watch {
-        kind: String,
+        kind: GcKind,
         watch_dir: String,
         #[serde(default)]
         repo_root: Option<String>,
     },
     List {
         #[serde(default)]
-        kind: Option<String>,
+        kind: Option<GcKind>,
     },
     Purge {
         /// Duration string (e.g. `"7d"`) or `None` to purge ALL non-live-locked entries.
         #[serde(default)]
         duration: Option<String>,
         #[serde(default)]
-        kind: Option<String>,
+        kind: Option<GcKind>,
         #[serde(default)]
         dry_run: bool,
         /// #3494: also remove `safe-rm` trash entries still inside
@@ -524,7 +525,7 @@ pub(crate) enum GcOp {
         repo_root: String,
     },
     Insert {
-        kind: String,
+        kind: GcKind,
         path: String,
         #[serde(default)]
         repo_root: Option<String>,
@@ -575,7 +576,7 @@ pub(crate) enum GcOp {
         #[serde(default)]
         cwd: Option<String>,
         #[serde(default)]
-        harness: Option<String>,
+        harness: Option<crate::backend::HarnessName>,
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
@@ -685,9 +686,19 @@ pub(crate) enum GcReply {
 /// bounded, fire-and-forget burst.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GcWatchRoot {
-    pub kind: String,
+    pub kind: GcKind,
     pub watch_dir: String,
     pub repo_root: Option<String>,
+}
+
+crate::wire_enum::wire_enum! {
+    /// Displayed state of a `gc.list` row. A newer daemon may send one this
+    /// client does not know.
+    pub enum GcRowState {
+        Reclaimable = "reclaimable",
+        Pinned = "pinned",
+        Dangling = "dangling",
+    }
 }
 
 /// Row shape returned by `gc.list`. Stable JSON schema for the CLI; the
@@ -695,7 +706,7 @@ pub struct GcWatchRoot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListRow {
     pub id: i64,
-    pub kind: String,
+    pub kind: GcKind,
     pub path: String,
     pub repo_root: Option<String>,
     pub branch: Option<String>,
@@ -711,7 +722,7 @@ pub struct ListRow {
     /// is deliberately kept rather than folded into `state`, so existing
     /// consumers keep working.
     #[serde(default = "default_state")]
-    pub state: String,
+    pub state: GcRowState,
     /// Short human-readable explanation, present only for non-default
     /// states (e.g. `pinned: uncommitted or unpushed work`).
     #[serde(default)]
@@ -726,8 +737,8 @@ pub struct ListRow {
     pub evaluated_unix: Option<i64>,
 }
 
-fn default_state() -> String {
-    "reclaimable".to_string()
+fn default_state() -> GcRowState {
+    GcRowState::Reclaimable
 }
 
 fn default_reclaimable() -> bool {
@@ -946,7 +957,7 @@ mod tests {
     #[test]
     fn watch_op_serializes_as_tagged_gc_op() {
         let op = GcOp::Watch {
-            kind: "worktree".to_string(),
+            kind: "worktree".into(),
             watch_dir: "/tmp/worktrees".to_string(),
             repo_root: Some("/tmp/repo".to_string()),
         };

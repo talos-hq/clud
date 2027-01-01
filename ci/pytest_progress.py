@@ -6,6 +6,7 @@ import json
 import os
 import time
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 
@@ -30,19 +31,25 @@ def pytest_configure(config: pytest.Config) -> None:
     _IS_XDIST_WORKER = hasattr(config, "workerinput")
 
 
+class ProgressEntry(TypedDict):
+    event: str
+    nodeid: str
+    ts_ns: int
+
+
 def _record(event: str, nodeid: str) -> None:
     if _IS_XDIST_WORKER or not _DESTINATION:
         return
     path = Path(_DESTINATION)
     path.parent.mkdir(parents=True, exist_ok=True)
-    entry = {"event": event, "nodeid": nodeid, "ts_ns": time.time_ns()}
+    entry: ProgressEntry = {"event": event, "nodeid": nodeid, "ts_ns": time.time_ns()}
     with path.open("a", encoding="utf-8") as output:
         output.write(json.dumps(entry, separators=(",", ":")) + "\n")
 
 
-def pytest_runtest_logstart(nodeid: str, location: object) -> None:
+def pytest_runtest_logstart(nodeid: str) -> None:
     _record("start", nodeid)
 
 
-def pytest_runtest_logfinish(nodeid: str, location: object) -> None:
+def pytest_runtest_logfinish(nodeid: str) -> None:
     _record("finish", nodeid)

@@ -18,7 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from ci.ci_types import JsonValue
+from tests.json_types import JsonValue
 from tests.test_grind_worker_stacking_2873 import (
     FIXED,
     GREEN,

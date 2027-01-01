@@ -17,6 +17,8 @@ import sys
 import time
 import traceback
 from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 from ci import process
@@ -150,12 +152,27 @@ def finish(env: Mapping[str, str]) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+class HandoffStep(Enum):
+    START = "start"
+    FINISH = "finish"
+
+
+@dataclass(frozen=True)
+class HandoffArgs:
+    step: HandoffStep
+
+
+def parse_handoff_args(argv: list[str] | None) -> HandoffArgs:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("start", "finish"))
-    action = parser.parse_args(argv).action
+    parser.add_argument("action", choices=[step.value for step in HandoffStep])
+    args = parser.parse_args(argv)
+    return HandoffArgs(step=HandoffStep(args.action))
+
+
+def main(argv: list[str] | None = None) -> int:
+    step = parse_handoff_args(argv).step
     env = clud_env.snapshot()
-    return start(env) if action == "start" else finish(env)
+    return start(env) if step is HandoffStep.START else finish(env)
 
 
 if __name__ == "__main__":

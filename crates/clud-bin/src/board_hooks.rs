@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 
 use crate::board_subagent::{short_agent_suffix, subagent_board_id};
 use crate::daemon::{emit_board_conflict_notice, post_board_agent, resolve_board_state_dir};
+use crate::hook_event::HookEvent;
 
 const POST_TOOL_RENEW_THROTTLE_MS: u64 = 60_000;
 const THROTTLE_DIR_NAME: &str = "board-hook-throttle";
@@ -214,10 +215,14 @@ fn parse_json_or_empty(raw_payload: &str) -> Value {
 /// Observe a hook lifecycle event (`UserPromptSubmit`, `PostToolUse`,
 /// `PostToolUseFailure`, `Stop`, `SessionEnd`) and apply the corresponding
 /// best-effort board lease transition.
-pub fn observe(event: &str, raw_payload: &str) {
+pub fn observe(event: &HookEvent, raw_payload: &str) {
     if !matches!(
         event,
-        "UserPromptSubmit" | "PostToolUse" | "PostToolUseFailure" | "Stop" | "SessionEnd"
+        HookEvent::UserPromptSubmit
+            | HookEvent::PostToolUse
+            | HookEvent::PostToolUseFailure
+            | HookEvent::Stop
+            | HookEvent::SessionEnd
     ) {
         return;
     }
@@ -227,7 +232,7 @@ pub fn observe(event: &str, raw_payload: &str) {
     observe_at(&state_dir, event, raw_payload);
 }
 
-fn observe_at(state_dir: &Path, event: &str, raw_payload: &str) {
+fn observe_at(state_dir: &Path, event: &HookEvent, raw_payload: &str) {
     // Fast-path: skip both stamp I/O and HTTP when no daemon is active here.
     if !state_dir.join("daemon.json").is_file() {
         return;
@@ -239,7 +244,7 @@ fn observe_at(state_dir: &Path, event: &str, raw_payload: &str) {
     };
 
     match event {
-        "UserPromptSubmit" => {
+        HookEvent::UserPromptSubmit => {
             if identity.subagent_missing_type_suffix.is_some() {
                 return;
             }
@@ -249,7 +254,7 @@ fn observe_at(state_dir: &Path, event: &str, raw_payload: &str) {
                 write_renew_stamp(state_dir, &identity.id, now_ms());
             }
         }
-        "PostToolUse" | "PostToolUseFailure" => {
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure => {
             // Avoid fabricating a duplicate `<parent>/agent-<short>` ghost card
             // when a subagent payload omits `agent_type` (`SubagentStart`
             // already grants a 15-minute lease).
@@ -266,7 +271,7 @@ fn observe_at(state_dir: &Path, event: &str, raw_payload: &str) {
                 write_renew_stamp(state_dir, &identity.id, now);
             }
         }
-        "Stop" | "SessionEnd" => {
+        HookEvent::Stop | HookEvent::SessionEnd => {
             clear_renew_stamp(state_dir, &identity.id);
             let body = build_release_payload(&identity);
             let _ = post_board_agent(Some(state_dir), &body);
@@ -395,12 +400,12 @@ mod tests {
         let state_dir = tmp.path();
         observe_at(
             state_dir,
-            "UserPromptSubmit",
+            &HookEvent::UserPromptSubmit,
             r#"{"session_id":"no-daemon","cwd":"/tmp"}"#,
         );
         observe_at(
             state_dir,
-            "PostToolUse",
+            &HookEvent::PostToolUse,
             r#"{"session_id":"no-daemon","tool_name":"Bash"}"#,
         );
         assert!(!state_dir.join(THROTTLE_DIR_NAME).exists());

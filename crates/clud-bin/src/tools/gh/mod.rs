@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::tools::{execute, execute_with_deadline, ToolError, ToolOutput};
-pub use manifest::{GhManifest, GhRequest, DEFAULT_GH_DEADLINE};
+pub use manifest::{GhManifest, GhRequest, PrStateFilter, DEFAULT_GH_DEADLINE};
 
 #[derive(Clone, Debug)]
 pub struct GhClient {

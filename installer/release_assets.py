@@ -10,7 +10,14 @@ import argparse
 from pathlib import Path
 from zipfile import ZipFile
 
-from installer.catalog import DIRECT_TARGETS, TARGETS, executable_member, wheel_target
+from installer.catalog import (
+    DIRECT_TARGETS,
+    TARGETS,
+    executable_member,
+    parse_target,
+    wheel_target,
+)
+from installer.wire import ReleaseOs
 
 
 def extract(
@@ -25,23 +32,22 @@ def extract(
         target = wheel_target(wheel_path.name, version)
         if target is None:
             continue
-        os_name, arch, executable = target.os_name, target.arch, target.executable
-        if os_name != "windows":
+        if target.os is not ReleaseOs.WINDOWS:
             continue
         candidates = [
-            suffix for suffix, mapped in DIRECT_TARGETS.items() if mapped == target.as_tuple()
+            suffix for suffix, mapped in DIRECT_TARGETS.items() if parse_target(mapped) == target
         ]
-        if len(candidates) != 1 or (os_name, arch) in found:
+        if len(candidates) != 1 or target.arch in found:
             raise ValueError(f"ambiguous target in {wheel_path.name}")
-        found.add((os_name, arch))
+        found.add(target.arch)
         with ZipFile(wheel_path) as archive:
-            member = executable_member(wheel_path.read_bytes(), executable)
+            member = executable_member(wheel_path.read_bytes(), target.executable)
             payload = archive.read(member)
         destination = output / f"clud-{version}-{candidates[0]}"
         destination.write_bytes(payload)
         destination.chmod(0o755)
         results.append(destination)
-    expected = sum(os_name == "windows" for os_name, _, _ in TARGETS.values())
+    expected = sum(parse_target(row).os is ReleaseOs.WINDOWS for row in TARGETS.values())
     if len(results) != expected:
         raise ValueError(f"expected {expected} Windows wheel targets, found {len(results)}")
     return results

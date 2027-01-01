@@ -751,7 +751,13 @@ fn every_check_is_classified_for_every_backend() {
             ]
         );
         for check in &route.checks {
-            assert!(!check.verdict.is_empty(), "{} has no verdict", check.name);
+            let wire = serde_json::to_value(check).unwrap();
+            assert_eq!(wire["verdict"], check.verdict_note.as_str());
+            assert!(
+                !check.verdict_note.is_empty(),
+                "{} has no verdict",
+                check.name
+            );
         }
     }
 
@@ -765,7 +771,11 @@ fn every_check_is_classified_for_every_backend() {
         .find(|check| check.name == "provider_only")
         .expect("the check is classified");
     assert!(matches!(check.applicability, Applicability::Unsupported(_)));
-    assert!(check.verdict.contains("refused"), "{}", check.verdict);
+    assert!(
+        check.verdict_note.contains("refused"),
+        "{}",
+        check.verdict_note
+    );
 }
 
 /// The `:free` verdict is catalog data, and the route says where it ran.
@@ -784,7 +794,11 @@ fn a_free_wire_id_is_classified_from_the_offline_catalog() {
         .find(|check| check.name == "openrouter_free_cost")
         .expect("the check is classified");
     assert_eq!(check.applicability, Applicability::Applies);
-    assert!(check.verdict.starts_with("refused:"), "{}", check.verdict);
+    assert!(
+        check.verdict_note.starts_with("refused:"),
+        "{}",
+        check.verdict_note
+    );
     // The refusal is what the launch fails with, and it names the fix.
     let verdict = evaluate(&route, &catalog())
         .into_iter()
@@ -995,6 +1009,17 @@ fn a_provider_only_pin_is_the_routes_upstream_routing() {
 }
 
 #[test]
+fn only_an_allow_policy_permits_training() {
+    for (policy, allowed) in [("allow", true), ("deny", false)] {
+        let routing: ProviderRouting = serde_json::from_value(serde_json::json!({
+            "only": [], "allow_fallbacks": true, "data_collection": policy
+        }))
+        .unwrap();
+        assert_eq!(routing.allows_training(), allowed, "{policy}");
+    }
+}
+
+#[test]
 fn openrouter_privacy_policy_survives_serialization() {
     let policy = serde_json::json!({
         "only": [], "allow_fallbacks": true, "zdr": true, "data_collection": "deny"
@@ -1011,7 +1036,7 @@ fn openrouter_privacy_flags_keep_fallbacks_until_a_provider_is_pinned() {
     let route = resolve(&plan, &Ambient::default());
     let routing = route.upstream_routing.unwrap();
     assert!(routing.zdr);
-    assert_eq!(routing.data_collection.as_deref(), Some("deny"));
+    assert_eq!(routing.data_collection, Some(DataCollection::Deny));
     assert!(routing.allow_fallbacks);
     plan.provider_only.push("parasail/fp8".to_string());
     let pinned = resolve(&plan, &Ambient::default())

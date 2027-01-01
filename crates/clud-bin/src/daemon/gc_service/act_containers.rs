@@ -120,7 +120,7 @@ pub(crate) fn sweep(roots: &[PathBuf]) {
     }
     let Ok(inspect_out) = docker_client.call_with_deadline(
         DockerRequest::InspectFormat {
-            format: "{{.Name}}\t{{json .Mounts}}",
+            go_template: "{{.Name}}\t{{json .Mounts}}",
             ids: &ids,
         },
         Duration::from_secs(10),

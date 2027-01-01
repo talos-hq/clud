@@ -25,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# stringly-ok: directory names on disk, an open vocabulary
 EXCLUDED_PARTS = frozenset(
     {
         ".git",
@@ -124,14 +125,17 @@ def _check_run_calls(rel_path: str, tree: ast.AST, lines: list[str]) -> list[Tim
     return violations
 
 
-# stringly: edge
+_WAIT_FOR_NAMES = frozenset({"asyncio.wait_for", "wait_for"})
+_TIMEOUT_KEYWORD = "timeout"
+
+
 def _is_wait_for_call(node: ast.AST) -> bool:
     if not isinstance(node, ast.Call):
         return False
     name = _callee_name(node.func)
-    if name not in ("asyncio.wait_for", "wait_for"):
+    if name not in _WAIT_FOR_NAMES:
         return False
-    return any(kw.arg == "timeout" for kw in node.keywords) or len(node.args) >= 2
+    return any(kw.arg == _TIMEOUT_KEYWORD for kw in node.keywords) or len(node.args) >= 2
 
 
 # stringly: edge

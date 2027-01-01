@@ -12,14 +12,21 @@ import dataclasses
 import json
 import re
 import typing
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Generic, Protocol, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Protocol, TypeAlias, TypeVar, cast
 
-JsonScalar: TypeAlias = None | bool | int | float | str
-JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
+from ci.ci_types import JsonObject, parse_object
+
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
+
+JsonScalar: TypeAlias = bool | int | float | str | None
+
+#: Label that GitHub gives every self-hosted runner.
+_SELF_HOSTED_LABEL = "self-hosted"
 
 
 class NeedResult(Enum):
@@ -126,7 +133,7 @@ class RunnerOs(Enum):
 class RunnerEnv(Enum):
     """GitHub Actions `runner.environment` values."""
 
-    SELF_HOSTED = "self-hosted"
+    SELF_HOSTED = _SELF_HOSTED_LABEL
     HOSTED = "hosted"
     GITHUB_HOSTED = "github-hosted"
     OTHER = ""
@@ -176,10 +183,9 @@ class BuildTarget(Enum):
         return self in (BuildTarget.MACOS_X64, BuildTarget.MACOS_ARM64)
 
 
-# stringly: edge
 def is_self_hosted_labels(runner_labels: str) -> bool:
     """True when a JSON runner-labels string selects a self-hosted runner."""
-    return RunnerEnv.SELF_HOSTED.value in runner_labels
+    return _SELF_HOSTED_LABEL in runner_labels
 
 
 # stringly: edge
@@ -188,54 +194,94 @@ def parse_bool_flag(raw: str) -> bool:
     return raw.strip().lower() == "true"
 
 
-class PlanObject(dict[str, object]):
-    """Decoded JSON object from `needs` or a Stage-1 plan payload."""
+class JobId(Protocol):
+    """A job of one workflow, as the workflow's own enum names it."""
+
+    def to_wire(self) -> str: ...
 
 
-class NeedsMap(Protocol):
-    """Read-only structural protocol for `toJSON(needs)` mappings."""
+@dataclass(frozen=True)
+class Need:
+    """One entry of `toJSON(needs)`: the job's result and its raw outputs."""
 
-    def __getitem__(self, key: str, /) -> object: ...
-
-    def __contains__(self, key: object, /) -> bool: ...
-
-    def __iter__(self) -> Iterator[str]: ...
+    result: NeedResult = NeedResult.EMPTY
+    outputs: JsonObject = field(default_factory=JsonObject)
 
 
-def parse_needs_json(raw: str) -> PlanObject:
-    """Decode `NEEDS_JSON` into a `PlanObject` (empty on non-mapping payloads)."""
-    parsed: object = json.loads(raw or "{}")
-    if isinstance(parsed, Mapping):
-        return PlanObject(cast(Mapping[str, object], parsed))
-    return PlanObject()
+@dataclass(frozen=True)
+class Needs:
+    """Decoded `toJSON(needs)`, indexed by job id."""
+
+    jobs: dict[str, Need] = field(default_factory=dict[str, Need])
+
+    def of(self, job: JobId) -> Need:
+        """The entry for `job`; a job missing from `needs` reads as an empty one."""
+        return self.jobs.get(job.to_wire(), Need())
 
 
-def need_entry(needs: NeedsMap, job_id: str) -> PlanObject:
-    raw = needs[job_id] if job_id in needs else None
-    if isinstance(raw, Mapping):
-        return PlanObject(cast(Mapping[str, object], raw))
-    return PlanObject()
+def parse_need(raw: object) -> Need:
+    entry = parse_object(raw)
+    return Need(
+        result=NeedResult.from_wire(entry.members.get("result")), outputs=entry.child("outputs")
+    )
 
 
-def need_result(needs: NeedsMap, job_id: str) -> NeedResult:
-    return NeedResult.from_wire(need_entry(needs, job_id).get("result"))
+def parse_needs(raw: object) -> Needs:
+    members = parse_object(raw).members
+    return Needs({str(job_id): parse_need(entry) for job_id, entry in members.items()})
 
 
-def need_outputs(needs: NeedsMap, job_id: str) -> PlanObject:
-    outputs = need_entry(needs, job_id).get("outputs")
-    if isinstance(outputs, Mapping):
-        return PlanObject(cast(Mapping[str, object], outputs))
-    return PlanObject()
+def parse_needs_json(raw: str) -> Needs:
+    """Decode `NEEDS_JSON` (no jobs on non-mapping payloads)."""
+    return parse_needs(json.loads(raw or "{}"))
 
 
-def need_plan(needs: NeedsMap, job_id: str) -> PlanObject:
-    raw = need_outputs(needs, job_id).get("plan")
-    if not isinstance(raw, str) or not raw.strip():
-        return PlanObject()
-    parsed: object = json.loads(raw)
-    if isinstance(parsed, Mapping):
-        return PlanObject(cast(Mapping[str, object], parsed))
-    return PlanObject()
+def need_result(needs: Needs, job: JobId) -> NeedResult:
+    return needs.of(job).result
+
+
+def parse_plan_scalar(raw: object, absent: PlanValue) -> PlanValue:
+    """Coerce one present plan member to the type of its field."""
+    if isinstance(absent, Enum):
+        return next((member for member in type(absent) if member.value == raw), absent)
+    if isinstance(absent, bool):
+        # A flag of any other type is a malformed plan: fail the gate, never guess.
+        if raw is not None and not isinstance(raw, bool):
+            raise TypeError(f"plan flag must be a boolean, got {type(raw).__name__}")
+        return absent if raw is None else raw
+    if isinstance(absent, int):
+        if not isinstance(raw, (int, float, str)):
+            raise TypeError(f"plan number must be numeric, got {type(raw).__name__}")
+        return int(raw)
+    if isinstance(absent, str):
+        return str(raw or absent)
+    raise TypeError(f"plan field of type {type(absent).__name__!r} cannot be decoded")
+
+
+def parse_plan(raw: str, absent: TPlan) -> TPlan:
+    """Decode plan JSON into the type of `absent`, the inverse of `serialize_typed_plan`.
+
+    `absent` supplies the value of every field the document lacks. Members are
+    looked up by the dataclass's own field names, so reader and writer cannot
+    disagree about a key.
+    """
+    members = parse_object(json.loads(raw)).members
+    return dataclasses.replace(
+        absent,
+        **{
+            item.name: parse_plan_scalar(members[item.name], getattr(absent, item.name))
+            for item in dataclasses.fields(absent)
+            if item.name in members
+        },
+    )
+
+
+def parse_need_plan(need: Need, absent: TPlan) -> TPlan:
+    """The `plan` output of an upstream job; `absent` when it published none."""
+    raw = need.outputs.text("plan")
+    if raw is None or not raw.strip():
+        return absent
+    return parse_plan(raw, absent)
 
 
 @dataclass(frozen=True)
@@ -246,9 +292,10 @@ class GithubFileEntry:
     value: str
 
 
-T = TypeVar("T")
+T = TypeVar("T", bound=Enum | JsonScalar)
 TSchema = TypeVar("TSchema")
-TVal = TypeVar("TVal")
+TVal = TypeVar("TVal", bound=Enum | JsonScalar)
+TPlan = TypeVar("TPlan", bound="DataclassInstance")
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _FLAT_PLAN_BOOL_RE = re.compile(
@@ -269,49 +316,52 @@ def _is_frozen_dataclass_type(cls: type[object]) -> bool:
     return bool(getattr(params, "frozen", False))
 
 
-def _is_frozen_dataclass_instance(obj: object) -> bool:
+def _is_frozen_dataclass_instance(obj: DataclassInstance) -> bool:
     if not dataclasses.is_dataclass(obj) or isinstance(obj, type):
         return False
     params = getattr(type(obj), "__dataclass_params__", None)
     return bool(getattr(params, "frozen", False))
 
 
-def to_plan_json_value(value: object) -> JsonValue:
-    """Recursively convert a frozen `@dataclass` plan or field into JSON."""
+if TYPE_CHECKING:
+    PlanValue: TypeAlias = JsonScalar | Enum | DataclassInstance | Sequence["PlanValue"]
+
+
+def render_plan_value(value: PlanValue) -> str:
+    """Render a frozen `@dataclass` plan or field as compact JSON text."""
     if value is None or isinstance(value, (bool, int, float, str)):
-        return value
+        return json.dumps(value)
     if isinstance(value, Enum):
-        return to_plan_json_value(value.value)
+        return render_plan_value(value.value)
     if isinstance(value, (list, tuple)):
-        seq = cast(Sequence[object], value)
-        return [to_plan_json_value(item) for item in seq]
-    if _is_frozen_dataclass_instance(value):
-        assert dataclasses.is_dataclass(value)
-        assert not isinstance(value, type)
-        out: dict[str, JsonValue] = {}
-        for field in dataclasses.fields(value):
-            out[field.name] = to_plan_json_value(getattr(value, field.name))
-        return out
+        return f"[{','.join(render_plan_value(item) for item in value)}]"
+    if dataclasses.is_dataclass(value) and _is_frozen_dataclass_instance(value):
+        members = (
+            f"{json.dumps(field.name)}:{render_plan_value(getattr(value, field.name))}"
+            for field in dataclasses.fields(value)
+        )
+        return f"{{{','.join(members)}}}"
     raise TypeError(
         f"unsupported typed-plan value of type {type(value).__name__!r}; "
         "use frozen @dataclass, Enum, bool, int, float, str, None, list, or tuple"
     )
 
 
-def serialize_typed_plan(plan: object) -> str:
+def serialize_typed_plan(plan: DataclassInstance) -> str:
     """Serialize a frozen `@dataclass` plan into compact single-line JSON."""
     if not _is_frozen_dataclass_instance(plan):
         raise TypeError(
             f"typed plan must be a @dataclass(frozen=True) instance, got {type(plan).__name__!r}"
         )
-    payload = to_plan_json_value(plan)
-    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+    encoded = render_plan_value(plan)
     if "\n" in encoded or "\r" in encoded:  # pragma: no cover
         raise ValueError("serialized typed plan must be single-line JSON")
     return encoded
 
 
-def write_typed_plan(plan: object, output_path: Path | str | None, *, key: str = "plan") -> str:
+def write_typed_plan(
+    plan: DataclassInstance, output_path: Path | str | None, *, key: str = "plan"
+) -> str:
     """Serialize a frozen `@dataclass` plan and append `<key>=<json>` to `GITHUB_OUTPUT`."""
     _validate_identifier(key, label="output key")
     encoded = serialize_typed_plan(plan)
@@ -336,7 +386,7 @@ def append_github_file(path: Path | str | None, entries: Sequence[GithubFileEntr
             handle.write(f"{entry.key}={entry.value}\n")
 
 
-def _gha_literal(value: object) -> str:
+def _gha_literal(value: Enum | JsonScalar) -> str:
     if isinstance(value, Enum):
         return _gha_literal(value.value)
     if isinstance(value, bool):
@@ -745,7 +795,7 @@ def extract_jobs(text: str) -> dict[str, ParsedJob]:
     return parsed
 
 
-def check_equal(issues: list[str], label: str, actual: object, expected: object) -> None:
+def check_equal(issues: list[str], label: str, actual: str | None, expected: str | None) -> None:
     if actual != expected:
         issues.append(f"{label}: expected {expected!r}, got {actual!r}")
 

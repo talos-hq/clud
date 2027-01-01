@@ -65,7 +65,13 @@ def _check(check_id: int, name: str, run_id: int, status: str, conclusion: str |
 
 
 def _judge(watcher, checks, runs, required):
-    return watcher.judge_check_runs(checks, runs, HEAD, required, head_branch="fix")
+    return watcher.judge_check_runs(
+        watcher.parse_checks(checks),
+        watcher.parse_workflow_runs(runs),
+        HEAD,
+        required,
+        head_branch="fix",
+    )
 
 
 @pytest.mark.parametrize("required", [None, set(), {"CI OK"}])

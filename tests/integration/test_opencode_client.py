@@ -19,9 +19,10 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from ci.ci_types import EnvDict, JsonValue, StrMap
+from ci.ci_types import EnvDict, StrMap
 from tests import process
 from tests._timeouts import scaled_float, scaled_http_conn
+from tests.json_types import JsonValue
 from tests.metered_consent import consent_for
 
 pytestmark = pytest.mark.integration

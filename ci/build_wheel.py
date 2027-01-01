@@ -12,6 +12,7 @@ import tempfile
 import zipfile
 from enum import Enum
 from pathlib import Path
+from typing import TypedDict
 
 from ci import platforms as host_platform
 from ci import process
@@ -22,9 +23,11 @@ from ci.kitty_wheel import (
     KITTY_TARGET,
     add_kitty_bundle,
     check_kitty_wheel,
+    is_kitty_target,
     read_kitty_paste_helper,
     resolve_kitty_bundle,
 )
+from ci.platforms import OsFamily
 from ci.webterm_wheel import add_companion, companion_name, desktop_target
 from ci.wheel_repair import repair_windows_gnu_wheel
 from ci.wheel_rewrite import WheelMember, rewrite_wheel, write_wheel
@@ -36,6 +39,31 @@ DIST = ROOT / "dist"
 class BuildMode(Enum):
     DEV = "dev"
     RELEASE = "release"
+
+
+class BashToolInput(TypedDict):
+    command: str
+
+
+class BashHookPayload(TypedDict):
+    tool_name: str
+    tool_input: BashToolInput
+
+
+#: Switches soldr to one-line JSON output, which breaks `cargo metadata` readers.
+SOLDR_PORCELAIN_KEY = "SOLDR_PORCELAIN"
+#: What a PreToolUse hook prints when it refuses a command.
+_DENY_REPLY_WORDS = ("permissionDecision", "deny")
+_WEZTERM_NAME = "wezterm"
+
+
+class WindowsWheelTag(Enum):
+    X64 = "win_amd64"
+    ARM64 = "win_arm64"
+
+
+def parse_windows_wheel_tag(platform_tag: str) -> WindowsWheelTag | None:
+    return next((known for known in WindowsWheelTag if known.value == platform_tag), None)
 
 
 # Every executable a shipped wheel carries: exactly one (#1551). `clud` is
@@ -295,9 +323,9 @@ def build_command(mode: BuildMode, env: dict[str, str] | None = None) -> list[st
     extra_args = ["--out", str(DIST)]
     host_glibc = False
     if mode is BuildMode.DEV:
-        if host_platform.host_system() == "Linux":
+        if host_platform.host_os() is OsFamily.LINUX:
             extra_args.extend(["--compatibility", "linux"])
-    elif host_platform.host_system() == "Linux":
+    elif host_platform.host_os() is OsFamily.LINUX:
         # Local, non-shipping release wheel: opt out of the catalogue glibc-2.17
         # sysroot via `--host-glibc` and tag `linux` rather than claiming a
         # CI-verified manylinux floor. Release CI wheels use `ci/xbuild.py`.
@@ -358,7 +386,7 @@ def build_wheel_from_binaries(
         raise ValueError(f"unsupported wheel target: {target}")
     # Resolve before writing a wheel, so an absent fork artifact cannot leave
     # behind a plausible but incomplete distributable in dist/.
-    kitty_bundle = resolve_kitty_bundle() if target == KITTY_TARGET else None
+    kitty_bundle = resolve_kitty_bundle() if is_kitty_target(target) else None
     exe_suffix = ".exe" if platform_tag.startswith("win") else ""
     profile_dir = {"dev": "debug", "release": "release"}.get(profile, profile)
     distribution = f"clud-{version}"
@@ -475,7 +503,7 @@ def install_wheel(wheel: Path, *, env: dict[str, str]) -> int:
 
 
 def _script_name(name: str) -> str:
-    return f"{name}.exe" if host_platform.host_system() == "Windows" else name
+    return f"{name}.exe" if host_platform.host_os() is OsFamily.WINDOWS else name
 
 
 def _wheel_script_name(wheel: Path, name: str) -> str:
@@ -576,10 +604,7 @@ def _verify_installed_smokes(*, env: dict[str, str], target: str | None) -> int:
     # `clud __cmd-scan` is the argv[0]-independent spelling of `clud-cmd-scan`.
     guard = [str(_installed_script("clud")), "__cmd-scan"]
     deny_payload = json.dumps(
-        {
-            "tool_name": "Bash",
-            "tool_input": {"command": "bad" + " cmd"},
-        }
+        BashHookPayload(tool_name="Bash", tool_input={"command": "bad" + " cmd"})
     )
     deny = process.run(
         guard,
@@ -590,7 +615,7 @@ def _verify_installed_smokes(*, env: dict[str, str], target: str | None) -> int:
         timeout=5,
         env=env,
     )
-    if deny.returncode != 2 or "permissionDecision" not in deny.stdout or "deny" not in deny.stdout:
+    if deny.returncode != 2 or any(word not in deny.stdout for word in _DENY_REPLY_WORDS):
         print(
             "installed clud __cmd-scan deny smoke failed: "
             f"rc={deny.returncode} stdout={deny.stdout!r} stderr={deny.stderr!r}",
@@ -599,12 +624,7 @@ def _verify_installed_smokes(*, env: dict[str, str], target: str | None) -> int:
         )
         return 1
 
-    allow_payload = json.dumps(
-        {
-            "tool_name": "Bash",
-            "tool_input": {"command": "echo ok"},
-        }
-    )
+    allow_payload = json.dumps(BashHookPayload(tool_name="Bash", tool_input={"command": "echo ok"}))
     allow = process.run(
         guard,
         input=allow_payload,
@@ -652,7 +672,10 @@ def _verify_installed_smokes(*, env: dict[str, str], target: str | None) -> int:
             timeout=10,
             env=env,
         )
-        if version.returncode != 0 or "wezterm" not in (version.stdout + version.stderr).lower():
+        if (
+            version.returncode != 0
+            or _WEZTERM_NAME not in (version.stdout + version.stderr).lower()
+        ):
             print(
                 "installed Kitty GUI headless smoke failed: "
                 f"rc={version.returncode} stdout={version.stdout!r} stderr={version.stderr!r}",
@@ -711,7 +734,8 @@ def verify_wheel_scripts(wheel: Path) -> int:  # noqa: C901
         if ".data/scripts/clud-" in member
         and Path(member).name.removesuffix(".exe") not in required
     ]
-    if platform_tag == "win_amd64":
+    windows_tag = parse_windows_wheel_tag(platform_tag)
+    if windows_tag is WindowsWheelTag.X64:
         prefix = next(
             (
                 name.removesuffix(".dist-info/WHEEL") + ".data/data/clud-kittyterm/"
@@ -728,7 +752,7 @@ def verify_wheel_scripts(wheel: Path) -> int:  # noqa: C901
         if errors:
             print("\n".join(errors), file=sys.stderr)
             return 1
-    elif platform_tag == "win_arm64":
+    elif windows_tag is WindowsWheelTag.ARM64:
         errors = check_kitty_wheel(wheel)
         if errors:
             print("\n".join(errors), file=sys.stderr)
@@ -749,13 +773,13 @@ def run_build(mode: BuildMode) -> int:
     env = build_env()
     target = local_webterm_target()
     # Fail before maturin creates a plausible but incomplete Windows wheel.
-    kitty_bundle = resolve_kitty_bundle() if target == KITTY_TARGET else None
+    kitty_bundle = resolve_kitty_bundle() if is_kitty_target(target) else None
     paste_helper = (
         build_local_kitty_paste_helper(mode=mode, env=env) if kitty_bundle is not None else None
     )
     DIST.mkdir(parents=True, exist_ok=True)
     before = wheel_snapshot()
-    wheel_env = {k: v for k, v in env.items() if k != "SOLDR_PORCELAIN"}
+    wheel_env = {k: v for k, v in env.items() if k != SOLDR_PORCELAIN_KEY}
     cmd = build_command(mode, env=wheel_env)
     print(f"build mode: {mode}", file=sys.stderr, flush=True)
     result = process.run(cmd, cwd=ROOT, check=False, env=wheel_env, timeout=3600)
@@ -772,7 +796,7 @@ def run_build(mode: BuildMode) -> int:
     )
     for wheel in changed_wheels:
         prune_nonproduction_scripts(wheel)
-        if mode == "release":
+        if mode is BuildMode.RELEASE:
             remove_elf_debug_metadata(wheel)
             verify_no_elf_debug_sections(wheel)
         repair_windows_gnu_wheel(wheel)

@@ -44,7 +44,9 @@ pub struct AgentRequest {
     pub id: u32,
     pub prompt: String,
     pub label: Option<String>,
-    pub phase: Option<String>,
+    /// The title the script passed as `phase`: its author picks the words.
+    #[serde(rename = "phase")]
+    pub phase_title: Option<String>,
     pub model: Option<String>,
     /// JSON Schema the result must satisfy; `None` means plain text.
     pub schema: Option<serde_json::Value>,
@@ -53,7 +55,8 @@ pub struct AgentRequest {
 #[derive(Debug, Default, Deserialize)]
 struct AgentOpts {
     label: Option<String>,
-    phase: Option<String>,
+    #[serde(rename = "phase")]
+    phase_title: Option<String>,
     model: Option<String>,
     schema: Option<serde_json::Value>,
 }
@@ -141,7 +144,7 @@ fn register(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> rquickjs::Result<()> {
             move |ctx: Ctx<'_>, prompt: String, opts: String| {
                 let opts: AgentOpts = serde_json::from_str(&opts).unwrap_or_default();
                 let mut st = s.borrow_mut();
-                if let (Some(meta), Some(phase)) = (st.meta.as_ref(), opts.phase.as_deref()) {
+                if let (Some(meta), Some(phase)) = (st.meta.as_ref(), opts.phase_title.as_deref()) {
                     if let Err(e) = meta.check_phase(phase) {
                         return Err(rquickjs::Exception::throw_message(&ctx, &e.to_string()));
                     }
@@ -152,7 +155,7 @@ fn register(ctx: &Ctx<'_>, state: &Rc<RefCell<State>>) -> rquickjs::Result<()> {
                     id,
                     prompt,
                     label: opts.label,
-                    phase: opts.phase,
+                    phase_title: opts.phase_title,
                     model: opts.model,
                     schema: opts.schema,
                 });

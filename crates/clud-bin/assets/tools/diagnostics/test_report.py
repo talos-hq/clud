@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import enum
 import json
 import os
 import re
@@ -16,9 +17,70 @@ import shlex
 import signal
 import stat
 import sys
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO, NoReturn, TypedDict
 
 from running_process import RunningProcess, TimeoutExpired
+
+
+class OsFamily(enum.Enum):
+    WINDOWS = "nt"
+    POSIX = "posix"
+
+
+class Platform(enum.Enum):
+    MACOS = "darwin"
+    OTHER = "other"
+
+
+class Verdict(enum.Enum):
+    PASSED = "passed"
+    FAILED = "failed"
+    ANOMALOUS = "anomalous"
+    UNKNOWN = "unknown"
+    INCOMPLETE = "incomplete"
+
+
+class DiagnosticState(enum.Enum):
+    RECOGNIZED = "recognized"
+    NOT_NEEDED = "not_needed"
+    UNKNOWN = "unknown"
+
+
+class CaptureState(enum.Enum):
+    COMPLETE = "complete"
+    TIMEOUT = "timeout"
+    OUTPUT_LIMIT = "output_limit"
+    READ_ERROR = "read_error"
+    WRITE_ERROR = "write_error"
+    WAIT_ERROR = "wait_error"
+    ARTIFACT_METADATA_ERROR = "artifact_metadata_error"
+    ARTIFACT_READ_ERROR = "artifact_read_error"  # set here, never by the helper
+
+
+class ArtifactState(enum.Enum):
+    UNREADABLE = "unreadable"
+
+
+class TreeCleanup(enum.Enum):
+    UNVERIFIED = "unverified"
+
+
+def wire_tag(
+    member: Verdict | DiagnosticState | CaptureState | ArtifactState | TreeCleanup,
+) -> str:
+    return member.value
+
+
+def is_windows() -> bool:
+    return OsFamily(os.name) is OsFamily.WINDOWS
+
+
+def parse_platform(raw: str) -> Platform:
+    return Platform.MACOS if raw == Platform.MACOS.value else Platform.OTHER
 
 
 def safe_display_path(path: Path) -> None:
@@ -31,7 +93,7 @@ def quote_path(path: Path, windows: bool | None = None) -> str:
     value = str(path)
     safe_display_path(path)
     if windows is None:
-        windows = os.name == "nt"
+        windows = is_windows()
     if windows:
         if any(c in value for c in '%!"&|<>^$`'):
             raise ValueError("artifact path contains unsupported Windows shell characters")
@@ -39,7 +101,7 @@ def quote_path(path: Path, windows: bool | None = None) -> str:
     return shlex.quote(value)
 
 
-def check_ancestor(info) -> None:
+def check_ancestor(info: os.stat_result) -> None:
     if not hasattr(os, "getuid"):
         return
     if info.st_uid not in (0, os.getuid()):
@@ -49,9 +111,9 @@ def check_ancestor(info) -> None:
 
 
 def artifact_root() -> Path:
-    if sys.platform == "darwin":
+    if parse_platform(sys.platform) is Platform.MACOS:
         raise ValueError("macOS artifact ACL verification is not available yet")
-    if os.name == "nt":
+    if is_windows():
         raise ValueError("Windows artifact privacy verification is not available yet")
     root = Path(os.environ.get("CLUD_TOOL_OUTPUT_DIR") or Path.home() / ".clud/tmp/tool-output")
     safe_display_path(root)
@@ -101,7 +163,7 @@ STAMP = re.compile(r"^\s*\d+\.\d{1,3}\s+")
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 
 
-def lines(stream):
+def lines(stream: BinaryIO) -> Iterator[str]:
     """Read capped byte lines, consuming the remainder of oversized lines."""
     while True:
         raw = stream.readline(MAX_LINE + 1)
@@ -120,7 +182,7 @@ def lines(stream):
         yield text[:384] + (" [line truncated]" if truncated else "")
 
 
-def failure_name(line):
+def failure_name(line: str) -> str | None:
     for regex in (
         UNITTEST_FAIL,
         RUST_FAIL,
@@ -135,7 +197,7 @@ def failure_name(line):
     return None
 
 
-def add_group(groups, name):
+def add_group(groups: Counter[str], name: str) -> int:
     if name in groups:
         groups[name] += 1
     elif len(groups) < MAX_DIAGNOSTICS:
@@ -145,149 +207,186 @@ def add_group(groups, name):
     return 0
 
 
-def add_excerpt(target, line):
+def add_excerpt(target: list[str], line: str) -> int:
     if len(target) >= MAX_DIAGNOSTICS:
         return 1
     target.append(line)
     return 0
 
 
-def collect(stream):
-    groups = {}
-    warnings = []
-    errors = []
-    omitted_groups = 0
-    omitted_warnings = 0
-    omitted_errors = 0
-    passed = skipped = 0
-    recognized = False
-    success_summary = False
-    input_truncated = False
+@dataclass
+class Collected:
+    groups: Counter[str] = field(default_factory=Counter)
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    omitted_groups: int = 0
+    omitted_warnings: int = 0
+    omitted_errors: int = 0
+    passed: int = 0
+    skipped: int = 0
+    success_summary: bool = False
+    input_truncated: bool = False
+
+    @property
+    def failed(self) -> bool:
+        return bool(self.groups or self.errors or self.omitted_groups or self.omitted_errors)
+
+
+def collect(stream: BinaryIO) -> Collected:
+    seen = Collected()
     for line in lines(stream):
-        input_truncated |= line.endswith(" [line truncated]")
+        seen.input_truncated |= line.endswith(" [line truncated]")
         line = STAMP.sub("", line)
         name = failure_name(line)
         if name:
-            recognized = True
-            omitted_groups += add_group(groups, name)
+            seen.omitted_groups += add_group(seen.groups, name)
         elif PASS.match(line):
-            passed += 1
-            recognized = True
+            seen.passed += 1
         elif SKIP.match(line):
-            skipped += 1
-            recognized = True
+            seen.skipped += 1
         elif WARNING.match(line):
-            omitted_warnings += add_excerpt(warnings, line)
-        elif ERROR.match(line):
-            omitted_errors += add_excerpt(errors, line)
-        elif SUMMARY_FAILURE.search(line):
-            omitted_errors += add_excerpt(errors, line)
+            seen.omitted_warnings += add_excerpt(seen.warnings, line)
+        elif ERROR.match(line) or SUMMARY_FAILURE.search(line):
+            seen.omitted_errors += add_excerpt(seen.errors, line)
         elif SUCCESS_SUMMARY.match(line):
-            recognized = True
-            success_summary = True
-    return (
-        groups,
-        warnings,
-        errors,
-        omitted_groups,
-        omitted_warnings,
-        omitted_errors,
-        passed,
-        skipped,
-        recognized,
-        success_summary,
-        input_truncated,
-    )
+            seen.success_summary = True
+    return seen
 
 
-def summarize(stream, exit_code, limit=MAX_OUTPUT):
+class FailureGroupWire(TypedDict):
+    name: str
+    count: int
+
+
+class OmittedWire(TypedDict):
+    failure_observations: int
+    warnings: int
+    diagnostics: int
+
+
+class SummaryWire(TypedDict):
+    verdict: str
+    diagnostic_state: str
+    exit_code: int
+    input_truncated: bool
+    passed_lines: int
+    skipped_lines: int
+    failure_groups: list[FailureGroupWire]
+    warnings: list[str]
+    diagnostics: list[str]
+    omitted: OmittedWire
+
+
+class CaptureWire(TypedDict, total=False):
+    """A capture report: the full summary, or whatever part of it fits the limit."""
+
+    verdict: str
+    diagnostic_state: str
+    exit_code: int | None
+    input_truncated: bool
+    passed_lines: int
+    skipped_lines: int
+    failure_groups: list[FailureGroupWire]
+    warnings: list[str]
+    diagnostics: list[str]
+    omitted: OmittedWire
+    truncated: bool
+    artifact_state: str
+    evidence_state: str
+    capture_state: str
+    tree_cleanup: str
+    termination_requested: bool
+    artifact_reference_omitted: bool
+
+
+def judge(seen: Collected, exit_code: int) -> Verdict:
+    if exit_code != 0:
+        return Verdict.FAILED
+    if not seen.groups and seen.errors and all(PANIC.match(x) for x in seen.errors):
+        return Verdict.UNKNOWN
+    if seen.failed:
+        return Verdict.ANOMALOUS
+    if seen.input_truncated or not seen.success_summary:
+        return Verdict.UNKNOWN
+    return Verdict.PASSED
+
+
+def build_summary(stream: BinaryIO, exit_code: int, limit: int = MAX_OUTPUT) -> SummaryWire:
     if not 128 <= limit <= MAX_OUTPUT:
         raise ValueError("insufficient report budget")
-    (
-        groups,
-        warnings,
-        errors,
-        omitted_groups,
-        omitted_warnings,
-        omitted_errors,
-        passed,
-        skipped,
-        _recognized,
-        success_summary,
-        input_truncated,
-    ) = collect(stream)
-    failed = bool(groups or errors or omitted_groups or omitted_errors)
-    verdict = "anomalous" if exit_code == 0 and failed else "failed" if exit_code != 0 else "passed"
-    if exit_code == 0 and not groups and errors and all(PANIC.match(x) for x in errors):
-        verdict = "unknown"
-    if exit_code == 0 and not failed and (input_truncated or not success_summary):
-        verdict = "unknown"
-    value = {
-        "verdict": verdict,
-        "diagnostic_state": "recognized"
-        if failed
-        else "not_needed"
-        if verdict == "passed"
-        else "unknown",
+    seen = collect(stream)
+    verdict = judge(seen, exit_code)
+    diagnostic = DiagnosticState.UNKNOWN
+    if seen.failed:
+        diagnostic = DiagnosticState.RECOGNIZED
+    elif verdict is Verdict.PASSED:
+        diagnostic = DiagnosticState.NOT_NEEDED
+    value: SummaryWire = {
+        "verdict": wire_tag(verdict),
+        "diagnostic_state": wire_tag(diagnostic),
         "exit_code": exit_code,
-        "input_truncated": input_truncated,
-        "passed_lines": passed,
-        "skipped_lines": skipped,
-        "failure_groups": [{"name": k, "count": v} for k, v in groups.items()],
-        "warnings": warnings,
-        "diagnostics": errors,
+        "input_truncated": seen.input_truncated,
+        "passed_lines": seen.passed,
+        "skipped_lines": seen.skipped,
+        "failure_groups": [{"name": k, "count": v} for k, v in seen.groups.items()],
+        "warnings": seen.warnings,
+        "diagnostics": seen.errors,
         "omitted": {
-            "failure_observations": omitted_groups,
-            "warnings": omitted_warnings,
-            "diagnostics": omitted_errors,
+            "failure_observations": seen.omitted_groups,
+            "warnings": seen.omitted_warnings,
+            "diagnostics": seen.omitted_errors,
         },
     }
-    return bounded_report(value, limit)
+    while len(encode(value).encode()) + 1 > limit:
+        shrink(value)
+    return value
 
 
-def bounded_report(value, limit):
-    while True:
-        encoded = json.dumps(value, ensure_ascii=True, separators=(",", ":"))
-        if len(encoded.encode()) + 1 <= limit:
-            return encoded
-        for field, count in (
-            ("failure_groups", "failure_observations"),
-            ("warnings", "warnings"),
-            ("diagnostics", "diagnostics"),
-        ):
-            if len(value[field]) > 1:
-                item = value[field].pop()
-                value["omitted"][count] += item["count"] if field == "failure_groups" else 1
-                break
-        else:
-            # Preserve the first actionable excerpt, but make truncation explicit.
-            candidate = next(
-                (
-                    field
-                    for field in ("diagnostics", "warnings")
-                    if value[field] and len(value[field][0]) > 80
-                ),
-                None,
-            )
-            if candidate is None:
-                if value["failure_groups"] and len(value["failure_groups"][0]["name"]) > 16:
-                    name = value["failure_groups"][0]["name"]
-                    value["failure_groups"][0]["name"] = (
-                        name[: max(4, (len(name) - 12) // 2)] + " [truncated]"
-                    )
-                    continue
-                raise ValueError("report metadata exceeds output limit")
-            value[candidate][0] = (
-                value[candidate][0][: max(64, (len(value[candidate][0]) - 20) // 2)]
-                + " [truncated]"
-            )
-            value["omitted"][candidate] += 1
+def summarize(stream: BinaryIO, exit_code: int, limit: int = MAX_OUTPUT) -> str:
+    return encode(build_summary(stream, exit_code, limit))
+
+
+def encode(value: SummaryWire | CaptureWire) -> str:
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+
+
+def shrink(value: SummaryWire) -> None:
+    """Drop one entry or cut one excerpt, whichever costs the least evidence."""
+    omitted = value["omitted"]
+    if len(value["failure_groups"]) > 1:
+        omitted["failure_observations"] += value["failure_groups"].pop()["count"]
+    elif len(value["warnings"]) > 1:
+        value["warnings"].pop()
+        omitted["warnings"] += 1
+    elif len(value["diagnostics"]) > 1:
+        value["diagnostics"].pop()
+        omitted["diagnostics"] += 1
+    # Preserve the first actionable excerpt, but make truncation explicit.
+    elif cut_first(value["diagnostics"]):
+        omitted["diagnostics"] += 1
+    elif cut_first(value["warnings"]):
+        omitted["warnings"] += 1
+    elif value["failure_groups"] and len(value["failure_groups"][0]["name"]) > 16:
+        name = value["failure_groups"][0]["name"]
+        value["failure_groups"][0]["name"] = (
+            name[: max(4, (len(name) - 12) // 2)] + " [truncated]"
+        )
+    else:
+        raise ValueError("report metadata exceeds output limit")
+
+
+def cut_first(excerpts: list[str]) -> bool:
+    if not excerpts or len(excerpts[0]) <= 80:
+        return False
+    text = excerpts[0]
+    excerpts[0] = text[: max(64, (len(text) - 20) // 2)] + " [truncated]"
+    return True
 
 
 ARTIFACT_NAME = re.compile(r"local-test-[A-Za-z0-9_-]{6,32}\.log\Z")
 
 
-def open_artifact(path):
+def open_artifact(path: str | Path) -> BinaryIO:
     path = Path(path)
     safe_display_path(path)
     root = artifact_root()
@@ -304,7 +403,59 @@ def open_artifact(path):
         raise
 
 
-def run_command(root, timeout, command):
+@dataclass(frozen=True)
+class Capture:
+    """What `clud test capture` reported about one finished command."""
+
+    artifact: Path
+    state: CaptureState | None  # None: not a state this tool knows
+    evidence_state: CaptureState | None
+    evidence_known: bool
+    exit_code: int | None
+    exit_code_valid: bool
+    size: int | None
+    pipe_eof: bool
+    child_exited: bool
+    termination_requested: bool
+
+
+_EVIDENCE_STATES = frozenset({CaptureState.OUTPUT_LIMIT, CaptureState.WRITE_ERROR})
+
+
+def parse_capture_state(raw: object) -> CaptureState | None:
+    try:
+        state = CaptureState(raw)
+    except ValueError:
+        return None
+    return None if state is CaptureState.ARTIFACT_READ_ERROR else state
+
+
+def parse_capture(raw: bytes) -> Capture:
+    try:
+        value = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ValueError("test capture helper returned malformed metadata") from error
+    if not isinstance(value, dict) or value.get("schema_version") != 1:
+        raise ValueError("test capture helper returned invalid metadata")
+    evidence = parse_capture_state(value.get("evidence_state"))
+    exit_code = value.get("exit_code")
+    exit_code_valid = exit_code is None or (type(exit_code) is int and valid_exit_code(exit_code))
+    size = value.get("bytes")
+    return Capture(
+        artifact=Path(value.get("artifact", "")),
+        state=parse_capture_state(value.get("state")),
+        evidence_state=evidence,
+        evidence_known=value.get("evidence_state") is None or evidence in _EVIDENCE_STATES,
+        exit_code=exit_code if exit_code_valid else None,
+        exit_code_valid=exit_code_valid,
+        size=size if type(size) is int else None,
+        pipe_eof=value.get("pipe_eof") is True,
+        child_exited=value.get("child_exited") is True,
+        termination_requested=value.get("termination_requested") is True,
+    )
+
+
+def run_command(root: Path, timeout: int | None, command: list[str]) -> Capture:
     exe = os.environ.get("CLUD_TEST_BINARY") or os.environ.get("CLUD_EXE") or "clud"
     argv = [exe, "test", "capture", "--output-dir", str(root)]
     if timeout is not None:
@@ -317,16 +468,17 @@ def run_command(root, timeout, command):
         raise RuntimeError("test capture helper failed or timed out") from error
     if result.returncode != 0 or len(result.stdout or b"") > 4096:
         raise RuntimeError("test capture helper failed")
-    try:
-        value = json.loads(result.stdout or b"")
-    except (ValueError, UnicodeDecodeError) as error:
-        raise ValueError("test capture helper returned malformed metadata") from error
-    if not isinstance(value, dict) or value.get("schema_version") != 1:
-        raise ValueError("test capture helper returned invalid metadata")
-    return value
+    return parse_capture(result.stdout or b"")
 
 
-def continuation(path, offset, count):
+class ContinuationWire(TypedDict):
+    offset: int
+    hex: str
+    text: str
+    next_offset: int | None
+
+
+def continuation(path: str | Path, offset: int, count: int) -> str:
     if offset < 0 or not 1 <= count <= 1024:
         raise ValueError("invalid byte range")
     with open_artifact(path) as stream:
@@ -337,87 +489,87 @@ def continuation(path, offset, count):
         data = stream.read(count)
     text = data.decode("utf-8", "replace")
     text = "".join(c if c.isprintable() else "?" for c in text)
-    return json.dumps(
-        {
-            "offset": offset,
-            "hex": data.hex(),
-            "text": text,
-            "next_offset": offset + len(data) if offset + len(data) < size else None,
-        },
-        ensure_ascii=True,
-        separators=(",", ":"),
-    )
+    value: ContinuationWire = {
+        "offset": offset,
+        "hex": data.hex(),
+        "text": text,
+        "next_offset": offset + len(data) if offset + len(data) < size else None,
+    }
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
 
 
 class BoundedParser(argparse.ArgumentParser):
-    def error(self, _message):
+    def error(self, message: str) -> NoReturn:
         raise ValueError("invalid command arguments; use --help for usage")
 
 
-def compact_capture(state, exit_code):
-    if state != "complete":
+def compact_capture(complete: bool, exit_code: int | None) -> CaptureWire:
+    if not complete:
         return {}
     return {
-        "verdict": "failed" if exit_code else "unknown",
+        "verdict": wire_tag(Verdict.FAILED if exit_code else Verdict.UNKNOWN),
         "exit_code": exit_code,
-        "diagnostic_state": "unknown",
+        "diagnostic_state": wire_tag(DiagnosticState.UNKNOWN),
         "truncated": True,
     }
 
 
-def capture_status(state, exit_code) -> int:
-    if state == "timeout":
+def capture_status(state: CaptureState, exit_code: int | None) -> int:
+    if state is CaptureState.TIMEOUT:
         return 124
-    if type(exit_code) is int and exit_code != 0:
+    if exit_code:
         return exit_code
-    return exit_code if state == "complete" and type(exit_code) is int else 1
+    return 0 if state is CaptureState.COMPLETE and exit_code is not None else 1
 
 
-def valid_exit_code(exit_code):
-    return (
-        type(exit_code) is int
-        and exit_code <= 255
-        and (exit_code >= 0 or (os.name != "nt" and -exit_code in signal.valid_signals()))
+def valid_exit_code(exit_code: int) -> bool:
+    return exit_code <= 255 and (
+        exit_code >= 0 or (not is_windows() and -exit_code in signal.valid_signals())
     )
 
 
-def capture_summary(path, result, state, exit_code, limit, suffix):
-    with open_artifact(path) as stream:
+def capture_summary(capture: Capture, limit: int, suffix: str) -> CaptureWire:
+    complete = capture.state is CaptureState.COMPLETE
+    exit_code = capture.exit_code
+    with open_artifact(capture.artifact) as stream:
         size = os.fstat(stream.fileno()).st_size
-        if state == "complete" and (
-            type(result.get("bytes")) is not int or result["bytes"] != size
-        ):
+        if complete and capture.size != size:
             raise ValueError("capture artifact size does not match completion metadata")
-        budget = limit - len(suffix.encode()) - 1 - (256 if state != "complete" else 0)
+        budget = limit - len(suffix.encode()) - 1 - (0 if complete else 256)
         try:
             if budget < 384:
                 raise ValueError("insufficient detailed report budget")
-            summary = json.loads(
-                summarize(stream, exit_code if type(exit_code) is int else 1, limit=budget)
-            )
+            summary = build_summary(stream, 1 if exit_code is None else exit_code, budget)
         except ValueError:
-            summary = compact_capture(state, exit_code)
-    return summary
+            return compact_capture(complete, exit_code)
+    return {**summary}
 
 
-def encode_capture(summary, suffix, limit):
-    def encode(value):
-        return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+def trim_capture(summary: CaptureWire) -> CaptureWire:
+    """Only the fields that say how the run ended, in report order."""
+    trimmed: CaptureWire = {"exit_code": summary.get("exit_code")}
+    if (verdict := summary.get("verdict")) is not None:
+        trimmed = {"verdict": verdict, **trimmed}
+    if (capture := summary.get("capture_state")) is not None:
+        trimmed["capture_state"] = capture
+    if (evidence := summary.get("evidence_state")) is not None:
+        trimmed["evidence_state"] = evidence
+    if (cut := summary.get("input_truncated")) is not None:
+        trimmed["input_truncated"] = cut
+    if (cleanup := summary.get("tree_cleanup")) is not None:
+        trimmed["tree_cleanup"] = cleanup
+    if (requested := summary.get("termination_requested")) is not None:
+        trimmed["termination_requested"] = requested
+    if (artifact := summary.get("artifact_state")) is not None:
+        trimmed["artifact_state"] = artifact
+    trimmed["truncated"] = True
+    return trimmed
 
+
+def encode_capture(summary: CaptureWire, suffix: str, limit: int) -> str:
     encoded = encode(summary)
     if len((encoded + suffix).encode()) + 1 > limit:
-        fields = (
-            "verdict",
-            "exit_code",
-            "capture_state",
-            "evidence_state",
-            "input_truncated",
-            "tree_cleanup",
-            "termination_requested",
-            "artifact_state",
-        )
-        summary = {key: summary[key] for key in fields if key in summary}
-        summary["truncated"] = True
+        summary = trim_capture(summary)
         encoded = encode(summary)
     if len((encoded + suffix).encode()) + 1 > limit:
         summary["artifact_reference_omitted"] = True
@@ -428,52 +580,53 @@ def encode_capture(summary, suffix, limit):
     return encoded + suffix
 
 
-def render_capture(result, limit):
-    path = Path(result.get("artifact", ""))
-    state = result.get("state")
-    if state not in {
-        "complete",
-        "timeout",
-        "output_limit",
-        "read_error",
-        "write_error",
-        "wait_error",
-        "artifact_metadata_error",
-    }:
+@dataclass(frozen=True)
+class Rendered:
+    text: str
+    exit_status: int
+
+
+def check_capture(capture: Capture) -> CaptureState:
+    if capture.state is None:
         raise ValueError("capture returned an unknown state")
-    if result.get("evidence_state") not in {None, "output_limit", "write_error"}:
+    if not capture.evidence_known:
         raise ValueError("capture returned an unknown evidence state")
-    exit_code = result.get("exit_code")
-    if exit_code is not None and not valid_exit_code(exit_code):
+    if not capture.exit_code_valid:
         raise ValueError("capture returned an invalid exit status")
-    if state == "complete" and (
-        exit_code is None
-        or result.get("pipe_eof") is not True
-        or result.get("child_exited") is not True
+    if capture.state is CaptureState.COMPLETE and (
+        capture.exit_code is None or not capture.pipe_eof or not capture.child_exited
     ):
         raise ValueError("capture reported incomplete completion metadata")
-    suffix = f"\nartifact: {quote_path(path)}"
+    return capture.state
+
+
+def render_capture(capture: Capture, limit: int) -> Rendered:
+    state = check_capture(capture)
+    suffix = f"\nartifact: {quote_path(capture.artifact)}"
+    summary: CaptureWire
     try:
-        summary = capture_summary(path, result, state, exit_code, limit, suffix)
+        summary = capture_summary(capture, limit, suffix)
     except OSError:
-        summary = {"artifact_state": "unreadable"}
-        suffix = f"\nartifact unavailable: {quote_path(path)}"
-        state = "artifact_read_error" if state == "complete" else state
-    if state != "complete":
-        summary = {
-            **summary,
-            "verdict": "incomplete",
-            "exit_code": exit_code,
+        summary = {"artifact_state": wire_tag(ArtifactState.UNREADABLE)}
+        suffix = f"\nartifact unavailable: {quote_path(capture.artifact)}"
+        state = CaptureState.ARTIFACT_READ_ERROR if state is CaptureState.COMPLETE else state
+    if state is not CaptureState.COMPLETE:
+        incomplete: CaptureWire = {
+            "verdict": wire_tag(Verdict.INCOMPLETE),
+            "exit_code": capture.exit_code,
             "input_truncated": True,
-            "evidence_state": result.get("evidence_state") or state,
-            "capture_state": state,
-            "tree_cleanup": "unverified",
-            "termination_requested": result.get("termination_requested") is True,
+            "evidence_state": wire_tag(capture.evidence_state or state),
+            "capture_state": wire_tag(state),
+            "tree_cleanup": wire_tag(TreeCleanup.UNVERIFIED),
+            "termination_requested": capture.termination_requested,
         }
-    return encode_capture(summary, suffix, limit), capture_status(state, exit_code)
+        summary = {**summary, **incomplete}
+    return Rendered(
+        encode_capture(summary, suffix, limit), capture_status(state, capture.exit_code)
+    )
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = BoundedParser(description=__doc__)
     parser.add_argument("--artifact")
     parser.add_argument("--offset", type=int, default=0)
@@ -504,9 +657,9 @@ def main(argv=None):
         if len(projected_suffix.encode()) + 160 > args.limit:
             raise ValueError("artifact path does not fit the requested report limit")
         result = run_command(root, args.timeout, command)
-        text, status = render_capture(result, args.limit)
-        print(text)
-        return status
+        rendered = render_capture(result, args.limit)
+        print(rendered.text)
+        return rendered.exit_status
     except OSError:
         print("test_report: private artifact I/O failed", file=sys.stderr)
         return 1
@@ -525,7 +678,7 @@ def main(argv=None):
 
 if __name__ == "__main__":
     code = main()
-    if code < 0 and os.name != "nt":
+    if code < 0 and not is_windows():
         signum = -code
         if signum not in (signal.SIGKILL, signal.SIGSTOP):
             signal.signal(signum, signal.SIG_DFL)

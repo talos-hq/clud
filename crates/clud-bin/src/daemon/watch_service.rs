@@ -271,7 +271,7 @@ mod tests {
 
     fn root(path: &str, kind: &str, repo_root: Option<&str>) -> GcWatchRoot {
         GcWatchRoot {
-            kind: kind.to_string(),
+            kind: kind.into(),
             watch_dir: path.to_string(),
             repo_root: repo_root.map(str::to_string),
         }

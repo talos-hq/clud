@@ -35,7 +35,9 @@ from ci import process
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# stringly-ok: directory names on disk, an open vocabulary
 EXCLUDED_DIR_NAMES = frozenset({"vendor", "target", ".venv", ".clud", ".git", "worktrees"})
+# stringly-ok: file names at the repository root, an open vocabulary
 SHELL_ROOT_NAMES = frozenset({"build", "install", "lint", "push", "test"})
 SHEBANG_RE = re.compile(r"^#!.*\b(?:ba|z|da)?sh\b")
 
@@ -114,12 +116,15 @@ def is_workflow_path(path: str) -> bool:
     return False
 
 
-# stringly: edge
+_PYTHON_SUFFIX = ".py"
+_TESTS_DIR = "tests"
+
+
 def is_python_production_path(path: str) -> bool:
     posix = PurePosixPath(path)
-    if posix.suffix != ".py":
+    if posix.suffix != _PYTHON_SUFFIX:
         return False
-    if "tests" in posix.parts[:-1]:
+    if _TESTS_DIR in posix.parts[:-1]:
         return False
     return not (posix.name.startswith("test_") or posix.name.endswith("_test.py"))
 
@@ -141,11 +146,19 @@ def classify(path: str, source: str) -> HitLang | None:
     return None
 
 
-# stringly: edge
+# Python spellings of the null device: `subprocess.DEVNULL`, `open(os.devnull)`.
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
+_DEVNULL_CONSTANT = "DEVNULL"
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
+_DEVNULL_PATH = "devnull"
+# stringly-ok: Python identifiers in the syntax tree, an open vocabulary
+_OPEN_FUNCTION = "open"
+
+
 def _is_devnull_value(node: ast.AST) -> bool:
-    if isinstance(node, ast.Attribute) and node.attr == "DEVNULL":
+    if isinstance(node, ast.Attribute) and node.attr == _DEVNULL_CONSTANT:
         return True
-    if isinstance(node, ast.Name) and node.id == "DEVNULL":
+    if isinstance(node, ast.Name) and node.id == _DEVNULL_CONSTANT:
         return True
     if isinstance(node, ast.Call) and node.args:
         func_name = (
@@ -155,11 +168,11 @@ def _is_devnull_value(node: ast.AST) -> bool:
             if isinstance(node.func, ast.Attribute)
             else None
         )
-        if func_name == "open":
+        if func_name == _OPEN_FUNCTION:
             first = node.args[0]
-            if isinstance(first, ast.Attribute) and first.attr == "devnull":
+            if isinstance(first, ast.Attribute) and first.attr == _DEVNULL_PATH:
                 return True
-            if isinstance(first, ast.Name) and first.id == "devnull":
+            if isinstance(first, ast.Name) and first.id == _DEVNULL_PATH:
                 return True
     return False
 

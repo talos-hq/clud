@@ -19,28 +19,29 @@ import json
 import os
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
-from typing import cast
+from typing import TypedDict
 
-from ci.ci_types import JsonValue
-from ci.queue_proof import verify_main_reuse
+from ci.ci_ok_attempt import JobConclusion
+from ci.ci_types import JsonObject, parse_object
+from ci.queue_proof import ReuseProof, parse_reuse_document, verify_main_reuse
 from ci.run_tests_plan import TestSuite, compute_timeout_minutes
 from ci.workflow_plan_dsl import (
     GithubFileEntry,
+    Need,
     NeedResult,
-    NeedsMap,
-    PlanObject,
+    Needs,
     PoolMode,
     WorkflowEvent,
     append_github_file,
     is_self_hosted_labels,
-    need_outputs,
-    need_plan,
     need_result,
     parse_bool_flag,
+    parse_need_plan,
     parse_needs_json,
+    parse_plan,
     write_typed_plan,
 )
 
@@ -53,12 +54,53 @@ class CiMode(Enum):
     MACOS = "macos"
     WINDOWS_MACOS = "windows+macos"
 
+    def to_wire(self) -> str:
+        return self.value
+
 
 class CiGateStage(Enum):
     PRE_LINT = "pre-lint"
     PRE_BUILD = "pre-build"
     POST_LINUX_BUILD = "post-linux-build"
     POST_MACOS_ARM = "post-macos-arm"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class CiJob(Enum):
+    """The `ci.yml` jobs the gates read or require."""
+
+    STATIC = "static"
+    LINT_POOL = "lint-pool"
+    CACHE_MAINT = "cache-maint"
+    PRE_LINT_GATE = "pre-lint-gate"
+    LINT = "lint"
+    POOL_BUILDS = "pool-builds"
+    PRE_BUILD_GATE = "pre-build-gate"
+    DYLINT_CRATES = "dylint-crates"
+    BUILD_LINUX_X64 = "build-linux-x64"
+    POST_LINUX_BUILD_GATE = "post-linux-build-gate"
+    TEST_LINUX_X64_UNIT = "test-linux-x64-unit"
+    TEST_LINUX_X64_INTEGRATION = "test-linux-x64-integration"
+    TEST_LINUX_X64_HARNESS = "test-linux-x64-harness"
+    BUILD_WINDOWS_X64 = "build-windows-x64"
+    TEST_WINDOWS_X64 = "test-windows-x64"
+    BUILD_MACOS_ARM = "build-macos-arm"
+    POST_MACOS_ARM_GATE = "post-macos-arm-gate"
+    TEST_MACOS_ARM = "test-macos-arm"
+    BUILD_LINUX_ARM = "build-linux-arm"
+    TEST_LINUX_ARM = "test-linux-arm"
+    BUILD_WINDOWS_ARM = "build-windows-arm"
+    TEST_WINDOWS_ARM = "test-windows-arm"
+    BUILD_MACOS_X64 = "build-macos-x64"
+    TEST_MACOS_X64 = "test-macos-x64"
+    QUEUE_RUST = "queue-rust"
+    QUEUE_PYTHON = "queue-python"
+    QUEUE_POLICY = "queue-policy"
+
+    def to_wire(self) -> str:
+        return self.value
 
 
 def parse_ci_mode(raw: str) -> CiMode:
@@ -228,7 +270,7 @@ class CiOkPlan:
 def compute_pool_eligible(
     *,
     forge_pool_labels: str,
-    pool_mode: str,
+    pool_mode: PoolMode,
     is_fork: bool,
     event_name: str,
     pr_head_repo: str,
@@ -237,7 +279,7 @@ def compute_pool_eligible(
     """RUN-007 / #3006: trusted non-fork refs route onto the Forge-CI Dell pool."""
     if not forge_pool_labels.strip():
         return False
-    if PoolMode.from_wire(pool_mode) is PoolMode.HOSTED:
+    if pool_mode is PoolMode.HOSTED:
         return False
     event = WorkflowEvent.from_wire(event_name)
     if is_fork or event is WorkflowEvent.PULL_REQUEST_TARGET:
@@ -274,7 +316,7 @@ def compute_static_preplan(env: Mapping[str, str]) -> StaticPreplan:
     pr_head_repo = env.get("PR_HEAD_REPO", "").strip()
     is_fork = _parse_bool(env.get("IS_FORK", "false"))
     forge_pool_labels = env.get("FORGE_POOL_LABELS", "").strip()
-    pool_mode = env.get("CLUD_LINUX_X64_POOL_MODE", "").strip()
+    pool_mode = PoolMode.from_wire(env.get("CLUD_LINUX_X64_POOL_MODE", "").strip())
 
     is_main_push = event is WorkflowEvent.PUSH and ref == "refs/heads/main"
     is_same_repo_pr = event is WorkflowEvent.PULL_REQUEST and pr_head_repo == repo
@@ -283,7 +325,7 @@ def compute_static_preplan(env: Mapping[str, str]) -> StaticPreplan:
     )
     check_default_branch_reuse = is_main_push and (not candidate_sha)
     need_ci_lint = verify_attestations or check_default_branch_reuse
-    dell_pool = bool(forge_pool_labels) and PoolMode.from_wire(pool_mode) is not PoolMode.HOSTED
+    dell_pool = bool(forge_pool_labels) and pool_mode is not PoolMode.HOSTED
     pool_eligible = compute_pool_eligible(
         forge_pool_labels=forge_pool_labels,
         pool_mode=pool_mode,
@@ -311,7 +353,7 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
     event = WorkflowEvent.from_wire(inp.event_name)
     if event is WorkflowEvent.SCHEDULE:
         if inp.mode is not CiMode.FULL:
-            raise ValueError(f"nightly run resolved mode {inp.mode.value!r}, not 'full'")
+            raise ValueError(f"nightly run resolved mode {inp.mode.to_wire()!r}, not 'full'")
         if inp.skip_lint or inp.reuse:
             raise ValueError("nightly run must not skip or reuse any job")
 
@@ -444,82 +486,188 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
     )
 
 
-def _runner_output(outputs: PlanObject, key: str) -> str:
-    raw = outputs.get(key)
-    if isinstance(raw, str) and raw.strip():
-        return raw.strip()
-    return '"ubuntu-24.04"'
+_HOSTED_RUNNER = '"ubuntu-24.04"'
+
+#: What a gate assumes about each field `static` did not publish.
+_ABSENT_CI_PLAN = CiPlan(
+    mode=CiMode.MINIMAL,
+    source_ref="",
+    source_repo="",
+    save_lint_cache=False,
+    lint_cache_suffix="",
+    pool_eligible=False,
+    dylints_changed=False,
+    skip_lint=False,
+    skip_lint_reuse=False,
+    skip_unit_reuse=False,
+    queue_reuse=False,
+    run_queue_tests=False,
+    run_cache_maint=False,
+    run_lint_pool=False,
+    run_lint=False,
+    run_dylint_crates=False,
+    run_pre_build_gate=False,
+    run_build_linux_x64=False,
+    run_test_linux_x64_integration=False,
+    run_test_linux_x64_harness=False,
+    run_windows_x64=False,
+    run_macos_arm_build=False,
+    run_hosted_macos_arm=False,
+    run_linux_arm=False,
+    run_windows_arm=False,
+    run_macos_x64=False,
+    run_auto_tag=False,
+    run_nightly_report=False,
+    run_release_drift_alarm=False,
+    run_queue_cache_janitor=False,
+    timeout_linux_x64_unit=20,
+    timeout_linux_x64_integration=45,
+    timeout_linux_x64_harness=45,
+    timeout_windows_x64=60,
+    timeout_macos_arm=60,
+    timeout_linux_arm=60,
+)
+
+#: The same for `pre-build-gate`.
+_ABSENT_POOL_BUILDS_PLAN = PoolBuildsPlan(
+    source_ref="",
+    source_repo="",
+    linux_x64_pool=False,
+    run_inline_unit_tests=False,
+    publish_linux_x64_bundle=False,
+    run_hosted_linux_x64_unit=False,
+    allow_dylint_crates=False,
+    allow_build_linux_x64=False,
+    allow_build_windows_x64=False,
+    allow_build_macos_arm=False,
+    allow_build_linux_arm=False,
+    allow_build_windows_arm=False,
+    allow_build_macos_x64=False,
+    dylint_crates=_HOSTED_RUNNER,
+    linux_x64=_HOSTED_RUNNER,
+    linux_x64_integration=_HOSTED_RUNNER,
+    linux_x64_harness=_HOSTED_RUNNER,
+    windows_x64=_HOSTED_RUNNER,
+    macos_arm=_HOSTED_RUNNER,
+    linux_arm=_HOSTED_RUNNER,
+    windows_arm=_HOSTED_RUNNER,
+    macos_x64=_HOSTED_RUNNER,
+    macos_darling=_HOSTED_RUNNER,
+    macos_kvm=_HOSTED_RUNNER,
+)
 
 
-def evaluate_pre_lint_gate(needs: NeedsMap) -> PreLintGatePlan:
-    static_ok = need_result(needs, "static") is NeedResult.SUCCESS
-    cache_ok = need_result(needs, "cache-maint").is_ok_or_skipped()
-    pool_ok = need_result(needs, "lint-pool").is_ok_or_skipped()
-    plan = need_plan(needs, "static")
-    allow = static_ok and cache_ok and pool_ok and bool(plan.get("run_lint", False))
-    runner_labels = _runner_output(need_outputs(needs, "lint-pool"), "runner-labels")
+def _static_plan(needs: Needs, absent: CiPlan = _ABSENT_CI_PLAN) -> CiPlan:
+    return parse_need_plan(needs.of(CiJob.STATIC), absent)
+
+
+def _pre_build_plan(needs: Needs) -> PoolBuildsPlan:
+    return parse_need_plan(needs.of(CiJob.PRE_BUILD_GATE), _ABSENT_POOL_BUILDS_PLAN)
+
+
+@dataclass(frozen=True)
+class PoolBuildRunners:
+    """Runner labels (JSON text) the `pool-builds` job picked per lane."""
+
+    dylint_crates: str
+    linux_x64: str
+    windows_x64: str
+    macos_arm: str
+    linux_arm: str
+    windows_arm: str
+    macos_x64: str
+    macos_darling: str
+    macos_kvm: str
+
+
+def _parse_runner(raw: str | None) -> str:
+    return (raw or "").strip() or _HOSTED_RUNNER
+
+
+def parse_pool_build_runners(outputs: JsonObject) -> PoolBuildRunners:
+    return PoolBuildRunners(
+        dylint_crates=_parse_runner(outputs.text("dylint_crates")),
+        linux_x64=_parse_runner(outputs.text("linux_x64")),
+        windows_x64=_parse_runner(outputs.text("windows_x64")),
+        macos_arm=_parse_runner(outputs.text("macos_arm")),
+        linux_arm=_parse_runner(outputs.text("linux_arm")),
+        windows_arm=_parse_runner(outputs.text("windows_arm")),
+        macos_x64=_parse_runner(outputs.text("macos_x64")),
+        macos_darling=_parse_runner(outputs.text("macos_darling")),
+        macos_kvm=_parse_runner(outputs.text("macos_kvm")),
+    )
+
+
+def parse_lint_runner(outputs: JsonObject) -> str:
+    return _parse_runner(outputs.text("runner-labels"))
+
+
+def evaluate_pre_lint_gate(needs: Needs) -> PreLintGatePlan:
+    static_ok = need_result(needs, CiJob.STATIC) is NeedResult.SUCCESS
+    cache_ok = need_result(needs, CiJob.CACHE_MAINT).is_ok_or_skipped()
+    pool_ok = need_result(needs, CiJob.LINT_POOL).is_ok_or_skipped()
+    plan = _static_plan(needs)
+    allow = static_ok and cache_ok and pool_ok and plan.run_lint
+    runner_labels = parse_lint_runner(needs.of(CiJob.LINT_POOL).outputs)
     return PreLintGatePlan(
         allow_lint=allow,
-        source_ref=str(plan.get("source_ref") or ""),
-        source_repo=str(plan.get("source_repo") or ""),
-        save_lint_cache=bool(plan.get("save_lint_cache", False)),
-        lint_cache_suffix=str(plan.get("lint_cache_suffix") or ""),
+        source_ref=plan.source_ref,
+        source_repo=plan.source_repo,
+        save_lint_cache=plan.save_lint_cache,
+        lint_cache_suffix=plan.lint_cache_suffix,
         runner_labels=runner_labels,
     )
 
 
-def evaluate_pre_build_gate(needs: NeedsMap, *, forge_pool_labels: str) -> PoolBuildsPlan:
-    static_ok = need_result(needs, "static") is NeedResult.SUCCESS
-    cache_ok = need_result(needs, "cache-maint").is_ok_or_skipped()
-    pool_ok = need_result(needs, "pool-builds").is_ok_or_skipped()
-    plan = need_plan(needs, "static")
-    pool_out = need_outputs(needs, "pool-builds")
+def evaluate_pre_build_gate(needs: Needs, *, forge_pool_labels: str) -> PoolBuildsPlan:
+    static_ok = need_result(needs, CiJob.STATIC) is NeedResult.SUCCESS
+    cache_ok = need_result(needs, CiJob.CACHE_MAINT).is_ok_or_skipped()
+    pool_ok = need_result(needs, CiJob.POOL_BUILDS).is_ok_or_skipped()
+    plan = _static_plan(needs)
+    runners = parse_pool_build_runners(needs.of(CiJob.POOL_BUILDS).outputs)
 
     # #3633: keep Dell forge-pool dedicated to Rust builds and unattested Lint;
     # run all 6 Linux integration + harness shards on hosted ubuntu-24.04 (2s
     # startup, matching test-linux-x64-unit) instead of starving the 3-host pool.
     _ = forge_pool_labels
-    hosted_linux_runner = '"ubuntu-24.04"'
-    linux_x64 = _runner_output(pool_out, "linux_x64")
+    linux_x64 = runners.linux_x64
     linux_x64_pool = is_self_hosted_labels(linux_x64)
-    units_covered = bool(plan.get("skip_unit_reuse", False) or plan.get("run_queue_tests", False))
+    units_covered = plan.skip_unit_reuse or plan.run_queue_tests
     # #3602: Dell pool runs ONLY fast Rust unit tests (~2m) inline; hosted
     # ubuntu-24.04 runs the 3 sharded Python unit jobs (py1of3..py3of3)
     # concurrently so the 21m serial Python suite never blocks the Dell pool.
     run_inline_unit = linux_x64_pool and not units_covered
     run_hosted_unit = not units_covered
     publish_bundle = (
-        run_hosted_unit
-        or bool(plan.get("run_test_linux_x64_integration", False))
-        or bool(plan.get("run_test_linux_x64_harness", False))
+        run_hosted_unit or plan.run_test_linux_x64_integration or plan.run_test_linux_x64_harness
     )
 
     base_ok = static_ok and pool_ok
     return PoolBuildsPlan(
-        source_ref=str(plan.get("source_ref") or ""),
-        source_repo=str(plan.get("source_repo") or ""),
+        source_ref=plan.source_ref,
+        source_repo=plan.source_repo,
         linux_x64_pool=linux_x64_pool,
         run_inline_unit_tests=run_inline_unit,
         publish_linux_x64_bundle=publish_bundle,
         run_hosted_linux_x64_unit=run_hosted_unit,
-        allow_dylint_crates=base_ok and bool(plan.get("run_dylint_crates", False)),
-        allow_build_linux_x64=base_ok and cache_ok and bool(plan.get("run_build_linux_x64", False)),
-        allow_build_windows_x64=base_ok and bool(plan.get("run_windows_x64", False)),
-        allow_build_macos_arm=base_ok and bool(plan.get("run_macos_arm_build", False)),
-        allow_build_linux_arm=base_ok and bool(plan.get("run_linux_arm", False)),
-        allow_build_windows_arm=base_ok and bool(plan.get("run_windows_arm", False)),
-        allow_build_macos_x64=base_ok and bool(plan.get("run_macos_x64", False)),
-        dylint_crates=_runner_output(pool_out, "dylint_crates"),
+        allow_dylint_crates=base_ok and plan.run_dylint_crates,
+        allow_build_linux_x64=base_ok and cache_ok and plan.run_build_linux_x64,
+        allow_build_windows_x64=base_ok and plan.run_windows_x64,
+        allow_build_macos_arm=base_ok and plan.run_macos_arm_build,
+        allow_build_linux_arm=base_ok and plan.run_linux_arm,
+        allow_build_windows_arm=base_ok and plan.run_windows_arm,
+        allow_build_macos_x64=base_ok and plan.run_macos_x64,
+        dylint_crates=runners.dylint_crates,
         linux_x64=linux_x64,
-        linux_x64_integration=hosted_linux_runner,
-        linux_x64_harness=hosted_linux_runner,
-        windows_x64=_runner_output(pool_out, "windows_x64"),
-        macos_arm=_runner_output(pool_out, "macos_arm"),
-        linux_arm=_runner_output(pool_out, "linux_arm"),
-        windows_arm=_runner_output(pool_out, "windows_arm"),
-        macos_x64=_runner_output(pool_out, "macos_x64"),
-        macos_darling=_runner_output(pool_out, "macos_darling"),
-        macos_kvm=_runner_output(pool_out, "macos_kvm"),
+        linux_x64_integration=_HOSTED_RUNNER,
+        linux_x64_harness=_HOSTED_RUNNER,
+        windows_x64=runners.windows_x64,
+        macos_arm=runners.macos_arm,
+        linux_arm=runners.linux_arm,
+        windows_arm=runners.windows_arm,
+        macos_x64=runners.macos_x64,
+        macos_darling=runners.macos_darling,
+        macos_kvm=runners.macos_kvm,
     )
 
 
@@ -527,38 +675,36 @@ _PY_UNIT_SHARDS: tuple[str, ...] = ("py1of3", "py2of3", "py3of3")
 _HOSTED_UNIT_SHARDS: tuple[str, ...] = ("rust", "py1of3", "py2of3", "py3of3")
 
 
-def evaluate_post_linux_build_gate(needs: NeedsMap) -> PostLinuxBuildGatePlan:
-    static_ok = need_result(needs, "static") is NeedResult.SUCCESS
-    pre_ok = need_result(needs, "pre-build-gate") is NeedResult.SUCCESS
-    build_ok = need_result(needs, "build-linux-x64") is NeedResult.SUCCESS
-    plan = need_plan(needs, "static")
-    pre_plan = need_plan(needs, "pre-build-gate")
+def evaluate_post_linux_build_gate(needs: Needs) -> PostLinuxBuildGatePlan:
+    static_ok = need_result(needs, CiJob.STATIC) is NeedResult.SUCCESS
+    pre_ok = need_result(needs, CiJob.PRE_BUILD_GATE) is NeedResult.SUCCESS
+    build_ok = need_result(needs, CiJob.BUILD_LINUX_X64) is NeedResult.SUCCESS
+    plan = _static_plan(needs)
+    pre_plan = _pre_build_plan(needs)
     ready = static_ok and pre_ok and build_ok
-    linux_x64_pool = bool(pre_plan.get("linux_x64_pool", False))
+    linux_x64_pool = pre_plan.linux_x64_pool
     return PostLinuxBuildGatePlan(
-        allow_unit=ready and bool(pre_plan.get("run_hosted_linux_x64_unit", False)),
-        allow_integration=ready and bool(plan.get("run_test_linux_x64_integration", False)),
-        allow_harness=ready and bool(plan.get("run_test_linux_x64_harness", False)),
-        source_ref=str(plan.get("source_ref") or ""),
+        allow_unit=ready and pre_plan.run_hosted_linux_x64_unit,
+        allow_integration=ready and plan.run_test_linux_x64_integration,
+        allow_harness=ready and plan.run_test_linux_x64_harness,
+        source_ref=plan.source_ref,
         unit_shards=_PY_UNIT_SHARDS if linux_x64_pool else _HOSTED_UNIT_SHARDS,
-        integration_runner=str(pre_plan.get("linux_x64_integration") or '"ubuntu-24.04"'),
-        harness_runner=str(pre_plan.get("linux_x64_harness") or '"ubuntu-24.04"'),
-        timeout_unit=int(cast(int, plan.get("timeout_linux_x64_unit", 20))),
-        timeout_integration=int(cast(int, plan.get("timeout_linux_x64_integration", 45))),
-        timeout_harness=int(cast(int, plan.get("timeout_linux_x64_harness", 45))),
+        integration_runner=pre_plan.linux_x64_integration,
+        harness_runner=pre_plan.linux_x64_harness,
+        timeout_unit=plan.timeout_linux_x64_unit,
+        timeout_integration=plan.timeout_linux_x64_integration,
+        timeout_harness=plan.timeout_linux_x64_harness,
     )
 
 
-def evaluate_post_macos_arm_gate(needs: NeedsMap) -> PostMacosArmGatePlan:
-    static_ok = need_result(needs, "static") is NeedResult.SUCCESS
-    build_ok = need_result(needs, "build-macos-arm") is NeedResult.SUCCESS
-    plan = need_plan(needs, "static")
+def evaluate_post_macos_arm_gate(needs: Needs) -> PostMacosArmGatePlan:
+    static_ok = need_result(needs, CiJob.STATIC) is NeedResult.SUCCESS
+    build_ok = need_result(needs, CiJob.BUILD_MACOS_ARM) is NeedResult.SUCCESS
+    plan = _static_plan(needs)
     return PostMacosArmGatePlan(
-        allow_test_macos_arm=static_ok
-        and build_ok
-        and bool(plan.get("run_hosted_macos_arm", False)),
-        source_ref=str(plan.get("source_ref") or ""),
-        timeout_macos_arm=int(cast(int, plan.get("timeout_macos_arm", 60))),
+        allow_test_macos_arm=static_ok and build_ok and plan.run_hosted_macos_arm,
+        source_ref=plan.source_ref,
+        timeout_macos_arm=plan.timeout_macos_arm,
     )
 
 
@@ -577,122 +723,149 @@ _HOSTED_UNIT_SHARD_NAMES: frozenset[str] = _PY_UNIT_SHARD_NAMES | {
 }
 
 
-# stringly: edge
 def _hosted_unit_reuse_verified(
-    reuse_doc: object, push_sha: str, *, linux_x64_pool: bool = False
+    proof: ReuseProof, push_sha: str, *, linux_x64_pool: bool = False
 ) -> bool:
-    if not isinstance(reuse_doc, Mapping):
+    event = proof.event if proof.event_name is None else proof.event_name
+    if not proof.reuse or event is not WorkflowEvent.PUSH:
         return False
-    doc = cast(Mapping[str, object], reuse_doc)
-    event_val = doc.get("event_name") if "event_name" in doc else doc.get("event")
-    if doc.get("reuse") is not True or event_val != "push":
+    if push_sha and proof.sha != push_sha:
         return False
-    if push_sha and doc.get("sha") != push_sha:
-        return False
-    raw_jobs = doc.get("jobs")
-    if not isinstance(raw_jobs, list):
-        return False
-    proved: set[str] = set()
-    for item in cast(list[object], raw_jobs):
-        if not isinstance(item, Mapping):
-            continue
-        row = cast(Mapping[str, object], item)
-        name = row.get("name")
-        if isinstance(name, str) and row.get("conclusion") == "success":
-            proved.add(name)
+    proved = {job.name for job in proof.jobs or () if job.conclusion is JobConclusion.SUCCESS}
     required_names = _DELL_UNIT_REUSE_JOB_NAMES if linux_x64_pool else _HOSTED_UNIT_SHARD_NAMES
     return required_names <= proved
 
 
 @dataclass(frozen=True)
 class _ConditionalRequiredJobs:
-    flag: str
-    jobs: tuple[str, ...]
+    selected: bool
+    jobs: tuple[CiJob, ...]
 
 
-_CONDITIONAL_REQUIRED_JOBS: tuple[_ConditionalRequiredJobs, ...] = (
-    _ConditionalRequiredJobs("run_queue_tests", ("queue-rust", "queue-python", "queue-policy")),
-    _ConditionalRequiredJobs("run_dylint_crates", ("dylint-crates",)),
-    _ConditionalRequiredJobs("run_test_linux_x64_integration", ("test-linux-x64-integration",)),
-    _ConditionalRequiredJobs("run_test_linux_x64_harness", ("test-linux-x64-harness",)),
-    _ConditionalRequiredJobs("run_windows_x64", ("build-windows-x64", "test-windows-x64")),
-    _ConditionalRequiredJobs("run_macos_arm_build", ("build-macos-arm", "post-macos-arm-gate")),
-    _ConditionalRequiredJobs("run_linux_arm", ("build-linux-arm", "test-linux-arm")),
-    _ConditionalRequiredJobs("run_windows_arm", ("build-windows-arm", "test-windows-arm")),
-    _ConditionalRequiredJobs("run_macos_x64", ("build-macos-x64", "test-macos-x64")),
-)
-
-
-# stringly: edge
-def _exact_main_proof(reuse_doc: object, push_sha: str) -> bool:
-    if not push_sha or not isinstance(reuse_doc, Mapping):
-        return False
-    evidence = cast(Mapping[str, object], reuse_doc)
+def _conditional_required_jobs(plan: CiPlan) -> tuple[_ConditionalRequiredJobs, ...]:
     return (
-        evidence.get("proving_sha") == push_sha
-        and evidence.get("sha") == push_sha
-        and evidence.get("ref") == "refs/heads/main"
-        and evidence.get("event_name") == "push"
-        and evidence.get("reuse") is True
+        _ConditionalRequiredJobs(
+            plan.run_queue_tests,
+            (
+                CiJob.QUEUE_RUST,
+                CiJob.QUEUE_PYTHON,
+                CiJob.QUEUE_POLICY,
+            ),
+        ),
+        _ConditionalRequiredJobs(plan.run_dylint_crates, (CiJob.DYLINT_CRATES,)),
+        _ConditionalRequiredJobs(
+            plan.run_test_linux_x64_integration, (CiJob.TEST_LINUX_X64_INTEGRATION,)
+        ),
+        _ConditionalRequiredJobs(plan.run_test_linux_x64_harness, (CiJob.TEST_LINUX_X64_HARNESS,)),
+        _ConditionalRequiredJobs(
+            plan.run_windows_x64,
+            (
+                CiJob.BUILD_WINDOWS_X64,
+                CiJob.TEST_WINDOWS_X64,
+            ),
+        ),
+        _ConditionalRequiredJobs(
+            plan.run_macos_arm_build,
+            (
+                CiJob.BUILD_MACOS_ARM,
+                CiJob.POST_MACOS_ARM_GATE,
+            ),
+        ),
+        _ConditionalRequiredJobs(
+            plan.run_linux_arm,
+            (
+                CiJob.BUILD_LINUX_ARM,
+                CiJob.TEST_LINUX_ARM,
+            ),
+        ),
+        _ConditionalRequiredJobs(
+            plan.run_windows_arm,
+            (
+                CiJob.BUILD_WINDOWS_ARM,
+                CiJob.TEST_WINDOWS_ARM,
+            ),
+        ),
+        _ConditionalRequiredJobs(
+            plan.run_macos_x64,
+            (
+                CiJob.BUILD_MACOS_X64,
+                CiJob.TEST_MACOS_X64,
+            ),
+        ),
+        _ConditionalRequiredJobs(
+            plan.run_macos_arm_build and plan.run_hosted_macos_arm, (CiJob.TEST_MACOS_ARM,)
+        ),
     )
 
 
-def compute_ci_ok_gate_plan(
-    needs: NeedsMap,
-    *,
-    reuse_doc: object = None,
-    push_sha: str = "",
-) -> PlanObject:
-    """Compute the exact `required_jobs` list for `ci-lint gate --plan`."""
-    plan = need_plan(needs, "static")
-    pre_plan = need_plan(needs, "pre-build-gate")
+def _exact_main_proof(proof: ReuseProof, push_sha: str) -> bool:
+    return (
+        bool(push_sha)
+        and proof.proving_sha == push_sha
+        and proof.sha == push_sha
+        and proof.ref == "refs/heads/main"
+        and proof.event_name is WorkflowEvent.PUSH
+        and proof.reuse
+    )
 
-    required = ["static", "lint"]
+
+class GatePlan(TypedDict):
+    """The `ci-lint gate --plan` document."""
+
+    required_jobs: list[str]
+    mergeable: bool
+
+
+def compute_ci_ok_gate_plan(
+    needs: Needs,
+    *,
+    reuse_proof: ReuseProof | None = None,
+    push_sha: str = "",
+) -> GatePlan:
+    """Compute the exact `required_jobs` list for `ci-lint gate --plan`."""
+    # Only a plan that says so waives the Linux build lanes; silence must not.
+    plan = _static_plan(needs, replace(_ABSENT_CI_PLAN, run_build_linux_x64=True))
+    pre_plan = _pre_build_plan(needs)
+    proof = reuse_proof or ReuseProof()
+
+    required = [CiJob.STATIC, CiJob.LINT]
     # ci-lint gate rechecks each skipped queue job against GitHub by ID and SHA.
-    if plan.get("queue_reuse") is True:
-        if not _exact_main_proof(reuse_doc, push_sha):
+    if plan.queue_reuse:
+        if not _exact_main_proof(proof, push_sha):
             raise ValueError("queue reuse requires proof for the exact main commit")
-        required = ["static", "queue-rust", "queue-python", "queue-policy"]
-    elif plan.get("run_build_linux_x64") is not False or plan.get("skip_lint") is not True:
+        required = [CiJob.STATIC, CiJob.QUEUE_RUST, CiJob.QUEUE_PYTHON, CiJob.QUEUE_POLICY]
+    elif plan.run_build_linux_x64 or not plan.skip_lint:
         required.extend(
-            [
-                "pre-lint-gate",
-                "pre-build-gate",
-                "build-linux-x64",
-                "post-linux-build-gate",
-            ]
+            (
+                CiJob.PRE_LINT_GATE,
+                CiJob.PRE_BUILD_GATE,
+                CiJob.BUILD_LINUX_X64,
+                CiJob.POST_LINUX_BUILD_GATE,
+            )
         )
-        linux_x64_pool = bool(pre_plan.get("linux_x64_pool", False))
-        skip_unit = bool(plan.get("skip_unit_reuse", False)) and _hosted_unit_reuse_verified(
-            reuse_doc, push_sha, linux_x64_pool=linux_x64_pool
+        skip_unit = plan.skip_unit_reuse and _hosted_unit_reuse_verified(
+            proof, push_sha, linux_x64_pool=pre_plan.linux_x64_pool
         )
-        if not skip_unit and plan.get("run_queue_tests") is not True:
-            required.append("test-linux-x64-unit")
-    for entry in _CONDITIONAL_REQUIRED_JOBS:
-        if bool(plan.get(entry.flag, False)):
+        if not skip_unit and not plan.run_queue_tests:
+            required.append(CiJob.TEST_LINUX_X64_UNIT)
+    for entry in _conditional_required_jobs(plan):
+        if entry.selected:
             required.extend(entry.jobs)
-    if bool(plan.get("run_macos_arm_build", False)) and bool(
-        plan.get("run_hosted_macos_arm", False)
-    ):
-        required.append("test-macos-arm")
 
     # Any failed or cancelled job in `needs` is ALWAYS required so failures
     # remain visible regardless of plan flags.
-    seen = set(required)
-    for job_id in sorted(needs):
-        if job_id not in seen and need_result(needs, job_id).is_failed_or_cancelled():
-            required.append(job_id)
-            seen.add(job_id)
-
-    return PlanObject({"required_jobs": required, "mergeable": True})
+    required_ids = [job.to_wire() for job in required]
+    failed = (job for job, need in needs.jobs.items() if need.result.is_failed_or_cancelled())
+    required_ids.extend(sorted(set(failed) - set(required_ids)))
+    return {"required_jobs": required_ids, "mergeable": True}
 
 
-def compute_ci_ok_plan(needs: NeedsMap, *, verified: bool) -> CiOkPlan:
-    plan = need_plan(needs, "static")
+def compute_ci_ok_plan(needs: Needs, *, verified: bool) -> CiOkPlan:
+    plan = _static_plan(needs)
     return CiOkPlan(
         verified=verified,
-        allow_auto_tag=verified and bool(plan.get("run_auto_tag", False)),
-        source_ref=str(plan.get("source_ref") or ""),
+        allow_auto_tag=verified and plan.run_auto_tag,
+        source_ref=plan.source_ref,
     )
 
 
@@ -703,27 +876,67 @@ def _cmd_preplan(out_path: str | None) -> int:
     return 0
 
 
-def _parse_routing_bool(routing: PlanObject, key: str) -> bool | None:
-    if key not in routing:
+@dataclass(frozen=True)
+class RoutingOverrides:
+    """`ci.ci_matrix` routing; None leaves that lane to the mode's default."""
+
+    mode: CiMode
+    run_linux_integration: bool | None
+    run_linux_harness: bool | None
+    run_hosted_macos_arm: bool | None
+    run_windows_x64: bool | None
+    run_macos_arm_build: bool | None
+    run_macos_x64: bool | None
+    run_linux_arm: bool | None
+    run_windows_arm: bool | None
+
+
+def _parse_routing_bool(routing: JsonObject, key: str) -> bool | None:
+    if key not in routing.members:
         return None
-    val = routing[key]
+    val = routing.members[key]
     if isinstance(val, bool):
         return val
     raise ValueError(f"routing JSON field {key!r} must be a bool, got {type(val).__name__}")
 
 
+def parse_routing(raw: str) -> RoutingOverrides:
+    routing = parse_object(json.loads(raw))
+    tier = routing.text("tier")
+    if tier is None or not tier.strip():
+        raise ValueError(f"ROUTING_JSON missing string 'tier': {raw!r}")
+    return RoutingOverrides(
+        mode=parse_ci_mode(tier),
+        run_linux_integration=_parse_routing_bool(routing, "run_linux_integration"),
+        run_linux_harness=_parse_routing_bool(routing, "run_linux_harness"),
+        run_hosted_macos_arm=_parse_routing_bool(routing, "run_hosted_macos_arm"),
+        run_windows_x64=_parse_routing_bool(routing, "run_windows_x64"),
+        run_macos_arm_build=_parse_routing_bool(routing, "run_macos_arm_build"),
+        run_macos_x64=_parse_routing_bool(routing, "run_macos_x64"),
+        run_linux_arm=_parse_routing_bool(routing, "run_linux_arm"),
+        run_windows_arm=_parse_routing_bool(routing, "run_windows_arm"),
+    )
+
+
+_ABSENT_PREPLAN = StaticPreplan(
+    need_ci_lint=False,
+    verify_attestations=False,
+    check_default_branch_reuse=False,
+    dell_pool=False,
+    pool_eligible=False,
+    dylints_changed=False,
+)
+
+
 def _cmd_plan(out_path: str | None) -> int:
     env = os.environ.copy()
-    preplan = parse_needs_json(env.get("PREPLAN_JSON", "{}"))
+    preplan = parse_plan(env.get("PREPLAN_JSON", "") or "{}", _ABSENT_PREPLAN)
     routing_raw = env.get("ROUTING_JSON", "").strip()
     if not routing_raw:
         raise ValueError("ROUTING_JSON is required (structured JSON output from ci.ci_matrix)")
-    routing = PlanObject(parse_needs_json(routing_raw))
-    raw_tier = routing.get("tier")
-    if not isinstance(raw_tier, str) or not raw_tier.strip():
-        raise ValueError(f"ROUTING_JSON missing string 'tier': {routing_raw!r}")
+    routing = parse_routing(routing_raw)
     inp = CiPlanInput(
-        mode=parse_ci_mode(raw_tier),
+        mode=routing.mode,
         event_name=env.get("GITHUB_EVENT_NAME", "").strip(),
         ref=env.get("GITHUB_REF", "").strip(),
         candidate_sha=env.get("CANDIDATE_SHA", "").strip(),
@@ -731,20 +944,20 @@ def _cmd_plan(out_path: str | None) -> int:
         repository=env.get("GITHUB_REPOSITORY", "").strip(),
         pr_head_repo=env.get("PR_HEAD_REPO", "").strip(),
         pr_number=env.get("PR_NUMBER", "").strip(),
-        pool_eligible=bool(preplan.get("pool_eligible", False)),
-        dell_pool=bool(preplan.get("dell_pool", False)),
-        dylints_changed=bool(preplan.get("dylints_changed", False)),
+        pool_eligible=preplan.pool_eligible,
+        dell_pool=preplan.dell_pool,
+        dylints_changed=preplan.dylints_changed,
         skip_lint=_parse_bool(env.get("SKIP_LINT", "false")),
         reuse=_parse_bool(env.get("REUSE", "false")),
         queue_reuse=_parse_bool(env.get("QUEUE_REUSE", "false")),
-        run_linux_integration=bool(_parse_routing_bool(routing, "run_linux_integration") or False),
-        run_linux_harness=bool(_parse_routing_bool(routing, "run_linux_harness") or False),
-        run_hosted_macos_arm=bool(_parse_routing_bool(routing, "run_hosted_macos_arm") or False),
-        run_windows_x64=_parse_routing_bool(routing, "run_windows_x64"),
-        run_macos_arm_build=_parse_routing_bool(routing, "run_macos_arm_build"),
-        run_macos_x64=_parse_routing_bool(routing, "run_macos_x64"),
-        run_linux_arm=_parse_routing_bool(routing, "run_linux_arm"),
-        run_windows_arm=_parse_routing_bool(routing, "run_windows_arm"),
+        run_linux_integration=bool(routing.run_linux_integration),
+        run_linux_harness=bool(routing.run_linux_harness),
+        run_hosted_macos_arm=bool(routing.run_hosted_macos_arm),
+        run_windows_x64=routing.run_windows_x64,
+        run_macos_arm_build=routing.run_macos_arm_build,
+        run_macos_x64=routing.run_macos_x64,
+        run_linux_arm=routing.run_linux_arm,
+        run_windows_arm=routing.run_windows_arm,
     )
     plan = compute_ci_plan(inp)
     encoded = write_typed_plan(plan, out_path)
@@ -752,29 +965,40 @@ def _cmd_plan(out_path: str | None) -> int:
     return 0
 
 
-def with_selected_runners(stage: CiGateStage, needs: PlanObject, raw: str) -> PlanObject:
+def parse_selected_runners(raw: str) -> Need:
+    """Read the selector steps' outputs as the `need` of a job that succeeded."""
+    return Need(result=NeedResult.SUCCESS, outputs=parse_object(json.loads(raw)))
+
+
+def with_selected_runners(stage: CiGateStage, needs: Needs, raw: str) -> Needs:
     """Present the runner selector steps of a gate job as its selector `need`.
 
     The selectors run as steps of the gate job itself, so a failed selector
     fails that job and every lane behind it.
     """
     if stage is CiGateStage.PRE_LINT:
-        selector = "lint-pool"
+        selector = CiJob.LINT_POOL
     elif stage is CiGateStage.PRE_BUILD:
-        selector = "pool-builds"
+        selector = CiJob.POOL_BUILDS
     else:
         return needs
     if not raw.strip():
-        raise ValueError(f"--selected-runners is required for the {stage} gate")
-    merged = PlanObject(needs)
-    merged[selector] = PlanObject(result="success", outputs=parse_needs_json(raw))
-    return merged
+        raise ValueError(f"--selected-runners is required for the {stage.to_wire()} gate")
+    return Needs({**needs.jobs, selector.to_wire(): parse_selected_runners(raw)})
 
 
-def _cmd_gate(stage_raw: str, out_path: str | None, selected: str) -> int:
-    stage = parse_gate_stage(stage_raw)
+@dataclass(frozen=True)
+class GateArgs:
+    """Arguments of the `gate` command."""
+
+    stage: CiGateStage
+    selected_runners: str
+
+
+def _cmd_gate(gate: GateArgs, out_path: str | None) -> int:
+    stage = gate.stage
     needs = parse_needs_json(os.environ.get("NEEDS_JSON", "{}"))
-    needs = with_selected_runners(stage, needs, selected)
+    needs = with_selected_runners(stage, needs, gate.selected_runners)
     if stage is CiGateStage.PRE_LINT:
         res = evaluate_pre_lint_gate(needs)
         encoded = write_typed_plan(res, out_path)
@@ -815,19 +1039,18 @@ def _cmd_gate(stage_raw: str, out_path: str | None, selected: str) -> int:
     return 0
 
 
-# stringly: edge
 def _cmd_gate_plan(needs_path: Path, reuse_path: Path | None, out_path: Path) -> int:
     needs = parse_needs_json(needs_path.read_text(encoding="utf-8"))
-    reuse_doc: JsonValue = None
+    proof = ReuseProof()
     if reuse_path is not None and reuse_path.is_file():
         text = reuse_path.read_text(encoding="utf-8").strip()
-        if text and text != "null":
-            reuse_doc = json.loads(text)
+        if text:
+            proof = parse_reuse_document(text)
     env = os.environ
     sha = env.get("GITHUB_SHA", "").strip()
-    gate_plan = compute_ci_ok_gate_plan(needs, reuse_doc=reuse_doc, push_sha=sha)
-    if need_plan(needs, "static").get("queue_reuse") is True:
-        verify_main_reuse(reuse_doc, sha, env)
+    gate_plan = compute_ci_ok_gate_plan(needs, reuse_proof=proof, push_sha=sha)
+    if _static_plan(needs).queue_reuse:
+        verify_main_reuse(proof, sha, env)
     out_path.write_text(json.dumps(gate_plan, separators=(",", ":")) + "\n", encoding="utf-8")
     return 0
 
@@ -839,7 +1062,38 @@ def _cmd_ci_ok_plan(needs_path: Path, verified: bool, out_path: str | None) -> i
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+class PlanCommand(Enum):
+    """The commands that take no arguments."""
+
+    PREPLAN = "preplan"
+    PLAN = "plan"
+
+
+@dataclass(frozen=True)
+class GatePlanArgs:
+    """Arguments of the `gate-plan` command."""
+
+    needs: Path
+    reuse: Path | None
+    out: Path
+
+
+@dataclass(frozen=True)
+class CiOkPlanArgs:
+    """Arguments of the `ci-ok-plan` command."""
+
+    needs: Path
+    verified: bool
+
+
+@dataclass(frozen=True)
+class CiPlanArgs:
+    """The one command the caller named, with its arguments."""
+
+    command: PlanCommand | GateArgs | GatePlanArgs | CiOkPlanArgs
+
+
+def parse_ci_plan_args(argv: list[str] | None) -> CiPlanArgs:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("preplan", help="compute static pre-step flags")
@@ -855,17 +1109,28 @@ def main(argv: list[str] | None = None) -> int:
     ok_cmd.add_argument("--needs", required=True, type=Path)
     ok_cmd.add_argument("--verified", action="store_true")
     args = parser.parse_args(argv)
-
-    out_path = os.environ.get("GITHUB_OUTPUT")
-    if args.command == "preplan":
-        return _cmd_preplan(out_path)
-    if args.command == "plan":
-        return _cmd_plan(out_path)
     if args.command == "gate":
-        return _cmd_gate(args.stage, out_path, args.selected_runners)
+        gate = GateArgs(parse_gate_stage(args.stage), args.selected_runners)
+        return CiPlanArgs(gate)
     if args.command == "gate-plan":
+        return CiPlanArgs(GatePlanArgs(args.needs, args.reuse, args.out))
+    if args.command == "ci-ok-plan":
+        return CiPlanArgs(CiOkPlanArgs(args.needs, args.verified))
+    return CiPlanArgs(PlanCommand(args.command))
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_ci_plan_args(argv).command
+    out_path = os.environ.get("GITHUB_OUTPUT")
+    if isinstance(args, GateArgs):
+        return _cmd_gate(args, out_path)
+    if isinstance(args, GatePlanArgs):
         return _cmd_gate_plan(args.needs, args.reuse, args.out)
-    return _cmd_ci_ok_plan(args.needs, args.verified, out_path)
+    if isinstance(args, CiOkPlanArgs):
+        return _cmd_ci_ok_plan(args.needs, args.verified, out_path)
+    if args is PlanCommand.PREPLAN:
+        return _cmd_preplan(out_path)
+    return _cmd_plan(out_path)
 
 
 if __name__ == "__main__":

@@ -43,23 +43,183 @@ import json
 import re
 import sys
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import TypeAlias
+from typing import NewType, TypedDict
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
-JsonValue: TypeAlias = None | bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"]
+# Prose for a person, never compared.
+FreeText = NewType("FreeText", str)
 
 
-class CiSurface(dict[str, int]):
+class GateKind(Enum):
+    PUSH_SCRIPT = "push_script"
+    RUST = "rust"
+    SCRIPTS = "scripts"
+    NONE = "none"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class LandMode(Enum):
+    MERGE_QUEUE = "merge_queue"
+    MERGE = "merge"
+    AUTO = "auto"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class AttestationMode(Enum):
+    ENFORCING = "enforcing"
+    SHADOW = "shadow"
+    NONE = "none"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class Binding(Enum):
+    INPUT_KEYED = "input_keyed"
+    EXACT = "exact"
+    NONE = "none"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class HoldingMode(Enum):
+    DRAFT_PR = "draft_pr"
+    BRANCH_ONLY = "branch_only"
+    LOCAL_BRANCH = "local_branch"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class GateWire(TypedDict):
+    push: str | None
+    commands: list[str]
+
+
+class AttestationWire(TypedDict):
+    mode: str
+    fast_path_pr: bool
+    binding: str
+    push_supports_draft: bool
+    push_supports_no_pr: bool
+    push_supports_replace_head: bool
+    trust_surface_paths: list[str]
+
+
+class CiSurfaceWire(TypedDict):
+    pr_workflows: int
+    draft_guarded_pr_workflows: int
+    merge_group_workflows: int
+    unfiltered_push_workflows: int
+
+
+class StackingWire(TypedDict):
+    recommended: bool
+    default_size: int
+    holding_mode: str
+    reason: FreeText
+
+
+class DetectionWire(TypedDict):
+    gate: GateWire
+    kind: str
+    land: str
+    attestation: AttestationWire
+    ci_surface: CiSurfaceWire
+    stacking: StackingWire
+    why: list[str]
+
+
+@dataclass(frozen=True)
+class CiSurface:
     """Counts of workflow triggers in a repository's .github/workflows."""
+
+    pr_workflows: int = 0
+    draft_guarded_pr_workflows: int = 0
+    merge_group_workflows: int = 0
+    unfiltered_push_workflows: int = 0
+
+    def to_wire(self) -> CiSurfaceWire:
+        return {
+            "pr_workflows": self.pr_workflows,
+            "draft_guarded_pr_workflows": self.draft_guarded_pr_workflows,
+            "merge_group_workflows": self.merge_group_workflows,
+            "unfiltered_push_workflows": self.unfiltered_push_workflows,
+        }
+
+
+@dataclass(frozen=True)
+class Attestation:
+    mode: AttestationMode
+    fast_path_pr: bool
+    binding: Binding
+    push_supports_draft: bool
+    push_supports_no_pr: bool
+    push_supports_replace_head: bool
+
+    def to_wire(self) -> AttestationWire:
+        return {
+            "mode": self.mode.to_wire(),
+            "fast_path_pr": self.fast_path_pr,
+            "binding": self.binding.to_wire(),
+            "push_supports_draft": self.push_supports_draft,
+            "push_supports_no_pr": self.push_supports_no_pr,
+            "push_supports_replace_head": self.push_supports_replace_head,
+            "trust_surface_paths": list(TRUST_SURFACE_PATHS),
+        }
+
+
+@dataclass(frozen=True)
+class Stacking:
+    recommended: bool
+    default_size: int
+    holding_mode: HoldingMode
+    reason: FreeText
+
+    def to_wire(self) -> StackingWire:
+        return {
+            "recommended": self.recommended,
+            "default_size": self.default_size,
+            "holding_mode": self.holding_mode.to_wire(),
+            "reason": self.reason,
+        }
 
 
 @dataclass(frozen=True)
 class BaseGate:
-    gate: dict[str, JsonValue]
-    label: str
+    push: str | None
+    commands: list[str]
+    kind: GateKind
     why: list[str]
+
+
+@dataclass(frozen=True)
+class Detection:
+    base_gate: BaseGate
+    land: LandMode
+    attestation: Attestation
+    ci_surface: CiSurface
+    stacking: Stacking
+
+    def to_wire(self) -> DetectionWire:
+        return {
+            "gate": {"push": self.base_gate.push, "commands": self.base_gate.commands},
+            "kind": self.base_gate.kind.to_wire(),
+            "land": self.land.to_wire(),
+            "attestation": self.attestation.to_wire(),
+            "ci_surface": self.ci_surface.to_wire(),
+            "stacking": self.stacking.to_wire(),
+            "why": self.base_gate.why,
+        }
+
 
 TRUST_SURFACE_PATHS = [
     ".github/**",
@@ -71,6 +231,7 @@ TRUST_SURFACE_PATHS = [
     "rust-toolchain*",
 ]
 
+_YAML_KEY_SEPARATOR = ":"
 _LINT_ONLY_TOKENS = ("lint", "clippy", "dylint", "rustfmt", "fmt", "format", "ruff", "static")
 _DRAFT_GUARD_RE = re.compile(
     r"^\s*if\s*:\s*.*(?:\!\s*github\.event\.pull_request\.draft\b"
@@ -79,7 +240,7 @@ _DRAFT_GUARD_RE = re.compile(
 )
 
 
-def _gh_json(argv: list[str]) -> object | None:
+def _gh_stdout(argv: list[str]) -> str | None:
     try:
         res = RunningProcess.run(
             ["gh", *argv],
@@ -93,23 +254,25 @@ def _gh_json(argv: list[str]) -> object | None:
         )
     except (TimeoutExpired, OSError):
         return None
-    if res.returncode != 0:
-        return None
+    return res.stdout if res.returncode == 0 else None
+
+
+def parse_branch_rules(text: str) -> LandMode:
+    """How GitHub's rules for the base branch say a PR lands; AUTO when unreadable."""
     try:
-        return json.loads(res.stdout or "null")
+        rules = json.loads(text)
     except json.JSONDecodeError:
-        return None
-
-
-def merge_queue(github_repo: str, base: str) -> str:
-    rules = _gh_json(["api", f"repos/{github_repo}/rules/branches/{base}"])
+        return LandMode.AUTO
     if not isinstance(rules, list):
-        return "auto"
-    return (
-        "merge_queue"
-        if any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules)
-        else "merge"
-    )
+        return LandMode.AUTO
+    if any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules):
+        return LandMode.MERGE_QUEUE
+    return LandMode.MERGE
+
+
+def merge_queue(github_repo: str, base: str) -> LandMode:
+    rules = _gh_stdout(["api", f"repos/{github_repo}/rules/branches/{base}"])
+    return parse_branch_rules(rules) if rules else LandMode.AUTO
 
 
 def is_rust(repo: Path) -> bool:
@@ -171,36 +334,38 @@ def _jobs_cover_non_lint(jobs_block: str) -> bool:
     return False
 
 
-def detect_attestation(repo: Path) -> dict[str, JsonValue]:
+def parse_declared_mode(policy: str) -> AttestationMode:
+    """The policy's `mode:`; anything but an off or shadow spelling enforces."""
+    match = re.search(r"(?m)^mode\s*:\s*(\S+)", policy)
+    declared = match.group(1).strip("'\"").lower() if match else ""
+    if declared in {"none", "off", "disabled"}:
+        return AttestationMode.NONE
+    return AttestationMode.SHADOW if declared == "shadow" else AttestationMode.ENFORCING
+
+
+def detect_attestation(repo: Path) -> Attestation:
     corpus = _push_help_corpus(repo)
-    policy_path = repo / "ci-attestations.yml"
-    policy = _read_text(policy_path)
+    policy = _read_text(repo / "ci-attestations.yml")
     has_producer = (repo / "push").is_file() or (repo / "ci" / "attest.py").is_file()
-    mode_match = re.search(r"(?m)^mode\s*:\s*(\S+)", policy)
-    declared_mode = mode_match.group(1).strip("'\"").lower() if mode_match else ""
-
-    if not policy or not has_producer or declared_mode in {"none", "off", "disabled"}:
-        mode = "none"
-        binding = "none"
-        fast_path_pr = False
-    else:
+    mode = parse_declared_mode(policy) if policy and has_producer else AttestationMode.NONE
+    binding = Binding.NONE
+    fast_path_pr = False
+    if mode is not AttestationMode.NONE:
         jobs_block = _yaml_section(policy, "jobs")
-        lanes_block = _yaml_section(policy, "lanes")
-        is_shadow = declared_mode == "shadow" or not jobs_block.strip()
-        mode = "shadow" if is_shadow else "enforcing"
-        binding = "input_keyed" if re.search(r"(?m)^\s+inputs\s*:", lanes_block) else "exact"
-        fast_path_pr = (mode == "enforcing") and _jobs_cover_non_lint(jobs_block)
+        if not jobs_block.strip():
+            mode = AttestationMode.SHADOW
+        keyed = re.search(r"(?m)^\s+inputs\s*:", _yaml_section(policy, "lanes"))
+        binding = Binding.INPUT_KEYED if keyed else Binding.EXACT
+        fast_path_pr = mode is AttestationMode.ENFORCING and _jobs_cover_non_lint(jobs_block)
 
-    trust_surface: list[JsonValue] = list(TRUST_SURFACE_PATHS)
-    return {
-        "mode": mode,
-        "fast_path_pr": fast_path_pr,
-        "binding": binding,
-        "push_supports_draft": "--draft" in corpus,
-        "push_supports_no_pr": "--no-pr" in corpus,
-        "push_supports_replace_head": "--replace-remote-head" in corpus,
-        "trust_surface_paths": trust_surface,
-    }
+    return Attestation(
+        mode=mode,
+        fast_path_pr=fast_path_pr,
+        binding=binding,
+        push_supports_draft="--draft" in corpus,
+        push_supports_no_pr="--no-pr" in corpus,
+        push_supports_replace_head="--replace-remote-head" in corpus,
+    )
 
 
 def _on_block(text: str) -> str:
@@ -225,7 +390,7 @@ def _on_block(text: str) -> str:
 
 def _trigger_subblock(on_text: str, name: str) -> str | None:
     """Return the child lines under trigger `name:` in an `on:` block, or None if absent."""
-    if on_text.startswith("[") or not ("\n" in on_text or ":" in on_text):
+    if on_text.startswith("[") or not ("\n" in on_text or _YAML_KEY_SEPARATOR in on_text):
         return "" if re.search(rf"\b{re.escape(name)}\b", on_text) else None
     lines = on_text.splitlines()
     found_indent: int | None = None
@@ -295,7 +460,7 @@ def _all_jobs_draft_guarded(text: str) -> bool:
     min_indent = min(len(ln) - len(ln.lstrip()) for ln in lines)
     bodies: list[list[str]] = []
     for ln in lines:
-        if len(ln) - len(ln.lstrip()) == min_indent and ":" in ln:
+        if len(ln) - len(ln.lstrip()) == min_indent and _YAML_KEY_SEPARATOR in ln:
             bodies.append([ln])
         elif bodies:
             bodies[-1].append(ln)
@@ -313,14 +478,7 @@ def detect_ci_surface(repo: Path, *, base: str = "main") -> CiSurface:
     merge_group_wfs = 0
     unfiltered_push_wfs = 0
     if not wf_dir.is_dir():
-        return CiSurface(
-            {
-                "pr_workflows": 0,
-                "draft_guarded_pr_workflows": 0,
-                "merge_group_workflows": 0,
-                "unfiltered_push_workflows": 0,
-            }
-        )
+        return CiSurface()
     for path in sorted(wf_dir.iterdir()):
         if path.suffix not in {".yml", ".yaml"} or not path.is_file():
             continue
@@ -344,57 +502,52 @@ def detect_ci_surface(repo: Path, *, base: str = "main") -> CiSurface:
         if push_block is not None and not _has_filter_keys(push_block):
             unfiltered_push_wfs += 1
     return CiSurface(
-        {
-            "pr_workflows": pr_wfs,
-            "draft_guarded_pr_workflows": draft_guarded,
-            "merge_group_workflows": merge_group_wfs,
-            "unfiltered_push_workflows": unfiltered_push_wfs,
-        }
+        pr_workflows=pr_wfs,
+        draft_guarded_pr_workflows=draft_guarded,
+        merge_group_workflows=merge_group_wfs,
+        unfiltered_push_workflows=unfiltered_push_wfs,
     )
 
 
-def _select_holding_mode(
-    attestation: dict[str, JsonValue], ci_surface: CiSurface
-) -> str:
-    pr_wfs = ci_surface["pr_workflows"]
-    all_guarded = pr_wfs > 0 and ci_surface["draft_guarded_pr_workflows"] == pr_wfs
-    fast_draft = bool(attestation["fast_path_pr"]) and bool(attestation["push_supports_draft"])
+def _select_holding_mode(attestation: Attestation, ci_surface: CiSurface) -> HoldingMode:
+    pr_wfs = ci_surface.pr_workflows
+    all_guarded = pr_wfs > 0 and ci_surface.draft_guarded_pr_workflows == pr_wfs
+    fast_draft = attestation.fast_path_pr and attestation.push_supports_draft
     if pr_wfs == 0 or all_guarded or fast_draft:
-        return "draft_pr"
-    if ci_surface["unfiltered_push_workflows"] == 0:
-        return "branch_only"
-    return "local_branch"
+        return HoldingMode.DRAFT_PR
+    if ci_surface.unfiltered_push_workflows == 0:
+        return HoldingMode.BRANCH_ONLY
+    return HoldingMode.LOCAL_BRANCH
 
 
 def detect_stacking(
     *,
-    kind: str,
-    land: str,
-    attestation: dict[str, JsonValue],
+    kind: GateKind,
+    land: LandMode,
+    attestation: Attestation,
     ci_surface: CiSurface,
-) -> dict[str, JsonValue]:
-    has_merge_queue = land == "merge_queue" or (
-        land == "auto" and ci_surface["merge_group_workflows"] > 0
+) -> Stacking:
+    has_merge_queue = land is LandMode.MERGE_QUEUE or (
+        land is LandMode.AUTO and ci_surface.merge_group_workflows > 0
     )
-    has_hosted_ci = has_merge_queue or ci_surface["pr_workflows"] > 0
-    has_repo_gate = kind in {"push_script", "rust", "scripts"}
-    recommended = has_hosted_ci and has_repo_gate
+    has_hosted_ci = has_merge_queue or ci_surface.pr_workflows > 0
+    recommended = has_hosted_ci and kind is not GateKind.NONE
     holding_mode = _select_holding_mode(attestation, ci_surface)
     if recommended:
         reason = (
-            f"hosted CI/queue present with {kind} local gate; "
-            f"{holding_mode} holding cuts PR CI and merge-queue runs ~5x"
+            f"hosted CI/queue present with {kind.to_wire()} local gate; "
+            f"{holding_mode.to_wire()} holding cuts PR CI and merge-queue runs ~5x"
         )
     elif not has_hosted_ci:
         reason = "no hosted PR workflows or merge queue detected; single PRs have no CI overhead"
     else:
         reason = "no repo-level local gate detected; single PRs isolate remote CI failures"
-    return {
-        "recommended": recommended,
-        "default_size": 5 if recommended else 1,
-        "holding_mode": holding_mode,
-        "reason": reason,
-    }
+    return Stacking(
+        recommended=recommended,
+        default_size=5 if recommended else 1,
+        holding_mode=holding_mode,
+        reason=FreeText(reason),
+    )
 
 
 def _detect_base_gate(repo: Path) -> BaseGate:
@@ -403,42 +556,32 @@ def _detect_base_gate(repo: Path) -> BaseGate:
         why.append(
             "./push exists: it proves the attested lanes and pushes, so it is the whole gate"
         )
-        return BaseGate({"push": "./push", "commands": []}, "push_script", why)
+        return BaseGate("./push", [], GateKind.PUSH_SCRIPT, why)
     if is_rust(repo):
         why.append("Rust workspace without ./push: host lint and host unit tests through soldr")
-        cmds: list[JsonValue] = [
+        cmds = [
             "soldr lint --host-only",
             "SOLDR_PORCELAIN=1 soldr cargo test --workspace",
         ]
-        return BaseGate({"push": None, "commands": cmds}, "rust", why)
+        return BaseGate(None, cmds, GateKind.RUST, why)
     cmds = [f"./{name}" for name in ("lint", "test") if (repo / name).is_file()]
     if cmds:
         why.append(
             "repository scripts; the router may narrow ./test to a faster mode from questions"
         )
-        return BaseGate({"push": None, "commands": cmds}, "scripts", why)
+        return BaseGate(None, cmds, GateKind.SCRIPTS, why)
     why.append("no ./push, Rust workspace or ./lint/./test: the worker uses its focused test only")
-    return BaseGate({"push": None, "commands": []}, "none", why)
+    return BaseGate(None, [], GateKind.NONE, why)
 
 
-def detect(repo: Path, *, base: str = "main", land: str = "auto") -> dict[str, JsonValue]:
+def detect(repo: Path, *, base: str = "main", land: LandMode = LandMode.AUTO) -> Detection:
     base_gate = _detect_base_gate(repo)
     attestation = detect_attestation(repo)
     ci_surface = detect_ci_surface(repo, base=base)
     stacking = detect_stacking(
-        kind=base_gate.label, land=land, attestation=attestation, ci_surface=ci_surface
+        kind=base_gate.kind, land=land, attestation=attestation, ci_surface=ci_surface
     )
-    why_json: list[JsonValue] = list(base_gate.why)
-    ci_surface_json: dict[str, JsonValue] = {k: v for k, v in ci_surface.items()}
-    return {
-        "gate": base_gate.gate,
-        "kind": base_gate.label,
-        "land": land,
-        "attestation": attestation,
-        "ci_surface": ci_surface_json,
-        "stacking": stacking,
-        "why": why_json,
-    }
+    return Detection(base_gate, land, attestation, ci_surface, stacking)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -452,10 +595,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"not a directory: {ns.repo}", file=sys.stderr)
         return 2
     land = (
-        "auto" if ns.no_network or not ns.github_repo else merge_queue(ns.github_repo, ns.base)
+        LandMode.AUTO
+        if ns.no_network or not ns.github_repo
+        else merge_queue(ns.github_repo, ns.base)
     )
     out = detect(ns.repo.resolve(), base=ns.base, land=land)
-    print(json.dumps(out, indent=2))
+    print(json.dumps(out.to_wire(), indent=2))
     return 0
 
 

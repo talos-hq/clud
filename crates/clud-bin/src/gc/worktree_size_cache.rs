@@ -160,11 +160,20 @@ pub fn cache_path_for(wt_root: &Path) -> PathBuf {
     wt_root.parent().unwrap_or(wt_root).join(CACHE_FILE_NAME)
 }
 
+/// An unknown state fails the decode, which [`read_cache`] reports as no cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireState {
+    Over,
+    Under,
+    Unknown,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Wire {
     checked_unix: i64,
     warn_bytes: u64,
-    state: String,
+    state: WireState,
     bytes: u64,
     /// True when the walk stopped early (`state` is `over`): `bytes` is then
     /// just past the limit, not the true size. Absent in older files.
@@ -176,11 +185,10 @@ struct Wire {
 pub fn read_cache(path: &Path) -> Option<CachedTreeSize> {
     let text = fs::read_to_string(path).ok()?;
     let wire: Wire = serde_json::from_str(&text).ok()?;
-    let check = match wire.state.as_str() {
-        "over" => SizeCheck::Over(wire.bytes),
-        "under" => SizeCheck::Under(wire.bytes),
-        "unknown" => SizeCheck::Unknown,
-        _ => return None,
+    let check = match wire.state {
+        WireState::Over => SizeCheck::Over(wire.bytes),
+        WireState::Under => SizeCheck::Under(wire.bytes),
+        WireState::Unknown => SizeCheck::Unknown,
     };
     Some(CachedTreeSize {
         checked_unix: wire.checked_unix,
@@ -192,14 +200,14 @@ pub fn read_cache(path: &Path) -> Option<CachedTreeSize> {
 /// Atomic write (temp file + rename) so a launch never reads a torn file.
 pub fn write_cache(path: &Path, entry: &CachedTreeSize) -> std::io::Result<()> {
     let (state, bytes) = match entry.check {
-        SizeCheck::Over(b) => ("over", b),
-        SizeCheck::Under(b) => ("under", b),
-        SizeCheck::Unknown => ("unknown", 0),
+        SizeCheck::Over(b) => (WireState::Over, b),
+        SizeCheck::Under(b) => (WireState::Under, b),
+        SizeCheck::Unknown => (WireState::Unknown, 0),
     };
     let wire = Wire {
         checked_unix: entry.checked_unix,
         warn_bytes: entry.warn_bytes,
-        state: state.to_string(),
+        state,
         bytes,
         bytes_is_lower_bound: matches!(entry.check, SizeCheck::Over(_)),
     };

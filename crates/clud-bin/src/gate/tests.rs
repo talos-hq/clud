@@ -57,8 +57,8 @@ fn fixture() -> (kernal_api::platform::fs::TemporaryDirectory, Vec<Element>) {
         .to_string_lossy()
         .into_owned();
     let items = vec![
-        element("lint", "lint", &[&python, "check.py"]),
-        element("test", "test", &[&python, "check.py"]),
+        element("lint", ElementKind::Lint, &[&python, "check.py"]),
+        element("test", ElementKind::Test, &[&python, "check.py"]),
     ];
     (dir, items)
 }
@@ -75,7 +75,8 @@ fn green_fixture_emits_only_passed_names_under_400_bytes() {
         "20261103T000000-123456",
         &items,
     )
-    .unwrap();
+    .unwrap()
+    .payload;
     assert_eq!(payload["status"], "pass");
     assert_eq!(payload["elements"], json!([]));
     assert_eq!(payload["passed_elements"], json!(["lint", "test"]));
@@ -96,7 +97,9 @@ fn both_fast_fail_skips_test_with_reason_and_no_log() {
         "raise SystemExit(1)".into(),
     ];
     let logs = dir.path().join("logs");
-    let payload = evaluate(Lane::Both, false, dir.path(), &logs, "red", &items).unwrap();
+    let payload = evaluate(Lane::Both, false, dir.path(), &logs, "red", &items)
+        .unwrap()
+        .payload;
     assert_eq!(payload["status"], "fail");
     assert_eq!(payload["fast_fail"], true);
     assert_eq!(payload["elements"].as_array().unwrap().len(), 1);
@@ -106,7 +109,9 @@ fn both_fast_fail_skips_test_with_reason_and_no_log() {
     );
     assert!(!logs.join("test.log").exists());
     assert!(payload["elements"][0].get("first_error").is_none());
-    let continued = evaluate(Lane::Both, true, dir.path(), &logs, "continue", &items).unwrap();
+    let continued = evaluate(Lane::Both, true, dir.path(), &logs, "continue", &items)
+        .unwrap()
+        .payload;
     assert_eq!(continued["passed_elements"], json!(["test"]));
     assert_eq!(continued["skipped"], json!([]));
 }
@@ -125,8 +130,13 @@ fn registry_detects_all_tools_and_orders_lint_first() {
     for id in ["soldr-lint", "ruff", "pytest", "eslint", "vitest", "jest"] {
         assert!(items.iter().any(|item| item.id == id));
     }
-    let first_test = items.iter().position(|item| item.kind == "test").unwrap();
-    assert!(items[first_test..].iter().all(|item| item.kind == "test"));
+    let first_test = items
+        .iter()
+        .position(|item| item.kind == ElementKind::Test)
+        .unwrap();
+    assert!(items[first_test..]
+        .iter()
+        .all(|item| item.kind == ElementKind::Test));
     assert!(items
         .iter()
         .filter(|item| ["soldr-lint", "nextest", "cargo-test"].contains(&item.id))
@@ -140,7 +150,7 @@ fn mixed_repo_lint(manifest: &str) -> Vec<String> {
     fs::write(dir.path().join("pyproject.toml"), "").unwrap();
     detect(dir.path())
         .into_iter()
-        .filter(|item| item.kind == "lint")
+        .filter(|item| item.kind == ElementKind::Lint)
         .map(|item| item.argv.join(" "))
         .collect()
 }

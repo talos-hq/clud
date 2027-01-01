@@ -46,8 +46,10 @@ def native_payload(kind: str, arch: str) -> bytes:
 
 
 def test_native_downloads_have_exact_names_and_architectures(tmp_path) -> None:
-    for suffix, (kind, arch) in TARGETS.items():
-        (tmp_path / f"clud-2.9.0-{suffix}").write_bytes(native_payload(kind, arch))
+    for suffix, target in TARGETS.items():
+        (tmp_path / f"clud-2.9.0-{suffix}").write_bytes(
+            native_payload(target.format.to_wire(), target.arch)
+        )
     assert sorted(verify(tmp_path, "2.9.0")) == sorted(f"clud-2.9.0-{s}" for s in TARGETS)
     # macOS ships one universal binary and the disk image, never thin binaries.
     assert "universal-apple-darwin" in TARGETS
@@ -82,16 +84,20 @@ def test_uploaded_arm_binary_is_verified_before_execution(tmp_path) -> None:
     ],
 )
 def test_universal_macos_download_must_hold_both_slices(tmp_path, payload, message) -> None:
-    for suffix, (kind, arch) in TARGETS.items():
-        (tmp_path / f"clud-2.9.0-{suffix}").write_bytes(native_payload(kind, arch))
+    for suffix, target in TARGETS.items():
+        (tmp_path / f"clud-2.9.0-{suffix}").write_bytes(
+            native_payload(target.format.to_wire(), target.arch)
+        )
     (tmp_path / "clud-2.9.0-universal-apple-darwin").write_bytes(payload)
     with pytest.raises(ValueError, match=message):
         verify(tmp_path, "2.9.0")
 
 
 def test_disk_image_needs_the_udif_trailer(tmp_path) -> None:
-    for suffix, (kind, arch) in TARGETS.items():
-        (tmp_path / f"clud-2.9.0-{suffix}").write_bytes(native_payload(kind, arch))
+    for suffix, target in TARGETS.items():
+        (tmp_path / f"clud-2.9.0-{suffix}").write_bytes(
+            native_payload(target.format.to_wire(), target.arch)
+        )
     (tmp_path / "clud-2.9.0-macos.dmg").write_bytes(b"\0" * 2048)
     with pytest.raises(ValueError, match="koly"):
         verify(tmp_path, "2.9.0")

@@ -38,16 +38,19 @@ enum UvInstallError {
     },
     #[error("unusable uv archive: {0}")]
     Archive(String),
-    #[error("cannot {action}: {reason}")]
-    File { action: String, reason: String },
+    #[error("cannot {attempted_step}: {reason}")]
+    File {
+        attempted_step: String,
+        reason: String,
+    },
     #[error("the downloaded uv does not run on this host: {0}")]
     DoesNotRun(String),
 }
 
-/// A `map_err` for a failed file operation described by `action`.
-fn file_error<E: std::fmt::Display>(action: String) -> impl FnOnce(E) -> UvInstallError {
+/// A `map_err` for a failed file operation described by `attempted_step`.
+fn file_error<E: std::fmt::Display>(attempted_step: String) -> impl FnOnce(E) -> UvInstallError {
     move |reason| UvInstallError::File {
-        action,
+        attempted_step,
         reason: reason.to_string(),
     }
 }

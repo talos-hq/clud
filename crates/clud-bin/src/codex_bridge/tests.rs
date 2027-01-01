@@ -22,6 +22,7 @@ mod redaction_http;
 mod route_history_http;
 
 use super::*;
+use crate::codex_upstream::CredentialFailure;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::thread;
@@ -98,7 +99,7 @@ fn unified_gateway_injects_the_complete_openrouter_privacy_policy() {
         only: Vec::new(),
         allow_fallbacks: true,
         zdr: true,
-        data_collection: Some("deny".to_string()),
+        data_collection: Some(crate::route_plan::DataCollection::Deny),
     };
     let gateway =
         UnifiedGatewayConfig::new(None, false).with_upstream_routing(Some(policy.clone()));
@@ -1811,7 +1812,7 @@ fn terminal_failure_toast_clears_and_rewarns_after_recovery_3393() {
     let hub = crate::toast::ToastHub::new();
     lock_state(&status_usage).unwrap().toast_sink = crate::toast::ToastSink::Hub(Arc::clone(&hub));
     let err = PipelineError::Upstream(crate::codex_upstream::UpstreamError::Credentials(
-        "session expired",
+        CredentialFailure::Other("session expired"),
     ));
     assert!(err.is_terminal_account_failure());
 
@@ -3296,28 +3297,51 @@ fn terminal_failures(text: &str) -> impl Iterator<Item = Outcome> + '_ {
 
 #[test]
 fn hardening_non_http_reasons() {
-    use crate::codex_auth::{REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY};
     use UpstreamError::{Credentials, Transport};
     let tmp = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
     let path = tmp.path().join("bridge.jsonl");
     let log = Arc::new(Mutex::new(BridgeLog::new(path.clone())));
     let cases = [
-        (Credentials(REFRESH_REJECTED), Reason::RefreshRejected),
-        (Credentials(REFRESH_TEMPORARY), Reason::RefreshTemporary),
-        (Credentials(REFRESH_MALFORMED), Reason::RefreshMalformed),
         (
-            Credentials(crate::codex_upstream::CREDENTIALS_EXPIRED),
+            Credentials(CredentialFailure::RefreshRejected),
+            Reason::RefreshRejected,
+        ),
+        (
+            Credentials(CredentialFailure::RefreshTemporary),
+            Reason::RefreshTemporary,
+        ),
+        (
+            Credentials(CredentialFailure::RefreshMalformed),
+            Reason::RefreshMalformed,
+        ),
+        (
+            Credentials(CredentialFailure::CodexLoginExpired),
             Reason::Expired,
         ),
-        (Credentials("canary"), Reason::Unknown),
-        (Transport("connection failed"), Reason::Connect),
-        (Transport("read failed"), Reason::Read),
-        (Transport("read timed out"), Reason::ReadTimeout),
         (
-            Transport(crate::codex_upstream::STREAM_ENDED_BEFORE_TERMINAL),
+            Credentials(CredentialFailure::Other("canary")),
+            Reason::Unknown,
+        ),
+        (
+            Transport(crate::codex_upstream::TransportFailure::ConnectionFailed),
+            Reason::Connect,
+        ),
+        (
+            Transport(crate::codex_upstream::TransportFailure::ReadFailed),
+            Reason::Read,
+        ),
+        (
+            Transport(crate::codex_upstream::TransportFailure::ReadTimedOut),
+            Reason::ReadTimeout,
+        ),
+        (
+            Transport(crate::codex_upstream::TransportFailure::StreamEndedBeforeTerminal),
             Reason::PrematureEof,
         ),
-        (Transport("canary"), Reason::Unknown),
+        (
+            Transport(crate::codex_upstream::TransportFailure::ClientWentAway),
+            Reason::Unknown,
+        ),
     ];
     for (error, _) in &cases {
         log_pipeline_error(
@@ -10225,14 +10249,15 @@ fn codex_pre_commit_failover_verdict_classifies_route_failures_for_failover() {
     // ProviderFault, while arbitrary prose mentioning "temporary" stays
     // Unauthenticated.
     let temp_refresh = PipelineError::Upstream(UpstreamError::Credentials(
-        crate::codex_auth::REFRESH_TEMPORARY,
+        CredentialFailure::RefreshTemporary,
     ));
     assert_eq!(
         codex_pre_commit_failover_verdict(&temp_refresh),
         Some(RouteVerdict::ProviderFault)
     );
-    let prose_mentioning_temporary =
-        PipelineError::Upstream(UpstreamError::Credentials("unrelated temporary prose"));
+    let prose_mentioning_temporary = PipelineError::Upstream(UpstreamError::Credentials(
+        CredentialFailure::Other("unrelated temporary prose"),
+    ));
     assert_eq!(
         codex_pre_commit_failover_verdict(&prose_mentioning_temporary),
         Some(RouteVerdict::Unauthenticated)
@@ -10594,7 +10619,7 @@ fn render_pipeline_error_response(error: &PipelineError) -> String {
 
 #[test]
 fn lock_contention_on_expired_credentials_is_503_non_terminal_refresh_temporary() {
-    use crate::codex_auth::{self, SubscriptionCredentials, REFRESH_TEMPORARY};
+    use crate::codex_auth::{self, SubscriptionCredentials};
     use crate::codex_upstream::subscription_upstream_error;
     use crate::file_lock::FileExt;
 
@@ -10623,7 +10648,10 @@ fn lock_contention_on_expired_credentials_is_503_non_terminal_refresh_temporary(
         codex_auth::load_fresh_typed_at_with_lock_timeout(home.path(), Duration::from_millis(50))
             .unwrap_err();
     let upstream = subscription_upstream_error(&load_err);
-    assert_eq!(upstream, UpstreamError::Credentials(REFRESH_TEMPORARY));
+    assert_eq!(
+        upstream,
+        UpstreamError::Credentials(CredentialFailure::RefreshTemporary)
+    );
     assert_eq!(
         diagnostics::reason(&upstream),
         Some(Reason::RefreshTemporary)
@@ -10649,19 +10677,13 @@ fn lock_contention_on_expired_credentials_is_503_non_terminal_refresh_temporary(
 
 #[test]
 fn terminal_credential_502_sets_x_should_retry_false_while_refresh_temporary_stays_retryable() {
-    use crate::codex_auth::{
-        NO_SUBSCRIPTION_LOGIN, REFRESH_MALFORMED, REFRESH_REJECTED, REFRESH_TEMPORARY,
-    };
-    use crate::codex_upstream::{
-        CLUD_CREDENTIALS_EXPIRED, CREDENTIALS_EXPIRED, METERED_API_KEY_REFUSED,
-    };
-
     for terminal in [
-        REFRESH_REJECTED,
-        CLUD_CREDENTIALS_EXPIRED,
-        CREDENTIALS_EXPIRED,
-        NO_SUBSCRIPTION_LOGIN,
-        METERED_API_KEY_REFUSED,
+        CredentialFailure::RefreshRejected,
+        CredentialFailure::CludLoginExpired,
+        CredentialFailure::CodexLoginExpired,
+        CredentialFailure::NoSubscriptionLogin,
+        CredentialFailure::MeteredApiKeyRefused,
+        CredentialFailure::Other("anything else"),
     ] {
         let error = PipelineError::Upstream(UpstreamError::Credentials(terminal));
         assert_eq!(error.http_status(), 502, "{terminal}");
@@ -10680,7 +10702,9 @@ fn terminal_credential_502_sets_x_should_retry_false_while_refresh_temporary_sta
         );
     }
 
-    let temporary = PipelineError::Upstream(UpstreamError::Credentials(REFRESH_TEMPORARY));
+    let temporary = PipelineError::Upstream(UpstreamError::Credentials(
+        CredentialFailure::RefreshTemporary,
+    ));
     assert_eq!(temporary.http_status(), 503);
     assert!(!temporary.is_terminal_account_failure());
     assert!(
@@ -10698,7 +10722,9 @@ fn terminal_credential_502_sets_x_should_retry_false_while_refresh_temporary_sta
         "wire 503 must remain retryable: {temp_response}"
     );
 
-    let malformed = PipelineError::Upstream(UpstreamError::Credentials(REFRESH_MALFORMED));
+    let malformed = PipelineError::Upstream(UpstreamError::Credentials(
+        CredentialFailure::RefreshMalformed,
+    ));
     assert_eq!(malformed.http_status(), 502);
     assert!(!malformed.is_terminal_account_failure());
     assert!(

@@ -1,0 +1,100 @@
+error: struct field `kind` names the closed set `kind` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:5:5
+   |
+LL |     kind: String,
+   |     ^^^^^^^^^^^^
+   |
+   = note: `#[deny(ban_stringly_closed_set_struct_field)]` on by default
+
+error: struct field `mode` names the closed set `mode` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:6:5
+   |
+LL |     mode: &'static str,
+   |     ^^^^^^^^^^^^^^^^^^
+
+error: struct field `state` names the closed set `state` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:7:5
+   |
+LL |     state: Option<String>,
+   |     ^^^^^^^^^^^^^^^^^^^^^
+
+error: struct field `status` names the closed set `status` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:8:5
+   |
+LL |     status: Option<&'static str>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: struct field `outcome` names the closed set `outcome` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:9:5
+   |
+LL |     outcome: Cow<'a, str>,
+   |     ^^^^^^^^^^^^^^^^^^^^^
+
+error: struct field `format` names the closed set `format` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:10:5
+   |
+LL |     format: Option<Cow<'a, str>>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: struct field `backend` names the closed set `backend` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:11:5
+   |
+LL |     backend: String,
+   |     ^^^^^^^^^^^^^^^
+
+error: struct field `tier` names the closed set `tier` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:12:5
+   |
+LL |     tier: String,
+   |     ^^^^^^^^^^^^
+
+error: struct field `verdict` names the closed set `verdict` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:13:5
+   |
+LL |     verdict: String,
+   |     ^^^^^^^^^^^^^^^
+
+error: struct field `triple` names the closed set `triple` with a stringly type; use `crate::target_triple::TargetTriple` (#3553)
+  --> $DIR/disallowed_exact_names.rs:14:5
+   |
+LL |     triple: String,
+   |     ^^^^^^^^^^^^^^
+
+error: struct field `provider` names the closed set `provider` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:15:5
+   |
+LL |     provider: String,
+   |     ^^^^^^^^^^^^^^^^
+
+error: struct field `harness` names the closed set `harness` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:16:5
+   |
+LL |     harness: String,
+   |     ^^^^^^^^^^^^^^^
+
+error: struct field `channel` names the closed set `channel` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:17:5
+   |
+LL |     channel: String,
+   |     ^^^^^^^^^^^^^^^
+
+error: struct field `role` names the closed set `role` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:18:5
+   |
+LL |     role: String,
+   |     ^^^^^^^^^^^^
+
+error: struct field `phase` names the closed set `phase` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:19:5
+   |
+LL |     phase: String,
+   |     ^^^^^^^^^^^^^
+
+error: struct field `policy` names the closed set `policy` with a stringly type; use a typed domain enum (with `Serialize`/`Deserialize` if persisted or serialized) (#3553)
+  --> $DIR/disallowed_exact_names.rs:20:5
+   |
+LL |     policy: String,
+   |     ^^^^^^^^^^^^^^
+
+error: aborting due to 16 previous errors
+

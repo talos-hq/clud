@@ -125,7 +125,7 @@ def test_a_rust_backed_extern_checkout_makes_the_parent_qualify(tmp_path: Path) 
     assert guard._repo_qualifies(repo) is True
     offenders = guard.scan(repo)
     assert len(offenders) == 1, offenders
-    assert offenders[0].event == "Stop"
+    assert offenders[0].event.to_wire() == "Stop"
     assert "uv run" in offenders[0].command
 
 
@@ -149,13 +149,13 @@ def test_stop_hooks_are_scanned(tmp_path: Path) -> None:
     v0 excluded `Stop` reasoning that it does not pay the per-tool-call
     cost. Per-fire cost is what dominates: the issue measured 600s and 400s
     for two fires."""
-    assert "Stop" in guard.SCANNED_EVENTS
+    assert "Stop" in [event.value for event in guard.HookEvent]
 
     repo = _parent_repo(tmp_path, event="Stop", command=PWD_WALK_WRAPPER)
     _add_extern_rust_checkout(repo)
 
     offenders = guard.scan(repo)
-    assert [o.event for o in offenders] == ["Stop"], offenders
+    assert [o.event.to_wire() for o in offenders] == ["Stop"], offenders
 
 
 def test_session_start_is_still_out_of_scope(tmp_path: Path) -> None:
@@ -163,7 +163,7 @@ def test_session_start_is_still_out_of_scope(tmp_path: Path) -> None:
 
     SessionStart fires once, before the agent works; a sync there is startup
     cost the user is already paying."""
-    assert "SessionStart" not in guard.SCANNED_EVENTS
+    assert "SessionStart" not in [event.value for event in guard.HookEvent]
 
     repo = _parent_repo(tmp_path, event="SessionStart", command="uv run python ci/lint.py")
     _add_extern_rust_checkout(repo)
@@ -193,7 +193,7 @@ def test_the_current_sibling_layout_also_arms_the_guard(tmp_path: Path) -> None:
     assert guard._repo_qualifies(repo) is True
     offenders = guard.scan(repo)
     assert len(offenders) == 1, offenders
-    assert offenders[0].event == "Stop"
+    assert offenders[0].event.to_wire() == "Stop"
 
 
 def _fastled_shaped_repo(root: Path, command: str) -> Path:

@@ -1,4 +1,5 @@
 //! Same-origin HTTP and WebSocket transport; bearer tokens never enter diagnostics.
+use super::connect::Mode;
 use super::http_stream;
 use super::proxy_config;
 use super::tls;
@@ -315,6 +316,15 @@ fn sealed(channel: &mut e2e::Channel, kind: u8, payload: &[u8]) -> tungstenite::
         .map_err(|error| tungstenite::Error::Io(std::io::Error::other(error)))
 }
 
+crate::wire_enum::wire_enum! {
+    /// The session mode a server echoes. The server deploys on its own
+    /// schedule, so a mode this build does not know must still decode.
+    pub(super) enum SessionMode {
+        Full = "full",
+        Proxy = "proxy",
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub(super) struct Session {
     #[serde(default)]
@@ -326,7 +336,7 @@ pub(super) struct Session {
     pub proxy_model: String,
     /// Echoed by a server that understands session modes.
     #[serde(default)]
-    pub mode: Option<String>,
+    pub mode: Option<SessionMode>,
     /// The end-to-end encryption version the server says it offers.
     #[serde(default)]
     pub e2e: Option<u64>,
@@ -620,7 +630,7 @@ fn creation_failure(error: &ureq::Error) -> Failure {
 /// No keyword exists before this succeeds, so a retry creates nothing the
 /// user has seen; a request answered after its timeout leaves a session the
 /// server expires unused.
-pub(super) fn create(base: &Url, mode: Option<&str>) -> Result<Session, String> {
+pub(super) fn create(base: &Url, mode: Option<Mode>) -> Result<Session, String> {
     let host = base.host_str().unwrap_or("the remote server").to_owned();
     let peer = PeerCache::for_url(base).and_then(|cache| cache.load());
     let resolver = Arc::new(dns::Resolver::default());
@@ -629,7 +639,7 @@ pub(super) fn create(base: &Url, mode: Option<&str>) -> Result<Session, String> 
     })
 }
 
-fn build_create_body(expected: bool, mode: Option<&str>, private: &Value) -> Value {
+fn build_create_body(expected: bool, mode: Option<Mode>, private: &Value) -> Value {
     let mut client = serde_json::json!({
         "os": crate::platform::host::host_os().as_str(),
         "clud_version": env!("CARGO_PKG_VERSION"),
@@ -644,7 +654,7 @@ fn build_create_body(expected: bool, mode: Option<&str>, private: &Value) -> Val
     }
     let mut body = serde_json::json!({ "client": client });
     if let Some(mode) = mode {
-        body["mode"] = mode.into();
+        body["mode"] = mode.wire().into();
     }
     body
 }
@@ -731,7 +741,7 @@ fn post_session_with_proxy_fallback(
 
 fn create_once(
     base: &Url,
-    mode: Option<&str>,
+    mode: Option<Mode>,
     resolver: Arc<dns::Resolver>,
     peer: Option<SocketAddr>,
 ) -> Result<Session, Failure> {
@@ -1581,6 +1591,12 @@ pub(super) fn terminal_status(base: &Url, session: &Session) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_mode_keeps_unknown_text() {
+        crate::wire_enum::assert_wire_round_trip(SessionMode::known());
+    }
+
     #[test]
     fn requires_secure_same_origin_transport() {
         let base = base_url("clud.bot").unwrap();

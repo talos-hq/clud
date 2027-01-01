@@ -1,4 +1,4 @@
-use super::startup_phases::StartupPhases;
+use super::startup_phases::{StartupPhase, StartupPhases};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -100,14 +100,16 @@ pub(super) fn run_daemon_uninterrupted(state_dir: &Path) -> i32 {
 
 /// Bind the IPC listener on an ephemeral loopback port (`loopback_bind`).
 fn bind_loopback(phases: &StartupPhases) -> Result<(TcpListener, u16), i32> {
-    let fail = |what: &str, err: io::Error| phases.fail("loopback_bind", &format!("{what}: {err}"));
+    let fail = |what: &str, err: io::Error| {
+        phases.fail(StartupPhase::LoopbackBind, &format!("{what}: {err}"))
+    };
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|err| fail("failed to bind daemon listener", err))?;
     let port = listener
         .local_addr()
         .map_err(|err| fail("failed to read daemon listener addr", err))?
         .port();
-    phases.mark("loopback_bind");
+    phases.mark(StartupPhase::LoopbackBind);
     Ok((listener, port))
 }
 
@@ -118,11 +120,11 @@ fn publish_daemon_info(
 ) -> Result<(), i32> {
     write_json_file(&daemon_info_path(state_dir), info).map_err(|err| {
         phases.fail(
-            "daemon_info_write",
+            StartupPhase::DaemonInfoWrite,
             &format!("failed to persist daemon info: {err}"),
         )
     })?;
-    phases.mark("daemon_info_write");
+    phases.mark(StartupPhase::DaemonInfoWrite);
     #[cfg(test)]
     tests::notify_daemon_ready(info);
     daemon_events::log_event(
@@ -148,7 +150,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
     // also ensures the SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGABRT /
     // Windows-SEH handler is in place — both panic and native crashes go
     // to `~/.clud/state/crashes/`.
-    crate::crash_report::install_native("daemon");
+    crate::crash_report::install_native(&crate::crash_report::CrashRole::Daemon);
     let runtime_config = DaemonRuntimeConfig::from_env();
     // Settings are startup-only daemon policy: never read the settings file on
     // the listener's idle path.
@@ -197,7 +199,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
     );
 
     cleanup_stale_state(state_dir);
-    phases.mark("stale_state_cleanup");
+    phases.mark(StartupPhase::StaleStateCleanup);
     // A new daemon never adopts a persisted provider PID. Seal active turns
     // before accepting either HTTP or RPC lifecycle mutations.
     let api_lifecycle = Arc::new(
@@ -224,7 +226,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
             [("error", json!(error.to_string()))],
         );
     }
-    phases.mark("api_session_reconcile");
+    phases.mark(StartupPhase::ApiSessionReconcile);
 
     let (listener, port) = match bind_loopback(&phases) {
         Ok(bound) => bound,
@@ -244,7 +246,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
             None
         }
     };
-    phases.mark("gc_registry_worker");
+    phases.mark(StartupPhase::GcRegistryWorker);
 
     // Issue #183: in-process HTTP dashboard. Bind a second loopback port
     // alongside the IPC listener and run the HTTP server on a worker
@@ -275,7 +277,7 @@ pub(super) fn run_daemon(state_dir: &Path, interrupted: &AtomicBool) -> i32 {
         api_lifecycle: Some(Arc::clone(&api_lifecycle)),
         shutdown: Some(Arc::clone(&shutdown_requested)),
     });
-    phases.mark("dashboard_bind");
+    phases.mark(StartupPhase::DashboardBind);
 
     // Workers inherit these private capability values and use them for their
     // telemetry POSTs. The value is never returned by a dashboard endpoint.
@@ -708,7 +710,7 @@ fn dispatch_daemon_request_with_id(
         DaemonRequest::AdoptKill { pids, reason } => {
             daemon_events::log_event(
                 state_dir,
-                "adopt_kill_accepted",
+                daemon_events::AdoptKillEvent::Accepted.op(),
                 [
                     ("request_id", json!(request_id)),
                     ("pids", json!(pids)),
@@ -1556,7 +1558,7 @@ fn run_orphan_sweep(
     write_orphan_sweep_sentinel(state_dir, outcome.found, outcome.reaped);
     daemon_events::log_event(
         state_dir,
-        "orphan_sweep_finished",
+        daemon_events::ORPHAN_SWEEP_FINISHED,
         [
             ("trigger", json!(trigger)),
             ("request_id", json!(request_id)),
@@ -1585,7 +1587,7 @@ fn spawn_adopt_kill_worker(state_dir: std::path::PathBuf, pids: Vec<u32>, reason
         .spawn(move || {
             daemon_events::log_event(
                 &state_dir,
-                "adopt_kill_started",
+                daemon_events::AdoptKillEvent::Started.op(),
                 [("pids", json!(pids)), ("reason", json!(reason))],
             );
             let started = Instant::now();
@@ -1601,7 +1603,7 @@ fn spawn_adopt_kill_worker(state_dir: std::path::PathBuf, pids: Vec<u32>, reason
             }
             daemon_events::log_event(
                 &state_dir,
-                "adopt_kill_finished",
+                daemon_events::AdoptKillEvent::Finished.op(),
                 [
                     ("pids", json!(pids)),
                     ("killed", json!(killed)),
@@ -2118,7 +2120,7 @@ mod tests {
     fn test_gc_insert(path: &str) -> DaemonRequest {
         DaemonRequest::Gc {
             payload: super::super::types::GcOp::Insert {
-                kind: "worktree".to_string(),
+                kind: "worktree".into(),
                 path: path.to_string(),
                 repo_root: None,
                 branch: None,

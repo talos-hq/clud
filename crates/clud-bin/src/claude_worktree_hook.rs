@@ -21,9 +21,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-pub const WORKTREE_CREATE_EVENT: &str = "WorktreeCreate";
-pub const WORKTREE_REMOVE_EVENT: &str = "WorktreeRemove";
-
 /// Where a new worktree branches from, per Claude Code's `worktree.baseRef`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BaseRef {

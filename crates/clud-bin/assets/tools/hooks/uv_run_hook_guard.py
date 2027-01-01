@@ -46,6 +46,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 # ANSI escape sequences. Yellow for the warning, reset to clear.
@@ -64,8 +65,6 @@ RESET = _ansi("\x1b[0m")
 # any one of these on a `uv run` invocation makes it safe.
 SAFE_UV_RUN_FLAGS = {"--no-project", "--no-sync", "--frozen"}
 
-# Hook event keys we care about.
-#
 # `Stop` was excluded in v0 on the reasoning that it does not pay the
 # per-tool-call cost, so the rebuild penalty is smaller. #972 measured
 # the opposite: two Stop fires cost ~600s and ~400s, the second dying
@@ -77,7 +76,16 @@ SAFE_UV_RUN_FLAGS = {"--no-project", "--no-sync", "--frozen"}
 #
 # `SessionStart` stays out: it fires once, before the agent works, so
 # a sync there is startup cost the user is already paying.
-SCANNED_EVENTS = ("PreToolUse", "PostToolUse", "Stop")
+class HookEvent(Enum):
+    """The hook events we care about, scanned in this order."""
+
+    PRE_TOOL_USE = "PreToolUse"
+    POST_TOOL_USE = "PostToolUse"
+    STOP = "Stop"
+
+    def to_wire(self) -> str:
+        return self.value
+
 
 # Where the `clud-extern-repos` convention puts dependent checkouts.
 #
@@ -99,7 +107,7 @@ FOLLOWABLE_SCRIPT_EXTS = {".sh", ".bash", ".cmd", ".bat", ".ps1", ".py"}
 @dataclass(frozen=True)
 class Offender:
     config_path: Path
-    event: str
+    event: HookEvent
     matcher: str
     command: str
     indirect_via: Path | None = None  # set when surfaced via a wrapper script
@@ -109,9 +117,9 @@ class Offender:
 
     def render(self) -> str:
         loc = (
-            f"{self.config_path} → {self.event} ({self.matcher})"
+            f"{self.config_path} → {self.event.to_wire()} ({self.matcher})"
             if not self.indirect_via
-            else f"{self.config_path} → {self.event} ({self.matcher}) → {self.indirect_via}"
+            else f"{self.config_path} → {self.event.to_wire()} ({self.matcher}) → {self.indirect_via}"
         )
         roots = ", ".join(str(root) for root in self.risk_roots)
         return (
@@ -215,50 +223,32 @@ def _risk_roots(
 
 @dataclass(frozen=True)
 class HookEntry:
-    event: str
+    event: HookEvent
     matcher: str
     command: str
 
 
-@dataclass(frozen=True)
-class HookConfig:
-    path: Path
-    harness: str
-
-
-def _iter_hooks_from_claude(config_path: Path) -> list[HookEntry]:
-    """Extract hook entries from a Claude settings.json."""
+def _read_hook_entries(config_path: Path) -> list[HookEntry]:
+    """Hook entries of a Claude settings.json or a Codex hooks.json."""
     try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
+        return parse_hook_config(config_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return []
-    hooks = data.get("hooks") if isinstance(data, dict) else None
-    if not isinstance(hooks, dict):
-        return []
-    return _iter_hooks_from_hooks_obj(hooks)
 
 
-def _iter_hooks_from_codex(config_path: Path) -> list[HookEntry]:
-    """Extract hook entries from a Codex hooks.json."""
-    try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    hooks = data.get("hooks") if isinstance(data, dict) else None
-    if not isinstance(hooks, dict):
-        return []
-    return _iter_hooks_from_hooks_obj(hooks)
-
-
-def _iter_hooks_from_hooks_obj(hooks: dict) -> list[HookEntry]:
+def parse_hook_config(text: str) -> list[HookEntry]:
     """Common hook extractor for both config shapes.
 
     The two CLIs share the same schema:
         {"hooks": {"<event>": [{"matcher": "<m>", "hooks": [{"command": "<c>"}]}]}}
     """
+    data = json.loads(text)
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return []
     out: list[HookEntry] = []
-    for event in SCANNED_EVENTS:
-        for matcher_block in hooks.get(event) or []:
+    for event in HookEvent:
+        for matcher_block in hooks.get(event.value) or []:
             if not isinstance(matcher_block, dict):
                 continue
             matcher = str(matcher_block.get("matcher", ""))
@@ -347,22 +337,17 @@ def scan(repo_root: Path) -> list[Offender]:  # noqa: C901
     if not (rust_root or externs):
         return []
 
-    configs: list[HookConfig] = [
-        HookConfig(repo_root / ".claude" / "settings.json", "claude"),
-        HookConfig(repo_root / ".claude" / "settings.local.json", "claude"),
-        HookConfig(repo_root / ".codex" / "hooks.json", "codex"),
-    ]
+    configs = (
+        repo_root / ".claude" / "settings.json",
+        repo_root / ".claude" / "settings.local.json",
+        repo_root / ".codex" / "hooks.json",
+    )
 
     offenders: list[Offender] = []
-    for config in configs:
-        config_path = config.path
+    for config_path in configs:
         if not config_path.is_file():
             continue
-        if config.harness == "claude":
-            entries = _iter_hooks_from_claude(config_path)
-        else:
-            entries = _iter_hooks_from_codex(config_path)
-        for entry in entries:
+        for entry in _read_hook_entries(config_path):
             event, matcher, command = entry.event, entry.matcher, entry.command
             if _has_bare_uv_run(command):
                 roots = _risk_roots(command, repo_root, rust_root, externs)

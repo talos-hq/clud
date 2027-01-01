@@ -37,9 +37,6 @@ pub const GATE_ENV: &str = "CLUD_WORKTREE_GATE";
 /// The daemon session-flag key.
 pub const FLAG_KEY: &str = "worktrees";
 
-/// The harness event that carries the user's prompt.
-pub const USER_PROMPT_SUBMIT_EVENT: &str = "UserPromptSubmit";
-
 const NEGATIONS: &[&str] = &[
     "no", "not", "never", "without", "avoid", "dont", "don't", "do not", "stop", "nor",
 ];

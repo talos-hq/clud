@@ -24,13 +24,13 @@ use super::repo_worktree_probe::{
     ahead_of_default, commit_diff, default_ref, git, patch_landed_with, pr_fact_for_branch,
     tip_covered_by, work_tree_status, PrRecord,
 };
-use crate::tools::gh::{GhClient, GhRequest};
+use crate::tools::gh::{GhClient, GhRequest, PrStateFilter};
 
 /// One row of `gh pr list --json number,state,headRefName,headRefOid,baseRefName`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct BranchPr {
     pub(crate) number: u64,
-    pub(crate) state: String,
+    pub(crate) state: crate::loop_spec::GhState,
     #[serde(rename = "headRefName")]
     pub(crate) head_ref_name: String,
     #[serde(rename = "headRefOid")]
@@ -41,11 +41,11 @@ pub(crate) struct BranchPr {
 
 impl BranchPr {
     fn is_open(&self) -> bool {
-        self.state.eq_ignore_ascii_case("OPEN")
+        self.state.is_open()
     }
 
     fn is_merged(&self) -> bool {
-        self.state.eq_ignore_ascii_case("MERGED")
+        self.state.is_merged()
     }
 
     fn record(&self) -> PrRecord {
@@ -123,7 +123,7 @@ pub(crate) fn lookup_branch_prs(
     let out = GhClient::in_dir(repo_root)
         .call_with_deadline(
             GhRequest::PrList {
-                state: "all",
+                state: PrStateFilter::All,
                 limit: Some(limit),
                 head: None,
                 json_fields: "number,state,headRefName,headRefOid,baseRefName",
@@ -152,7 +152,7 @@ pub(crate) fn lookup_branch_prs_for_head(
     let out = GhClient::in_dir(repo_root)
         .call_with_deadline(
             GhRequest::PrList {
-                state: "all",
+                state: PrStateFilter::All,
                 limit: None,
                 head: Some(branch),
                 json_fields: "number,state,headRefName,headRefOid,baseRefName",

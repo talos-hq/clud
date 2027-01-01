@@ -161,11 +161,11 @@ fn maybe_sweep_with(
                 "[clud] uv-cache over cache.max_bytes ({before_bytes} bytes): ran `uv cache clean`"
             ),
             uv_cache::CapOutcome::Failed(e) => eprintln!("[clud] uv-cache cap: {e}"),
-            uv_cache::CapOutcome::Spared(reason @ uv_cache::PREPARING_UV) => {
+            uv_cache::CapOutcome::Spared(reason @ uv_cache::SpareReason::PreparingUv) => {
                 blocked = true;
                 eprintln!("[clud] uv-cache cap: not cleaned, {reason}");
             }
-            uv_cache::CapOutcome::Spared(reason @ uv_cache::CACHE_IN_USE) => {
+            uv_cache::CapOutcome::Spared(reason @ uv_cache::SpareReason::CacheInUse) => {
                 eprintln!("[clud] uv-cache cap: not cleaned, {reason}");
             }
             uv_cache::CapOutcome::Spared(_) => {}

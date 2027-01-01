@@ -102,13 +102,21 @@ pub struct ReadRequest {
     pub interactive: bool,
 }
 
+crate::wire_enum::wire_enum! {
+    /// The daemon's verdict on a read. The shim replays only the response, so
+    /// a word from a newer daemon must not fail the decode.
+    pub enum ReplyOutcome {
+        Ok = "ok",
+    }
+}
+
 /// Daemon -> shim: the response to replay to the real `gh`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadReply {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body_b64: String,
-    pub outcome: String,
+    pub outcome: ReplyOutcome,
     /// Set when the body is a stored copy served below the rate-limit
     /// floor instead of a refresh. Older shims ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 
 import tomllib
 
 from ci import process
+from ci.release_wire import WorkflowEvent, parse_required_str, parse_workflow_event
 
 
 def _git_output(argv: list[str]) -> str:
@@ -24,17 +27,29 @@ def _write_outputs(out_path: str, values: dict[str, str]) -> None:
             fh.write(f"{key}={value}\n")
 
 
+def parse_cargo_version(text: str) -> str:
+    """Read `[workspace.package].version` from Cargo.toml."""
+    return parse_required_str(
+        tomllib.loads(text)["workspace"]["package"]["version"], "Cargo.toml workspace version"
+    )
+
+
+def parse_project_version(text: str) -> str:
+    """Read `[project].version` from pyproject.toml."""
+    return parse_required_str(
+        tomllib.loads(text)["project"]["version"], "pyproject.toml project version"
+    )
+
+
 def _read_workspace_version() -> str:
-    cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
-    pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-    workspace_version = cargo["workspace"]["package"]["version"]
-    project_version = pyproject["project"]["version"]
+    workspace_version = parse_cargo_version(Path("Cargo.toml").read_text(encoding="utf-8"))
+    project_version = parse_project_version(Path("pyproject.toml").read_text(encoding="utf-8"))
     if workspace_version != project_version:
         sys.exit(
             f"Version mismatch: Cargo.toml workspace={workspace_version}, "
             f"pyproject.toml project={project_version}"
         )
-    return str(workspace_version)
+    return workspace_version
 
 
 @dataclass(frozen=True)
@@ -43,17 +58,48 @@ class ResolvedTag:
     checkout_ref: str
 
 
+class RefType(Enum):
+    TAG = "tag"
+    OTHER = "other"
+
+
+def parse_ref_type(raw: str) -> RefType:
+    """Classify `GITHUB_REF_TYPE`; branches and an unset value are not tags."""
+    return RefType.TAG if raw == RefType.TAG.value else RefType.OTHER
+
+
+@dataclass(frozen=True)
+class PublishedRelease:
+    """Publication facts of an existing GitHub Release."""
+
+    published_at: str
+    prerelease: bool
+    draft: bool
+
+
+def parse_published_release(raw: str) -> PublishedRelease:
+    """Decode a `gh api` release response; a draft has an empty `published_at`."""
+    doc: object = json.loads(raw)
+    if not isinstance(doc, Mapping):
+        raise ValueError("release payload must be a mapping")
+    return PublishedRelease(
+        published_at=str(doc.get("published_at") or ""),
+        prerelease=doc.get("prerelease") is True,
+        draft=bool(doc.get("draft")),
+    )
+
+
 def _resolve_raw_tag(env: dict[str, str], version: str) -> ResolvedTag:
-    event_name = env["GITHUB_EVENT_NAME"]
-    ref_type = env.get("GITHUB_REF_TYPE", "")
-    if event_name == "push" and ref_type == "tag":
+    event = parse_workflow_event(env["GITHUB_EVENT_NAME"])
+    ref_type = parse_ref_type(env.get("GITHUB_REF_TYPE", ""))
+    if event is WorkflowEvent.PUSH and ref_type is RefType.TAG:
         raw_tag = env["GITHUB_REF_NAME"]
         checkout_ref = raw_tag
     else:
         raw_tag = env.get("RAW_TAG", "").strip() or version
         checkout_ref = env.get("GITHUB_SHA", "")
 
-    if event_name == "workflow_dispatch" and ref_type == "tag":
+    if event is WorkflowEvent.WORKFLOW_DISPATCH and ref_type is RefType.TAG:
         if raw_tag != env["GITHUB_REF_NAME"]:
             sys.exit("Dispatch tag input must equal the selected tag ref")
         checkout_ref = raw_tag
@@ -76,18 +122,18 @@ def _check_not_already_published(
             timeout=60,
         )
         if result.returncode == 0 and (result.stdout or "").strip():
-            data = json.loads(result.stdout)
-            if data.get("published_at"):
+            release = parse_published_release(str(result.stdout))
+            if release.published_at:
                 if (
                     resume_run_id
                     and candidate == raw_tag
-                    and data.get("prerelease") is True
-                    and not data.get("draft")
+                    and release.prerelease
+                    and not release.draft
                 ):
                     continue
                 sys.exit(
                     f"Release {candidate} is already published at "
-                    f"{data['published_at']} -- refusing to re-publish."
+                    f"{release.published_at} -- refusing to re-publish."
                 )
 
 

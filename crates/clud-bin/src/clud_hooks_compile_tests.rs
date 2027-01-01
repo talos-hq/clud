@@ -23,7 +23,7 @@ fn safety_and_declared_hooks_share_one_scanner_per_event() {
     .unwrap();
     consolidate_scanner_hooks(&mut settings);
     assert_eq!(
-        commands_for(&settings, PRE_TOOL_USE),
+        commands_for(&settings, HookEvent::PreToolUse.wire()),
         vec!["user-check", "clud-cmd-scan --event PreToolUse"]
     );
     for event in ["PostToolUse", "Stop"] {
@@ -344,7 +344,7 @@ fn a_repo_without_a_catch_all_matcher_still_routes_guarded_tools_to_the_dispatch
 fn deletion_safety_fragment_routes_the_users_prompt_to_the_dispatcher() {
     // #1984: the prompt is where the user allows worktrees for a session.
     let fragment = deletion_safety_fragment();
-    let event = crate::worktree_consent::USER_PROMPT_SUBMIT_EVENT;
+    let event = HookEvent::UserPromptSubmit.wire();
     assert_eq!(
         fragment["hooks"][event][0]["hooks"][0]["command"],
         dispatcher_command(event)
@@ -355,8 +355,8 @@ fn deletion_safety_fragment_routes_the_users_prompt_to_the_dispatcher() {
 fn worktree_hooks_fragment_registers_subagent_start_and_stop() {
     let fragment = worktree_hooks_fragment();
     for event in [
-        crate::board_subagent::SUBAGENT_START_EVENT,
-        crate::board_subagent::SUBAGENT_STOP_EVENT,
+        HookEvent::SubagentStart.wire(),
+        HookEvent::SubagentStop.wire(),
     ] {
         assert_eq!(
             fragment["hooks"][event][0]["hooks"][0]["command"],
@@ -402,7 +402,7 @@ fn cwd_changed_hooks_fragment_registers_and_consolidates_cleanly() {
     merge_hook_settings(&mut settings, &cwd_frag).unwrap();
     consolidate_scanner_hooks(&mut settings);
     assert_eq!(
-        commands_for(&settings, CWD_CHANGED_EVENT),
-        vec![dispatcher_command(CWD_CHANGED_EVENT)]
+        commands_for(&settings, HookEvent::CwdChanged.wire()),
+        vec![dispatcher_command(HookEvent::CwdChanged.wire())]
     );
 }

@@ -700,8 +700,11 @@ fn has_directive_true_for_bad_commands_only() {
         home,
         r#"{"bad_commands":[{"match":"playwright","replacement":"npm run test:integration"}]}"#,
     );
-    let raw = read_and_parse_raw(&home.join(".clud").join("settings.json"), "user-level")
-        .expect("parses");
+    let raw = read_and_parse_raw(
+        &home.join(".clud").join("settings.json"),
+        SettingsLayer::User,
+    )
+    .expect("parses");
     assert!(has_directive(&raw));
 }
 

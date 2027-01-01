@@ -73,6 +73,7 @@ ALLOWED_FILES = frozenset(
 
 SCANNED_ROOTS = (".github/", "ci/", "crates/", "installer/", "models/", "testbins/")
 SCANNED_SUFFIXES = (".rs", ".py", ".sh", ".ps1", ".yml", ".yaml", ".toml", ".js")
+# stringly-ok: file names at the repository root, an open vocabulary
 ROOT_SCRIPTS = frozenset({"install", "install.ps1", "install.sh", "build", "lint", "test"})
 
 REASON = (

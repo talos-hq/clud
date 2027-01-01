@@ -55,25 +55,31 @@ def _check(check_id, name, status, conclusion):
 
 # A failure verdict needs REST check runs (#1742): the rollup alone never decides one.
 FAILING_HEAD = watcher.HeadChecks(
-    [_check(1, "linux", "completed", "failure"), _check(2, "macos", "in_progress", None)],
-    [
-        {
-            "id": 900,
-            "run_number": 1,
-            "path": ".github/workflows/ci.yml",
-            "head_sha": "abc123",
-            "event": "pull_request",
-            "status": "in_progress",
-            "conclusion": None,
-            "created_at": "2026-10-02T00:00:00Z",
-        }
-    ],
+    watcher.parse_checks(
+        [_check(1, "linux", "completed", "failure"), _check(2, "macos", "in_progress", None)]
+    ),
+    watcher.parse_workflow_runs(
+        [
+            {
+                "id": 900,
+                "run_number": 1,
+                "path": ".github/workflows/ci.yml",
+                "head_sha": "abc123",
+                "event": "pull_request",
+                "status": "in_progress",
+                "conclusion": None,
+                "created_at": "2026-10-02T00:00:00Z",
+            }
+        ]
+    ),
 )
 
 
 # Scope decisions use the production REST verdict, not its degraded rollup fallback.
 SCOPE_HEAD = watcher.HeadChecks(
-    [_check(1, "linux", "completed", "success"), _check(2, "macos", "in_progress", None)],
+    watcher.parse_checks(
+        [_check(1, "linux", "completed", "success"), _check(2, "macos", "in_progress", None)]
+    ),
     FAILING_HEAD.workflow_runs,
 )
 

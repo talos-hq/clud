@@ -21,6 +21,8 @@ from pathlib import Path
 import pytest
 
 from ci.platforms import IS_WINDOWS
+from clud._json_node import parse_json_tree
+from clud.backend_protocol import Backend
 
 pytest.importorskip("mcp")
 
@@ -62,21 +64,29 @@ def _fake_clud(tmp_path: Path, stdout_text: str) -> str:
     return str(launcher)
 
 
+def _parse_events(bridge, events):
+    return tuple(bridge.SessionEvent.parse_wire(parse_json_tree(event)) for event in events)
+
+
+def _extract(bridge, events) -> str:
+    return bridge._extract_text(_parse_events(bridge, events))
+
+
 def test_build_argv_assembles_backend_model_and_flags(bridge, monkeypatch) -> None:
     monkeypatch.delenv("CLUD_BIN", raising=False)
-    assert bridge._build_argv("hi", "claude", "", "") == [
+    assert bridge._build_argv("hi", Backend.CLAUDE, "", "") == [
         "clud",
         "-p",
         "hi",
         "--claude",
     ]
-    assert bridge._build_argv("hi", "codex", "", "") == [
+    assert bridge._build_argv("hi", Backend.CODEX, "", "") == [
         "clud",
         "-p",
         "hi",
         "--codex",
     ]
-    assert bridge._build_argv("hi", "claude", "terra", "--safe") == [
+    assert bridge._build_argv("hi", Backend.CLAUDE, "terra", "--safe") == [
         "clud",
         "-p",
         "hi",
@@ -86,7 +96,7 @@ def test_build_argv_assembles_backend_model_and_flags(bridge, monkeypatch) -> No
         "--safe",
     ]
     monkeypatch.setenv("CLUD_BIN", "/opt/clud")
-    assert bridge._build_argv("hi", "claude", "", "")[0] == "/opt/clud"
+    assert bridge._build_argv("hi", Backend.CLAUDE, "", "")[0] == "/opt/clud"
 
 
 def test_resolve_cwd_expands_and_absolutizes(bridge, monkeypatch, tmp_path: Path) -> None:
@@ -102,7 +112,7 @@ def test_resolve_cwd_expands_and_absolutizes(bridge, monkeypatch, tmp_path: Path
 
 
 def test_managed_antigravity_uses_direct_flags_and_extracts_one_final_answer(bridge) -> None:
-    assert bridge._build_argv("hi", "antigravity", "gemini", "--mode plan")[1:] == [
+    assert bridge._build_argv("hi", Backend.ANTIGRAVITY, "gemini", "--mode plan")[1:] == [
         "-p",
         "hi",
         "--antigravity",
@@ -116,7 +126,7 @@ def test_managed_antigravity_uses_direct_flags_and_extracts_one_final_answer(bri
         {"kind": "raw_jsonl", "data": {"line": json.dumps({"event": "result", "result": result})}},
         {"kind": "backend_result", "data": result},
     ]
-    assert bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, events))) == "hello"
+    assert _extract(bridge, events) == "hello"
 
 
 def test_antigravity_mid_run_step_updates_stream_without_duplicating_final_result(bridge) -> None:
@@ -145,9 +155,7 @@ def test_antigravity_mid_run_step_updates_stream_without_duplicating_final_resul
         {"turn_id": "turn-1", "kind": "raw_jsonl", "data": {"line": chunk1}},
         {"turn_id": "turn-1", "kind": "raw_jsonl", "data": {"line": chunk2}},
     ]
-    assert (
-        bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, mid_run))) == "Hello world!"
-    )
+    assert _extract(bridge, mid_run) == "Hello world!"
 
     # Once backend_result lands for the same turn, final response wins without duplicating deltas.
     finished = [
@@ -158,9 +166,7 @@ def test_antigravity_mid_run_step_updates_stream_without_duplicating_final_resul
             "data": {"response": "Hello world!", "status": "SUCCESS"},
         },
     ]
-    assert (
-        bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, finished))) == "Hello world!"
-    )
+    assert _extract(bridge, finished) == "Hello world!"
 
     # Multi-turn: finished turn-1 uses backend_result, active turn-2 streams deltas.
     multi = [
@@ -182,10 +188,7 @@ def test_antigravity_mid_run_step_updates_stream_without_duplicating_final_resul
             },
         },
     ]
-    assert (
-        bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, multi)))
-        == "Hello world!\nSecond turn"
-    )
+    assert _extract(bridge, multi) == "Hello world!\nSecond turn"
 
 
 def test_extract_text_joins_result_and_assistant_text(bridge) -> None:
@@ -210,30 +213,32 @@ def test_extract_text_joins_result_and_assistant_text(bridge) -> None:
         {"kind": "raw_jsonl", "data": {"line": "not json"}},
         {"kind": "other", "data": {"line": json.dumps({"type": "result", "result": "skipped"})}},
     ]
-    assert bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, events))) == "done\npart1"
+    assert _extract(bridge, events) == "done\npart1"
 
 
 def test_event_page_keeps_structured_provider_failures_and_unknown_events(bridge) -> None:
     failure = {"code": "provider_error", "detail": {"retryable": False}}
     unknown = {"kind": "futureProviderEvent", "data": {"extra": 1}}
-    page = bridge.EventPage.from_wire(
-        {
-            "events": [
-                {
-                    "kind": "backend_result",
-                    "data": {"error": failure, "response": 17, "conversation_id": None},
-                },
-                unknown,
-            ],
-            "next_cursor": 3,
-        }
+    page = bridge.EventPage.parse_wire(
+        parse_json_tree(
+            {
+                "events": [
+                    {
+                        "kind": "backend_result",
+                        "data": {"error": failure, "response": 17, "conversation_id": None},
+                    },
+                    unknown,
+                ],
+                "next_cursor": 3,
+            }
+        )
     )
     result = page.events[0].result
-    assert result.error == failure
+    assert result.error == parse_json_tree(failure)
     assert result.response is None
     assert result.has_conversation_id
     assert result.conversation_id is None
-    assert page.events[1].wire == unknown
+    assert page.events[1].wire == parse_json_tree(unknown)
 
 
 def test_extract_text_collapses_the_result_echo(bridge) -> None:
@@ -253,7 +258,7 @@ def test_extract_text_collapses_the_result_echo(bridge) -> None:
         },
         {"kind": "raw_jsonl", "data": {"line": json.dumps({"type": "result", "result": answer})}},
     ]
-    assert bridge._extract_text(tuple(map(bridge.SessionEvent.from_wire, events))) == answer
+    assert _extract(bridge, events) == answer
     # Prose genuinely repeated across turns (separated by other text) survives.
     events.append(
         {
@@ -274,7 +279,7 @@ def test_extract_text_collapses_the_result_echo(bridge) -> None:
             "data": {"line": json.dumps({"type": "result", "result": answer})},
         }
     )
-    parsed = tuple(map(bridge.SessionEvent.from_wire, events))
+    parsed = _parse_events(bridge, events)
     assert bridge._extract_text(parsed) == f"{answer}\nmiddle\n{answer}"
 
 

@@ -52,7 +52,7 @@ const RESPONSE_END: u8 = 2;
 pub(super) fn flush(
     bridge: Option<&Bridge>,
     socket: &mut super::transport::Socket,
-) -> Result<bool, String> {
+) -> Result<bool, super::SessionError> {
     let Some(bridge) = bridge else {
         return Ok(false);
     };
@@ -66,7 +66,7 @@ pub(super) fn flush(
         };
         socket
             .send(tungstenite::Message::Binary(frame.into()))
-            .map_err(|_| "remote connection lost")?;
+            .map_err(|_| super::SessionError::ConnectionLost)?;
         sent = true;
     }
     Ok(sent)

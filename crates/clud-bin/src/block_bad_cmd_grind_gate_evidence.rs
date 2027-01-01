@@ -9,6 +9,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use crate::file_lock::FileExt;
+use crate::hook_event::HookEvent;
 use serde_json::{json, Value};
 
 use super::{authorize, bound_check, native_label, HookPayloadView};
@@ -36,6 +37,20 @@ fn binding(payload: &HookPayloadView, facts: &Value) -> Result<Value, String> {
     }))
 }
 
+/// The recorded state of the one check a gate agent may run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CheckOutcome {
+    Pending,
+    Success,
+    Failure,
+}
+
+/// `None` for a missing or unknown outcome, which every caller refuses.
+fn recorded_outcome(state: &Value) -> Option<CheckOutcome> {
+    serde::Deserialize::deserialize(state.get("outcome")?).ok()
+}
+
 fn encode(value: &Value) -> Result<Vec<u8>, String> {
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_BYTES {
@@ -49,7 +64,7 @@ pub(super) fn claim(payload: &HookPayloadView, facts: &Value) -> Result<(), Stri
     kernal_api::random::SecureRandom::fill(&mut random).map_err(|e| e.to_string())?;
     let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
     let bytes = encode(&json!({
-        "binding": binding(payload, facts)?, "outcome": "pending", "nonce": nonce,
+        "binding": binding(payload, facts)?, "outcome": CheckOutcome::Pending, "nonce": nonce,
     }))?;
     let mut file = OpenOptions::new()
         .write(true)
@@ -79,7 +94,7 @@ pub(super) fn rewrite(payload: &HookPayloadView, facts: &Value) -> Result<String
     .map_err(|e| e.to_string())?;
     let state = read(&mut file)?;
     if state.get("binding") != Some(&binding(payload, facts)?)
-        || state.get("outcome").and_then(Value::as_str) != Some("pending")
+        || recorded_outcome(&state) != Some(CheckOutcome::Pending)
     {
         return Err("gate has no matching pending execution".into());
     }
@@ -160,12 +175,15 @@ fn read(file: &mut File) -> Result<Value, String> {
 }
 
 pub(super) fn observe(
-    event: &str,
+    event: &HookEvent,
     raw: &Value,
     payload: &HookPayloadView,
     facts: &Value,
 ) -> Result<(), String> {
-    if !matches!(event, "PostToolUse" | "PostToolUseFailure") {
+    if !matches!(
+        event,
+        HookEvent::PostToolUse | HookEvent::PostToolUseFailure
+    ) {
         return Ok(());
     }
     let mut file = open(payload, true)?;
@@ -175,7 +193,7 @@ pub(super) fn observe(
     .map_err(|e| e.to_string())?;
     let mut state = read(&mut file)?;
     if state.get("binding") != Some(&binding(payload, facts)?)
-        || state.get("outcome").and_then(Value::as_str) != Some("pending")
+        || recorded_outcome(&state) != Some(CheckOutcome::Pending)
     {
         return Err("gate outcome does not match its pending check".into());
     }
@@ -186,8 +204,12 @@ pub(super) fn observe(
     if payload.command != check && payload.command != wrapped(&check, nonce(&state)?) {
         return Err("tool outcome does not identify the approved execution".into());
     }
-    let success = event == "PostToolUse" && completed_success(raw, &state);
-    state["outcome"] = json!(if success { "success" } else { "failure" });
+    let success = *event == HookEvent::PostToolUse && completed_success(raw, &state);
+    state["outcome"] = json!(if success {
+        CheckOutcome::Success
+    } else {
+        CheckOutcome::Failure
+    });
     let bytes = encode(&state)?;
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     file.set_len(0).map_err(|e| e.to_string())?;
@@ -214,7 +236,7 @@ pub(super) fn report(payload: &HookPayloadView, facts: &Value) -> Result<(), Str
     .map_err(|e| e.to_string())?;
     let state = read(&mut file)?;
     if state.get("binding") != Some(&expected)
-        || state.get("outcome").and_then(Value::as_str) != Some("success")
+        || recorded_outcome(&state) != Some(CheckOutcome::Success)
     {
         return Err("ready requires successful native execution of this approved check".into());
     }

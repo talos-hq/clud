@@ -10,9 +10,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import pytest
 import tomllib
@@ -27,21 +25,17 @@ from ci.ci_matrix import (
     TargetTier,
     build_matrix,
     exec_matrix,
+    parse_dispatch_tier,
     release_matrix,
     resolve_tier,
     selected,
     static_musl_matrix,
 )
-from ci.ci_types import JsonValue, StrMap
+from ci.ci_types import StrMap
+from ci.workflow_plan_dsl import PoolMode, parse_needs
 
 CI_YML = Path(__file__).resolve().parent.parent / ".github/workflows/ci.yml"
 BUILD_YML = CI_YML.with_name("_build-target.yml")
-
-
-def _include_rows(matrix: Mapping[str, JsonValue]) -> list[Any]:
-    rows = matrix["include"]
-    assert isinstance(rows, list)
-    return rows
 
 
 def test_final_gate_uses_shared_source_and_independent_skip_proofs() -> None:
@@ -96,7 +90,7 @@ def test_full_and_release_include_both_hosted_macos_architectures():
 
     full = {target.triple for target in selected(TargetTier.FULL)}
     assert {"aarch64-apple-darwin", "x86_64-apple-darwin"} <= full
-    release = {entry["target"] for entry in _include_rows(release_matrix())}
+    release = {entry["target"] for entry in release_matrix()["include"]}
     assert {"aarch64-apple-darwin", "x86_64-apple-darwin"} <= release
     workflow = CI_YML.read_text(encoding="utf-8")
     arm = _job_block(workflow, "build-macos-arm")
@@ -129,8 +123,8 @@ def test_full_and_release_include_both_hosted_macos_architectures():
 
 
 def test_release_keeps_six_wheels_and_builds_two_separate_static_linux_assets() -> None:
-    wheels = _include_rows(release_matrix())
-    musl = _include_rows(static_musl_matrix())
+    wheels = release_matrix()["include"]
+    musl = static_musl_matrix()["include"]
     assert len(wheels) == 6
     assert {row["target"] for row in musl} == {
         "x86_64-unknown-linux-musl",
@@ -168,7 +162,7 @@ def test_minimal_and_extended_modes_are_strict_subsets():
     ],
 )
 def test_resolve_tier(event, dispatch, labels, expected):
-    assert resolve_tier(event, dispatch, labels) is expected
+    assert resolve_tier(event, parse_dispatch_tier(dispatch), labels) is expected
 
 
 @pytest.mark.parametrize(
@@ -188,19 +182,30 @@ def test_pr_ci_full_label_fails_closed(labels: str) -> None:
         ValueError,
         match=r"banned.*ci-windows.*ci-macos.*ci-test.*workflow_dispatch",
     ):
-        resolve_tier("pull_request", "", labels)
+        resolve_tier("pull_request", parse_dispatch_tier(""), labels)
     # Nightly schedule and verified workflow_dispatch still resolve Mode.FULL.
-    assert resolve_tier("schedule", "", "") is Mode.FULL
-    assert resolve_tier("workflow_dispatch", "full", "", "a" * 40, "a" * 40, True) is Mode.FULL
+    assert resolve_tier("schedule", parse_dispatch_tier(""), "") is Mode.FULL
+    assert (
+        resolve_tier("workflow_dispatch", parse_dispatch_tier("full"), "", "a" * 40, "a" * 40, True)
+        is Mode.FULL
+    )
 
 
 def test_full_dispatch_requires_exact_candidate_sha():
-    assert resolve_tier("workflow_dispatch", "full", "", "a" * 40, "a" * 40, True) is Mode.FULL
-    assert resolve_tier("workflow_dispatch", "full", "", "a" * 40, "b" * 40, True) is Mode.FULL
+    assert (
+        resolve_tier("workflow_dispatch", parse_dispatch_tier("full"), "", "a" * 40, "a" * 40, True)
+        is Mode.FULL
+    )
+    assert (
+        resolve_tier("workflow_dispatch", parse_dispatch_tier("full"), "", "a" * 40, "b" * 40, True)
+        is Mode.FULL
+    )
     with pytest.raises(ValueError, match="provenance"):
-        resolve_tier("workflow_dispatch", "full", "", "a" * 40, "b" * 40, False)
+        resolve_tier(
+            "workflow_dispatch", parse_dispatch_tier("full"), "", "a" * 40, "b" * 40, False
+        )
     with pytest.raises(ValueError, match="candidate"):
-        resolve_tier("workflow_dispatch", "full", "")
+        resolve_tier("workflow_dispatch", parse_dispatch_tier("full"), "")
 
 
 def test_pr_and_dispatch_source_ref_is_pinned_in_every_job():
@@ -322,7 +327,7 @@ def test_each_target_executes_both_test_suites_and_gate_checks_every_target():
 
 def test_unknown_ci_label_fails_closed():
     with pytest.raises(ValueError, match="unknown"):
-        resolve_tier("pull_request", "", "ci-ful")
+        resolve_tier("pull_request", parse_dispatch_tier(""), "ci-ful")
 
 
 def test_workflow_binds_dispatch_and_labels_to_mode():
@@ -418,7 +423,7 @@ def test_every_target_cross_compiles_on_linux():
     escaping to its own native runner reintroduces the cold C++ build the
     redesign exists to delete.
     """
-    include = _include_rows(build_matrix(selected(Mode.FULL)))
+    include = build_matrix(selected(Mode.FULL))["include"]
     assert len(include) == len(TARGETS)
     assert all(entry["runs-on"] == "ubuntu-24.04" for entry in include)
 
@@ -428,7 +433,7 @@ def test_darwin_and_windows_use_the_soldr_blessed_cross_path():
     `cargo xwin` / `cargo zigbuild`; (cross-lint: allow — named on purpose)
     `soldr build` is the blessed surface. Pinning this here keeps a future
     edit from silently regressing to a hand-installed cross wrapper."""
-    include = _include_rows(build_matrix(selected(Mode.FULL)))
+    include = build_matrix(selected(Mode.FULL))["include"]
     crossed = [
         entry for entry in include if "apple" in entry["target"] or "windows" in entry["target"]
     ]
@@ -456,7 +461,7 @@ def test_cross_argv_never_routes_apple_or_msvc_through_a_banned_tool():
     a darwin build through zigbuild fails here even though no file contains the
     string `zigbuild --target aarch64-apple-darwin`.
     """
-    from ci.xbuild import cargo_argv
+    from ci.xbuild import CrossStrategy, cargo_argv
 
     banned = ("xwin", "zigbuild", "zig", "cross", "osxcross")  # cross-lint: allow
     soldr_owned = [t for t in TARGETS if "apple" in t.triple or "windows" in t.triple]
@@ -466,9 +471,9 @@ def test_cross_argv_never_routes_apple_or_msvc_through_a_banned_tool():
         # Not just the strategy the matrix assigns today: a future edit could
         # change it, and the point is that no strategy may reach a banned tool
         # for these triples.
-        for strategy in ("native", "zigbuild", "soldr"):
+        for strategy in CrossStrategy:
             for subcommand in (["build"], ["test", "--no-run"], ["clippy"]):
-                if strategy == "zigbuild":
+                if strategy is CrossStrategy.ZIGBUILD:
                     # Refused outright rather than silently producing a working
                     # zigbuild argv. Returning something safe would let the
                     # misconfiguration sit in the matrix unnoticed.
@@ -477,7 +482,7 @@ def test_cross_argv_never_routes_apple_or_msvc_through_a_banned_tool():
                     continue
                 argv = cargo_argv(subcommand, target.triple, strategy)
                 assert not any(token in banned for token in argv), (
-                    f"{target.triple} / {strategy} / {subcommand[0]} produced "
+                    f"{target.triple} / {strategy.value} / {subcommand[0]} produced "
                     f"{argv}, which drives a banned cross tool"
                 )
 
@@ -487,18 +492,19 @@ def test_gnu_linux_is_now_soldr_owned_and_refuses_zig():
     for *-unknown-linux-gnu, so routing a GNU/Linux build through zigbuild is
     refused, exactly as for Apple/MSVC. (Was the zig-stays-for-Linux counter-
     weight to #637.)"""
-    from ci.xbuild import cargo_argv, is_soldr_owned
+    from ci.xbuild import CrossStrategy, cargo_argv, is_soldr_owned
 
     assert is_soldr_owned("x86_64-unknown-linux-gnu")
     assert is_soldr_owned("aarch64-unknown-linux-gnu")
     with pytest.raises(ValueError, match="soldr"):
-        cargo_argv(["build"], "aarch64-unknown-linux-gnu", "zigbuild")
+        cargo_argv(["build"], "aarch64-unknown-linux-gnu", CrossStrategy.ZIGBUILD)
     # The blessed surface is what a GNU/Linux build uses now.
-    assert cargo_argv(["build"], "x86_64-unknown-linux-gnu", "soldr")[:2] == ["soldr", "build"]
+    argv = cargo_argv(["build"], "x86_64-unknown-linux-gnu", CrossStrategy.SOLDR)
+    assert argv[:2] == ["soldr", "build"]
 
 
 def test_test_matrix_always_uses_native_runners():
-    include = _include_rows(exec_matrix(selected(Mode.FULL)))
+    include = exec_matrix(selected(Mode.FULL))["include"]
     assert len(include) == len(TARGETS) * len(SUITES)
     expected = {target.triple: target.exec_runs_on for target in TARGETS}
     for entry in include:
@@ -507,7 +513,7 @@ def test_test_matrix_always_uses_native_runners():
 
 
 def test_release_matrix_ships_exactly_one_sdist():
-    include = _include_rows(release_matrix())
+    include = release_matrix()["include"]
     sdists = [entry for entry in include if entry["include-sdist"]]
     assert len(sdists) == 1
     assert sdists[0]["target"] == SDIST_TARGET
@@ -553,7 +559,7 @@ def test_macos_three_tier_ci_and_timeout_floors() -> None:
 
 
 def test_release_matrix_artifact_names_are_unique_and_complete():
-    include = _include_rows(release_matrix())
+    include = release_matrix()["include"]
     artifacts = [entry["artifact"] for entry in include]
     assert len(artifacts) == len(TARGETS) == len(set(artifacts))
     assert all(name.startswith("wheels-") for name in artifacts)
@@ -691,31 +697,38 @@ def test_matrices_are_json_serializable_for_github_actions():
 
 def test_ci_windows_label_selects_linux_x64_and_windows_x64():
     """#1310 fast Windows iteration; #1652 keeps the routine Linux x64 lanes."""
-    assert resolve_tier("pull_request", "", "ci-windows") is Mode.WINDOWS
+    assert resolve_tier("pull_request", parse_dispatch_tier(""), "ci-windows") is Mode.WINDOWS
     assert [t.triple for t in selected(Mode.WINDOWS)] == [
         "x86_64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
     ]
     # Merge-gating tiers win when both labels are present; ci-full is banned on PRs.
-    assert resolve_tier("pull_request", "", "ci-windows,ci-test") is Mode.EXTENDED
+    assert (
+        resolve_tier("pull_request", parse_dispatch_tier(""), "ci-windows,ci-test") is Mode.EXTENDED
+    )
     with pytest.raises(ValueError, match="banned"):
-        resolve_tier("pull_request", "", "ci-windows,ci-full")
+        resolve_tier("pull_request", parse_dispatch_tier(""), "ci-windows,ci-full")
 
 
 def test_ci_macos_label_selects_linux_x64_and_both_darwin_triples():
     """Native macOS evidence without ci-full's Windows and Linux ARM lanes."""
-    assert resolve_tier("pull_request", "", "ci-macos") is Mode.MACOS
+    assert resolve_tier("pull_request", parse_dispatch_tier(""), "ci-macos") is Mode.MACOS
     assert [t.triple for t in selected(Mode.MACOS)] == [
         "x86_64-unknown-linux-gnu",
         "aarch64-apple-darwin",
         "x86_64-apple-darwin",
     ]
-    assert resolve_tier("pull_request", "", "ci-macos,ci-test") is Mode.EXTENDED
+    assert (
+        resolve_tier("pull_request", parse_dispatch_tier(""), "ci-macos,ci-test") is Mode.EXTENDED
+    )
     with pytest.raises(ValueError, match="banned"):
-        resolve_tier("pull_request", "", "ci-macos,ci-full")
+        resolve_tier("pull_request", parse_dispatch_tier(""), "ci-macos,ci-full")
     from ci.ci_plan import CiMode, CiPlanInput, compute_ci_plan
 
-    assert resolve_tier("pull_request", "", "ci-macos,ci-windows") is Mode.WINDOWS_MACOS
+    assert (
+        resolve_tier("pull_request", parse_dispatch_tier(""), "ci-macos,ci-windows")
+        is Mode.WINDOWS_MACOS
+    )
     assert [t.triple for t in selected(Mode.WINDOWS_MACOS)] == [
         "x86_64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
@@ -1117,19 +1130,23 @@ def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() ->
     )
     for cm_result, expected in (("success", True), ("skipped", True), ("failure", False)):
         lint_gate = evaluate_pre_lint_gate(
-            {
-                "static": {"result": "success", "outputs": {"plan": plan_json}},
-                "cache-maint": {"result": cm_result, "outputs": {}},
-                "lint-pool": {"result": "skipped", "outputs": {}},
-            }
+            parse_needs(
+                {
+                    "static": {"result": "success", "outputs": {"plan": plan_json}},
+                    "cache-maint": {"result": cm_result, "outputs": {}},
+                    "lint-pool": {"result": "skipped", "outputs": {}},
+                }
+            )
         )
         assert lint_gate.allow_lint is expected, cm_result
         build_gate = evaluate_pre_build_gate(
-            {
-                "static": {"result": "success", "outputs": {"plan": plan_json}},
-                "cache-maint": {"result": cm_result, "outputs": {}},
-                "pool-builds": {"result": "skipped", "outputs": {}},
-            },
+            parse_needs(
+                {
+                    "static": {"result": "success", "outputs": {"plan": plan_json}},
+                    "cache-maint": {"result": cm_result, "outputs": {}},
+                    "pool-builds": {"result": "skipped", "outputs": {}},
+                }
+            ),
             forge_pool_labels="",
         )
         assert build_gate.allow_build_linux_x64 is expected, cm_result
@@ -1147,7 +1164,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     assert "PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}" in static
     assert compute_pool_eligible(
         forge_pool_labels='["self-hosted","forge-pool"]',
-        pool_mode="",
+        pool_mode=PoolMode.AUTO,
         is_fork=False,
         event_name="pull_request",
         pr_head_repo="talos-hq/clud",
@@ -1155,7 +1172,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     )
     assert not compute_pool_eligible(
         forge_pool_labels='["self-hosted","forge-pool"]',
-        pool_mode="hosted",
+        pool_mode=PoolMode.HOSTED,
         is_fork=False,
         event_name="pull_request",
         pr_head_repo="talos-hq/clud",
@@ -1163,7 +1180,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     )
     assert not compute_pool_eligible(
         forge_pool_labels='["self-hosted","forge-pool"]',
-        pool_mode="",
+        pool_mode=PoolMode.AUTO,
         is_fork=True,
         event_name="pull_request",
         pr_head_repo="other/clud",
@@ -1171,7 +1188,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
     )
     assert not compute_pool_eligible(
         forge_pool_labels='["self-hosted","forge-pool"]',
-        pool_mode="",
+        pool_mode=PoolMode.AUTO,
         is_fork=False,
         event_name="pull_request_target",
         pr_head_repo="talos-hq/clud",

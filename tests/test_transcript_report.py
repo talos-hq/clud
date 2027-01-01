@@ -50,6 +50,10 @@ def tr():
         sys.modules.pop(name, None)
 
 
+def _analyze(tr, rows, **options):
+    return tr.analyze([tr.parse_row(row) for row in rows], **options)
+
+
 def _assistant(mid, ts, blocks, *, out, inp, cache=0, stop=None):
     return {
         "type": "assistant",
@@ -140,7 +144,7 @@ def incident_rows():
 
 
 def test_incident_bursts_reported_with_tokens_counted_once(tr):
-    report = tr.analyze(incident_rows())
+    report = _analyze(tr, incident_rows())
     bursts = sorted(report["repeated_call_bursts"], key=lambda b: b["copies"])
     assert [b["copies"] for b in bursts] == [294, 371]
     assert all(b["tool"] == "Bash" for b in bursts)
@@ -154,7 +158,7 @@ def test_incident_bursts_reported_with_tokens_counted_once(tr):
 
 
 def test_incident_compactions_errors_and_results(tr):
-    report = tr.analyze(incident_rows())
+    report = _analyze(tr, incident_rows())
     assert [c["timestamp"] for c in report["compactions"]] == [
         "2026-09-22T08:59:24Z",
         "2026-09-22T09:06:16Z",
@@ -177,7 +181,7 @@ def _context_rows(contexts):
 
 
 def test_sustained_context_charges_the_history_premium(tr):
-    report = tr.analyze(_context_rows([20_000, 120_000, 200_000, 300_000]))
+    report = _analyze(tr, _context_rows([20_000, 120_000, 200_000, 300_000]))
     s = report["sustained_context"]
     assert s["responses"] == 4
     assert s["responses_over_floor"] == 3
@@ -188,14 +192,14 @@ def test_sustained_context_charges_the_history_premium(tr):
 
 def test_sustained_context_floor_is_tunable(tr):
     rows = _context_rows([50_000, 60_000])
-    assert tr.analyze(rows)["sustained_context"]["premium_tokens"] == 0
-    lowered = tr.analyze(rows, context_floor=40_000)["sustained_context"]
+    assert _analyze(tr, rows)["sustained_context"]["premium_tokens"] == 0
+    lowered = _analyze(tr, rows, context_floor=40_000)["sustained_context"]
     assert lowered["premium_tokens"] == 10_000 + 20_000
     assert lowered["floor_tokens"] == 40_000
 
 
 def test_sustained_context_is_empty_for_a_short_cheap_session(tr):
-    s = tr.analyze(_context_rows([12_000, 15_000]))["sustained_context"]
+    s = _analyze(tr, _context_rows([12_000, 15_000]))["sustained_context"]
     assert s["premium_tokens"] == 0
     assert s["responses_over_floor"] == 0
     assert s["median_context_tokens"] == 12_000
@@ -234,7 +238,7 @@ def test_small_normal_session_has_no_bursts(tr):
             inp=1000,
         )
     ]
-    report = tr.analyze(rows)
+    report = _analyze(tr, rows)
     assert report["repeated_call_bursts"] == []
     assert report["tool_calls_total"] == 3
 
@@ -266,8 +270,8 @@ def test_report_never_leaks_raw_content(tr, tmp_path, capsys):
 
 
 def test_fingerprints_are_salted_per_invocation(tr):
-    a = tr.analyze(incident_rows(), salt=b"a" * 16)
-    b = tr.analyze(incident_rows(), salt=b"b" * 16)
+    a = _analyze(tr, incident_rows(), salt=b"a" * 16)
+    b = _analyze(tr, incident_rows(), salt=b"b" * 16)
     fa = {x["call_fingerprint"] for x in a["repeated_call_bursts"]}
     fb = {x["call_fingerprint"] for x in b["repeated_call_bursts"]}
     assert len(fa) == 2
@@ -324,7 +328,7 @@ def test_join_key_matches_the_writer(tr):
 def test_record_value_and_source_replace_unavailable(tr, tmp_path, capsys):
     state = tmp_path / "state"
     _write_record(state, _record())
-    report = tr.analyze(incident_rows(), state_dir=state)
+    report = _analyze(tr, incident_rows(), state_dir=state)
     assert report["max_context_tokens"] == {"value": 1048576, "source": "served"}
     assert report["launch_context"]["route"] == "direct"
     assert report["launch_context"]["auto_compact_window"]["source"] == "unset"
@@ -346,7 +350,7 @@ def test_default_state_dir_comes_from_the_env(tr, tmp_path, capsys):
 
 
 def test_missing_record_still_unavailable(tr, tmp_path):
-    report = tr.analyze(incident_rows(), state_dir=tmp_path / "state")
+    report = _analyze(tr, incident_rows(), state_dir=tmp_path / "state")
     assert report["max_context_tokens"]["value"] is None
     assert "unavailable" in report["max_context_tokens"]["source"]
     assert report["launch_context"] is None
@@ -357,25 +361,25 @@ def test_malformed_record_is_ignored(tr, tmp_path):
     d = state / "launch-context"
     d.mkdir(parents=True)
     (d / f"{WRITER_KEY}.json").write_text("{not json", encoding="utf-8")
-    report = tr.analyze(incident_rows(), state_dir=state)
+    report = _analyze(tr, incident_rows(), state_dir=state)
     assert "unavailable" in report["max_context_tokens"]["source"]
     _write_record(state, _record(max_context_tokens={"value": "x", "source": "evil text"}))
-    report = tr.analyze(incident_rows(), state_dir=state)
+    report = _analyze(tr, incident_rows(), state_dir=state)
     assert "unavailable" in report["max_context_tokens"]["source"]
 
 
 def test_record_fields_are_allowlisted(tr, tmp_path):
     state = tmp_path / "state"
     _write_record(state, _record(extra="SECRET-EXTRA-FIELD"))
-    report = tr.analyze(incident_rows(), state_dir=state)
+    report = _analyze(tr, incident_rows(), state_dir=state)
     assert "SECRET-EXTRA-FIELD" not in json.dumps(report)
 
 
 def test_token_fields_stay_transcript_derived(tr, tmp_path):
     """A record never changes per-response token or compaction numbers."""
     state = tmp_path / "state"
-    without = tr.analyze(incident_rows(), state_dir=state, salt=b"s" * 16)
+    without = _analyze(tr, incident_rows(), state_dir=state, salt=b"s" * 16)
     _write_record(state, _record())
-    with_record = tr.analyze(incident_rows(), state_dir=state, salt=b"s" * 16)
+    with_record = _analyze(tr, incident_rows(), state_dir=state, salt=b"s" * 16)
     for key in ("per_response", "compactions", "output_tokens_total", "context_jumps"):
         assert with_record[key] == without[key]

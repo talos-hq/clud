@@ -204,7 +204,9 @@ fn simple_python_source_write(source: &str, cwd: &Path, root: &Path) -> bool {
                     return false;
                 }
                 let path = literal_path(path, &values);
-                if writes_mode(mode) && path.is_some_and(|path| is_source_path(path, cwd, root)) {
+                if OpenAccess::from_python_mode(mode) == OpenAccess::Writes
+                    && path.is_some_and(|path| is_source_path(path, cwd, root))
+                {
                     found = true;
                 }
             }
@@ -317,24 +319,22 @@ fn pathlib_argument(method: &str, tokens: &[Token], values: &BTreeMap<&str, Bind
     }
 }
 
-fn writes_mode(mode: &str) -> bool {
-    matches!(
-        mode,
-        "w" | "wb"
-            | "w+"
-            | "wb+"
-            | "w+b"
-            | "a"
-            | "ab"
-            | "a+"
-            | "ab+"
-            | "a+b"
-            | "x"
-            | "xb"
-            | "x+"
-            | "xb+"
-            | "x+b"
-    )
+/// What a literal `open()` mode string lets the script do to the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenAccess {
+    Writes,
+    /// Reading, `r+`, or a mode Python would reject.
+    Other,
+}
+
+impl OpenAccess {
+    fn from_python_mode(mode: &str) -> Self {
+        match mode {
+            "w" | "wb" | "w+" | "wb+" | "w+b" | "a" | "ab" | "a+" | "ab+" | "a+b" | "x" | "xb"
+            | "x+" | "xb+" | "x+b" => Self::Writes,
+            _ => Self::Other,
+        }
+    }
 }
 
 fn is_source_path(value: &str, cwd: &Path, root: &Path) -> bool {

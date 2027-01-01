@@ -139,7 +139,7 @@ pub struct LaunchRecord {
     pub id: String,
     pub source: String,
     pub clud_pid: u32,
-    pub backend: String,
+    pub backend: crate::backend::HarnessName,
     pub launch_mode: crate::backend::LaunchMode,
     pub cwd: Option<String>,
     pub repo_root: Option<String>,
@@ -170,7 +170,7 @@ pub struct LaunchRecord {
 #[derive(Debug, Clone)]
 pub struct DirectLaunchRecord {
     pub source: String,
-    pub backend: String,
+    pub backend: crate::backend::HarnessName,
     pub launch_mode: crate::backend::LaunchMode,
     pub cwd: Option<String>,
     pub command: Vec<String>,
@@ -208,7 +208,7 @@ pub fn start_launch(
         state_dir,
         DirectLaunchRecord {
             source: source.to_string(),
-            backend: plan.backend.executable_name().to_string(),
+            backend: plan.backend.executable_name().into(),
             launch_mode: plan.launch_mode,
             cwd: launch_cwd(plan),
             command: plan.command.clone(),
@@ -615,7 +615,7 @@ mod tests {
             id: "1700000000000-2".to_string(),
             source: "direct".to_string(),
             clud_pid: 2,
-            backend: "claude".to_string(),
+            backend: "claude".into(),
             launch_mode: crate::backend::LaunchMode::Pty,
             cwd: None,
             repo_root: None,

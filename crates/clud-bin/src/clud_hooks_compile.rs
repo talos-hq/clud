@@ -49,6 +49,7 @@
 use serde_json::{json, Value};
 
 use crate::clud_hooks::CludHooks;
+use crate::hook_event::HookEvent;
 
 /// The helper the compiled lines invoke. Same binary as the installed
 /// PreToolUse guard; the event argument is what distinguishes the roles.
@@ -62,16 +63,6 @@ pub const DISPATCHER_BINARY: &str = "clud-cmd-scan";
 /// runs exactly once. Sessions clud did not launch never see the marker and
 /// keep the old behavior.
 pub const DISPATCH_ENV: &str = "CLUD_HOOK_DISPATCH";
-
-/// The event a bare invocation serves; it needs no compiled line to exist,
-/// but gets one anyway so its matcher is not whatever the user happened to
-/// install.
-pub const PRE_TOOL_USE: &str = "PreToolUse";
-
-/// clud's own reactive drift backstop event (zackees/clud#967 Phase 5). The
-/// harness fires it whenever the session cwd changes, including changes the
-/// PreToolUse scanner never sees — an alias or a script that chdirs.
-pub const CWD_CHANGED_EVENT: &str = "CwdChanged";
 
 /// Claude file-tool denies for the user settings file (#1668, DD-137): it
 /// holds the `safe_rm.extra_roots` override. Raw edits remain refused;
@@ -109,22 +100,22 @@ pub fn deletion_safety_fragment() -> Value {
             "UserPromptSubmit": [{
                 "hooks": [{
                     "type": "command",
-                    "command": dispatcher_command(crate::worktree_consent::USER_PROMPT_SUBMIT_EVENT),
+                    "command": dispatcher_command(HookEvent::UserPromptSubmit.wire()),
                 }]
             }],
             "PostToolUse": [{
                 "matcher": "Bash|Workflow|CronCreate|CronDelete|ScheduleWakeup|Write|Edit|MultiEdit|NotebookEdit",
-                "hooks": [{ "type": "command", "command": dispatcher_command("PostToolUse") }]
+                "hooks": [{ "type": "command", "command": dispatcher_command(HookEvent::PostToolUse.wire()) }]
             }],
             "PostToolUseFailure": [{
                 "matcher": "Bash",
-                "hooks": [{ "type": "command", "command": dispatcher_command("PostToolUseFailure") }]
+                "hooks": [{ "type": "command", "command": dispatcher_command(HookEvent::PostToolUseFailure.wire()) }]
             }],
             "Stop": [{
-                "hooks": [{ "type": "command", "command": dispatcher_command("Stop") }]
+                "hooks": [{ "type": "command", "command": dispatcher_command(HookEvent::Stop.wire()) }]
             }],
             "SessionEnd": [{
-                "hooks": [{ "type": "command", "command": dispatcher_command("SessionEnd") }]
+                "hooks": [{ "type": "command", "command": dispatcher_command(HookEvent::SessionEnd.wire()) }]
             }]
         }
     })
@@ -171,17 +162,17 @@ pub const GUARDED_TOOLS: &[&str] = &[
 pub fn worktree_hooks_fragment() -> Value {
     let mut events = serde_json::Map::new();
     for event in [
-        crate::claude_worktree_hook::WORKTREE_CREATE_EVENT,
-        crate::claude_worktree_hook::WORKTREE_REMOVE_EVENT,
+        HookEvent::WorktreeCreate,
+        HookEvent::WorktreeRemove,
         // Bulletin-board identity and worktree lease lifecycle for each
         // subagent (agent-board.md). Rides this version gate: every client
         // that knows the worktree events knows SubagentStart and SubagentStop.
-        crate::board_subagent::SUBAGENT_START_EVENT,
-        crate::board_subagent::SUBAGENT_STOP_EVENT,
+        HookEvent::SubagentStart,
+        HookEvent::SubagentStop,
     ] {
         events.insert(
             event.to_string(),
-            json!([{ "hooks": [{ "type": "command", "command": dispatcher_command(event) }] }]),
+            json!([{ "hooks": [{ "type": "command", "command": dispatcher_command(event.wire()) }] }]),
         );
     }
     json!({ "hooks": Value::Object(events) })
@@ -196,13 +187,10 @@ pub fn worktree_hooks_fragment() -> Value {
 #[must_use]
 pub fn subagent_board_hooks_fragment() -> Value {
     let mut events = serde_json::Map::new();
-    for event in [
-        crate::board_subagent::SUBAGENT_START_EVENT,
-        crate::board_subagent::SUBAGENT_STOP_EVENT,
-    ] {
+    for event in [HookEvent::SubagentStart, HookEvent::SubagentStop] {
         events.insert(
             event.to_string(),
-            json!([{ "hooks": [{ "type": "command", "command": dispatcher_command(event) }] }]),
+            json!([{ "hooks": [{ "type": "command", "command": dispatcher_command(event.wire()) }] }]),
         );
     }
     json!({ "hooks": Value::Object(events) })
@@ -246,7 +234,10 @@ pub fn claude_settings_fragment(hooks: &CludHooks, cwd_changed_supported: bool) 
         );
     }
     if cwd_changed_supported {
-        events.insert(CWD_CHANGED_EVENT.to_string(), cwd_changed_registration());
+        events.insert(
+            HookEvent::CwdChanged.to_string(),
+            cwd_changed_registration(),
+        );
     }
     if events.is_empty() {
         return None;
@@ -261,7 +252,7 @@ pub fn claude_settings_fragment(hooks: &CludHooks, cwd_changed_supported: bool) 
 pub fn cwd_changed_hooks_fragment() -> Value {
     json!({
         "hooks": {
-            CWD_CHANGED_EVENT: cwd_changed_registration(),
+            (HookEvent::CwdChanged.wire()): cwd_changed_registration(),
         }
     })
 }
@@ -279,7 +270,7 @@ fn cwd_changed_registration() -> Value {
         "matcher": "*",
         "hooks": [{
             "type": "command",
-            "command": dispatcher_command(CWD_CHANGED_EVENT),
+            "command": dispatcher_command(HookEvent::CwdChanged.wire()),
         }],
     }])
 }
@@ -396,7 +387,7 @@ pub(crate) fn is_plain_scanner_handler(handler: &Value, event: &str) -> bool {
     };
     let command = command.strip_suffix(SCANNER_EXIT_SUFFIX).unwrap_or(command);
     command == dispatcher_command(event)
-        || (event == PRE_TOOL_USE
+        || (event == HookEvent::PreToolUse.wire()
             && matches!(
                 command,
                 "clud-cmd-scan"

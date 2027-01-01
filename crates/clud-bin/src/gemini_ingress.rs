@@ -65,6 +65,29 @@ use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
 
+use crate::codex_translate::MessageRole;
+
+crate::wire_enum::wire_enum! {
+    /// The speaker of a Gemini `contents` entry.
+    pub(crate) enum GeminiRole {
+        User = "user",
+        Model = "model",
+    }
+}
+
+crate::wire_enum::wire_enum! {
+    /// A Messages content block's `type`, as far as Gemini has a counterpart.
+    pub(crate) enum MessageBlockKind {
+        Text = "text",
+        Thinking = "thinking",
+        ToolUse = "tool_use",
+        ToolResult = "tool_result",
+        Image = "image",
+        Document = "document",
+        ContainerUpload = "container_upload",
+    }
+}
+
 /// Upstream's default safety configuration. Gemini applies its own defaults
 /// when the field is absent, and those are stricter than what a coding harness
 /// needs, so the explicit list is part of the ported body.
@@ -243,14 +266,18 @@ impl Translation {
             let Some(original_role) = message.get("role").and_then(Value::as_str) else {
                 continue;
             };
+            let original_role = MessageRole::from(original_role);
             let content = message.get("content").cloned().unwrap_or(Value::Null);
-            if matches!(original_role, "system" | "developer") {
+            if matches!(original_role, MessageRole::System | MessageRole::Developer) {
                 if let Some(reminder) = system_reminder(&content) {
-                    contents.push(gemini_content("user", vec![json!({ "text": reminder })]));
+                    contents.push(gemini_content(
+                        &GeminiRole::User,
+                        vec![json!({ "text": reminder })],
+                    ));
                 }
                 continue;
             }
-            let preceding = if original_role == "user" {
+            let preceding = if original_role == MessageRole::User {
                 std::mem::take(&mut self.pending_tool_ids)
             } else {
                 Vec::new()
@@ -260,19 +287,19 @@ impl Translation {
             } else {
                 align_tool_results(&content, &preceding)
             };
-            let mut parts = self.parts(original_role, &content)?;
-            if original_role == "user" {
+            let mut parts = self.parts(&original_role, &content)?;
+            if original_role == MessageRole::User {
                 parts = reorder_user_parts(parts);
             }
             if parts.is_empty() {
                 continue;
             }
-            let role = if original_role == "assistant" {
-                "model"
+            let role = if original_role == MessageRole::Assistant {
+                GeminiRole::Model
             } else {
-                "user"
+                GeminiRole::User
             };
-            contents.push(gemini_content(role, parts));
+            contents.push(gemini_content(&role, parts));
         }
         strip_unanswered_model_turn(&mut contents);
         Ok(merge_adjacent_user_turns(contents))
@@ -280,7 +307,7 @@ impl Translation {
 
     fn parts(
         &mut self,
-        original_role: &str,
+        original_role: &MessageRole,
         content: &Value,
     ) -> Result<Vec<Value>, GeminiIngressError> {
         match content {
@@ -298,16 +325,18 @@ impl Translation {
 
     fn push_block(
         &mut self,
-        original_role: &str,
+        original_role: &MessageRole,
         block: &Value,
         parts: &mut Vec<Value>,
     ) -> Result<(), GeminiIngressError> {
-        let kind = block
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        match kind {
-            "text" => {
+        let kind = MessageBlockKind::from(
+            block
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
+        match &kind {
+            MessageBlockKind::Text => {
                 if let Some(text) = block.get("text").and_then(Value::as_str) {
                     if !text.trim().is_empty() {
                         parts.push(json!({ "text": text }));
@@ -316,20 +345,22 @@ impl Translation {
             }
             // Upstream replays these only with a signature it owns; see the
             // module doc.
-            "thinking" => {}
-            "tool_use" => self.push_tool_use(original_role, block, parts)?,
-            "tool_result" => self.push_tool_result(block, parts)?,
-            "image" | "document" | "container_upload" => match inline_data(block.get("source")) {
+            MessageBlockKind::Thinking => {}
+            MessageBlockKind::ToolUse => self.push_tool_use(original_role, block, parts)?,
+            MessageBlockKind::ToolResult => self.push_tool_result(block, parts)?,
+            MessageBlockKind::Image
+            | MessageBlockKind::Document
+            | MessageBlockKind::ContainerUpload => match inline_data(block.get("source")) {
                 Some(part) => parts.push(part),
                 None => {
                     return Err(GeminiIngressError::UnsupportedPart(describe_part(
-                        block, kind,
+                        block, &kind,
                     )))
                 }
             },
-            other => {
+            MessageBlockKind::Other(_) => {
                 return Err(GeminiIngressError::UnsupportedPart(describe_part(
-                    block, other,
+                    block, &kind,
                 )))
             }
         }
@@ -338,7 +369,7 @@ impl Translation {
 
     fn push_tool_use(
         &mut self,
-        original_role: &str,
+        original_role: &MessageRole,
         block: &Value,
         parts: &mut Vec<Value>,
     ) -> Result<(), GeminiIngressError> {
@@ -368,7 +399,7 @@ impl Translation {
             call.insert("id".to_string(), json!(id));
         }
         parts.push(json!({ "functionCall": Value::Object(call) }));
-        if original_role == "assistant" && !id.is_empty() {
+        if *original_role == MessageRole::Assistant && !id.is_empty() {
             self.pending_tool_ids.push(id.to_string());
         }
         Ok(())
@@ -404,7 +435,7 @@ impl Translation {
     }
 }
 
-fn gemini_content(role: &str, parts: Vec<Value>) -> Value {
+fn gemini_content(role: &GeminiRole, parts: Vec<Value>) -> Value {
     json!({ "role": role, "parts": parts })
 }
 
@@ -458,8 +489,11 @@ fn inline_data_part(mime_type: &str, data: &str) -> Value {
     json!({ "inline_data": { "mime_type": mime_type, "data": data } })
 }
 
-fn describe_part(block: &Value, kind: &str) -> String {
-    let kind = if kind.is_empty() { "an untyped" } else { kind };
+fn describe_part(block: &Value, kind: &MessageBlockKind) -> String {
+    let kind = match kind.wire() {
+        "" => "an untyped",
+        named => named,
+    };
     match block
         .get("source")
         .and_then(|source| source.get("type"))
@@ -689,10 +723,12 @@ fn strip_unanswered_model_turn(contents: &mut Vec<Value>) {
 fn merge_adjacent_user_turns(contents: Vec<Value>) -> Vec<Value> {
     let mut merged: Vec<Value> = Vec::new();
     for content in contents {
-        let role = content
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let role = GeminiRole::from(
+            content
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
         let parts = content
             .get("parts")
             .and_then(Value::as_array)
@@ -701,7 +737,7 @@ fn merge_adjacent_user_turns(contents: Vec<Value>) -> Vec<Value> {
         if parts.is_empty() {
             continue;
         }
-        if role == "user" {
+        if role == GeminiRole::User {
             if let Some(last) = merged.last_mut() {
                 if last.get("role").and_then(Value::as_str) == Some("user") {
                     let mut combined = last
@@ -715,7 +751,7 @@ fn merge_adjacent_user_turns(contents: Vec<Value>) -> Vec<Value> {
                 }
             }
         }
-        merged.push(gemini_content(role, parts));
+        merged.push(gemini_content(&role, parts));
     }
     merged
 }

@@ -97,7 +97,7 @@ fn container_sources(cwd: &Path) -> Option<Vec<PathBuf>> {
     let inspect_out = docker_client
         .call_with_deadline(
             DockerRequest::InspectFormat {
-                format: "{{json .Mounts}}",
+                go_template: "{{json .Mounts}}",
                 ids: &ids,
             },
             Duration::from_secs(10),

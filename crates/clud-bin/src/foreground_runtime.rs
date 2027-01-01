@@ -1148,12 +1148,8 @@ pub fn launch_context_plan_facts_for_env(
     };
     crate::launch_context::PlanFacts {
         route,
-        harness: plan
-            .effective_harness()
-            .as_model_provider()
-            .as_str()
-            .to_string(),
-        provider: plan.model_provider().as_str().to_string(),
+        harness: plan.effective_harness().as_model_provider().as_str().into(),
+        provider: plan.model_provider().into(),
         wire_model,
     }
 }
@@ -4708,7 +4704,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             settings["hooks"]["PreToolUse"][1]["hooks"][0]["command"],
-            crate::clud_hooks_compile::dispatcher_command(crate::clud_hooks_compile::PRE_TOOL_USE)
+            crate::clud_hooks_compile::dispatcher_command("PreToolUse")
         );
         assert_eq!(
             settings["permissions"]["deny"],
@@ -4755,7 +4751,7 @@ pub(crate) mod tests {
             .collect();
         expected.insert("PreToolUse".to_string());
         // #1984: the user's prompt may allow worktrees for the session.
-        expected.insert(crate::worktree_consent::USER_PROMPT_SUBMIT_EVENT.to_string());
+        expected.insert("UserPromptSubmit".to_string());
         expected.extend([
             "PostToolUse".to_string(),
             "PostToolUseFailure".to_string(),

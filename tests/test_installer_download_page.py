@@ -17,6 +17,16 @@ from ci.ci_types import StrMap
 from ci.platforms import IS_WINDOWS
 from installer import site
 from installer.site import render_page
+from installer.wire import (
+    CatalogWire,
+    DownloadFlavor,
+    GithubRelease,
+    ReleaseOs,
+    parse_catalog,
+    parse_download_flavor,
+    parse_github_release,
+    parse_release_os,
+)
 from tests.process import run as run_process
 
 REPO = Path(__file__).resolve().parents[1]
@@ -243,7 +253,7 @@ DETECTION_TABLE = [
 ]
 
 
-def assets_catalog() -> dict:
+def assets_catalog() -> CatalogWire:
     platforms = []
     for (os_name, arch), triple in TRIPLES.items():
         filename = f"clud-{VERSION}-{triple}"
@@ -260,10 +270,11 @@ def assets_catalog() -> dict:
         if os_name == "linux":
             item["variant"] = {"flavor": "static-musl"}
         platforms.append(item)
-    return {
+    document = {
         "channels": {"latest-stable": VERSION},
         "releases": [{"version": VERSION, "platforms": platforms}],
     }
+    return parse_catalog(json.dumps(document))
 
 
 def run_detection(cases: list[dict]) -> list[dict]:
@@ -1076,9 +1087,9 @@ def test_recommendation_uses_same_origin_and_clean_filename(facts, os_name, arch
     rows = page_rows()
     for row in rows:
         download = site.NativeDownload(
-            os=row["os"],
+            os=parse_release_os(row["os"]),
             arch=row["arch"],
-            flavor=row.get("flavor", "native"),
+            flavor=parse_download_flavor(row.get("flavor", "native")),
             filename=row["filename"],
             url=row.get("url", ""),
         )
@@ -1097,21 +1108,25 @@ DMG_URL = f"https://github.com/talos-hq/clud/releases/download/{VERSION}/clud-{V
 UDIF = b"\0" * 1024 + b"koly" + b"\0" * 508
 
 
-def dmg_release(data: bytes = UDIF, digest: str | None = None, size: int | None = None) -> list:
+def dmg_release(
+    data: bytes = UDIF, digest: str | None = None, size: int | None = None
+) -> list[GithubRelease]:
     import hashlib
 
     return [
-        {
-            "tag_name": VERSION,
-            "assets": [
-                {
-                    "name": f"clud-{VERSION}-macos.dmg",
-                    "browser_download_url": DMG_URL,
-                    "digest": digest or f"sha256:{hashlib.sha256(data).hexdigest()}",
-                    "size": len(data) if size is None else size,
-                }
-            ],
-        }
+        parse_github_release(
+            {
+                "tag_name": VERSION,
+                "assets": [
+                    {
+                        "name": f"clud-{VERSION}-macos.dmg",
+                        "browser_download_url": DMG_URL,
+                        "digest": digest or f"sha256:{hashlib.sha256(data).hexdigest()}",
+                        "size": len(data) if size is None else size,
+                    }
+                ],
+            }
+        )
     ]
 
 
@@ -1144,14 +1159,15 @@ def test_universal_macos_row_is_recommended_on_every_mac_without_a_cpu_guess() -
 def test_site_reads_the_stapled_disk_image_from_the_release_and_verifies_it() -> None:
     row = site.macos_installer(dmg_release(), VERSION, lambda url: UDIF)
     assert row == site.NativeDownload(
-        os="darwin",
+        os=ReleaseOs.DARWIN,
         arch="universal",
-        flavor="installer",
+        flavor=DownloadFlavor.INSTALLER,
         filename=f"clud-{VERSION}-macos.dmg",
         url=DMG_URL,
     )
     # A release from before #2863 has no disk image: the page keeps its rows.
-    assert site.macos_installer([{"tag_name": VERSION, "assets": []}], VERSION, None) is None
+    without_image = parse_github_release({"tag_name": VERSION, "assets": []})
+    assert site.macos_installer([without_image], VERSION, lambda _url: UDIF) is None
     with pytest.raises(ValueError, match="digest"):
         site.macos_installer(dmg_release(digest="sha256:" + "0" * 64), VERSION, lambda u: UDIF)
     with pytest.raises(ValueError, match="koly"):

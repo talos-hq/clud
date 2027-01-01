@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import shutil
 import sys
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from ci.ci_types import JsonValue
+from tests.json_types import JsonValue
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "crates/clud-bin/assets/workflows/grind-coord.js"
@@ -32,6 +33,18 @@ def _linter():
 
 
 LW = _linter()
+
+
+def _parsed(args: dict[str, JsonValue]) -> Any:
+    return LW.parse_args(json.dumps(args))
+
+
+def _simulate_raw(tmp_path: Path, args: dict[str, JsonValue], sc: Any) -> dict:
+    return json.loads(LW.run_harness(shutil.which("node"), TEMPLATE, _parsed(args), sc, tmp_path))
+
+
+def _check(args: dict[str, JsonValue], sc: Any, run: dict) -> list[Any]:
+    return LW.check_trace(_parsed(args), sc, LW.parse_run(json.dumps(run)))
 
 
 def _stack_args(
@@ -74,7 +87,7 @@ def _stack_args(
 
 
 def _run(tmp_path: Path, args: dict[str, JsonValue], sc: Any) -> dict:
-    run = LW.simulate(shutil.which("node"), TEMPLATE, args, sc, tmp_path)
+    run = _simulate_raw(tmp_path, args, sc)
     assert "error" not in run, run.get("error")
     return run
 
@@ -87,7 +100,6 @@ def test_ten_compatible_goals_produce_two_stacks_of_five_and_close_drafts_after_
     tmp_path: Path,
 ) -> None:
     args = _stack_args(10, stack_size=5, holding_mode="draft_pr")
-    pol = LW.Policy.of(args)
     sc = LW.Scenario("happy_10", "10 goals -> 2 stacks of 5")
     run = _run(tmp_path, args, sc)
     labels = _labels(run)
@@ -109,7 +121,7 @@ def test_ten_compatible_goals_produce_two_stacks_of_five_and_close_drafts_after_
             if e["ev"] == "start" and e["label"] == f"close-drafts:{stack_id}"
         )
         assert close_idx > merged_idx
-    assert LW.check_trace(args, pol, sc, run) == []
+    assert _check(args, sc, run) == []
     by_task = {t["task"]: t["status"] for t in run["result"]["tasks"]}
     assert all(by_task[str(i)] == "merged" for i in range(1, 11))
 
@@ -118,13 +130,12 @@ def test_six_goals_produce_one_stack_of_five_and_one_direct_tail_promotion(
     tmp_path: Path,
 ) -> None:
     args = _stack_args(6, stack_size=5, holding_mode="draft_pr")
-    pol = LW.Policy.of(args)
     sc = LW.Scenario("tail_1", "6 goals -> 5 + 1 promote")
     run = _run(tmp_path, args, sc)
     labels = _labels(run)
     assert len([x for x in labels if x.startswith("assemble:")]) == 1
     assert [x for x in labels if x.startswith("promote:")] == ["promote:6"]
-    assert LW.check_trace(args, pol, sc, run) == []
+    assert _check(args, sc, run) == []
 
 
 def test_standalone_trust_surface_goal_never_enters_a_multi_pr_stack(tmp_path: Path) -> None:
@@ -133,55 +144,59 @@ def test_standalone_trust_surface_goal_never_enters_a_multi_pr_stack(tmp_path: P
         stack_size=5,
         extra_tasks=[{"id": "99", "issue": 99, "affinity": "core", "standalone": True}],
     )
-    pol = LW.Policy.of(args)
     sc = LW.Scenario("standalone", "trust surface isolated")
     run = _run(tmp_path, args, sc)
     labels = _labels(run)
     assert "work:99" in labels
     assert "draft:99" not in labels
     assert len([x for x in labels if x.startswith("assemble:")]) == 1
-    assert LW.check_trace(args, pol, sc, run) == []
+    assert _check(args, sc, run) == []
 
 
 def test_unattested_rollup_is_refused_from_chaperoning(tmp_path: Path) -> None:
     args = _stack_args(3, stack_size=5, attestation_mode="enforcing")
-    pol = LW.Policy.of(args)
-    sc = LW.Scenario("unattested", "rollup missing attestation", assemble={"stack-1": "unattested"})
+    sc = LW.Scenario(
+        "unattested",
+        "rollup missing attestation",
+        answers={"stack-1": LW.MockAnswers(assemble="unattested")},
+    )
     run = _run(tmp_path, args, sc)
     labels = _labels(run)
     assert "assemble:stack-1" in labels
     assert not any(x.startswith("chaperone:stack-1#") for x in labels)
-    assert LW.check_trace(args, pol, sc, run) == []
+    assert _check(args, sc, run) == []
     by_task = {t["task"]: t["status"] for t in run["result"]["tasks"]}
     assert by_task == {"1": "stuck", "2": "stuck", "3": "stuck"}
 
 
 def test_unverified_rollup_is_refused_on_non_attested_repo(tmp_path: Path) -> None:
     args = _stack_args(3, stack_size=5, attestation_mode="none", holding_mode="branch_only")
-    pol = LW.Policy.of(args)
-    sc = LW.Scenario("unverified", "rollup failed local gate", assemble={"stack-1": "unverified"})
+    sc = LW.Scenario(
+        "unverified",
+        "rollup failed local gate",
+        answers={"stack-1": LW.MockAnswers(assemble="unverified")},
+    )
     run = _run(tmp_path, args, sc)
     labels = _labels(run)
     assert not any(x.startswith("chaperone:stack-1#") for x in labels)
-    assert LW.check_trace(args, pol, sc, run) == []
+    assert _check(args, sc, run) == []
 
 
 def test_failing_rollup_fixes_then_ejects_culprit_and_lands_remaining_four(
     tmp_path: Path,
 ) -> None:
     args = _stack_args(5, stack_size=5, policy_extra={"ejectAfterFixups": 1, "maxFixups": 3})
-    pol = LW.Policy.of(args)
     sc = LW.Scenario(
         "eject_one",
         "red -> fixup -> still red -> eject culprit -> remaining 4 merge",
-        chaperone={"stack-1": ["red_check", "red_check", "merged"]},
+        answers={"stack-1": LW.MockAnswers(chaperone=("red_check", "red_check", "merged"))},
     )
     run = _run(tmp_path, args, sc)
     labels = _labels(run)
     assert "fixup:stack-1#1" in labels
     assert "eject:stack-1#1" in labels
     assert "close-drafts:stack-1" in labels
-    assert LW.check_trace(args, pol, sc, run) == []
+    assert _check(args, sc, run) == []
     by_task = {t["task"]: t["status"] for t in run["result"]["tasks"]}
     assert list(by_task.values()).count("merged") == 4
     assert list(by_task.values()).count("ejected") == 1
@@ -194,16 +209,15 @@ def test_stack_of_ten_enforces_soft_diff_cap_early_flush_and_over_ten_closer_rec
     args = _stack_args(
         6, stack_size=10, policy_extra={"maxStackLines": 2000, "maxPendingDrafts": 10}
     )
-    pol = LW.Policy.of(args)
     sc = LW.Scenario(
         "soft_diff_flush",
         "flush at soft LOC cap before reaching 10",
-        diff_lines={str(i): 600 for i in range(1, 7)},
+        answers={str(i): LW.MockAnswers(diff_lines=600) for i in range(1, 7)},
     )
     run = _run(tmp_path, args, sc)
     labels = _labels(run)
     assert len([x for x in labels if x.startswith("assemble:")]) == 2
-    assert LW.check_trace(args, pol, sc, run) == []
+    assert _check(args, sc, run) == []
 
     # Custom > 10 (12 goals, stackSize=12): close-drafts prompt names issues #11+ reconciliation.
     args12 = _stack_args(12, stack_size=12, policy_extra={"maxStackLines": 20000})
@@ -214,11 +228,11 @@ def test_stack_of_ten_enforces_soft_diff_cap_early_flush_and_over_ten_closer_rec
     )
     assert "#11" in close_evt["prompt"]
     assert "#12" in close_evt["prompt"]
-    assert LW.check_trace(args12, LW.Policy.of(args12), sc12, run12) == []
+    assert _check(args12, sc12, run12) == []
 
 
 def test_full_linter_passes_stacked_template() -> None:
-    findings, ran = LW.lint(TEMPLATE, _stack_args(7, stack_size=5))
+    findings, ran = LW.lint(TEMPLATE, _parsed(_stack_args(7, stack_size=5)))
     assert ran
     assert findings == [], [f.text() for f in findings]
 
@@ -277,7 +291,7 @@ def test_stack_linter_catches_each_broken_stack_invariant(tmp_path: Path, name: 
         extra_tasks=[{"id": "99", "issue": 99, "affinity": "core", "standalone": True}],
         policy_extra={"maxPendingDrafts": 8},
     )
-    findings, ran = LW.lint(script, args)
+    findings, ran = LW.lint(script, _parsed(args))
     assert ran
     rules = {f.rule for f in findings}
     assert rule in rules, f"{name}: expected {rule}, got {sorted(rules)}"
@@ -302,7 +316,6 @@ def test_multi_bucket_holding_bay_never_stalls_and_feature_stack_uses_distinct_b
         ],
     )
     args["feature"] = {"branch": "grind/meta-500-r1"}
-    pol = LW.Policy.of(args)
     sc = LW.Scenario("multi_bucket_feature", "multi-bucket flush + feature Refs")
     run = _run(tmp_path, args, sc)
     by_task = {t["task"]: t["status"] for t in run["result"]["tasks"]}
@@ -313,18 +326,17 @@ def test_multi_bucket_holding_bay_never_stalls_and_feature_stack_uses_distinct_b
     assert "grind/stack-" in assemble_evt["prompt"]
     assert "Refs #1" in assemble_evt["prompt"]
     assert "Closes #1" not in assemble_evt["prompt"]
-    assert LW.check_trace(args, pol, sc, run) == []
+    assert _check(args, sc, run) == []
 
 
 def test_eject_candidate_verdict_ejects_immediately_without_gs104(tmp_path: Path) -> None:
     args = _stack_args(4, stack_size=5)
-    pol = LW.Policy.of(args)
     sc = LW.Scenario(
         "eject_cand",
         "chaperone reports eject_candidate directly",
-        chaperone={"stack-1": ["eject_candidate", "merged"]},
+        answers={"stack-1": LW.MockAnswers(chaperone=("eject_candidate", "merged"))},
     )
     run = _run(tmp_path, args, sc)
     labels = _labels(run)
     assert "eject:stack-1#1" in labels
-    assert LW.check_trace(args, pol, sc, run) == []
+    assert _check(args, sc, run) == []

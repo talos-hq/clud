@@ -10,10 +10,10 @@ from pathlib import Path
 import psutil
 import pytest
 
-from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled_deadline
+from tests.json_types import JsonValue
 
 from ._daemon_helpers import kill_process_only, managed_env
 

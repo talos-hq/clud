@@ -33,12 +33,14 @@ import tempfile
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PurePath, PurePosixPath
+from typing import TypedDict
 
 from running_process.compat import TimeoutExpired
 
 from ci import harness_plan, process
 from ci.aliases import TEST_ALIASES
-from ci.ci_types import EnvDict, JsonValue, StrMap
+from ci.bundle import BundleManifest, parse_manifest
+from ci.ci_types import EnvDict, StrMap
 from ci.macos_test_tiers_rules import (
     TIER2_KERNEL_SURFACE_RULES as TIER2_KERNEL_SURFACE_RULES,
 )
@@ -105,6 +107,7 @@ def parse_kvm_check_status(raw: str) -> KvmCheckStatus:
 
 #: Harnesses whose entire contents require a real Darwin kernel (real PTYs,
 #: daemons, signal delivery, orphan reaper, mock-agent binary, or CLI subprocesses).
+# stringly-ok: test harness file stems, an open vocabulary
 TIER2_ONLY_HARNESSES: frozenset[str] = frozenset({"integration", "cli", "ready"})
 
 #: Maximum filter argv budget per test invocation.
@@ -143,10 +146,30 @@ class PartitionResult:
     tier3_host_tools: tuple[str, ...] = ()
 
 
+class HarnessSummary(TypedDict):
+    """One harness row of `macos-tier1-darling-partition.json`."""
+
+    harness: str
+    classification: str
+    tier1: int
+    tier2: int
+
+
+class PartitionedSummary(HarnessSummary):
+    tier3_host_tools: int
+    tier2_deferred: list[str]
+    tier3_deferred: list[str]
+
+
+class PartitionReport(TypedDict):
+    target: str
+    harnesses: list[HarnessSummary]
+
+
 @dataclass(frozen=True)
 class DarlingHarnessRun:
     returncode: int
-    summary: dict[str, JsonValue]
+    summary: HarnessSummary
 
 
 @dataclass(frozen=True)
@@ -175,14 +198,14 @@ def classify_test(harness_name: str, test_name: str) -> TestTierAssignment:
         if rule.matches(test_name):
             return TestTierAssignment(
                 tier=TestTier.TIER3_HOST_TOOLS,
-                rationale=f"{rule.category}: {rule.reason}",
+                rationale=f"{rule.surface.to_wire()}: {rule.reason}",
                 rule=rule.pattern,
             )
     for rule in TIER2_KERNEL_SURFACE_RULES:
         if rule.matches(test_name):
             return TestTierAssignment(
                 tier=TestTier.TIER2_KVM,
-                rationale=f"{rule.category}: {rule.reason}",
+                rationale=f"{rule.surface.to_wire()}: {rule.reason}",
                 rule=rule.pattern,
             )
     return TestTierAssignment(tier=TestTier.TIER1_DARLING, rationale="pure Rust unit test")
@@ -449,23 +472,20 @@ def _run_darling_harness(
         )
         if batch_rc != 0 and rc == 0:
             rc = batch_rc
-    tier2_deferred: list[JsonValue] = list(sorted(part.tier2))
-    tier3_deferred: list[JsonValue] = list(sorted(part.tier3_host_tools))
-    summary: dict[str, JsonValue] = {
+    summary: PartitionedSummary = {
         "harness": harness.name,
         "classification": "partitioned_lib",
         "tier1": len(part.tier1),
         "tier2": len(part.tier2),
         "tier3_host_tools": len(part.tier3_host_tools),
-        "tier2_deferred": tier2_deferred,
-        "tier3_deferred": tier3_deferred,
+        "tier2_deferred": sorted(part.tier2),
+        "tier3_deferred": sorted(part.tier3_host_tools),
     }
     return DarlingHarnessRun(rc, summary)
 
 
-# pyrighter: edge
-def _manifest_bundle_target(manifest: object) -> BundleTarget:
-    return parse_bundle_target(manifest.get("target") if isinstance(manifest, dict) else None)
+def _manifest_bundle_target(manifest: BundleManifest) -> BundleTarget:
+    return parse_bundle_target(manifest.get("target"))
 
 
 def run_darling_tier1(
@@ -481,7 +501,7 @@ def run_darling_tier1(
         )
         return 1
 
-    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    manifest = parse_manifest((bundle / "manifest.json").read_text(encoding="utf-8"))
     if _manifest_bundle_target(manifest) is not BundleTarget.X86_64_APPLE_DARWIN:
         print(
             f"::error::Tier 1 Darling requires x86_64-apple-darwin bundle, got "
@@ -500,7 +520,7 @@ def run_darling_tier1(
     log_path.write_text("", encoding="utf-8")
 
     base = tmpfs_base or _pick_darling_base()
-    report: list[dict[str, JsonValue]] = []
+    rows: list[HarnessSummary] = []
     total_tier1 = 0
     failures: list[str] = []
     scratch = Path(tempfile.mkdtemp(prefix="clud-darling-", dir=base))
@@ -508,10 +528,8 @@ def run_darling_tier1(
     try:
         for harness in harnesses:
             run = _run_darling_harness(resolved, harness, env, log_path=log_path)
-            report.append(run.summary)
-            tier1_count = run.summary["tier1"]
-            if isinstance(tier1_count, int):
-                total_tier1 += tier1_count
+            rows.append(run.summary)
+            total_tier1 += run.summary["tier1"]
             if run.returncode != 0:
                 failures.append(f"{harness.name} (rc={run.returncode})")
     finally:
@@ -522,8 +540,9 @@ def run_darling_tier1(
         # `os.chmod` on parent dirs even when `ignore_cleanup_errors=True`.
         shutil.rmtree(scratch, ignore_errors=True)
 
+    report: PartitionReport = {"target": manifest["target"], "harnesses": rows}
     (LOG_DIR / "macos-tier1-darling-partition.json").write_text(
-        json.dumps({"target": manifest["target"], "harnesses": report}, indent=2) + "\n",
+        json.dumps(report, indent=2) + "\n",
         encoding="utf-8",
     )
     if total_tier1 == 0:
@@ -770,7 +789,7 @@ def prepare_kvm_tier2(
     bundle: Path, share_dir: Path, script_out: Path, github_output: Path | None = None
 ) -> Path:
     """Stage binaries, Tier 2 harnesses, and guest script for `zackees/docker-mac-x64`."""
-    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    manifest = parse_manifest((bundle / "manifest.json").read_text(encoding="utf-8"))
     if _manifest_bundle_target(manifest) is not BundleTarget.X86_64_APPLE_DARWIN:
         raise ValueError(f"Tier 2 KVM expects x86_64-apple-darwin, got {manifest.get('target')!r}")
 

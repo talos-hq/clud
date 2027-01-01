@@ -16,10 +16,10 @@ from pathlib import Path
 
 import pytest
 
-from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 from tests import process
 from tests._timeouts import scaled_float
+from tests.json_types import JsonValue
 from tests.metered_consent import consent_for
 
 from ._daemon_helpers import (

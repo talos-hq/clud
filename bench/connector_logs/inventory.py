@@ -12,12 +12,13 @@ import os
 import re
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, NewType, TypedDict
 
-from ci.ci_types import JsonValue, StrIntMap
+from ci.ci_types import StrIntMap
 
 
 @dataclass(frozen=True)
@@ -26,11 +27,37 @@ class TranscriptCandidate:
     transcript: TranscriptInventory
 
 
+
+class Connector(Enum):
+    CODEX = "codex"
+    DEEPSEEK = "deepseek"
+    KIMI = "kimi"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class Attribution(Enum):
+    """How confidently a bridge log was matched to transcripts, or why it was not."""
+
+    UNATTRIBUTED = "unattributed"
+    INVALID_START = "invalid_start"
+    TEST_CONTAMINATED = "test_contaminated"
+    PROVIDER_ONLY = "provider_only"
+    EXACT = "exact"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
 CONNECTOR_MODEL_PREFIXES = {
-    "codex": ("gpt-", "codex"),
-    "deepseek": ("deepseek-",),
-    "kimi": ("kimi-",),
+    Connector.CODEX: ("gpt-", "codex"),
+    Connector.DEEPSEEK: ("deepseek-",),
+    Connector.KIMI: ("kimi-",),
 }
+
+#: A value the bridge wrote to its log; only counted, never interpreted.
+LogLabel = NewType("LogLabel", str)
 
 # These labels are control-flow metadata, not provider-authored prose. Keep the
 # list explicit so a future error message cannot accidentally reach stdout.
@@ -54,6 +81,49 @@ SAFE_ERROR_LABELS = (
 MIN_UTC = datetime.min.replace(tzinfo=UTC)
 
 
+class TranscriptWire(TypedDict):
+    path: str
+    session_id: str
+    project_matches: bool
+    start: str | None
+    end: str | None
+    providers: list[str]
+    models: list[str]
+    assistant_records: int
+    api_error_statuses: StrIntMap
+    error_labels: StrIntMap
+    stop_reasons: StrIntMap
+    malformed_lines: int
+    usable: bool
+
+
+class BridgeWire(TypedDict):
+    path: str
+    process_dir: str
+    start: str | None
+    records: int
+    malformed_lines: int
+    events: StrIntMap
+    reasons: StrIntMap
+    kinds: StrIntMap
+    downstream_statuses: StrIntMap
+    upstream_statuses: StrIntMap
+    classes: StrIntMap
+    codes: StrIntMap
+    contamination_reasons: list[str]
+    attribution: str
+    providers: list[str]
+    transcript_ids: list[str]
+    start_delta_seconds: float | None
+    usable: bool
+
+
+class InventoryWire(TypedDict):
+    project: str
+    transcripts: list[TranscriptWire]
+    bridges: list[BridgeWire]
+
+
 @dataclass
 class TranscriptInventory:
     path: str
@@ -73,6 +143,23 @@ class TranscriptInventory:
     def usable(self) -> bool:
         return self.project_matches and bool(self.providers) and self.start is not None
 
+    def to_wire(self) -> TranscriptWire:
+        return {
+            "path": self.path,
+            "session_id": self.session_id,
+            "project_matches": self.project_matches,
+            "start": iso(self.start),
+            "end": iso(self.end),
+            "providers": self.providers,
+            "models": self.models,
+            "assistant_records": self.assistant_records,
+            "api_error_statuses": self.api_error_statuses,
+            "error_labels": self.error_labels,
+            "stop_reasons": self.stop_reasons,
+            "malformed_lines": self.malformed_lines,
+            "usable": self.usable,
+        }
+
 
 @dataclass
 class BridgeInventory:
@@ -89,14 +176,36 @@ class BridgeInventory:
     classes: StrIntMap = field(default_factory=StrIntMap)
     codes: StrIntMap = field(default_factory=StrIntMap)
     contamination_reasons: list[str] = field(default_factory=list)
-    attribution: str = "unattributed"
+    attribution: Attribution = Attribution.UNATTRIBUTED
     providers: list[str] = field(default_factory=list)
     transcript_ids: list[str] = field(default_factory=list)
     start_delta_seconds: float | None = None
 
     @property
     def usable(self) -> bool:
-        return self.attribution in {"exact", "provider_only"}
+        return self.attribution in (Attribution.EXACT, Attribution.PROVIDER_ONLY)
+
+    def to_wire(self) -> BridgeWire:
+        return {
+            "path": self.path,
+            "process_dir": self.process_dir,
+            "start": iso(self.start),
+            "records": self.records,
+            "malformed_lines": self.malformed_lines,
+            "events": self.events,
+            "reasons": self.reasons,
+            "kinds": self.kinds,
+            "downstream_statuses": self.downstream_statuses,
+            "upstream_statuses": self.upstream_statuses,
+            "classes": self.classes,
+            "codes": self.codes,
+            "contamination_reasons": self.contamination_reasons,
+            "attribution": self.attribution.to_wire(),
+            "providers": self.providers,
+            "transcript_ids": self.transcript_ids,
+            "start_delta_seconds": self.start_delta_seconds,
+            "usable": self.usable,
+        }
 
 
 def parse_timestamp(value: Any) -> datetime | None:
@@ -111,7 +220,7 @@ def parse_timestamp(value: Any) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
-def connector_provider(model: Any) -> str | None:
+def connector_provider(model: Any) -> Connector | None:
     if not isinstance(model, str) or model == "<synthetic>":
         return None
     lowered = model.lower()
@@ -140,28 +249,80 @@ def safe_error_labels(value: Any) -> list[str]:
     return sorted(labels)
 
 
-def safe_http_status(value: Any) -> str | None:
+def safe_http_status(value: Any) -> int | None:
     """Return a normalized HTTP status without forwarding arbitrary text."""
     if isinstance(value, bool) or not isinstance(value, (int, str)):
         return None
     text = str(value)
     if not re.fullmatch(r"[1-5]\d{2}", text):
         return None
-    return text
+    return int(text)
 
 
 def _counter_dict(counter: Counter[str]) -> StrIntMap:
     return StrIntMap(sorted(counter.items()))
 
 
-def inventory_transcript(path: Path, project: Path) -> TranscriptInventory:  # noqa: C901
+@dataclass(frozen=True)
+class AssistantTurn:
+    model: str
+    connector: Connector | None
+    stop_reason: LogLabel | None
+
+
+@dataclass(frozen=True)
+class TranscriptRecord:
+    timestamp: datetime | None
+    cwd: str | None
+    assistant: AssistantTurn | None
+    error_status: int | None
+    error_labels: tuple[str, ...]
+
+
+def parse_assistant_turn(message: object) -> AssistantTurn | None:
+    if not isinstance(message, dict):
+        return None
+    model, stop_reason = message.get("model"), message.get("stop_reason")
+    return AssistantTurn(
+        model=str(model),
+        connector=connector_provider(model),
+        stop_reason=LogLabel(stop_reason) if isinstance(stop_reason, str) and stop_reason else None,
+    )
+
+
+def parse_transcript_line(line: str) -> TranscriptRecord | None:
+    """One transcript record; ``None`` when the line is JSON but not an object."""
+    record = json.loads(line)
+    if not isinstance(record, dict):
+        return None
+    cwd = record.get("cwd")
+    api_error = record.get("isApiErrorMessage") is True
+    has_error = api_error or record.get("type") == "error"
+    return TranscriptRecord(
+        timestamp=parse_timestamp(record.get("timestamp")),
+        cwd=cwd if isinstance(cwd, str) else None,
+        assistant=parse_assistant_turn(record.get("message"))
+        if record.get("type") == "assistant"
+        else None,
+        error_status=safe_http_status(record.get("apiErrorStatus")) if api_error else None,
+        error_labels=tuple(safe_error_labels(record.get("error"))) if has_error else (),
+    )
+
+
+def _normalized_cwd(cwd: str) -> str:
+    try:
+        return os.path.normcase(str(Path(cwd).resolve()))
+    except OSError:
+        return os.path.normcase(os.path.abspath(cwd))
+
+
+def inventory_transcript(path: Path, project: Path) -> TranscriptInventory:
     models: set[str] = set()
     providers: set[str] = set()
     statuses: Counter[str] = Counter()
     labels: Counter[str] = Counter()
     stop_reasons: Counter[str] = Counter()
-    start: datetime | None = None
-    end: datetime | None = None
+    timestamps: list[datetime] = []
     project_matches = False
     assistant_records = 0
     malformed = 0
@@ -170,51 +331,31 @@ def inventory_transcript(path: Path, project: Path) -> TranscriptInventory:  # n
     with path.open("r", encoding="utf-8", errors="replace") as stream:
         for line in stream:
             try:
-                record = json.loads(line)
+                record = parse_transcript_line(line)
             except (json.JSONDecodeError, UnicodeError):
                 malformed += 1
                 continue
-            if not isinstance(record, dict):
+            if record is None:
                 continue
-            timestamp = parse_timestamp(record.get("timestamp"))
-            if timestamp is not None:
-                start = timestamp if start is None else min(start, timestamp)
-                end = timestamp if end is None else max(end, timestamp)
-
-            cwd = record.get("cwd")
-            if isinstance(cwd, str):
-                try:
-                    normalized_cwd = os.path.normcase(str(Path(cwd).resolve()))
-                except OSError:
-                    normalized_cwd = os.path.normcase(os.path.abspath(cwd))
-                project_matches |= normalized_cwd == expected_project
-
-            message = record.get("message")
-            if isinstance(message, dict) and record.get("type") == "assistant":
+            if record.timestamp is not None:
+                timestamps.append(record.timestamp)
+            if record.cwd is not None:
+                project_matches |= _normalized_cwd(record.cwd) == expected_project
+            if turn := record.assistant:
                 assistant_records += 1
-                model = message.get("model")
-                provider = connector_provider(model)
-                if provider is not None:
-                    providers.add(provider)
-                    models.add(str(model))
-                stop_reason = message.get("stop_reason")
-                if isinstance(stop_reason, str) and stop_reason:
-                    stop_reasons[stop_reason] += 1
-
-            if record.get("isApiErrorMessage") is True:
-                status = safe_http_status(record.get("apiErrorStatus"))
-                if status is not None:
-                    statuses[status] += 1
-                labels.update(safe_error_labels(record.get("error")))
-            elif record.get("type") == "error":
-                labels.update(safe_error_labels(record.get("error")))
+                if turn.connector is not None:
+                    providers.add(turn.connector.to_wire())
+                    models.add(turn.model)
+                stop_reasons.update([turn.stop_reason] if turn.stop_reason else [])
+            statuses.update([str(record.error_status)] if record.error_status else [])
+            labels.update(record.error_labels)
 
     return TranscriptInventory(
         path=str(path),
         session_id=path.stem,
         project_matches=project_matches,
-        start=start,
-        end=end,
+        start=min(timestamps, default=None),
+        end=max(timestamps, default=None),
         providers=sorted(providers),
         models=sorted(models),
         assistant_records=assistant_records,
@@ -235,7 +376,38 @@ def bridge_start(process_dir: str) -> datetime | None:
         return None
 
 
-def inventory_bridge(path: Path) -> BridgeInventory:  # noqa: C901
+@dataclass(frozen=True)
+class BridgeRecord:
+    event: LogLabel | None
+    reason: LogLabel | None
+    kind: LogLabel | None
+    error_class: LogLabel | None
+    downstream_status: int | None
+    upstream_status: int | None
+    codes: tuple[str, ...]
+
+
+def parse_log_label(value: object) -> LogLabel | None:
+    return LogLabel(str(value)) if isinstance(value, (int, str)) and str(value) else None
+
+
+def parse_bridge_line(line: str) -> BridgeRecord | None:
+    """One bridge record; ``None`` when the line is JSON but not an object."""
+    record = json.loads(line)
+    if not isinstance(record, dict):
+        return None
+    return BridgeRecord(
+        event=parse_log_label(record.get("event")),
+        reason=parse_log_label(record.get("reason")),
+        kind=parse_log_label(record.get("kind")),
+        error_class=parse_log_label(record.get("class")),
+        downstream_status=safe_http_status(record.get("downstream_status")),
+        upstream_status=safe_http_status(record.get("upstream_status")),
+        codes=tuple(safe_error_labels(record.get("code"))),
+    )
+
+
+def inventory_bridge(path: Path) -> BridgeInventory:
     events: Counter[str] = Counter()
     reasons: Counter[str] = Counter()
     kinds: Counter[str] = Counter()
@@ -249,30 +421,24 @@ def inventory_bridge(path: Path) -> BridgeInventory:  # noqa: C901
     with path.open("r", encoding="utf-8", errors="replace") as stream:
         for line in stream:
             try:
-                record = json.loads(line)
+                record = parse_bridge_line(line)
             except (json.JSONDecodeError, UnicodeError):
                 malformed += 1
                 continue
-            if not isinstance(record, dict):
+            if record is None:
                 continue
             records += 1
-            for key, counter in (
-                ("event", events),
-                ("reason", reasons),
-                ("kind", kinds),
-                ("class", classes),
+            for value, counter in (
+                (record.event, events),
+                (record.reason, reasons),
+                (record.kind, kinds),
+                (record.error_class, classes),
+                (record.downstream_status, downstream),
+                (record.upstream_status, upstream),
             ):
-                value = record.get(key)
-                if isinstance(value, (int, str)) and str(value):
+                if value is not None:
                     counter[str(value)] += 1
-            for key, counter in (
-                ("downstream_status", downstream),
-                ("upstream_status", upstream),
-            ):
-                status = safe_http_status(record.get(key))
-                if status is not None:
-                    counter[status] += 1
-            codes.update(safe_error_labels(record.get("code")))
+            codes.update(record.codes)
 
     contamination_reasons: list[str] = []
     reap_path = path.with_name("reap.jsonl")
@@ -305,21 +471,25 @@ def inventory_bridge(path: Path) -> BridgeInventory:  # noqa: C901
     )
 
 
+def parse_reaped_rust_tool(line: str) -> str | None:
+    """The reaped image's name when it is part of the Rust toolchain."""
+    record = json.loads(line)
+    image_name = record.get("image_name") if isinstance(record, dict) else None
+    if not isinstance(image_name, str):
+        return None
+    image_name = image_name.lower()
+    return image_name if image_name in {"cargo", "cargo.exe", "rustc", "rustc.exe"} else None
+
+
 def reap_has_rust_build_or_test_process(path: Path) -> bool:
     """Conservatively identify a bridge log that may include Rust test output."""
     with path.open("r", encoding="utf-8", errors="replace") as stream:
         for line in stream:
             try:
-                record = json.loads(line)
+                if parse_reaped_rust_tool(line):
+                    return True
             except (json.JSONDecodeError, UnicodeError):
                 continue
-            if not isinstance(record, dict):
-                continue
-            image_name = record.get("image_name")
-            if not isinstance(image_name, str):
-                continue
-            if image_name.lower() in {"cargo", "cargo.exe", "rustc", "rustc.exe"}:
-                return True
     return False
 
 
@@ -329,7 +499,7 @@ def attribute_bridge(
     window_seconds: float,
 ) -> None:
     if bridge.start is None:
-        bridge.attribution = "invalid_start"
+        bridge.attribution = Attribution.INVALID_START
         return
     candidates: list[TranscriptCandidate] = []
     for transcript in transcripts:
@@ -339,7 +509,7 @@ def attribute_bridge(
         if delta <= window_seconds:
             candidates.append(TranscriptCandidate(delta, transcript))
     if not candidates:
-        bridge.attribution = "unattributed"
+        bridge.attribution = Attribution.UNATTRIBUTED
         return
 
     best_delta = min(item.delta_seconds for item in candidates)
@@ -351,9 +521,11 @@ def attribute_bridge(
     bridge.transcript_ids = sorted(item.session_id for item in nearest)
     bridge.start_delta_seconds = round(best_delta, 3)
     if bridge.contamination_reasons:
-        bridge.attribution = "test_contaminated"
+        bridge.attribution = Attribution.TEST_CONTAMINATED
     else:
-        bridge.attribution = "exact" if len(nearest) == 1 else "provider_only"
+        bridge.attribution = (
+            Attribution.EXACT if len(nearest) == 1 else Attribution.PROVIDER_ONLY
+        )
 
 
 def encoded_project_dir(project: Path) -> str:
@@ -371,17 +543,6 @@ def discover_transcripts(claude_root: Path, project: Path) -> list[Path]:
 
 def iso(value: datetime | None) -> str | None:
     return value.isoformat().replace("+00:00", "Z") if value is not None else None
-
-
-def json_ready(value: TranscriptInventory | BridgeInventory) -> dict[str, JsonValue]:
-    result = asdict(value)
-    result["start"] = iso(value.start)
-    if isinstance(value, TranscriptInventory):
-        result["end"] = iso(value.end)
-        result["usable"] = value.usable
-    else:
-        result["usable"] = value.usable
-    return result
 
 
 def report_text(
@@ -410,13 +571,13 @@ def report_text(
     for item in sorted(usable_bridges, key=lambda row: row.start or MIN_UTC, reverse=True):
         lines.append(
             "  "
-            f"{item.process_dir} attribution={item.attribution} "
+            f"{item.process_dir} attribution={item.attribution.to_wire()} "
             f"providers={','.join(item.providers)} delta={item.start_delta_seconds}s "
             f"records={item.records} downstream={item.downstream_statuses or '{}'} "
             f"upstream={item.upstream_statuses or '{}'} codes={item.codes or '{}'}"
         )
 
-    unusable_counts = Counter(item.attribution for item in bridges if not item.usable)
+    unusable_counts = Counter(item.attribution.to_wire() for item in bridges if not item.usable)
     lines.extend(["", f"unusable bridge logs by reason: {_counter_dict(unusable_counts)}"])
     if show_unusable:
         for item in sorted(
@@ -425,7 +586,7 @@ def report_text(
             reverse=True,
         ):
             lines.append(
-                f"  {item.process_dir} attribution={item.attribution} records={item.records} "
+                f"  {item.process_dir} attribution={item.attribution.to_wire()} records={item.records} "
                 f"contamination={item.contamination_reasons or '[]'}"
             )
     return "\n".join(lines)
@@ -480,17 +641,12 @@ def main(argv: list[str] | None = None) -> int:
         attribute_bridge(bridge, transcripts, args.window_seconds)
 
     if args.as_json:
-        print(
-            json.dumps(
-                {
-                    "project": str(project),
-                    "transcripts": [json_ready(item) for item in transcripts if item.usable],
-                    "bridges": [json_ready(item) for item in bridges],
-                },
-                indent=2,
-                sort_keys=True,
-            )
-        )
+        report: InventoryWire = {
+            "project": str(project),
+            "transcripts": [item.to_wire() for item in transcripts if item.usable],
+            "bridges": [item.to_wire() for item in bridges],
+        }
+        print(json.dumps(report, indent=2, sort_keys=True))
     else:
         print(report_text(project, transcripts, bridges, args.show_unusable))
     return 0

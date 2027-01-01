@@ -26,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TextIO, TypedDict
 
 from running_process import PIPE, RunningProcess, TimeoutExpired
 
@@ -45,87 +45,85 @@ if TYPE_CHECKING:
     from pr_merge_watch_models import (
         ACTIVE_RUN_STATUSES, BrokerOutcome, CANCEL_MODE_CHOICES, CANCEL_ON_CHOICES,
         CANCEL_ON_DEFAULTS, CARGO_TEST_OUTCOME, CLASSIFIERS, CODERABBIT_ABSENT_GRACE_SEC,
-        CODERABBIT_CONFIG_FILES, CODERABBIT_RECHECK_POLLS, CODERABBIT_STATUS_CONTEXT, CancelTrigger,
-        CheckBucket, CheckConclusion, CheckCounts, CheckRow,
-        CheckRowState, CheckRunStatus, ClassifierRule, CodeRabbitOutcome,
-        CommitStatusState, DEFAULT_CODERABBIT_WAIT_SEC, DEFAULT_NO_CHECKS_GRACE_SEC, DEFAULT_TIMEOUT_SEC,
+        CODERABBIT_CONFIG_FILES, CODERABBIT_RECHECK_POLLS, CODERABBIT_STATUS_CONTEXT,
+        CancelTrigger, CheckBucket, CheckConclusion, CheckCounts, CheckRow, CheckRowState,
+        CheckRunStatus, ClassifierRule, CodeRabbitOutcome, CommitStatusState,
+        DEFAULT_CODERABBIT_WAIT_SEC, DEFAULT_NO_CHECKS_GRACE_SEC, DEFAULT_TIMEOUT_SEC,
         EXIT_APPROVAL_REQUIRED, EXIT_CONFLICT, EXIT_EJECTED, EXIT_GITHUB_UNREACHABLE,
-        EXIT_GREEN, EXIT_NEVER_REPORTED, EXIT_NOT_ENQUEUED, EXIT_NO_CHECKS,
-        EXIT_PR_CLOSED, EXIT_QUEUED, EXIT_REQUIRED_FAIL, EXIT_REVIEW_ACTIVITY,
-        EXIT_STALE, EXIT_TIMEOUT, EXIT_UNMERGEABLE, EXIT_USAGE,
-        EnqueueRefusal, EnvKey, GENERIC_STEP_EXIT, GHA_ANNOTATION,
-        GH_CALL_TIMEOUT_SEC, GhBackend, GhResult, GhSubcmd,
-        GhdOutcome, HeadBranchAction, HeadBranchView, JsonObj,
-        JudgmentState, LOG_LINE_PREFIX, LegacyCommitStatus,
-        MAX_CONSECUTIVE_API_FAILURES, MAX_LOG_LINES, MERGEABLE_UNKNOWN_MAX_POLLS, MergeMethodKind,
-        MergeState, NO_CHECKS_SETTLE_SEC, PRState, QUEUED_STATUSES,
-        QueueDropReason, RulesetEnforcement, RulesetRuleType, RulesetTarget,
-        RunIdMap, RunStatus, SKIP_CI_MARKER, VerdictState,
-        WatchExit, WatchLog, WatchLogEvent, WorkflowEvent,
-        _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser, _env_flag_one,
-        _has_reason_key, _parse_bucket, _print_triggers, _repo_slug,
-        _resolve_cancel_options, _utc_now, _utc_text, _watch_root,
-        as_json_obj, check_counts, normalize_log, parse_args,
-        parse_broker_outcome, parse_cancel_triggers, parse_check_status, parse_coderabbit_outcome,
-        parse_commit_status, parse_commit_status_state, parse_conclusion, parse_enqueue_refusal,
-        parse_gh_subcmd, parse_ghd_outcome, parse_head_branch_action, parse_is_legacy_status_workflow,
-        parse_merge_methods, parse_queue_drop_reason, parse_raw_status_text, parse_ruleset_enforcement,
-        parse_ruleset_rule_type, parse_ruleset_target, parse_run_head_sha, parse_watch_log_event,
-        parse_workflow_event,
+        EXIT_GREEN, EXIT_NEVER_REPORTED, EXIT_NOT_ENQUEUED, EXIT_NO_CHECKS, EXIT_PR_CLOSED,
+        EXIT_QUEUED, EXIT_REQUIRED_FAIL, EXIT_REVIEW_ACTIVITY, EXIT_STALE, EXIT_TIMEOUT,
+        EXIT_UNMERGEABLE, EXIT_USAGE, EnqueueRefusal, EnvKey, GENERIC_STEP_EXIT, GHA_ANNOTATION,
+        GH_CALL_TIMEOUT_SEC, GhBackend, GhResult, GhSubcmd, GhdOutcome, HeadBranchAction,
+        JsonScalar, JudgmentState, LOG_LINE_PREFIX, LegacyCommitStatus,
+        MAX_CONSECUTIVE_API_FAILURES, MAX_LOG_LINES, MERGEABLE_UNKNOWN_MAX_POLLS,
+        MergeMethodKind, MergeState, NO_CHECKS_SETTLE_SEC, PRState, QUEUED_STATUSES,
+        QueueDropReason, RulesetEnforcement, RulesetRuleType, RulesetTarget, RunIdMap,
+        RunStatus, SKIP_CI_MARKER, VerdictState, WatchExit, WatchLog, WatchLogEvent,
+        WorkflowEvent, _LEGACY_STATUS_WORKFLOW, _TIMEOUT_DROP_RE, _UsageParser, _parse_bucket,
+        _parse_iso, _print_triggers, _repo_slug, _resolve_cancel_options, _utc_now, _utc_text,
+        _watch_root, check_counts, normalize_log, parse_args, parse_broker_outcome,
+        parse_cancel_triggers, parse_check_status, parse_commit_status,
+        parse_commit_status_state, parse_conclusion, parse_enqueue_refusal, parse_gh_subcmd,
+        parse_ghd_outcome, parse_is_legacy_status_workflow, parse_queue_drop_reason,
+        parse_ruleset_enforcement, parse_ruleset_rule_type, parse_ruleset_target,
+        parse_watch_log_event, parse_workflow_event,
+    )
+    from pr_merge_watch_records import (
+        Check, CheckItemWire, CommitStatusWire, StartEvidence, StepWire, WorkflowRun,
+        WorkflowRunWire, _METHOD_FLAGS, parse_checks, parse_classic_required_checks,
+        parse_ruleset_required_checks, parse_workflow_runs,
     )
     from pr_merge_watch_reviews import (
-        CODERABBIT_LOGINS, CancelMode, CancelOptions, CodeRabbitObservation,
-        CodeRabbitProbe, CodeRabbitProbeState, CodeRabbitSignature, CodeRabbitState,
-        CodeRabbitStatusRead, GateSnapshot, PrUrlRef, ReviewState,
-        SelectorError, WatchKilled, YamlPathEntry, _GITHUB_PR_URL,
-        _GITHUB_REMOTE, _MAX_ROLLUP_PAGES, _REVIEWS_PAGE_QUERY, _ROLLUP_PAGE_QUERY,
-        _THREADS_PAGE_QUERY, _THREAD_COMMENTS_PAGE_QUERY, _YAML_FALSE, _all_node_connection,
-        _all_rollup_contexts, _cancel_for_exit, _connection_truncated, _exit_after_cancel,
-        _exit_unreachable, _finish_exit, _git_line, _git_origin_url,
-        _is_coderabbit, _is_coderabbit_context, _keep_failing_run, _report_cancel,
-        _resolve_origin_repo, _rollup_check, _snapshot_gap, cancel_pr_runs,
-        classify_coderabbit, coderabbit_config_disables_auto_review, coderabbit_gate_note, coderabbit_status_age,
-        coderabbit_status_outcome, fetch_coderabbit, fetch_coderabbit_status, fetch_coderabbit_suppressed,
-        fetch_gate_snapshot, github_pr_from_url, github_repo_from_url, install_kill_handlers,
-        newest_coderabbit_status, probe_coderabbit, resolve_pr_selector,
+        CODERABBIT_LOGINS, CancelMode, CancelOptions, CodeRabbitObservation, CodeRabbitProbe,
+        CodeRabbitProbeState, CodeRabbitSignature, CodeRabbitState, CodeRabbitStatusRead,
+        GateSnapshot, PrUrlRef, ReviewState, SelectorError, WatchKilled, YamlPathEntry,
+        _GITHUB_PR_URL, _GITHUB_REMOTE, _MAX_ROLLUP_PAGES, _REVIEWS_PAGE_QUERY,
+        _ROLLUP_PAGE_QUERY, _THREADS_PAGE_QUERY, _THREAD_COMMENTS_PAGE_QUERY,
+        _all_node_connection, _all_rollup_contexts, _cancel_for_exit, _exit_after_cancel,
+        _exit_unreachable, _finish_exit, _git_line, _git_origin_url, _is_coderabbit,
+        _is_coderabbit_context, _keep_failing_run, _report_cancel, _resolve_origin_repo,
+        _snapshot_gap, cancel_pr_runs, classify_coderabbit,
+        coderabbit_config_disables_auto_review, coderabbit_gate_note, coderabbit_status_age,
+        coderabbit_status_outcome, fetch_coderabbit, fetch_coderabbit_status,
+        fetch_coderabbit_suppressed, fetch_gate_snapshot, github_pr_from_url,
+        github_repo_from_url, install_kill_handlers, newest_coderabbit_status, probe_coderabbit,
+        resolve_pr_selector,
     )
     from pr_merge_watch_progress import (
-        BaseTriggers, EmptyRollupDecision, PR_TRIGGER_EVENTS, QUEUE_WARN_SEC,
-        STEP_WARN_SEC, TriggerBranchFilter, WaitingGreen, WorkflowTexts,
-        YamlChildLine, _BRANCH_FILTER_ATTRS, _GHD_EXITS, _GHD_FALLBACK,
-        _GHD_MAX_TIMEOUT, _GHD_VERSION, _act_on_verdict, _block_children,
-        _branch_glob, _build_failure_report, _empty_rollup_exit_reason, _exit_conflict,
-        _exit_green, _exit_if_queued_too_long, _exit_no_checks, _extract_job_id_from_link,
-        _extract_run_id_from_link, _failure_run_is_fresh, _ghd_eligible, _ghd_result,
-        _ghd_supported, _ghd_watch, _has_active_head_run, _is_required,
-        _now_epoch_ms, _parse_iso, _rerun_since_verdict, _rollup_checks_green,
-        _summarize_job, _yaml_list, _yaml_scalar, aggregate_jobs,
-        branch_filter_matches, emit_progress_report, fetch_head_commit_message, fetch_queued_jobs,
-        fetch_run_jobs, fetch_workflow_presence, fetch_workflow_texts, immediate_no_checks_reason,
-        triggers_for_base, workflow_triggers,
+        BaseTriggers, EmptyRollupDecision, PR_TRIGGER_EVENTS, QUEUE_WARN_SEC, STEP_WARN_SEC,
+        TriggerBranchFilter, WaitingGreen, WorkflowTexts, YamlChildLine, _BRANCH_FILTER_ATTRS,
+        _GHD_EXITS, _GHD_FALLBACK, _GHD_MAX_TIMEOUT, _GHD_VERSION, _act_on_verdict,
+        _block_children, _branch_glob, _build_failure_report, _empty_rollup_exit_reason,
+        _exit_conflict, _exit_green, _exit_if_queued_too_long, _exit_no_checks,
+        _extract_job_id_from_link, _extract_run_id_from_link, _failure_run_is_fresh,
+        _ghd_eligible, _ghd_result, _ghd_supported, _ghd_watch, _has_active_head_run,
+        _is_required, _now_epoch_ms, _rerun_since_verdict, _rollup_checks_green, _summarize_job,
+        _yaml_list, _yaml_scalar, aggregate_jobs, branch_filter_matches, emit_progress_report,
+        fetch_head_commit_message, fetch_queued_jobs, fetch_run_jobs, fetch_workflow_presence,
+        fetch_workflow_texts, immediate_no_checks_reason, triggers_for_base, workflow_triggers,
     )
     from pr_merge_watch_land import (
         ENQUEUE_GRACE_POLLS, ENQUEUE_MUTATION, FailedMergeGroupJob, FollowBudget,
         HeadBranchDecision, MERGE_GROUP_FAILURES, MERGE_QUEUE_PROBE, MERGE_QUEUE_QUERY,
-        MergeFollow, MergeGroupRunJobs, MergeMethodChoice, QueueEntryState,
-        QueueExit, QueuePosition, QueueRemoval, QueueState,
-        READY_QUERY, Readiness, ReadinessProblem, RemovalCandidate,
-        Strategy, StrategyKey, StrategyKind, _GREEN_CONCLUSIONS,
-        _METHOD_FLAGS, _PENDING_STATUS_STATES, _STATE_CODES, _UNTIL_MERGED_LABELS,
-        _complete_queue_response, _drop_allows_requeue, _enqueue_step, _history_uses_merge_commits,
-        _id_text, _merge_group_verdict, _merge_rejected, _poll_queue,
-        _pr_gate_problem, _queue_probe, _queue_rulesets, _queue_verdict,
-        _read_queue, _refuse, _removal, _required_check_problem,
-        _ruleset_targets, _stacked_pr_numbers, _stamp, _status_problem,
-        after_merge_branch, cached_strategy, choose_merge_method, current_attempt_runs,
-        detect_strategy, enqueue_pr, failed_merge_group_job, fetch_merge_group_jobs,
-        fetch_merged_at, fetch_queue_state, fetch_readiness, follow_merge,
-        head_branch_decision, is_timeout_drop, judge_readiness, maybe_enqueue,
+        MergeFollow, MergeGroupRunJobs, MergeMethodChoice, QueueEntryState, QueueExit,
+        QueuePosition, QueueRemoval, QueueState, READY_QUERY, Readiness, ReadinessProblem,
+        RemovalCandidate, Strategy, StrategyKey, StrategyKind, _STATE_CODES,
+        _UNTIL_MERGED_LABELS, _drop_allows_requeue, _enqueue_step, _history_uses_merge_commits,
+        _merge_group_verdict, _merge_rejected, _poll_queue, _pr_gate_problem, _queue_probe,
+        _queue_rulesets, _queue_verdict, _read_queue, _refuse, _required_check_problem,
+        _ruleset_targets, _stamp, after_merge_branch, cached_strategy, choose_merge_method,
+        current_attempt_runs, detect_strategy, enqueue_pr, failed_merge_group_job,
+        fetch_merge_group_jobs, fetch_merged_at, fetch_queue_state, fetch_readiness,
+        follow_merge, head_branch_decision, is_timeout_drop, judge_readiness, maybe_enqueue,
         maybe_merge_direct, merge_group_cause, merge_group_failure, merge_pr_direct,
         parse_queue_state,
     )
 
-PASSING_CONCLUSIONS = {"success", "neutral", "skipped"}
+PASSING_CONCLUSIONS = {
+    CheckConclusion.SUCCESS,
+    CheckConclusion.NEUTRAL,
+    CheckConclusion.SKIPPED,
+}
 
 MAX_PAGES = 50
 
@@ -133,11 +131,11 @@ PER_PAGE = 100
 
 @dataclass(frozen=True)
 class HeadChecks:
-    """Raw REST data for one head commit, as GitHub returned it."""
+    """The REST records of one head commit."""
 
-    check_runs: list[JsonObj]
-    workflow_runs: list[JsonObj]
-    statuses: list[JsonObj] = field(default_factory=list)
+    check_runs: list[Check]
+    workflow_runs: list[WorkflowRun]
+    statuses: list[LegacyCommitStatus] = field(default_factory=list)
 
 @dataclass
 class CheckJudgment:
@@ -146,7 +144,9 @@ class CheckJudgment:
     name: str
     workflow: str
     state: JudgmentState
-    conclusion: str
+    conclusion: CheckConclusion
+    # GitHub's word for the conclusion, or for the status until there is one.
+    wire_text: str
     check_run_id: int | None
     run_id: int | None
     link: str | None
@@ -163,7 +163,7 @@ class CheckJudgment:
             JudgmentState.SUPERSEDED: "pass",
             JudgmentState.PENDING: "pending",
         }.get(self.state, "fail")
-        return CheckRow(self.name, bucket, CheckRowState.from_wire(self.conclusion), self.link)
+        return CheckRow(self.name, bucket, CheckRowState.from_wire(self.wire_text), self.link)
 
 @dataclass
 class Verdict:
@@ -182,39 +182,10 @@ class Verdict:
     def cancellation_derived(self) -> bool:
         return any(j.cancelled for j in self.failing)
 
-def _as_int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+def _is_cancelled(item: Check | WorkflowRun) -> bool:
+    return item.status is RunStatus.COMPLETED and item.conclusion is CheckConclusion.CANCELLED
 
-def _lower(value: object) -> str:
-    return str(value or "").lower()
-
-def _workflow_key(run: JsonObj) -> str:
-    """The workflow's file path (or id), never its display `name:`."""
-    path = run.get("path")
-    if isinstance(path, str) and path:
-        return path.split("@", 1)[0]
-    workflow_id = _as_int(run.get("workflow_id"))
-    if workflow_id is not None:
-        return f"workflow:{workflow_id}"
-    return f"run:{run.get('id')}"
-
-def _is_cancelled(check: JsonObj) -> bool:
-    return (
-        parse_check_status(check) is CheckRunStatus.COMPLETED
-        and parse_conclusion(check) is CheckConclusion.CANCELLED
-    )
-
-# pyrighter: edge
-def _step_ran(step: object) -> bool:
-    if not isinstance(step, dict):
-        return False
-    raw_status = parse_raw_status_text(step)
-    if raw_status and parse_check_status(raw_status) is not CheckRunStatus.QUEUED:
-        return True
-    return bool(_lower(step.get("conclusion")) or step.get("started_at") or step.get("startedAt"))
-
-# pyrighter: edge  # stringly: edge
-def is_zero_step_cancelled_job(item: JsonObj) -> bool:
+def is_zero_step_cancelled_job(item: Check) -> bool:
     """True when GitHub cancelled a job before any step ran (#3008).
 
     Concurrency-group cancellations (e.g. `cancel-in-progress: false` dropping
@@ -223,26 +194,15 @@ def is_zero_step_cancelled_job(item: JsonObj) -> bool:
     `completed_at`. Those are not real failures and must never trigger
     fail-fast exits or run cancellation.
     """
-    if not _is_cancelled(item):
-        return False
-    if "steps" in item:
-        steps = item.get("steps")
-        return steps is None or (isinstance(steps, list) and not any(_step_ran(s) for s in steps))
-    if "started_at" in item or "startedAt" in item:
-        started = item.get("started_at") if "started_at" in item else item.get("startedAt")
-        completed = item.get("completed_at") if "completed_at" in item else item.get("completedAt")
-        return started is None or (
-            isinstance(started, str) and bool(started) and started == completed
-        )
-    return False
+    return _is_cancelled(item) and item.start is StartEvidence.NEVER_STARTED
 
-def _matching_job(jobs: list[JsonObj], judgment: CheckJudgment) -> JsonObj | None:
+def _matching_job(jobs: list[Check], judgment: CheckJudgment) -> Check | None:
     if judgment.check_run_id is not None:
         for job in jobs:
-            if _as_int(job.get("id")) == judgment.check_run_id:
+            if job.check_id == judgment.check_run_id:
                 return job
     for job in jobs:
-        if job.get("name") == judgment.name:
+        if job.name == judgment.name:
             return job
     return None
 
@@ -259,8 +219,8 @@ class RunOrderKey:
 
 @dataclass(frozen=True)
 class CheckRunEntry:
-    check: JsonObj
-    run: JsonObj | None
+    check: Check
+    run: WorkflowRun | None
 
 @dataclass(frozen=True)
 class CheckGroupKey:
@@ -275,68 +235,63 @@ def _find_zero_step_cancelled_ids(verdict: Verdict, repo: str) -> set[int]:
             by_run.setdefault(RunAttemptKey(j.run_id, j.run_attempt or 1), []).append(j)
     ignored: set[int] = set()
     for run_key, items in by_run.items():
-        jobs = _w().paginate(
-            f"repos/{repo}/actions/runs/{run_key.run_id}/attempts/{run_key.attempt}/jobs", "jobs"
+        jobs = parse_checks(
+            _w().paginate(
+                f"repos/{repo}/actions/runs/{run_key.run_id}/attempts/{run_key.attempt}/jobs",
+                "jobs",
+            )
         )
-        if not jobs:
-            continue
         for j in items:
             job = _matching_job(jobs, j)
             if job is not None and is_zero_step_cancelled_job(job) and j.check_run_id is not None:
                 ignored.add(j.check_run_id)
     return ignored
 
-def _is_skipped(check: JsonObj) -> bool:
+def _is_skipped(check: Check) -> bool:
     return (
-        parse_check_status(check) is CheckRunStatus.COMPLETED
-        and parse_conclusion(check) is CheckConclusion.SKIPPED
+        check.status is RunStatus.COMPLETED
+        and check.conclusion is CheckConclusion.SKIPPED
     )
 
-def _run_succeeded(run: JsonObj | None) -> bool:
+def _run_succeeded(run: WorkflowRun | None) -> bool:
     """The workflow run finished, and GitHub concluded it `success`."""
     return (
         run is not None
-        and parse_check_status(run) is CheckRunStatus.COMPLETED
-        and parse_conclusion(run) is CheckConclusion.SUCCESS
+        and run.status is RunStatus.COMPLETED
+        and run.conclusion is CheckConclusion.SUCCESS
     )
 
-def _run_order(run: JsonObj) -> RunOrderKey:
+def _run_order(run: WorkflowRun) -> RunOrderKey:
     """Creation order of a workflow run: `created_at`, then `run_number` (#1710).
 
     Never the run id alone: two runs created in one second (a PR opened with a
     label fires `opened` and `labeled`) get ids in no reliable order.
     """
-    return RunOrderKey(
-        _w()._parse_iso(run.get("created_at")) or 0.0,
-        _as_int(run.get("run_number")) or 0,
-        _as_int(run.get("id")) or 0,
-    )
+    return RunOrderKey(run.created_at or 0.0, run.run_number, run.run_id)
 
-def _created_before(run: JsonObj, anchor: JsonObj | None) -> bool:
+def _created_before(run: WorkflowRun, anchor: WorkflowRun | None) -> bool:
     """`run` was provably created before `anchor` (#1710).
 
     The same second, or a missing timestamp, is ambiguous: not before.
     """
     if anchor is None:
         return False
-    mine = _w()._parse_iso(run.get("created_at"))
-    theirs = _w()._parse_iso(anchor.get("created_at"))
+    mine, theirs = run.created_at, anchor.created_at
     return mine is not None and theirs is not None and mine < theirs
 
-def _from_older_attempt(check: JsonObj, run: JsonObj | None) -> bool:
+def _from_older_attempt(check: Check, run: WorkflowRun | None) -> bool:
     """The check finished before its run's current attempt started (#1449).
 
     `gh run rerun --failed` keeps the run id and head SHA, and the old
     attempt's failed check stays effective until the new attempt registers
     its own check run.
     """
-    if run is None or (_as_int(run.get("run_attempt")) or 1) < 2:
+    if run is None or (run.attempt or 1) < 2:
         return False
-    completed = _w()._parse_iso(check.get("completed_at"))
-    started = _w()._parse_iso(run.get("run_started_at"))
+    completed, started = check.completed_at, run.started_at
     return completed is not None and started is not None and completed < started
 
-def _pass_is_superseded(check: JsonObj, run: JsonObj | None, head_runs: list[JsonObj]) -> bool:
+def _pass_is_superseded(check: Check, run: WorkflowRun | None, head_runs: list[WorkflowRun]) -> bool:
     """A passing check that a still-unfinished run may overturn (#2338).
 
     True when a newer run of the same workflow on the head has not completed,
@@ -349,15 +304,14 @@ def _pass_is_superseded(check: JsonObj, run: JsonObj | None, head_runs: list[Jso
     """
     if run is None:
         return False
-    if parse_check_status(run) is not CheckRunStatus.COMPLETED and _from_older_attempt(check, run):
+    if run.status is not RunStatus.COMPLETED and _from_older_attempt(check, run):
         return True
-    key = _workflow_key(run)
     own = _run_order(run)
     return any(
-        r["id"] != run["id"]
-        and _workflow_key(r) == key
+        r.run_id != run.run_id
+        and r.workflow_key == run.workflow_key
         and _run_order(r) > own
-        and parse_check_status(r) is not CheckRunStatus.COMPLETED
+        and r.status is not RunStatus.COMPLETED
         for r in head_runs
     )
 
@@ -368,7 +322,7 @@ def _effective(entries: list[CheckRunEntry]) -> CheckRunEntry:
     never hides an older result, and a newer skip never hides an older result
     that actually ran.
     """
-    ordered = sorted(entries, key=lambda entry: _as_int(entry.check.get("id")) or 0)
+    ordered = sorted(entries, key=lambda entry: entry.check.check_id or 0)
     current = ordered[0]
     for entry in ordered[1:]:
         check = entry.check
@@ -382,14 +336,13 @@ def _effective(entries: list[CheckRunEntry]) -> CheckRunEntry:
             current = entry
     return current
 
-# pyrighter: edge
 def judge_check_runs(  # noqa: C901
-    check_runs: list[JsonObj],
-    workflow_runs: list[JsonObj],
+    check_runs: list[Check],
+    workflow_runs: list[WorkflowRun],
     head_sha: str,
     required: set[str] | None,
     *,
-    statuses: list[JsonObj] | None = None,
+    statuses: list[LegacyCommitStatus] | None = None,
     head_branch: str | None = None,
     require_re: re.Pattern[str] | None = None,
     runs_grace_elapsed: bool = False,
@@ -413,38 +366,25 @@ def judge_check_runs(  # noqa: C901
             return True
         return name in required
 
-    runs_by_id: dict[int, JsonObj] = {}
-    runs_by_suite: dict[int, JsonObj] = {}
+    runs_by_id: dict[int, WorkflowRun] = {}
+    runs_by_suite: dict[int, WorkflowRun] = {}
     for run in workflow_runs:
-        if not isinstance(run, dict):
-            continue
-        run_id = _as_int(run.get("id"))
-        if run_id is None:
-            continue
-        runs_by_id[run_id] = run
-        suite = _as_int(run.get("check_suite_id"))
-        if suite is not None:
-            runs_by_suite[suite] = run
+        runs_by_id[run.run_id] = run
+        if run.suite_id is not None:
+            runs_by_suite[run.suite_id] = run
 
-    def on_head(run: JsonObj) -> bool:
-        if (
-            parse_run_head_sha(run) != head_sha
-            or parse_workflow_event(run) is WorkflowEvent.MERGE_GROUP
-        ):
-            return False
-        branch = run.get("head_branch")
-        return not (head_branch and branch and branch != head_branch)
+    head_runs = [
+        run for run in runs_by_id.values() if _is_head_workflow_run(run, head_sha, head_branch)
+    ]
 
-    head_runs = [run for run in runs_by_id.values() if on_head(run)]
+    def siblings(key: str, run_id: int) -> list[WorkflowRun]:
+        return [r for r in head_runs if r.workflow_key == key and r.run_id != run_id]
 
-    def siblings(key: str, run_id: int) -> list[JsonObj]:
-        return [r for r in head_runs if _workflow_key(r) == key and r["id"] != run_id]
-
-    def newer_runs(key: str, run_id: int) -> list[JsonObj]:
+    def newer_runs(key: str, run_id: int) -> list[WorkflowRun]:
         own = _run_order(runs_by_id[run_id])
         return [r for r in siblings(key, run_id) if _run_order(r) > own]
 
-    def replacements(key: str, run_id: int) -> list[JsonObj]:
+    def replacements(key: str, run_id: int) -> list[WorkflowRun]:
         """The runs that stand in for a cancelled run (#1710): any newer run,
         and any sibling that was not itself cancelled. A concurrency group
         cancels whichever run entered it first, so neither the id nor the
@@ -459,54 +399,49 @@ def judge_check_runs(  # noqa: C901
             return None
         return (
             JudgmentState.PENDING
-            if any(parse_check_status(r) is not CheckRunStatus.COMPLETED for r in found)
+            if any(r.status is not RunStatus.COMPLETED for r in found)
             else JudgmentState.SUPERSEDED
         )
 
     # A cancelled run with a live sibling was superseded by concurrency: its
     # checks never stand for a group the live run also reports (#1710).
     superseded_runs = {
-        r["id"]
+        r.run_id
         for r in head_runs
         if _is_cancelled(r)
-        and any(not _is_cancelled(s) for s in siblings(_workflow_key(r), r["id"]))
+        and any(not _is_cancelled(s) for s in siblings(r.workflow_key, r.run_id))
     }
 
     groups: dict[CheckGroupKey, list[CheckRunEntry]] = {}
     for check in check_runs:
-        if not isinstance(check, dict) or check.get("head_sha") != head_sha:
+        name = check.name
+        if check.head_sha != head_sha or check.check_id is None or name is None:
             continue
-        name = check.get("name")
-        if _as_int(check.get("id")) is None or not isinstance(name, str):
-            continue
-        run: JsonObj | None = None
-        linked = _w()._extract_run_id_from_link(check.get("details_url") or check.get("html_url"))
+        run: WorkflowRun | None = None
+        linked = _w()._extract_run_id_from_link(check.link)
         if linked:
             run = runs_by_id.get(int(linked))
-        if run is None:
-            suite = _as_int((check.get("check_suite") or {}).get("id"))
-            if suite is not None:
-                run = runs_by_suite.get(suite)
+        if run is None and check.suite_id is not None:
+            run = runs_by_suite.get(check.suite_id)
         if run is not None:
-            if not on_head(run):
+            if not _is_head_workflow_run(run, head_sha, head_branch):
                 continue
-            key = _workflow_key(run)
+            key = run.workflow_key
         else:
-            key = f"app:{(check.get('app') or {}).get('slug') or 'unknown'}"
+            key = f"app:{check.app_slug}"
         groups.setdefault(CheckGroupKey(key, name), []).append(CheckRunEntry(check, run))
 
     # Runs a cancellation has reached, even while they still read in_progress.
     runs_with_cancelled_check = {
-        rid
+        entry.run.run_id
         for entries in groups.values()
         for entry in entries
         if entry.run is not None
-        and (rid := _as_int(entry.run.get("id"))) is not None
         and _is_cancelled(entry.check)
         and not is_zero_step_cancelled_job(entry.check)
         and not (
             ignored_check_run_ids is not None
-            and _as_int(entry.check.get("id")) in ignored_check_run_ids
+            and entry.check.check_id in ignored_check_run_ids
         )
     }
 
@@ -514,41 +449,37 @@ def judge_check_runs(  # noqa: C901
     notes: list[str] = []
     for group_key, entries in groups.items():
         key, name = group_key.workflow_key, group_key.check_name
-        events = {str(entry.run.get("event")) for entry in entries if entry.run is not None}
+        events = {entry.run.event_text for entry in entries if entry.run is not None}
         if len(events) > 1:
             notes.append(
                 f"{name} ({key}) reported by runs from events {sorted(events)}; "
                 "the newest check counts"
             )
-        live = [e for e in entries if e.run is None or e.run["id"] not in superseded_runs]
+        live = [e for e in entries if e.run is None or e.run.run_id not in superseded_runs]
         effective = _effective(live or entries)
         check, run = effective.check, effective.run
-        status = parse_raw_status_text(check)
-        status_kind = parse_check_status(status)
-        conclusion = _lower(check.get("conclusion"))
-        conclusion_kind = parse_conclusion(conclusion)
-        run_id = _as_int(run.get("id")) if run is not None else None
+        conclusion = check.conclusion
+        run_id = run.run_id if run is not None else None
         cancelled = False
-        if status_kind is not CheckRunStatus.COMPLETED:
+        if check.status is not RunStatus.COMPLETED:
             state = JudgmentState.PENDING
         elif conclusion in PASSING_CONCLUSIONS:
             state = JudgmentState.PASS
-        elif conclusion_kind is CheckConclusion.ACTION_REQUIRED:
+        elif conclusion is CheckConclusion.ACTION_REQUIRED:
             state = JudgmentState.APPROVAL_REQUIRED
-        elif conclusion_kind is CheckConclusion.STALE:
+        elif conclusion is CheckConclusion.STALE:
             state = JudgmentState.STALE
-        elif conclusion_kind is CheckConclusion.CANCELLED:
-            check_id = _as_int(check.get("id"))
+        elif conclusion is CheckConclusion.CANCELLED:
             if is_zero_step_cancelled_job(check) or (
                 ignored_check_run_ids is not None
-                and check_id is not None
-                and check_id in ignored_check_run_ids
+                and check.check_id is not None
+                and check.check_id in ignored_check_run_ids
             ):
                 state = JudgmentState.SUPERSEDED
                 notes.append(f"{name} ({key}) was cancelled by GitHub with 0 steps run; ignored")
             else:
                 cancelled = True
-                if run is not None and parse_check_status(run) is not CheckRunStatus.COMPLETED:
+                if run is not None and run.status is not RunStatus.COMPLETED:
                     state = JudgmentState.PENDING  # its own run is re-running
                 else:
                     replaced = resolve_replaced(key, run_id) if run_id is not None else None
@@ -565,9 +496,9 @@ def judge_check_runs(  # noqa: C901
                 run is not None
                 and run_id is not None
                 and (
-                    parse_conclusion(run) is CheckConclusion.CANCELLED
+                    run.conclusion is CheckConclusion.CANCELLED
                     or (
-                        parse_check_status(run) is not CheckRunStatus.COMPLETED
+                        run.status is not RunStatus.COMPLETED
                         and run_id in runs_with_cancelled_check
                     )
                 )
@@ -580,70 +511,62 @@ def judge_check_runs(  # noqa: C901
                 run_id is not None
                 and run_id in runs_with_cancelled_check
                 and any(
-                    not _is_cancelled(s) and parse_check_status(s) is not CheckRunStatus.COMPLETED
+                    not _is_cancelled(s) and s.status is not RunStatus.COMPLETED
                     for s in siblings(key, run_id)
                 )
             ):
                 state = JudgmentState.PENDING
         if state is JudgmentState.PASS and _pass_is_superseded(check, run, head_runs):
             state = JudgmentState.PENDING
-        raw_link = check.get("details_url") or check.get("html_url")
         judgments.append(
             CheckJudgment(
                 name=name,
                 workflow=key,
                 state=state,
-                conclusion=conclusion or status,
-                check_run_id=_as_int(check.get("id")),
+                conclusion=conclusion,
+                wire_text=check.conclusion_text or check.status_text,
+                check_run_id=check.check_id,
                 run_id=run_id,
-                link=raw_link if isinstance(raw_link, str) and raw_link else None,
+                link=check.link,
                 required=is_required(name),
-                workflow_broken=conclusion_kind is CheckConclusion.STARTUP_FAILURE,
+                workflow_broken=conclusion is CheckConclusion.STARTUP_FAILURE,
                 cancelled=cancelled,
-                run_attempt=_as_int(run.get("run_attempt")) if run is not None else None,
-                run_status=RunStatus.from_wire(run.get("status"))
-                if run is not None
-                else RunStatus.NONE,
+                run_attempt=run.attempt if run is not None else None,
+                run_status=run.status if run is not None else RunStatus.NONE,
             )
         )
 
     # Run-level results that produce no check runs at all.
     for run in head_runs:
-        if parse_check_status(run) is not CheckRunStatus.COMPLETED:
+        if run.status is not RunStatus.COMPLETED:
             continue
-        conclusion = _lower(run.get("conclusion"))
-        run_conclusion = parse_conclusion(conclusion)
-        if run_conclusion not in (CheckConclusion.STARTUP_FAILURE, CheckConclusion.ACTION_REQUIRED):
+        if run.conclusion not in (CheckConclusion.STARTUP_FAILURE, CheckConclusion.ACTION_REQUIRED):
             continue
-        key = _workflow_key(run)
-        if newer_runs(key, run["id"]) or any(j.run_id == run["id"] for j in judgments):
+        key = run.workflow_key
+        if newer_runs(key, run.run_id) or any(j.run_id == run.run_id for j in judgments):
             continue
         judgments.append(
             CheckJudgment(
-                name=str(run.get("name") or key),
+                name=run.name or key,
                 workflow=key,
                 state=(
                     JudgmentState.FAIL
-                    if run_conclusion is CheckConclusion.STARTUP_FAILURE
+                    if run.conclusion is CheckConclusion.STARTUP_FAILURE
                     else JudgmentState.APPROVAL_REQUIRED
                 ),
-                conclusion=conclusion,
+                conclusion=run.conclusion,
+                wire_text=run.conclusion_text,
                 check_run_id=None,
-                run_id=run["id"],
-                link=run.get("html_url") or None,
+                run_id=run.run_id,
+                link=run.html_url,
                 required=True,
-                workflow_broken=run_conclusion is CheckConclusion.STARTUP_FAILURE,
+                workflow_broken=run.conclusion is CheckConclusion.STARTUP_FAILURE,
             )
         )
 
     # Legacy commit statuses: newest per context (highest id when present).
     seen_contexts: set[str] = set()
-    parsed_statuses = [
-        item
-        for raw_status in (statuses or [])
-        if (item := parse_commit_status(raw_status)) is not None
-    ]
-    for status_item in sorted(parsed_statuses, key=lambda s: -s.status_id):
+    for status_item in sorted(statuses or [], key=lambda s: -s.status_id):
         if status_item.context in seen_contexts:
             continue
         seen_contexts.add(status_item.context)
@@ -659,7 +582,8 @@ def judge_check_runs(  # noqa: C901
                 name=status_item.context,
                 workflow="status",
                 state=status_state,
-                conclusion=status_item.wire_text,
+                conclusion=parse_conclusion(status_item.wire_text),
+                wire_text=status_item.wire_text,
                 check_run_id=None,
                 run_id=None,
                 link=status_item.target_url,
@@ -672,7 +596,7 @@ def judge_check_runs(  # noqa: C901
         reported = {j.name for j in judgments}
         missing = sorted(required - reported)
     all_runs_done = bool(head_runs) and all(
-        parse_check_status(r) is CheckRunStatus.COMPLETED for r in head_runs
+        r.status is RunStatus.COMPLETED for r in head_runs
     )
 
     req = [j for j in judgments if j.required]
@@ -719,7 +643,7 @@ def judge_check_runs(  # noqa: C901
         verdict_state = VerdictState.PENDING
     elif not any(
         j.state is JudgmentState.PASS
-        and parse_conclusion(j.conclusion) is not CheckConclusion.SKIPPED
+        and j.conclusion is not CheckConclusion.SKIPPED
         for j in req
     ):
         # Skips alone prove nothing ran on this head (#1639): the aggregate
@@ -729,7 +653,7 @@ def judge_check_runs(  # noqa: C901
         required
         and require_re is None
         and any(
-            parse_conclusion(j.conclusion) is CheckConclusion.SKIPPED
+            j.conclusion is CheckConclusion.SKIPPED
             and not _run_succeeded(runs_by_id.get(j.run_id) if j.run_id is not None else None)
             for j in req
             if j.name in required
@@ -748,21 +672,17 @@ def judge_check_runs(  # noqa: C901
         verdict_state = VerdictState.PASS
     return Verdict(verdict_state, judgments, failing, advisory, failing_run_ids, missing, notes)
 
-# pyrighter: edge
-def _is_head_workflow_run(run: object, head_sha: str, head_branch: str | None = None) -> bool:
+def _is_head_workflow_run(
+    run: WorkflowRun, head_sha: str, head_branch: str | None = None
+) -> bool:
     """True when `run` is a non-merge-group Actions run on `head_sha`."""
-    if not isinstance(run, dict):
+    if run.head_sha != head_sha or run.event is WorkflowEvent.MERGE_GROUP:
         return False
-    if (
-        parse_run_head_sha(run) != head_sha
-        or parse_workflow_event(run) is WorkflowEvent.MERGE_GROUP
-    ):
-        return False
-    branch = run.get("head_branch")
+    branch = run.head_branch
     return not (head_branch and branch and branch != head_branch)
 
 def has_active_head_workflow_run(
-    workflow_runs: list[JsonObj],
+    workflow_runs: list[WorkflowRun],
     head_sha: str,
     *,
     head_branch: str | None = None,
@@ -770,18 +690,19 @@ def has_active_head_workflow_run(
     """True when any Actions workflow run on `head_sha` is queued/in-progress (#3017)."""
     return any(
         _is_head_workflow_run(run, head_sha, head_branch)
-        and _lower(run.get("status")) in ACTIVE_RUN_STATUSES
+        and run.status in ACTIVE_RUN_STATUSES
         for run in workflow_runs
     )
 
-def fetch_head_workflow_runs(repo: str, head_sha: str) -> list[JsonObj] | None:
+def fetch_head_workflow_runs(repo: str, head_sha: str) -> list[WorkflowRun] | None:
     """All Actions workflow runs for one commit, every page; None if unreadable."""
     if not head_sha:
         return None
-    return _w().paginate(f"repos/{repo}/actions/runs?head_sha={head_sha}", "workflow_runs")
+    runs = _w().paginate(f"repos/{repo}/actions/runs?head_sha={head_sha}", "workflow_runs")
+    return parse_workflow_runs(runs) if runs is not None else None
 
 def fetch_head_checks(
-    repo: str, head_sha: str, statuses: list[JsonObj] | None = None
+    repo: str, head_sha: str, statuses: list[LegacyCommitStatus] | None = None
 ) -> HeadChecks | None:
     """All check runs and workflow runs for one commit, every page."""
     if not head_sha:
@@ -792,22 +713,18 @@ def fetch_head_checks(
     runs = _w().fetch_head_workflow_runs(repo, head_sha)
     if runs is None:
         return None
-    return HeadChecks(check_runs, runs, list(statuses or []))
+    return HeadChecks(parse_checks(check_runs), runs, list(statuses or []))
 
-# pyrighter: edge
-def fetch_checks(pr: int, repo: str | None) -> list[CheckRow] | None:
-    args = ["pr", "checks", str(pr), "--json", "name,bucket,state,link"]
-    if repo:
-        args = ["pr", "checks", str(pr), "--repo", repo, "--json", "name,bucket,state,link"]
-    # `gh pr checks` returns exit 1 when ANY check failed even with --json;
-    # capture stdout regardless.
-    res = _w().gh(*args)
-    if not res.stdout.strip():
-        if re.search(r"no checks reported", res.stderr, re.IGNORECASE):
-            return []
-        return None
+class CheckRowWire(TypedDict, total=False):
+    name: str
+    bucket: str
+    state: str
+    link: str | None
+
+def parse_check_rows(stdout: str) -> list[CheckRow] | None:
+    """`gh pr checks --json name,bucket,state,link`; None when malformed."""
     try:
-        rows = json.loads(res.stdout)
+        rows: list[CheckRowWire] = json.loads(stdout)
     except json.JSONDecodeError:
         return None
     if not isinstance(rows, list):
@@ -822,47 +739,18 @@ def fetch_checks(pr: int, repo: str | None) -> list[CheckRow] | None:
         for r in rows
     ]
 
-def _parse_classic_required_checks(data: object) -> set[str] | None:
-    """Extract required check contexts from classic branch protection."""
-    if not isinstance(data, dict):
+def fetch_checks(pr: int, repo: str | None) -> list[CheckRow] | None:
+    args = ["pr", "checks", str(pr), "--json", "name,bucket,state,link"]
+    if repo:
+        args = ["pr", "checks", str(pr), "--repo", repo, "--json", "name,bucket,state,link"]
+    # `gh pr checks` returns exit 1 when ANY check failed even with --json;
+    # capture stdout regardless.
+    res = _w().gh(*args)
+    if not res.stdout.strip():
+        if re.search(r"no checks reported", res.stderr, re.IGNORECASE):
+            return []
         return None
-    contexts = data.get("contexts")
-    required = {str(context) for context in contexts} if isinstance(contexts, list) else set()
-    checks = data.get("checks")
-    if isinstance(checks, list):
-        required.update(
-            str(check["context"])
-            for check in checks
-            if isinstance(check, dict) and isinstance(check.get("context"), str)
-        )
-    return required
-
-# pyrighter: edge
-def _ruleset_rule_contexts(rule: object) -> list[str]:
-    """Extract required status check contexts from one branch-ruleset rule."""
-    if (
-        not isinstance(rule, dict)
-        or parse_ruleset_rule_type(rule.get("type")) is not RulesetRuleType.REQUIRED_STATUS_CHECKS
-    ):
-        return []
-    params = rule.get("parameters")
-    checks = params.get("required_status_checks") if isinstance(params, dict) else None
-    if not isinstance(checks, list):
-        return []
-    return [
-        entry["context"]
-        for entry in checks
-        if isinstance(entry, dict) and isinstance(entry.get("context"), str) and entry["context"]
-    ]
-
-def _parse_ruleset_required_checks(data: object) -> set[str] | None:
-    """Extract required check contexts from `GET /repos/{repo}/rules/branches/{base}`."""
-    if not isinstance(data, list):
-        return None
-    required: set[str] = set()
-    for rule in data:
-        required.update(_ruleset_rule_contexts(rule))
-    return required
+    return parse_check_rows(res.stdout)
 
 def fetch_required_check_names(repo: str, base_ref: str) -> set[str] | None:
     """Read required status checks from classic branch protection and branch rulesets.
@@ -876,10 +764,10 @@ def fetch_required_check_names(repo: str, base_ref: str) -> set[str] | None:
         - None if neither endpoint is readable (404 / permission error / API failure);
           callers should then fall back to --require allowlist.
     """
-    classic = _parse_classic_required_checks(
+    classic = parse_classic_required_checks(
         _w().gh_json("api", f"repos/{repo}/branches/{base_ref}/protection/required_status_checks")
     )
-    ruleset = _parse_ruleset_required_checks(
+    ruleset = parse_ruleset_required_checks(
         _w().gh_json("api", f"repos/{repo}/rules/branches/{base_ref}")
     )
     if classic is None and ruleset is None:

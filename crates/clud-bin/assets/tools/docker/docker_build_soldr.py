@@ -47,6 +47,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import enum
 import hashlib
 import os
 import platform
@@ -54,6 +55,7 @@ import shlex
 import shutil
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
@@ -150,14 +152,43 @@ Subcommands: init | up | run -- <cmd...> | shell | verify | clean | doctor
 """
 
 
+class ResourceRole(enum.Enum):
+    IMAGE = "image"
+    VOLUME = "volume"
+    CONTAINER = "container"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+class CacheRole(enum.Enum):
+    TARGET = "target"
+    CARGO_HOME = "cargo-home"
+    RUSTUP_HOME = "rustup-home"
+    CARGO_CHEF = "cargo-chef"
+    SOLDR_HOME = "soldr-home"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+CACHE_MOUNTS: dict[CacheRole, str] = {
+    CacheRole.TARGET: "/target",
+    CacheRole.CARGO_HOME: "/cargo-home",
+    CacheRole.RUSTUP_HOME: "/rustup-home",
+    CacheRole.CARGO_CHEF: "/cargo-chef",
+    CacheRole.SOLDR_HOME: "/root/.soldr",
+}
+
+
 def _project_key(path: Path) -> str:
     """Stable short hash of the absolute project path so two checkouts
     on the same host don't share build volumes by accident."""
     return hashlib.blake2b(str(path.resolve()).encode("utf-8"), digest_size=6).hexdigest()
 
 
-def _volume_name(path: Path, role: str) -> str:
-    return f"clud-docker-build-soldr-{_project_key(path)}-{role}"
+def _volume_name(path: Path, role: CacheRole) -> str:
+    return f"clud-docker-build-soldr-{_project_key(path)}-{role.to_wire()}"
 
 
 def _container_name(path: Path) -> str:
@@ -174,7 +205,7 @@ def _image_tag(path: Path) -> str:
 LABEL_NS = "com.clud.docker-build"
 
 
-def _label_args(path: Path, role: str) -> list[str]:
+def _label_args(path: Path, role: ResourceRole) -> list[str]:
     """`--label` flags identifying this resource as clud-managed, plus its
     stack, project key, canonical source root, and role."""
     labels = [
@@ -182,7 +213,7 @@ def _label_args(path: Path, role: str) -> list[str]:
         f"{LABEL_NS}.stack={STACK}",
         f"{LABEL_NS}.project-key={_project_key(path)}",
         f"{LABEL_NS}.project-root={path.resolve()}",
-        f"{LABEL_NS}.role={role}",
+        f"{LABEL_NS}.role={role.to_wire()}",
     ]
     args: list[str] = []
     for label in labels:
@@ -260,7 +291,7 @@ def cmd_up(path: Path) -> int:
             "--builder",
             BUILDER_NAME,
             "--load",
-            *_label_args(path, "image"),
+            *_label_args(path, ResourceRole.IMAGE),
             "-t",
             image,
             "-f",
@@ -269,26 +300,26 @@ def cmd_up(path: Path) -> int:
         )
     else:
         _docker(
-            "build", *_label_args(path, "image"), "-t", image, "-f", str(dockerfile), str(stack_dir)
+            "build",
+            *_label_args(path, ResourceRole.IMAGE),
+            "-t",
+            image,
+            "-f",
+            str(dockerfile),
+            str(stack_dir),
         )
 
     vol_args = []
-    for role, mount in (
-        ("target", "/target"),
-        ("cargo-home", "/cargo-home"),
-        ("rustup-home", "/rustup-home"),
-        ("cargo-chef", "/cargo-chef"),
-        ("soldr-home", "/root/.soldr"),
-    ):
+    for role, mount in CACHE_MOUNTS.items():
         vol = _volume_name(path, role)
         # Pre-create the volume with labels; `docker run -v name:...` would
         # otherwise auto-create it unlabeled, invisible to label-scoped gc.
         _docker(
             "volume",
             "create",
-            *_label_args(path, "volume"),
+            *_label_args(path, ResourceRole.VOLUME),
             "--label",
-            f"{LABEL_NS}.cache-role={role}",
+            f"{LABEL_NS}.cache-role={role.to_wire()}",
             vol,
             check=False,
             capture=True,
@@ -302,7 +333,7 @@ def cmd_up(path: Path) -> int:
         "--init",
         "--name",
         name,
-        *_label_args(path, "container"),
+        *_label_args(path, ResourceRole.CONTAINER),
         "-v",
         f"{path.resolve()}:/src:ro",
         *vol_args,
@@ -314,6 +345,12 @@ def cmd_up(path: Path) -> int:
     return 0
 
 
+#: `platform.system()` on Windows, where `docker` is Docker Desktop's CLI.
+WINDOWS_SYSTEM = "Windows"
+
+CARGO_PROGRAMS = frozenset({"cargo", "cargo.exe"})
+
+
 def managed_run_command(cmdline: list[str]) -> list[str]:
     """Route raw Cargo commands through soldr's managed build front door.
 
@@ -321,7 +358,7 @@ def managed_run_command(cmdline: list[str]) -> list[str]:
     native compile-capable invocations inherit soldr-toolchain's managed
     CMake and Ninja bundles. Other commands retain their exact argv.
     """
-    if cmdline and Path(cmdline[0]).name.lower() in {"cargo", "cargo.exe"}:
+    if cmdline and Path(cmdline[0]).name.lower() in CARGO_PROGRAMS:
         return ["soldr", "cargo", *cmdline[1:]]
     return list(cmdline)
 
@@ -358,7 +395,7 @@ def cmd_verify(path: Path) -> int:
 def cmd_clean(path: Path) -> int:
     name = _container_name(path)
     _docker("rm", "-f", name, check=False)
-    for role in ("target", "cargo-home", "rustup-home", "cargo-chef", "soldr-home"):
+    for role in CacheRole:
         _docker("volume", "rm", _volume_name(path, role), check=False)
     sys.stdout.write(f"removed container + {STACK} volumes for {path}\n")
     return 0
@@ -456,9 +493,37 @@ DENSITY_THRESHOLD = 3
 CROWDED_GRACE_HOURS = 12.0
 
 
+class GcReason(enum.Enum):
+    SELECTED = "currently-selected"
+    WORKTREE_GONE = "worktree-gone"
+    STALE = "stale-past-threshold"
+    CROWDED = "crowded-prefix-accelerated"
+    WITHIN_GRACE = "within-grace"
+
+    def to_wire(self) -> str:
+        return self.value
+
+
+@dataclass(frozen=True)
+class ManagedGroup:
+    project_key: str
+    age_hours: float = 0.0
+    #: Does the canonical source worktree still exist?
+    root_exists: bool = True
+    #: Is this the group the *current* invocation would reuse?
+    is_selected: bool = False
+    #: Is any container still using it?
+    referenced: bool = False
+
+
+class GcDecision(NamedTuple):
+    project_key: str
+    reason: GcReason
+
+
 class GcPlan(NamedTuple):
-    to_remove: list
-    kept: list
+    to_remove: list[GcDecision]
+    kept: list[GcDecision]
 
 
 class VolumeEpochs(dict[str, float]):
@@ -466,20 +531,13 @@ class VolumeEpochs(dict[str, float]):
 
 
 def gc_plan(
-    groups: list[dict],
+    groups: list[ManagedGroup],
     *,
     threshold_hours: float = 48.0,
     density_threshold: int = DENSITY_THRESHOLD,
     crowded_grace_hours: float = CROWDED_GRACE_HOURS,
 ) -> GcPlan:
     """Pure garbage-collection decision over managed resource groups (#518).
-
-    Each group is a dict with keys: ``project_key`` (str), ``age_hours``
-    (float), ``root_exists`` (bool — does the canonical source worktree still
-    exist), ``is_selected`` (bool — is this the group the *current* invocation
-    would reuse), and optionally ``referenced`` (bool — is any container still
-    using it; defaults to False). Returns ``(to_remove, kept)`` as lists of
-    ``(project_key, reason)`` tuples.
 
     Policy (per the issue's superseding clarification — these builds are
     ephemeral, so bounded disk usage wins over preserving old state):
@@ -502,21 +560,20 @@ def gc_plan(
     unit-tested without a live Docker daemon.
     """
     crowded = len(groups) >= density_threshold
-    to_remove: list = []
-    kept: list = []
+    to_remove: list[GcDecision] = []
+    kept: list[GcDecision] = []
     for group in groups:
-        key = group["project_key"]
-        age = group.get("age_hours", 0.0)
-        if group.get("is_selected"):
-            kept.append((key, "currently-selected"))
-        elif not group.get("root_exists", True):
-            to_remove.append((key, "worktree-gone"))
+        key, age = group.project_key, group.age_hours
+        if group.is_selected:
+            kept.append(GcDecision(key, GcReason.SELECTED))
+        elif not group.root_exists:
+            to_remove.append(GcDecision(key, GcReason.WORKTREE_GONE))
         elif age >= threshold_hours:
-            to_remove.append((key, "stale-past-threshold"))
-        elif crowded and not group.get("referenced", False) and age >= crowded_grace_hours:
-            to_remove.append((key, "crowded-prefix-accelerated"))
+            to_remove.append(GcDecision(key, GcReason.STALE))
+        elif crowded and not group.referenced and age >= crowded_grace_hours:
+            to_remove.append(GcDecision(key, GcReason.CROWDED))
         else:
-            kept.append((key, "within-grace"))
+            kept.append(GcDecision(key, GcReason.WITHIN_GRACE))
     return GcPlan(to_remove, kept)
 
 
@@ -529,9 +586,9 @@ def cmd_gc(path: Path, *, force: bool, threshold_hours: float = 48.0) -> int:
 
     sys.stdout.write(f"managed groups: {len(groups)} (threshold {threshold_hours:g}h)\n")
     for key, reason in kept:
-        sys.stdout.write(f"  KEEP   {key}  ({reason})\n")
+        sys.stdout.write(f"  KEEP   {key}  ({reason.to_wire()})\n")
     for key, reason in to_remove:
-        sys.stdout.write(f"  REMOVE {key}  ({reason})\n")
+        sys.stdout.write(f"  REMOVE {key}  ({reason.to_wire()})\n")
 
     # BuildKit cache is a separate lifecycle from the named-volume caches
     # (#518): volumes hold the warm `target/`, BuildKit holds layer history.
@@ -551,7 +608,7 @@ def cmd_gc(path: Path, *, force: bool, threshold_hours: float = 48.0) -> int:
     return 0
 
 
-def _discover_managed_groups(selected_key: str) -> list[dict]:
+def _discover_managed_groups(selected_key: str) -> list[ManagedGroup]:
     """Enumerate clud-managed containers/volumes via the managed label and fold
     them into per-project groups. Best-effort: docker errors yield no groups
     rather than raising, so `gc` never blocks on a flaky daemon."""
@@ -575,10 +632,10 @@ def _discover_managed_groups(selected_key: str) -> list[dict]:
     # unrelated `soldr-perf-target` volume is not matched).
     for kind, args in (
         (
-            "container",
+            ResourceRole.CONTAINER,
             ["ps", "-a", "--filter", f"label={label}", "--format", "{{.Labels}}\t{{.CreatedAt}}"],
         ),
-        ("volume", ["volume", "ls", "--format", "{{.Name}}"]),
+        (ResourceRole.VOLUME, ["volume", "ls", "--format", "{{.Name}}"]),
     ):
         out = _docker(*args, capture=True, check=False).stdout
         for line in out.splitlines():
@@ -602,19 +659,17 @@ def _discover_managed_groups(selected_key: str) -> list[dict]:
     if missing_age:
         created.update(_volume_created_epochs(missing_age))
 
-    groups: list[dict] = []
+    groups: list[ManagedGroup] = []
     for key in sorted(keys):
         root = roots.get(key)
         age_hours = ((now - created[key]) / 3600.0) if key in created else 0.0
         groups.append(
-            {
-                "project_key": key,
-                "age_hours": age_hours,
-                "root_exists": (root is not None and Path(root).exists())
-                if root is not None
-                else True,
-                "is_selected": key == selected_key,
-            }
+            ManagedGroup(
+                project_key=key,
+                age_hours=age_hours,
+                root_exists=Path(root).exists() if root is not None else True,
+                is_selected=key == selected_key,
+            )
         )
     return groups
 
@@ -632,7 +687,7 @@ def _volume_created_epochs(keys: list[str]) -> VolumeEpochs:
         for name in _docker(
             "volume", "ls", "--format", "{{.Name}}", capture=True, check=False
         ).stdout.splitlines()
-        if name.strip() and _parse_managed_line("volume", name.strip())[0] in wanted
+        if name.strip() and _parse_managed_line(ResourceRole.VOLUME, name.strip()).project_key in wanted
     ]
     if not names:
         return VolumeEpochs()
@@ -648,7 +703,7 @@ def _volume_created_epochs(keys: list[str]) -> VolumeEpochs:
     oldest = VolumeEpochs()
     for line in out.splitlines():
         name, _, created_at = line.strip().partition("\t")
-        key = _parse_managed_line("volume", name.strip())[0]
+        key = _parse_managed_line(ResourceRole.VOLUME, name.strip()).project_key
         epoch = _parse_docker_created_at(created_at.strip())
         if key is None or epoch is None:
             continue
@@ -656,25 +711,31 @@ def _volume_created_epochs(keys: list[str]) -> VolumeEpochs:
     return oldest
 
 
-def _parse_managed_line(kind: str, line: str):
+class ManagedLine(NamedTuple):
+    project_key: str | None = None
+    project_root: str | None = None
+    created_epoch: float | None = None
+
+
+def _parse_managed_line(kind: ResourceRole, line: str) -> ManagedLine:
     """Extract (project_key, project_root|None, created_epoch|None) from one
     `docker` list line. Volume lines carry only the name (key in the suffix)."""
-    if kind == "volume":
+    if kind is ResourceRole.VOLUME:
         # clud-docker-build-soldr-<key>-<cache-role>
         parts = line.split("-")
         if len(parts) >= 6 and parts[:4] == ["clud", "docker", "build", "soldr"]:
-            return parts[4], None, None
-        return None, None, None
+            return ManagedLine(parts[4])
+        return ManagedLine()
     # container: "<labels>\t<created-at>"; labels are k=v,k=v.
     labels_str, _, created_str = line.partition("\t")
     labels = dict(kv.split("=", 1) for kv in labels_str.split(",") if "=" in kv)
     key = labels.get(f"{LABEL_NS}.project-key")
     root = labels.get(f"{LABEL_NS}.project-root")
     created = _parse_docker_created_at(created_str.strip())
-    return key, root, created
+    return ManagedLine(key, root, created)
 
 
-def _parse_docker_created_at(text: str):
+def _parse_docker_created_at(text: str) -> float | None:
     """Best-effort parse of docker's `CreatedAt` into a unix epoch; None if the
     format is unrecognized (gc then treats the group as age 0 = kept)."""
     if not text:
@@ -720,7 +781,7 @@ def _remove_managed_group(key: str) -> None:
         for name in _docker(
             "volume", "ls", "--format", "{{.Name}}", capture=True, check=False
         ).stdout.splitlines()
-        if name.strip() and _parse_managed_line("volume", name.strip())[0] == key
+        if name.strip() and _parse_managed_line(ResourceRole.VOLUME, name.strip()).project_key == key
     )
     for vol in sorted(volumes):
         _docker("volume", "rm", "-f", vol, check=False, capture=True)
@@ -747,13 +808,14 @@ def cmd_doctor(_path: Path | None = None) -> int:
         else:
             sys.stdout.write(f"docker server: {ping.stdout.strip()}\n")
 
-    if platform.system() == "Windows":
+    if platform.system() == WINDOWS_SYSTEM:
         # MSYS Git Bash mangles -v paths; we can't fix the user's shell
         # but we can warn loudly.
-        if "MSYSTEM" in os.environ:
+        msystem = os.environ.get("MSYSTEM")
+        if msystem is not None:
             sys.stdout.write(
                 "WARN: detected MSYS shell ($MSYSTEM="
-                + os.environ["MSYSTEM"]
+                + msystem
                 + "). `docker -v` flag values may be path-mangled — prefer "
                 "PowerShell for docker invocations from this tool.\n"
             )
@@ -805,6 +867,7 @@ def main(argv: list[str]) -> int:  # noqa: C901
 
     path = Path(ns.path).resolve()
     sub = ns.sub
+    rest: list[str] = ns.rest
 
     if sub == "init":
         return cmd_init(path)
@@ -812,7 +875,6 @@ def main(argv: list[str]) -> int:  # noqa: C901
         return cmd_up(path)
     if sub == "run":
         # argparse REMAINDER preserves the `--` if present; strip it.
-        rest = ns.rest
         if rest and rest[0] == "--":
             rest = rest[1:]
         return cmd_run(path, rest)
@@ -823,7 +885,7 @@ def main(argv: list[str]) -> int:  # noqa: C901
     if sub == "clean":
         return cmd_clean(path)
     if sub == "gc":
-        return cmd_gc(path, force="--force" in ns.rest)
+        return cmd_gc(path, force="--force" in rest)
     if sub == "doctor":
         return cmd_doctor(path)
 

@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::hook_event::HookEvent;
 use kernal_api::hash::Sha256Hasher as Sha256;
 use serde_json::Value;
 
@@ -120,7 +121,7 @@ pub(super) fn take(session_id: Option<&str>) -> Option<String> {
 
 /// `output` with `note` added to its `additionalContext` for `event`,
 /// keeping any decision or context it already carries.
-pub(super) fn merge(output: Value, event: &str, note: &str) -> Value {
+pub(super) fn merge(output: Value, event: &HookEvent, note: &str) -> Value {
     let mut object = match output {
         Value::Object(object) => object,
         _ => serde_json::Map::new(),
