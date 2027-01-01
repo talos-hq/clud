@@ -542,9 +542,9 @@ def auto_routing(event_name: str, changed_files: str) -> RouteSelection:
         raise ValueError(f"a {event_name} run needs --changed-files (CHANGED_FILES)")
     selection = changed_file_routing(changed_files)
     for reason in selection.windows:
-        print(f"::notice title=Windows lanes auto-selected::{reason}")
+        print(f"::notice title=Windows paths (tested nightly and at release)::{reason}")
     for reason in selection.macos:
-        print(f"::notice title=macOS lanes auto-selected::{reason}")
+        print(f"::notice title=macOS paths (tested nightly and at release)::{reason}")
     for reason in selection.integration:
         print(f"::notice title=Linux integration auto-selected::{reason}")
     for reason in selection.harness:

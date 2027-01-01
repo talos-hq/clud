@@ -89,7 +89,7 @@ harness     = { run = "python -m ci.test --full",                     required =
 
 # `minimal` is what a main push runs: every Linux lane plus the one `lint` job
 # (static checks, then unified `soldr lint`), and the Linux unit/integration/harness legs. The cross
-# targets are added by label, exactly as ci.yml's `ci_matrix` resolves them.
+# targets run only in the nightly and release runs (GEN-047, DD-261).
 # The default-branch cache writers wait for cache-maint's real pre-prune
 # before saving. That ordered step backs flow.main's lockfile-peak waiver.
 [flow.minimal]

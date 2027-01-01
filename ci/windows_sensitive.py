@@ -22,7 +22,8 @@ Two checks, one owner:
   Windows suite on such a change is cheaper and is the ground truth.
 
 Design: docs/architecture/ci.md#automatic-windows-lanes-for-path-sensitive-changes-dd-224
-(DD-224).
+(DD-224). Since DD-261 the planner adds no native lane to PR or queue runs; the
+classification is reported as a notice.
 """
 
 from __future__ import annotations

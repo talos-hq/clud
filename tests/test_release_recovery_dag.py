@@ -224,9 +224,9 @@ def test_ci_cross_builds_survive_skipped_pool_builds(name: str) -> None:
         ci_plan.compute_ci_plan(
             ci_plan.CiPlanInput(
                 mode=ci_plan.CiMode.FULL,
-                event_name="pull_request",
-                ref="refs/pull/1/merge",
-                candidate_sha="",
+                event_name="workflow_dispatch",
+                ref="refs/heads/main",
+                candidate_sha="a" * 40,
                 source_ref="a" * 40,
                 pool_eligible=True,
                 dell_pool=True,

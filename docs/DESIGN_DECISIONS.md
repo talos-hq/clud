@@ -9707,3 +9707,21 @@ connect timeout on every launch.
 **Why not `curl | sh` from astral.sh?** It is unpinned and edits shell
 profiles. **Why not embed `uv`?** It would add some 45 MB to every binary for a
 tool most hosts already have.
+
+## DD-261: PRs and the merge queue run no Windows or macOS lanes (#3661)
+
+**Status:** Accepted (owner decision, 2026-12-31). Replaces the effect of
+DD-224 on `pull_request` and `merge_group`.
+
+**Context:** Queue runs that included Windows waited on a hosted unit suite of
+about 20 minutes, and every PR behind them waited too. The fleet rule GEN-047
+(forge-ci/ci.yml#799) forbids product builds on PRs and in the queue.
+
+**Decision:** The typed planner clears every Windows and macOS lane flag for
+those events and for ordinary pushes, whatever the labels or changed paths say. Cross-target
+`soldr lint` is the compile proof. The nightly run and the release's exact-SHA
+full CI run the native suites, and publication requires the latter.
+
+**Cost:** A Windows-only runtime regression can now reach `main`. It is found
+by the next nightly run (reported on the `ci-nightly-failure` issue) and blocks
+the next release.
