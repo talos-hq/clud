@@ -54,8 +54,20 @@ fn dimensions(event: &Value) -> (u16, u16) {
     (rows, cols)
 }
 
+/// Kill the shell's process tree, then close its PTY.
+///
+/// running-process's own tree kill reads every process and thread on the host
+/// in full first, about 10 s on a busy workstation (#3480). clud's walk reads
+/// only the parent links. On Windows closing the PTY ends its job object.
 fn stop_process(process: &NativePtyProcess) {
-    let _ = process.kill_tree_impl();
+    if crate::platform::host::UNIX {
+        let root = process.pid().ok().flatten();
+        if let Some(target) =
+            root.and_then(crate::process_identity::ProcessIdentity::observe_killable)
+        {
+            crate::process_tree::kill_verified_tree(target);
+        }
+    }
     let _ = process.close_impl();
 }
 
