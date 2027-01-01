@@ -84,6 +84,7 @@ fn sudo_and_desktop_are_advertised_only_on_a_terminal() {
     if !crate::platform::host::WINDOWS {
         expected.push("sudo");
     }
+    expected.push("peer");
     if super::desktop::advertised() {
         expected.push("desktop");
     }

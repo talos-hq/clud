@@ -16,6 +16,7 @@ pub(crate) mod leader;
 mod mirror;
 mod open_url;
 mod paste;
+mod peer;
 mod peer_cache;
 pub mod proxy;
 mod proxy_config;
@@ -434,6 +435,7 @@ impl Link {
         let resized = state.local_resize();
         let mut active = false;
         let desktop = state.desktop.poll(&state.console);
+        state.peer.poll(!state.is_asking(), &state.console);
         for event in local
             .into_iter()
             .chain(state.sudo.poll(&state.console))
@@ -658,6 +660,8 @@ struct State {
     desktop: desktop::Desktop,
     /// The last `desktop_state` the server did not get, sent when it resumes.
     desktop_held: Option<Value>,
+    /// The sealed link to another session, with its own consent.
+    peer: peer::Peer,
     terminal: terminal::Terminal,
     /// Whose terminal sets the PTY's size (`size.rs`).
     size: size::SessionSize,
@@ -703,6 +707,7 @@ impl State {
             sudo_held: None,
             desktop: desktop::Desktop::new(),
             desktop_held: None,
+            peer: peer::Peer::new(),
             terminal: terminal::Terminal::default(),
             size: size::SessionSize::default(),
             proxy: None,
@@ -754,6 +759,9 @@ impl State {
         if self.desktop.wants_line() {
             return self.desktop.on_line(&line, &self.console);
         }
+        if self.peer.wants_line() {
+            return self.peer.on_line(&line, &self.console);
+        }
         let id = self.pending.take()?;
         let allow = crate::yes_no::answer(&line, crate::yes_no::Default::No);
         self.console.answered(self.inline);
@@ -771,6 +779,7 @@ impl State {
         if self.inline
             && !self.sudo.wants_line()
             && !self.desktop.wants_line()
+            && !self.peer.wants_line()
             && self.pending.is_none()
         {
             while input.try_recv().is_ok() {}
@@ -821,6 +830,7 @@ impl State {
     }
 
     fn revoke(&mut self) {
+        self.peer.shutdown(&self.console);
         self.desktop.shutdown(&self.console);
         self.sudo.shutdown(&self.console);
         self.sudo_held = None;
@@ -889,8 +899,7 @@ impl State {
     ) -> Result<bool, String> {
         let reply = match event["type"].as_str() {
             Some("desktop_request") => {
-                if !self.desktop.is_active() && (self.pending.is_some() || self.sudo.is_prompting())
-                {
+                if !self.desktop.is_active() && self.is_asking() {
                     None
                 } else {
                     let explicit = event["by"].as_str().or_else(|| event["operator"].as_str());
@@ -912,6 +921,24 @@ impl State {
             send(socket, reply)?;
         }
         Ok(true)
+    }
+
+    /// Whether a question is on screen, so that another one has to wait.
+    fn is_asking(&self) -> bool {
+        self.pending.is_some()
+            || self.sudo.is_prompting()
+            || self.desktop.is_prompting()
+            || self.peer.wants_line()
+    }
+
+    /// What to answer to a `peer_*` event; `None` for any other event.
+    fn peer_event(&mut self, event: &Value) -> Option<Vec<Value>> {
+        let event = peer::Event::parse(event)?;
+        let operator = self.consent_operator(event.by());
+        let replies = self
+            .peer
+            .handle(event, self.granted, &operator, &self.console);
+        Some(replies)
     }
 
     /// Open the shell and hand its session leader, if any, to the sudo flow.
@@ -988,8 +1015,7 @@ impl State {
     ) -> Result<bool, String> {
         let reply = match event["type"].as_str() {
             Some("sudo_request") => {
-                if !self.sudo.is_active() && (self.pending.is_some() || self.desktop.is_prompting())
-                {
+                if !self.sudo.is_active() && self.is_asking() {
                     None
                 } else {
                     let explicit = event["by"].as_str().or_else(|| event["operator"].as_str());
@@ -1173,6 +1199,9 @@ impl State {
         self.announce_size(socket)?;
         self.sync_sudo(&record["sudo"], socket)?;
         self.sync_desktop(&record["desktop"], socket)?;
+        if let Some(event) = self.peer.on_resume(&record["peer"], &self.console) {
+            send(socket, event)?;
+        }
         self.flush_outage(socket)?;
         if self.console.clear_banner(resume::RESUMED_NOTICE) {
             self.start_repaint();
@@ -1363,15 +1392,16 @@ impl State {
         {
             return Ok(false);
         }
+        if let Some(replies) = self.peer_event(event) {
+            for reply in replies {
+                send(socket, reply)?;
+            }
+            return Ok(false);
+        }
         match event["type"].as_str().unwrap_or("") {
             "hello" => return self.handle_hello(event, socket),
             "state" => return Ok(self.handle_state_event(event)),
-            "control_request"
-                if self.connected
-                    && self.pending.is_none()
-                    && !self.sudo.is_prompting()
-                    && !self.desktop.is_prompting() =>
-            {
+            "control_request" if self.connected && !self.is_asking() => {
                 if let Some(id) = event["request_id"].as_str() {
                     let by = event["by"].as_str().or_else(|| event["operator"].as_str());
                     self.ask(id, by);
@@ -1447,6 +1477,10 @@ fn caps(inline: bool) -> Value {
     let mut caps = vec!["pty", "resume"];
     if sudo::advertised(inline) {
         caps.push("sudo");
+    }
+    // Its consent question must be answered on a terminal too.
+    if inline {
+        caps.push("peer");
     }
     // The answer to the consent question must be typed here.
     if inline && desktop::advertised() {
