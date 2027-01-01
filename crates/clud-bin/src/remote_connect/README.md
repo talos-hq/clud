@@ -29,7 +29,9 @@ consent boundary, protocol and executable integration check.
 - `http_stream.rs`: HTTPS chunked streaming fallback (`GET /api/remote/stream`
   SSE downlink + `POST /api/remote/send` batched keep-alive uplink) behind
   `transport::Socket` when WebSocket upgrades are blocked, preserving full E2E
-  encryption and strict ChaCha20-Poly1305 counter ordering.
+  encryption and strict ChaCha20-Poly1305 counter ordering. Only the blank line
+  that ends an SSE event releases it, so a cut connection never delivers a
+  fragment (`http_stream_tests.rs`).
 - `tls.rs`: TLS for the non-blocking session socket (`TlsStream`: unbounded
   send buffer, reads not held back by a full uplink) and the plain/TLS
   `Stream` the socket runs on.
