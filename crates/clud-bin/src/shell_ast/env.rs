@@ -133,6 +133,11 @@ impl Env {
                 .is_some_and(|var| var.settled)
     }
 
+    /// Whether `IFS` is set, so unquoted values may split anywhere.
+    pub(super) fn redefines_word_splitting(&self) -> bool {
+        self.vars.contains_key(&self.key("IFS"))
+    }
+
     pub(super) fn unsettle(&mut self, name: &str) {
         let key = self.key(name);
         if let Some(var) = self.vars.get_mut(&key) {

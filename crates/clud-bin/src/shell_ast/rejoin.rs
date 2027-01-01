@@ -79,7 +79,7 @@ fn descendants(node: Node<'_>) -> Vec<Node<'_>> {
 
 /// Whether an unquoted value reaches the command as the one word it is.
 fn stays_one_word(value: &Value, env: &Env) -> bool {
-    env.get("IFS").is_none()
+    !env.redefines_word_splitting()
         && value.as_literal().is_some_and(|text| {
             !text.contains(|ch: char| ch.is_whitespace() || "*?[\\".contains(ch))
         })
@@ -94,7 +94,7 @@ pub(super) fn unsettle_after(words: &[Value], env: &mut Env) {
     };
     // `.` has no file stem, so the spelled word is compared as well.
     let name = paths::program_name(program);
-    let is = |names: &[&str]| names.contains(&program) || names.contains(&name.as_str());
+    let is = |names: &[&str]| names.iter().any(|item| *item == program || *item == name);
     let printf_assigns = name == "printf"
         && words
             .get(1)
