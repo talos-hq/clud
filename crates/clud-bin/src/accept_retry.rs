@@ -77,15 +77,14 @@ pub(crate) mod low_fd {
     use std::fs::File;
     use std::time::Duration;
 
+    use crate::env::EnvKey;
     use crate::platform::host;
     use crate::subprocess::ManagedSubprocess;
-
-    const CHILD: &str = "CLUD_LOW_FD_TEST_CHILD";
 
     /// `true` inside the limited child. In the parent, run that child, assert
     /// it passed, and return `false`. Windows has no such limit: skipped.
     pub(crate) fn in_low_fd_child(module: &str, test: &str) -> bool {
-        if std::env::var_os(CHILD).is_some() {
+        if EnvKey::CludLowFdTestChild.is_set() {
             return true;
         }
         if host::WINDOWS {
@@ -105,8 +104,8 @@ pub(crate) mod low_fd {
         ]
         .map(str::to_string)
         .to_vec();
-        let mut env = std::env::vars().collect::<Vec<_>>();
-        env.push((CHILD.to_string(), "1".to_string()));
+        let mut env = crate::env::snapshot_vars().collect::<Vec<_>>();
+        env.push((EnvKey::CludLowFdTestChild.name().to_string(), "1".to_string()));
         let child = ManagedSubprocess::start(argv, None, env, true, None).expect("limited child");
         let mut output = Vec::new();
         loop {
