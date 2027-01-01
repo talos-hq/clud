@@ -503,7 +503,7 @@ def _execute_steps(
         return True
 
     for step in steps:
-        if step.name == "push" and precheck_failed():
+        if step.argv[:2] == ("git", "push") and precheck_failed():
             return 1
         if dry_run:
             print(f"./push: would run {step.name}: {shlex.join(step.argv)}")

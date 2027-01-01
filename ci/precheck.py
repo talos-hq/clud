@@ -36,12 +36,16 @@ _SUMMARY = re.compile(r"^ci-lint precheck: (\d+) violation\(s\).*$", re.MULTILIN
 _FINDING = re.compile(r"^\[[A-Z]+-[0-9A-Za-z]+\] VIOLATION ")
 
 
-def linter_pin(root: Path = ROOT) -> str:
-    data = tomllib.loads((root / "ci.toml").read_text(encoding="utf-8"))
+def parse_linter_pin(ci_toml: str) -> str:
+    data = tomllib.loads(ci_toml)
     pin = str(data.get("linter", ""))
     if not re.fullmatch(r"[\w.-]+/ci\.yml@[0-9a-f]{40}", pin):
         raise RuntimeError(f"ci.toml linter pin must be owner/ci.yml@<sha>, got {pin!r}")
     return pin
+
+
+def linter_pin(root: Path = ROOT) -> str:
+    return parse_linter_pin((root / "ci.toml").read_text(encoding="utf-8"))
 
 
 def command(pin: str) -> list[str]:

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import re
+import shlex
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 
 from ci import precheck, push
+from clud import _env
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -73,12 +76,12 @@ def test_push_runs_it_beside_the_lint_and_stops_before_publishing(
         assert lint_started.wait(timeout=60)
         return precheck_rc
 
-    def run(argv: list[str]) -> int:
-        ran.append(" ".join(argv[:3]))
+    def run(argv: Sequence[str]) -> int:
+        ran.append(shlex.join(argv))
         lint_started.set()
         return 0
 
-    env = {"CLUD_PIPELINE_GUARD_CHECKED": "1", "SOLDR_PUSH_LOCAL": "1"}
+    env = _env.child_env({"CLUD_PIPELINE_GUARD_CHECKED": "1", "SOLDR_PUSH_LOCAL": "1"})
     assert push.main(["--no-pr"], run=run, env=env, precheck=check) == expected
     assert any("ci.attest" in step for step in ran)
-    assert any(step.startswith("git push") for step in ran) is (expected == 0)
+    assert any(step.startswith("git push ") for step in ran) is (expected == 0)
