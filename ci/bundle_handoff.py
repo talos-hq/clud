@@ -83,7 +83,7 @@ def _detached_upload(env: Mapping[str, str], log: Path, rc_file: Path) -> None:
         os.dup2(output, 2)
         try:
             rc = upload(env)
-        except BaseException:
+        except Exception:
             traceback.print_exc()
         sys.stdout.flush()
         sys.stderr.flush()

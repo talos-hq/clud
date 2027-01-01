@@ -787,13 +787,16 @@ def test_clud_workflows_wire_forge_artifact_oidc_and_fail_open_fallback() -> Non
     argv = bundle_handoff.transfer_argv(
         {"GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1", "TARGET": "linux-x64"}, ["b.tar"]
     )
-    command = " ".join(argv[1:]).replace("\\", "/")
-    assert command.startswith(".github/scripts/forge_artifact_transfer.py handoff --oidc ")
-    assert "--cache-url https://artifacts.forge-ci.com" in command
-    assert "--key clud/7/1/bundle-linux-x64.tar" in command
-    assert "--compress auto" in command
-    assert "--ttl-secs 21600" in command
-    assert "--fallback-direct" in command
+    script, action, *options = argv[1:]
+    assert Path(script).as_posix() == ".github/scripts/forge_artifact_transfer.py"
+    assert action == "handoff"
+    assert "--oidc" in options
+    assert "--fallback-direct" in options
+    values = {flag: options[options.index(flag) + 1] for flag in options[:-1]}
+    assert values["--cache-url"] == "https://artifacts.forge-ci.com"
+    assert values["--key"] == "clud/7/1/bundle-linux-x64.tar"
+    assert values["--compress"] == "auto"
+    assert values["--ttl-secs"] == "21600"
     assert "steps.forge-bundle-upload.outputs.uploaded != 'true'" in upload_section
     assert "uses: actions/upload-artifact@" in upload_section
 
