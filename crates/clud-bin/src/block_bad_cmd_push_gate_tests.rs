@@ -218,7 +218,11 @@ fn repositories_without_an_attesting_push_are_not_touched() {
     if no_execute_bit() {
         return;
     }
-    for script in [None, Some("#!/bin/sh\nrsync -a . host:/srv\n"), Some("prooft")] {
+    for script in [
+        None,
+        Some("#!/bin/sh\nrsync -a . host:/srv\n"),
+        Some("prooft"),
+    ] {
         let (_tmp, root) = repo(script);
         assert_eq!(run("git push", &root), Decision::Allow, "{script:?}");
     }

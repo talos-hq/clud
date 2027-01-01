@@ -71,9 +71,21 @@ pub(super) fn replacement(args: &[String], checkout: &Checkout) -> Option<Vec<St
     let mut replace_head = None;
     for arg in args {
         match arg.as_str() {
-            "-u" | "--set-upstream" | "-f" | "--force" | "--force-with-lease"
-            | "--force-if-includes" | "--no-verify" | "-q" | "--quiet" | "-v" | "--verbose"
-            | "--progress" | "--no-progress" | "--porcelain" | "--atomic" => {}
+            "-u"
+            | "--set-upstream"
+            | "-f"
+            | "--force"
+            | "--force-with-lease"
+            | "--force-if-includes"
+            | "--no-verify"
+            | "-q"
+            | "--quiet"
+            | "-v"
+            | "--verbose"
+            | "--progress"
+            | "--no-progress"
+            | "--porcelain"
+            | "--atomic" => {}
             other => {
                 if let Some(lease) = other.strip_prefix("--force-with-lease=") {
                     match lease.split_once(':') {
