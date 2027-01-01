@@ -82,6 +82,7 @@ only. A live model reply was not tested.
 
 ## Licence
 
-clud downloads the Crush binary from GitHub and does not redistribute it. The licence
-of the pinned release was not checked for this note. Check the licence file in the
-archive before redistributing Crush itself.
+Crush 1.2.1 is licensed under FSL-1.1-MIT, a source-available licence that restricts
+competing commercial use. clud downloads the binary from Charm's GitHub release and does
+not redistribute it. The licence file is unpacked beside the binary. Check it again when
+bumping the pin.
