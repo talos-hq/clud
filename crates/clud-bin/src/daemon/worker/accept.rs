@@ -3,24 +3,42 @@
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Hand attach connections to `serve` until `should_stop` says so.
+use crate::accept_retry::AcceptFailures;
+
+/// Hand attach connections to `serve` until `should_stop` says so. Returns
+/// `true` if the listener was given up as lost.
 pub(super) fn accept_until(
     listener: &TcpListener,
     mut should_stop: impl FnMut() -> bool,
     mut serve: impl FnMut(TcpStream),
-) {
+) -> bool {
+    let mut failures = AcceptFailures::default();
     loop {
         if should_stop() {
-            break;
+            return false;
         }
         match listener.accept() {
-            Ok((stream, _)) => serve(stream),
+            Ok((stream, _)) => {
+                failures.succeeded();
+                serve(stream);
+            }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                failures.succeeded();
                 thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => break,
+            Err(err) => {
+                let failure = failures.failed(Instant::now());
+                if failure.first {
+                    eprintln!("[clud] worker accept failed, retrying: {err}");
+                }
+                if failure.expired {
+                    eprintln!("[clud] worker listener lost: {err}");
+                    return true;
+                }
+                thread::sleep(failure.delay);
+            }
         }
     }
 }

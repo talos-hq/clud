@@ -21,6 +21,8 @@ use crate::secret_redaction::stream::{lock_session, SharedSession};
 use crate::serve_transport::SocketRegistry;
 use crate::sync::{self, Deadline, JoinError, Mutex, MutexGuard, WaitError};
 
+use crate::accept_retry::AcceptFailures;
+
 mod cache_notices;
 mod context_control;
 mod diagnostics;
@@ -1024,6 +1026,7 @@ fn serve(
         .max_concurrency
         .max(1)
         .saturating_add(CONTROL_AND_QUEUE_CONNECTION_HEADROOM);
+    let mut accept_failures = AcceptFailures::default();
     while !shutdown.load(Ordering::Acquire) {
         workers.retain(|worker| !worker.is_finished());
         if active.load(Ordering::Acquire) >= connection_limit {
@@ -1039,6 +1042,7 @@ fn serve(
         }
         match listener.accept() {
             Ok((stream, _peer)) => {
+                accept_failures.succeeded();
                 // The listener is non-blocking so the accept loop can poll for
                 // shutdown. On Windows an accepted socket inherits that mode,
                 // and a non-blocking socket ignores SO_RCVTIMEO: every read
@@ -1094,11 +1098,18 @@ fn serve(
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 active.fetch_sub(1, Ordering::AcqRel);
+                accept_failures.succeeded();
                 thread::sleep(ACCEPT_POLL);
             }
-            Err(_) => {
+            // Never give up: nothing would restart this listener, and
+            // ending the process would take the user's session with it.
+            Err(error) => {
                 active.fetch_sub(1, Ordering::AcqRel);
-                break;
+                let failure = accept_failures.failed(std::time::Instant::now());
+                if failure.first {
+                    record_accept_failure(log.as_ref(), &error);
+                }
+                thread::sleep(failure.delay);
             }
         }
     }
@@ -1112,6 +1123,18 @@ fn serve(
         }
     }
     Ok(())
+}
+
+fn record_accept_failure(log: Option<&SharedBridgeLog>, error: &io::Error) {
+    if let Some(log) = log {
+        with_log(log, |log| {
+            log.record(serde_json::json!({
+                "ts_ms": unix_ms(),
+                "event": "accept_failed",
+                "error": error.to_string(),
+            }))
+        });
+    }
 }
 
 struct UpstreamAdmissionState {

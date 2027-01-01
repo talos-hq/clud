@@ -231,7 +231,7 @@ pub(super) fn run_worker(
         });
     }
 
-    accept_until(
+    let listener_lost = accept_until(
         &listener,
         || {
             should_stop_accepting(
@@ -264,7 +264,12 @@ pub(super) fn run_worker(
     report_worker_state(shared.close_transcript());
     let _ = persist_snapshot(state_dir, session_id, &shared);
     let _ = fs::remove_file(spec_path(state_dir, session_id));
-    0
+    // 71 (EX_OSERR): the session ended because nobody could attach to it.
+    if listener_lost {
+        71
+    } else {
+        0
+    }
 }
 
 type StartedWorkerSession = (

@@ -1,4 +1,75 @@
 //! What a long-running `accept()` loop does with an error.
+//!
+//! An error such as `EMFILE` clears once descriptors are free again, so a loop
+//! must not end on it: retry with a bounded delay, say so once per run of
+//! failures, and let the caller know when the run has lasted too long.
+
+use std::time::{Duration, Instant};
+
+const FIRST_DELAY: Duration = Duration::from_millis(10);
+const MAX_DELAY: Duration = Duration::from_secs(1);
+const GIVE_UP_AFTER: Duration = Duration::from_secs(60);
+
+/// One listener's current run of failed `accept()` calls.
+#[derive(Default)]
+pub(crate) struct AcceptFailures {
+    since: Option<Instant>,
+    delay: Duration,
+}
+
+/// What to do after one failure.
+pub(crate) struct Failure {
+    /// How long to wait before the next attempt.
+    pub(crate) delay: Duration,
+    /// This is the first failure of a run: the one to log.
+    pub(crate) first: bool,
+    /// The run has lasted 60 seconds: the listener counts as lost.
+    pub(crate) expired: bool,
+}
+
+impl AcceptFailures {
+    /// `accept()` worked again (a connection, or nothing waiting).
+    pub(crate) fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn failed(&mut self, now: Instant) -> Failure {
+        let first = self.since.is_none();
+        let since = *self.since.get_or_insert(now);
+        self.delay = if first {
+            FIRST_DELAY
+        } else {
+            (self.delay * 2).min(MAX_DELAY)
+        };
+        Failure {
+            delay: self.delay,
+            first,
+            expired: now.duration_since(since) >= GIVE_UP_AFTER,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_of_failures_backs_off_expires_and_resets() {
+        let start = Instant::now();
+        let mut failures = AcceptFailures::default();
+        let first = failures.failed(start);
+        assert!(first.first && !first.expired);
+        assert_eq!(first.delay, FIRST_DELAY);
+        for _ in 0..10 {
+            failures.failed(start);
+        }
+        let last = failures.failed(start + GIVE_UP_AFTER);
+        assert!(!last.first && last.expired);
+        assert_eq!(last.delay, MAX_DELAY);
+        failures.succeeded();
+        assert!(failures.failed(start + GIVE_UP_AFTER).first);
+    }
+}
 
 /// Test support: rerun one test alone under a low open-file limit.
 #[cfg(test)]
