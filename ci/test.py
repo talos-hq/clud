@@ -186,7 +186,10 @@ HOST_TIER_FLAG = "--host"
 TIER_ENV_VAR = "CLUD_TEST_TIER"
 # A library test that needs a built binary is named `tier1_*` (#2356).
 RUST_TIER1_PREFIX = "tier1_"
-# #2356: Tier 0 builds no workspace binary. Every binary variable points here,
+# #3714: the source ratchets Tier 0 borrows from the `integration` harness. They
+# only read source files; the other categories spawn a built clud (Tier 1).
+GUARDS_FILTER = "guards::"
+# #2356: Tier 0 runs no workspace binary. Every binary variable points here,
 # so a test that runs one without the `daemon` marker fails loudly instead of
 # reaching the host's installed clud or its daemon.
 TIER0_ABSENT_BINARY = "tier0-builds-no-binary--mark-the-test-daemon"
@@ -209,20 +212,31 @@ def host_tier_env(env: dict[str, str]) -> EnvDict:
     return tier0
 
 
-def run_host_tier(env: dict[str, str], pytest_args: list[str]) -> int:
-    """Tier 0 (#2356): Rust library tests and pytest, no binary and no daemon.
+def _run_cargo_tests(args: list[str], env: dict[str, str]) -> int:
+    # `--workspace` in every step keeps one feature unification, so a later
+    # step does not rebuild the dependencies for a second feature set.
+    return run(_cargo(["test", "--workspace", *args], env=env), env=env)
 
-    Integration-target crates and `daemon`-marked Python tests spawn a built
-    clud; they are Tier 1 and run under `bash test` or bosn.
+
+def run_host_tier(env: dict[str, str], pytest_args: list[str]) -> int:
+    """Tier 0 (#2356): library tests, source guards and pytest.
+
+    It runs no workspace binary and starts no daemon. Cargo links the `clud`
+    package's binaries into `target/` as a side effect of selecting the
+    `integration` target for its guards (#3714); nothing here executes them.
+    The other integration categories and `daemon`-marked Python tests do spawn
+    a built clud; they are Tier 1 and run under `bash test` or bosn.
     """
-    cargo_test = _cargo(["test", "--workspace", "--lib"], env=env)
-    cargo_test += ["--", "--skip", RUST_TIER1_PREFIX]
+    library_tests = ["--lib", "--", "--skip", RUST_TIER1_PREFIX]
     if host_platform.is_windows():
-        cargo_test += ["--test-threads=1"]
+        library_tests += ["--test-threads=1"]
     tracked_before = tracked_files.snapshot(ROOT)
-    if run(cargo_test, env=env) != 0:
+    if _run_cargo_tests(library_tests, env) != 0:
         return 1
     if _tracked_files_changed(tracked_before, during="the Rust library tests"):
+        return 1
+    guards = ["--test", "integration", "--", GUARDS_FILTER]
+    if _run_cargo_tests(guards, host_tier_env(env)) != 0:
         return 1
     return 0 if _pytest_ok(run_host_python(env, pytest_args)) else 1
 
