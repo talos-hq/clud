@@ -656,7 +656,6 @@ def compute_ci_ok_gate_plan(
     elif plan.get("run_build_linux_x64") is not False or plan.get("skip_lint") is not True:
         required.extend(
             [
-                "pool-builds",
                 "pre-lint-gate",
                 "pre-build-gate",
                 "build-linux-x64",
@@ -753,9 +752,25 @@ def _cmd_plan(out_path: str | None) -> int:
     return 0
 
 
+def _with_selected_runners(stage: CiGateStage, needs: NeedsMap, raw: str) -> NeedsMap:
+    """Present the runner selector steps of a gate job as its selector `need`.
+
+    The selectors run as steps of the gate job itself, so a failed selector
+    fails that job and every lane behind it.
+    """
+    selector = {CiGateStage.PRE_LINT: "lint-pool", CiGateStage.PRE_BUILD: "pool-builds"}.get(stage)
+    if selector is None:
+        return needs
+    if not raw.strip():
+        raise ValueError(f"SELECTED_RUNNERS_JSON is required for the {stage} gate")
+    entry = {"result": "success", "outputs": parse_needs_json(raw)}
+    return PlanObject({**needs, selector: entry})
+
+
 def _cmd_gate(stage_raw: str, out_path: str | None) -> int:
     stage = parse_gate_stage(stage_raw)
     needs = parse_needs_json(os.environ.get("NEEDS_JSON", "{}"))
+    needs = _with_selected_runners(stage, needs, os.environ.get("SELECTED_RUNNERS_JSON", ""))
     if stage is CiGateStage.PRE_LINT:
         res = evaluate_pre_lint_gate(needs)
         encoded = write_typed_plan(res, out_path)

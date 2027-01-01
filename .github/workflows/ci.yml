@@ -505,20 +505,26 @@ jobs:
         run: '"$VENV_PY" -m ci_lint cache preprune --repo . --lockfile-changed --max-deletes 50'
 
   # ------------------------------------------------------------------ lint --
-  lint-pool:
-    name: Select Lint runner
-    needs: static
-    if: ${{ fromJSON(needs.static.outputs.plan).run_lint_pool }}
+  # ci-plan: ci/ci_plan.py::PreLintGatePlan
+  pre-lint-gate:
+    name: Gate Lint lane
+    needs: [static, cache-maint]
+    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_build_linux_x64 }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
-    timeout-minutes: 2
+    # Fits the checkout and every reservation (pool-select bounds each one).
+    timeout-minutes: 4
     permissions:
+      contents: read
       id-token: write
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
     outputs:
-      runner-labels: ${{ steps.select.outputs.runs-on || '"ubuntu-24.04"' }}
+      plan: ${{ steps.gate.outputs.plan }}
+      runner-labels: ${{ steps.gate.outputs.runner_labels }}
     steps:
       - name: Route Lint runner via Signal
         id: route
-        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_lint_pool }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -529,27 +535,13 @@ jobs:
           fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Apply merge-queue priority for Lint
         id: select
-        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_lint_pool }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           source: merge-queue
           labels: ${{ vars.FORGE_POOL_LABELS }}
           onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
           fallback: ${{ steps.route.outputs.runs-on || vars.FORGE_POOL_LABELS }}
-
-  # ci-plan: ci/ci_plan.py::PreLintGatePlan
-  pre-lint-gate:
-    name: Gate Lint lane
-    needs: [static, cache-maint, lint-pool]
-    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_build_linux_x64 }}
-    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
-    timeout-minutes: 2
-    env:
-      PYTHONDONTWRITEBYTECODE: "1"
-    outputs:
-      plan: ${{ steps.gate.outputs.plan }}
-      runner-labels: ${{ steps.gate.outputs.runner_labels }}
-    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           filter: blob:none
@@ -559,6 +551,8 @@ jobs:
         id: gate
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          SELECTED_RUNNERS_JSON: >-
+            {"runner-labels": ${{ toJSON(steps.select.outputs.runs-on) }}}
         run: |
           py=$(command -v python || command -v python3)  # python-name-lint: allow
           "$py" -m ci.ci_plan gate --stage pre-lint
@@ -658,28 +652,26 @@ jobs:
           uv run --no-project --python 3.13 python -m ci.forge_env release --runner-temp "${{ runner.temp }}" || true
 
   # ----------------------------------------------------------------- core ---
-  pool-builds:
-    name: Select Build runners
-    needs: static
-    if: ${{ fromJSON(needs.static.outputs.plan).run_build_linux_x64 }}
+  # ci-plan: ci/ci_plan.py::PoolBuildsPlan
+  pre-build-gate:
+    name: Gate Build and Dylint lanes
+    needs: [static, cache-maint]
+    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_pre_build_gate }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
-    timeout-minutes: 2
+    # Fits the checkout and every reservation (pool-select bounds each one).
+    timeout-minutes: 4
     permissions:
+      contents: read
       id-token: write
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
     outputs:
-      dylint_crates: ${{ steps.dylint-crates.outputs.runs-on || '"ubuntu-24.04"' }}
-      linux_x64: ${{ steps.linux-x64.outputs.runs-on || '"ubuntu-24.04"' }}
-      windows_x64: ${{ steps.windows-x64.outputs.runs-on || '"ubuntu-24.04"' }}
-      macos_arm: ${{ steps.macos-arm.outputs.runs-on || '"ubuntu-24.04"' }}
-      linux_arm: ${{ steps.linux-arm.outputs.runs-on || '"ubuntu-24.04"' }}
-      windows_arm: ${{ steps.windows-arm.outputs.runs-on || '"ubuntu-24.04"' }}
-      macos_x64: ${{ steps.macos-x64.outputs.runs-on || '"ubuntu-24.04"' }}
-      macos_darling: ${{ steps.macos-darling.outputs.runs-on || '"ubuntu-24.04"' }}
-      macos_kvm: ${{ steps.macos-kvm.outputs.runs-on || '"ubuntu-24.04"' }}
+      plan: ${{ steps.gate.outputs.plan }}
+      dylint_crates_runner: ${{ steps.gate.outputs.dylint_crates_runner }}
     steps:
       - name: Select dylint-crates runner
         id: dylint-crates
-        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_dylint_crates }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_build_linux_x64 && fromJSON(needs.static.outputs.plan).run_dylint_crates }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -690,7 +682,7 @@ jobs:
           fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Route linux-x64 builder
         id: linux-x64-route
-        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_build_linux_x64 }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -701,7 +693,7 @@ jobs:
           fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Apply merge-queue priority for linux-x64 builder
         id: linux-x64
-        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_build_linux_x64 }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           source: merge-queue
@@ -710,7 +702,7 @@ jobs:
           fallback: ${{ steps.linux-x64-route.outputs.runs-on || vars.FORGE_POOL_LABELS }}
       - name: Select windows-x64 builder
         id: windows-x64
-        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_windows_x64 }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_build_linux_x64 && fromJSON(needs.static.outputs.plan).run_windows_x64 }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -721,7 +713,7 @@ jobs:
           fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Select macos-arm builder
         id: macos-arm
-        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_macos_arm_build }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_build_linux_x64 && fromJSON(needs.static.outputs.plan).run_macos_arm_build }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -732,7 +724,7 @@ jobs:
           fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Select linux-arm builder
         id: linux-arm
-        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_linux_arm }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_build_linux_x64 && fromJSON(needs.static.outputs.plan).run_linux_arm }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -743,7 +735,7 @@ jobs:
           fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Select windows-arm builder
         id: windows-arm
-        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_windows_arm }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_build_linux_x64 && fromJSON(needs.static.outputs.plan).run_windows_arm }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -754,7 +746,7 @@ jobs:
           fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Select macos-x64 builder
         id: macos-x64
-        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_macos_x64 }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_build_linux_x64 && fromJSON(needs.static.outputs.plan).run_macos_x64 }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
@@ -765,7 +757,7 @@ jobs:
           fallback: ${{ vars.FORGE_POOL_LABELS }}
       - name: Select macos-x64 Tier 1 Darling runner
         id: macos-darling
-        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_macos_x64 }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_build_linux_x64 && fromJSON(needs.static.outputs.plan).run_macos_x64 }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: '["forge-darling"]'
@@ -774,27 +766,13 @@ jobs:
           fallback: ubuntu-24.04
       - name: Select macos-x64 Tier 2 KVM runner
         id: macos-kvm
-        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_macos_x64 }}
+        if: ${{ fromJSON(needs.static.outputs.plan).pool_eligible && fromJSON(needs.static.outputs.plan).run_build_linux_x64 && fromJSON(needs.static.outputs.plan).run_macos_x64 }}
         uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: '["forge-kvm"]'
           onboarded-labels: ${{ vars.FORGE_KVM_LABELS }}
           lease-job: test-macos-x64-kvm
           fallback: ubuntu-24.04
-
-  # ci-plan: ci/ci_plan.py::PoolBuildsPlan
-  pre-build-gate:
-    name: Gate Build and Dylint lanes
-    needs: [static, cache-maint, pool-builds]
-    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_pre_build_gate }}
-    runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
-    timeout-minutes: 2
-    env:
-      PYTHONDONTWRITEBYTECODE: "1"
-    outputs:
-      plan: ${{ steps.gate.outputs.plan }}
-      dylint_crates_runner: ${{ steps.gate.outputs.dylint_crates_runner }}
-    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           filter: blob:none
@@ -804,6 +782,16 @@ jobs:
         id: gate
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          SELECTED_RUNNERS_JSON: >-
+            {"dylint_crates": ${{ toJSON(steps.dylint-crates.outputs.runs-on) }},
+             "linux_x64": ${{ toJSON(steps.linux-x64.outputs.runs-on) }},
+             "windows_x64": ${{ toJSON(steps.windows-x64.outputs.runs-on) }},
+             "macos_arm": ${{ toJSON(steps.macos-arm.outputs.runs-on) }},
+             "linux_arm": ${{ toJSON(steps.linux-arm.outputs.runs-on) }},
+             "windows_arm": ${{ toJSON(steps.windows-arm.outputs.runs-on) }},
+             "macos_x64": ${{ toJSON(steps.macos-x64.outputs.runs-on) }},
+             "macos_darling": ${{ toJSON(steps.macos-darling.outputs.runs-on) }},
+             "macos_kvm": ${{ toJSON(steps.macos-kvm.outputs.runs-on) }}}
           FORGE_POOL_LABELS: ${{ vars.FORGE_POOL_LABELS }}
         run: |
           py=$(command -v python || command -v python3)  # python-name-lint: allow
@@ -1044,7 +1032,7 @@ jobs:
   post-macos-arm-gate:
     name: Gate hosted macOS ARM test lane
     needs: [static, build-macos-arm]
-    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_build_linux_x64 }}
+    if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_macos_arm_build }}
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-24.04' }}
     timeout-minutes: 2
     env:
@@ -1242,7 +1230,6 @@ jobs:
       - queue-rust
       - queue-python
       - queue-policy
-      - pool-builds
       - pre-lint-gate
       - lint
       - pre-build-gate
@@ -1509,7 +1496,7 @@ jobs:
 
   queue-cache-janitor:
     name: End-of-queue cache janitor
-    needs: [cancel-superseded, static, queue-rust, queue-python, queue-policy, cache-maint, lint-pool, pre-lint-gate, lint, pool-builds, pre-build-gate, dylint-crates, build-linux-x64, post-linux-build-gate, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, post-macos-arm-gate, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, auto-tag, release-drift-alarm, nightly-report]
+    needs: [cancel-superseded, static, queue-rust, queue-python, queue-policy, cache-maint, pre-lint-gate, lint, pre-build-gate, dylint-crates, build-linux-x64, post-linux-build-gate, test-linux-x64-unit, test-linux-x64-integration, test-linux-x64-harness, build-windows-x64, test-windows-x64, build-macos-arm, post-macos-arm-gate, test-macos-arm, build-linux-arm, test-linux-arm, build-windows-arm, test-windows-arm, build-macos-x64, test-macos-x64, ci-ok, auto-tag, release-drift-alarm, nightly-report]
     if: ${{ always() && !cancelled() && needs.static.result == 'success' && fromJSON(needs.static.outputs.plan).run_queue_cache_janitor }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

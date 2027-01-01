@@ -93,9 +93,12 @@ def test_lint_job_skips_only_when_attested_and_otherwise_runs(
 
 
 def test_lint_pool_skips_when_attested_and_runs_when_unattested() -> None:
-    lint_pool = _load_jobs("ci.yml")["lint-pool"]
-    assert lint_pool.needs == "static"
-    assert lint_pool.condition == "${{ fromJSON(needs.static.outputs.plan).run_lint_pool }}"
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    steps = yaml.safe_load(text)["jobs"]["pre-lint-gate"]["steps"]
+    selectors = [step for step in steps if "actions/pool-select@" in str(step.get("uses", ""))]
+    assert len(selectors) == 2
+    for step in selectors:
+        assert "fromJSON(needs.static.outputs.plan).run_lint_pool" in step["if"]
     assert (
         compute_ci_plan(
             CiPlanInput(

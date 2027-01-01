@@ -11,6 +11,7 @@ import pytest
 from ci import build_target_plan, ci_plan, ci_workflow_spec, run_tests_plan
 from ci.ci_plan import (
     CiMode,
+    CiGateStage,
     CiPlanInput,
     compute_ci_ok_gate_plan,
     compute_ci_ok_plan,
@@ -21,6 +22,7 @@ from ci.ci_plan import (
     evaluate_post_macos_arm_gate,
     evaluate_pre_build_gate,
     evaluate_pre_lint_gate,
+    _with_selected_runners,
 )
 from ci.run_tests_plan import compute_run_tests_plan, compute_timeout_minutes
 from ci.workflow_plan_dsl import serialize_typed_plan
@@ -935,3 +937,20 @@ def test_ordinary_push_never_builds_windows_or_macos() -> None:
     assert {flag: getattr(plan, flag) for flag in _NATIVE_FLAGS} == dict.fromkeys(
         _NATIVE_FLAGS, False
     )
+
+
+def test_gate_reads_the_selectors_that_ran_in_its_own_job() -> None:
+    needs = {"static": {"result": "success"}}
+    merged = _with_selected_runners(CiGateStage.PRE_LINT, needs, '{"runner-labels": "[1]"}')
+    assert merged["lint-pool"] == {"result": "success", "outputs": {"runner-labels": "[1]"}}
+    assert _with_selected_runners(CiGateStage.POST_LINUX_BUILD, needs, "") is needs
+    with pytest.raises(ValueError, match="SELECTED_RUNNERS_JSON"):
+        _with_selected_runners(CiGateStage.PRE_BUILD, needs, "")
+
+
+def test_each_gate_job_selects_its_runners_without_a_selector_job() -> None:
+    text = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "\n  lint-pool:\n" not in text
+    assert "\n  pool-builds:\n" not in text

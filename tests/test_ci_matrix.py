@@ -407,7 +407,7 @@ def test_every_build_waits_for_mode_and_full_is_complete():
         field = f"allow_build_{name.replace('-', '_')}"
         assert f"fromJSON(needs.pre-build-gate.outputs.plan).{field}" in block, name
     pre_build = _job_block(text, "pre-build-gate")
-    assert "needs: [static, cache-maint, pool-builds]" in pre_build
+    assert "needs: [static, cache-maint]" in pre_build
     assert "--plan gate-plan.json" in text
 
 
@@ -1092,9 +1092,9 @@ def test_preprune_is_ordered_before_writers_and_only_deletes_on_main_pushes() ->
 
     jobs = _ci_jobs()
     assert jobs["lint"]["needs"] == "pre-lint-gate"
-    assert jobs["pre-lint-gate"]["needs"] == ["static", "cache-maint", "lint-pool"]
+    assert jobs["pre-lint-gate"]["needs"] == ["static", "cache-maint"]
     assert jobs["build-linux-x64"]["needs"] == "pre-build-gate"
-    assert jobs["pre-build-gate"]["needs"] == ["static", "cache-maint", "pool-builds"]
+    assert jobs["pre-build-gate"]["needs"] == ["static", "cache-maint"]
 
     plan_json = serialize_typed_plan(
         compute_ci_plan(
@@ -1182,9 +1182,9 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
 
     pool_action = "forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8"
 
-    # Forge-ci first (#3006): `lint-pool` leases a Dell and, when Signal declines
+    # Forge-ci first (#3006): `pre-lint-gate` leases a Dell and, when Signal declines
     # (it always does for a pull request), queues on the shared Dell pool.
-    lint_pool = _job_block(text, "lint-pool")
+    lint_pool = _job_block(text, "pre-lint-gate")
     assert pool_action in lint_pool
     assert "onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}" in lint_pool
     assert "source: merge-queue" in lint_pool
@@ -1198,10 +1198,10 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
         in lint
     )
 
-    # #3006/#3181/#3424: `pool-builds` routes all Linux x64 compute jobs plus
+    # #3006/#3181/#3424: `pre-build-gate` routes all Linux x64 compute jobs plus
     # trusted-ref `forge-darling` / `forge-kvm` capability lanes via Signal
     # `pool-select` with `ubuntu-24.04` fail-open fallback.
-    build_pool = _job_block(text, "pool-builds")
+    build_pool = _job_block(text, "pre-build-gate")
     assert pool_action in build_pool
     assert "onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}" in build_pool
     assert "source: merge-queue" in build_pool
@@ -1235,7 +1235,7 @@ def test_self_hosted_linux_x64_routing_stays_guarded() -> None:
             in block
         ), job
 
-    # The one lint job is routed by `lint-pool`, never by `pool-builds`.
+    # The one lint job is routed by `pre-lint-gate`, never by `pre-build-gate`.
     assert "lease-job: lint" not in build_pool
     assert "lease-job: static" not in build_pool
     for job, output_key in (
