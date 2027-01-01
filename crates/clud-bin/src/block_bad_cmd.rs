@@ -8318,6 +8318,9 @@ mod tests {
 
     #[test]
     fn antigravity_scanner_enforces_pre_and_post_tool_use_contracts() {
+        // Another test grants a real override for `find /` while it runs, and the
+        // environment is shared by every test thread.
+        let _guard = OVERRIDE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = kernal_api::platform::fs::TemporaryDirectory::new().unwrap();
         let cwd = dir.path().to_string_lossy().into_owned();
 
