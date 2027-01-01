@@ -250,11 +250,24 @@ def plan(blocks: list[Block], cwd: Path, allowed: set[Path] | None) -> PlannedFi
     return PlannedFiles({path: text for path, text in contents.items() if text is not None})
 
 
-def main(argv: list[str]) -> int:
+@dataclass(frozen=True)
+class PatchArgs:
+    """The command line; `patch` is None when the patch comes from stdin."""
+
+    dry_run: bool
+    patch: Path | None
+
+
+def parse_patch_args(argv: list[str]) -> PatchArgs:
     parser = argparse.ArgumentParser(prog="patch.py", description=(__doc__ or "").split("\n")[0])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("patch", nargs="?", type=Path)
     args = parser.parse_args(argv)
+    return PatchArgs(dry_run=args.dry_run, patch=args.patch)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_patch_args(argv)
     cwd = Path.cwd()
     try:
         text = args.patch.read_text(encoding="utf-8") if args.patch else sys.stdin.read()

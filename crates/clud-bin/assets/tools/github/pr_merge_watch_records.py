@@ -870,8 +870,14 @@ def parse_graphql_repository(reply: GraphqlReplyWire | None) -> RepositoryWire:
     return repository if isinstance(repository, dict) else {}
 
 
-def parse_has_merge_queue(reply: GraphqlReplyWire | None) -> bool:
-    return parse_graphql_repository(reply).get("mergeQueue") is not None
+def parse_has_merge_queue(reply: GraphqlReplyWire | None) -> bool | None:
+    """Whether the probed branch has a merge queue; None if the reply does not say (#3711)."""
+    if not isinstance(reply, dict) or reply.get("errors"):
+        return None
+    repository = parse_graphql_repository(reply)
+    if "mergeQueue" not in repository:
+        return None
+    return repository["mergeQueue"] is not None
 
 
 def parse_enqueue_position(reply: GraphqlReplyWire | None) -> int | None:

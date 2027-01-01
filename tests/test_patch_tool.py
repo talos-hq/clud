@@ -103,3 +103,13 @@ def test_malformed_patches_are_usage_errors() -> None:
         with pytest.raises(patch.PatchError) as err:
             patch.parse(text)
         assert err.value.code == 1
+
+
+def test_parse_patch_args_defaults() -> None:
+    assert patch.parse_patch_args([]) == patch.PatchArgs(dry_run=False, patch=None)
+
+
+def test_parse_patch_args_every_option() -> None:
+    assert patch.parse_patch_args(["--dry-run", "edits.txt"]) == patch.PatchArgs(
+        dry_run=True, patch=Path("edits.txt")
+    )
