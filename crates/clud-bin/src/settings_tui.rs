@@ -32,7 +32,7 @@ fn model_options() -> Vec<ChoiceOption<ModelProvider>> {
         .collect()
 }
 
-const HARNESS_OPTIONS: [ChoiceOption<HarnessSelection>; 6] = [
+const HARNESS_OPTIONS: [ChoiceOption<HarnessSelection>; 7] = [
     ChoiceOption {
         value: HarnessSelection::Default,
         label: "default",
@@ -61,6 +61,11 @@ const HARNESS_OPTIONS: [ChoiceOption<HarnessSelection>; 6] = [
     ChoiceOption {
         value: HarnessSelection::Antigravity,
         label: "antigravity",
+        note: "",
+    },
+    ChoiceOption {
+        value: HarnessSelection::Crush,
+        label: "crush",
         note: "",
     },
 ];
@@ -710,6 +715,8 @@ mod tests {
             harness,
             SettingValue::Harness(HarnessSelection::Antigravity)
         );
+        harness.cycle();
+        assert_eq!(harness, SettingValue::Harness(HarnessSelection::Crush));
         harness.cycle();
         assert_eq!(harness, SettingValue::Harness(HarnessSelection::Default));
     }

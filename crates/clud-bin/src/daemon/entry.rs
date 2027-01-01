@@ -1181,6 +1181,8 @@ fn build_repeat_once_command(args: &Args, plan: &LaunchPlan) -> io::Result<Vec<S
         command.push(plan.effective_harness().executable_name().to_string());
     } else if plan.effective_harness() == crate::backend::Backend::Antigravity {
         command.push("--antigravity".to_string());
+    } else if plan.effective_harness() == crate::backend::Backend::Crush {
+        command.push("--crush".to_string());
     } else {
         match plan.model_provider() {
             crate::backend::ModelProvider::Claude => command.push("--claude".to_string()),

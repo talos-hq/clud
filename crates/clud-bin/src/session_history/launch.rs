@@ -105,7 +105,7 @@ pub fn applies(args: &Args, default_harness: Option<HarnessSelection>) -> bool {
 }
 
 fn inferred_model_provider(args: &Args) -> Option<ModelProvider> {
-    (!args.targets_antigravity())
+    (!args.targets_antigravity() && !args.targets_crush())
         .then(|| {
             args.model
                 .as_deref()

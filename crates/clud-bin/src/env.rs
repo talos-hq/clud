@@ -731,6 +731,7 @@ pub fn is_remote_proxy_scrubbed_key(key: &str) -> bool {
         || upper.starts_with("DEEPSEEK_")
         || upper.starts_with("KIMI_")
         || upper.starts_with("XAI_")
+        || upper.starts_with("CRUSH_")
     {
         return true;
     }

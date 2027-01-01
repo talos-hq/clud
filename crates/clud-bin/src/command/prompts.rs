@@ -139,6 +139,12 @@ pub(super) fn push_prompt(cmd: &mut Vec<String>, backend: Backend, prompt: Strin
         Backend::DeepSeek | Backend::OpenCode | Backend::Antigravity => {
             cmd.push(prompt);
         }
+        // Crush takes the prompt as the single last argument after `--`, so
+        // a prompt that starts with `-` is never read as a flag.
+        Backend::Crush => {
+            cmd.push("--".to_string());
+            cmd.push(prompt);
+        }
     }
 }
 

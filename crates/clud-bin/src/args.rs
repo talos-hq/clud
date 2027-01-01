@@ -130,6 +130,10 @@ pub struct Args {
     #[arg(long, visible_alias = "agy", conflicts_with_all = ["claude", "codex", "deepseek", "kimi", "openrouter", "provider", "unified", "mode"])]
     pub antigravity: bool,
 
+    /// Use Charm's Crush CLI with its own providers (downloaded on first use).
+    #[arg(long = "crush", conflicts_with_all = ["claude", "codex", "deepseek", "kimi", "openrouter", "provider", "unified", "mode", "antigravity", "harness"])]
+    pub crush: bool,
+
     /// Use DeepSeek's Anthropic-compatible API through the Claude harness.
     #[arg(long = "deepseek", conflicts_with_all = ["claude", "codex", "kimi", "openrouter"])]
     pub deepseek: bool,
@@ -703,6 +707,12 @@ impl Args {
     /// (via `--antigravity`, `--agy`, `--harness antigravity`, or `--harness agy`).
     pub fn targets_antigravity(&self) -> bool {
         self.antigravity || self.harness == Some(HarnessSelection::Antigravity)
+    }
+
+    /// True when the CLI explicitly selects Charm's Crush harness (via
+    /// `--crush` or `--harness crush`).
+    pub fn targets_crush(&self) -> bool {
+        self.crush || self.harness == Some(HarnessSelection::Crush)
     }
 
     pub fn routing_mode(&self) -> RoutingMode {
@@ -2793,6 +2803,11 @@ impl Args {
                 .exit()
         }
         let mut args = <Args as Parser>::parse_from(known.clone());
+        // `--crush` is a spelling of `--harness crush`; everything downstream
+        // keys off `args.harness`.
+        if args.crush {
+            args.harness = Some(HarnessSelection::Crush);
+        }
         if let Some(Command::SafeRm { args: command_args }) = &mut args.command {
             // Clap consumes global options even after a trailing subcommand.
             // For this command, every token after its name belongs to its
@@ -3090,6 +3105,7 @@ pub(crate) const SPLITTER_BOOL_FLAGS: &[&str] = &[
     "--codex",
     "--antigravity",
     "--agy",
+    "--crush",
     "--deepseek",
     "--kimi",
     "--openrouter",

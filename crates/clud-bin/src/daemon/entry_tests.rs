@@ -218,6 +218,7 @@ fn backend_prompt_classification_drives_centralized_session_kind() {
 fn transcript_forces_centralized_daemon() {
     let args = Args {
         antigravity: false,
+        crush: false,
         no_land: false,
         no_soul: false,
         unsafe_mode: false,
@@ -857,6 +858,35 @@ fn is_special_command_matches_daemon_and_session_controls_only() {
         assert!(
             !is_special_command(&args),
             "did not expect daemon special command for {argv:?}"
+        );
+    }
+}
+
+/// A Crush repeat is a fresh `clud --crush` process: no provider flag, no
+/// `--harness`, so the repeat cannot be routed to another provider.
+#[test]
+fn repeat_once_command_emits_crush_and_no_provider_flag() {
+    let args = Args::parse_from_raw(vec![
+        "clud".into(),
+        "--crush".into(),
+        "-p".into(),
+        "hi".into(),
+    ]);
+    let plan = crate::command::build_launch_plan(&args, crate::backend::Backend::Crush, "crush");
+    let command = build_repeat_once_command(&args, &plan).unwrap();
+    assert!(command.iter().any(|part| part == "--crush"), "{command:?}");
+    for flag in [
+        "--claude",
+        "--codex",
+        "--deepseek",
+        "--kimi",
+        "--openrouter",
+        "--harness",
+        "--antigravity",
+    ] {
+        assert!(
+            !command.iter().any(|part| part == flag),
+            "{flag} in {command:?}"
         );
     }
 }

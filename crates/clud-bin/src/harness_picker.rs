@@ -405,6 +405,7 @@ pub fn display_name(backend: Backend) -> &'static str {
         Backend::DeepSeek => "DeepSeek Harness",
         Backend::OpenCode => "OpenCode",
         Backend::Antigravity => "Antigravity (agy)",
+        Backend::Crush => "Crush",
     }
 }
 
@@ -556,6 +557,7 @@ mod tests {
                 Backend::DeepSeek,
                 Backend::OpenCode,
                 Backend::Antigravity,
+                Backend::Crush,
             ]
         );
     }

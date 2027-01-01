@@ -1162,7 +1162,12 @@ fn resolve_launch(args: &mut args::Args) -> LaunchResolution {
         deepseek_credential_fallback,
         &env_policy,
     );
-    if launch_target.effective_harness == backend::Backend::Antigravity {
+    if launch_target.effective_harness.owns_providers() {
+        // Crush skips the provider policy below but must still refuse the
+        // options it cannot honour; Antigravity keeps its own validation.
+        if launch_target.effective_harness == backend::Backend::Crush {
+            validate_launch_target(args, launch_target);
+        }
         return LaunchResolution {
             target: launch_target,
             global: global_launch_preferences,
@@ -1260,6 +1265,7 @@ fn pick_installed_harness(
             Some(backend::HarnessSelection::DeepSeek) => Some(backend::Backend::DeepSeek),
             Some(backend::HarnessSelection::OpenCode) => Some(backend::Backend::OpenCode),
             Some(backend::HarnessSelection::Antigravity) => Some(backend::Backend::Antigravity),
+            Some(backend::HarnessSelection::Crush) => Some(backend::Backend::Crush),
             None | Some(backend::HarnessSelection::Default) => None,
         });
     let selected = match harness_picker::selection_flow(&installed, saved) {
@@ -1299,7 +1305,7 @@ fn resolve_env_policy(args: &args::Args) -> clud::metered_policy::EnvPolicy {
         }
     };
     let cli = args.explicit_model_provider().or_else(|| {
-        (!args.targets_antigravity())
+        (!args.targets_antigravity() && !args.targets_crush())
             .then(|| {
                 args.model
                     .as_deref()
@@ -1443,6 +1449,12 @@ fn validate_launch_target(args: &args::Args, launch_target: backend::ResolvedLau
     }
     if launch_target.effective_harness == backend::Backend::OpenCode {
         if let Some(error) = clud::opencode_harness::unsupported_option(args) {
+            eprintln!("[clud] error: {error}");
+            std::process::exit(2);
+        }
+    }
+    if launch_target.effective_harness == backend::Backend::Crush {
+        if let Some(error) = clud::crush_harness::unsupported_option(args) {
             eprintln!("[clud] error: {error}");
             std::process::exit(2);
         }
@@ -1973,8 +1985,9 @@ fn dsh_needs_clud_credential(launch_target: backend::ResolvedLaunchTarget) -> bo
 /// intentionally remain vault-free -- `launch_preflight_target` returns
 /// `None` for every dry run regardless of provider.
 fn preflight_provider_credentials(args: &args::Args, launch_target: backend::ResolvedLaunchTarget) {
-    // Antigravity uses Google's native sign-in, never clud-managed provider vaults.
-    if launch_target.effective_harness == backend::Backend::Antigravity {
+    // Antigravity uses Google's native sign-in and Crush its own provider
+    // config; neither uses clud-managed provider vaults.
+    if launch_target.effective_harness.owns_providers() {
         return;
     }
     // A served OpenCode route uses the server's client token, not a key for
@@ -2077,7 +2090,7 @@ fn prepare_launch_host(
 }
 
 fn admit_provider_bridge(args: &args::Args, launch_target: backend::ResolvedLaunchTarget) {
-    if launch_target.effective_harness == backend::Backend::Antigravity {
+    if launch_target.effective_harness.owns_providers() {
         return;
     }
     // Build only the route metadata needed for credential admission before the

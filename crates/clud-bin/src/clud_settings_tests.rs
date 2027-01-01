@@ -1439,7 +1439,7 @@ fn provider_profile_invalid_harness_lists_all_supported_harnesses() {
     assert!(
         error
             .to_string()
-            .contains("must be default, claude, codex, deepseek, opencode, or antigravity"),
+            .contains("must be default, claude, codex, deepseek, opencode, antigravity, or crush"),
         "{error}"
     );
 }

@@ -170,11 +170,13 @@ pub fn scope_for_launch_selection(
         && configured_default_provider.is_some_and(|provider| provider != selected_provider);
     let explicit_harness_changed = (args.harness.is_some() || args.antigravity)
         && configured_default_harness.unwrap_or_default() != selected_harness;
-    let leaving_saved_antigravity = args.explicit_model_provider().is_some()
-        && configured_default_harness == Some(HarnessSelection::Antigravity)
-        && selected_harness != HarnessSelection::Antigravity;
+    // A saved harness that owns its providers (Antigravity, Crush) cannot host
+    // another provider, so an explicit provider flag leaves it (#3183).
+    let leaving_saved_owned_harness = args.explicit_model_provider().is_some()
+        && configured_default_harness.is_some_and(HarnessSelection::owns_providers)
+        && configured_default_harness != Some(selected_harness);
     if should_prompt_for_scope(args, interactive_terminal)
-        && (explicit_provider_changed || explicit_harness_changed || leaving_saved_antigravity)
+        && (explicit_provider_changed || explicit_harness_changed || leaving_saved_owned_harness)
     {
         return None;
     }
@@ -190,10 +192,10 @@ pub fn should_persist_prompted_default_backend(args: &Args, scope: LaunchSetupSc
 /// Harness value to write into `harness.default` when the user accepts
 /// `LaunchSetupScope::Global` at the prompted setup flow.
 ///
-/// Switching away from a saved Antigravity default via an explicit provider
-/// flag like `clud --claude` resets `harness.default` to `default` so bare
-/// `clud` launches the newly chosen global provider instead of staying stuck
-/// on Antigravity (#3183).
+/// Switching away from a saved Antigravity or Crush default via an explicit
+/// provider flag like `clud --claude` resets `harness.default` to `default` so
+/// bare `clud` launches the newly chosen global provider instead of staying
+/// stuck on the saved harness (#3183).
 pub fn harness_to_persist_for_global_selection(
     args: &Args,
     configured_default_harness: Option<HarnessSelection>,
@@ -202,7 +204,7 @@ pub fn harness_to_persist_for_global_selection(
         .or_else(|| args.antigravity.then_some(HarnessSelection::Antigravity))
         .or_else(|| {
             (args.explicit_model_provider().is_some()
-                && configured_default_harness == Some(HarnessSelection::Antigravity))
+                && configured_default_harness.is_some_and(HarnessSelection::owns_providers))
             .then_some(HarnessSelection::Default)
         })
 }
@@ -972,6 +974,33 @@ mod tests {
             assert_eq!(
                 harness_to_persist_for_global_selection(&args, Some(HarnessSelection::Default)),
                 None,
+                "{argv:?}"
+            );
+        }
+
+        // A saved Crush default is an owns-providers harness too: `--claude`
+        // and `--codex` leave it (the same #3183 bug, for Crush).
+        for (argv, provider) in [
+            (&["clud", "--claude"][..], ModelProvider::Claude),
+            (&["clud", "--codex"][..], ModelProvider::Codex),
+        ] {
+            let args = parse(argv);
+            assert_eq!(
+                scope_for_launch_selection(
+                    &args,
+                    true,
+                    Some(LaunchSetupScope::Global),
+                    Some(ModelProvider::Claude),
+                    provider,
+                    Some(HarnessSelection::Crush),
+                    HarnessSelection::Default,
+                ),
+                None,
+                "{argv:?}"
+            );
+            assert_eq!(
+                harness_to_persist_for_global_selection(&args, Some(HarnessSelection::Crush)),
+                Some(HarnessSelection::Default),
                 "{argv:?}"
             );
         }
