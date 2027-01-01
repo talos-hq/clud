@@ -110,4 +110,5 @@ Release-manager evidence for the optional cross-route is tracked separately in
 - **"Where do in-session `git` / `gh` calls get logged?"** -> [git-gh-telemetry-shim.md](architecture/git-gh-telemetry-shim.md)
 - **"How should skills and bundled tools keep output small?"** -> [bounded-output.md](architecture/bounded-output.md)
 
+- [Hermes A2A links](architecture/hermes-a2a.md): setting up and diagnosing agent-to-agent links between two Hermes machines.
 - [Remote assistance](architecture/remote-assistance.md): clud.bot pairing, local consent, native PTY protocol and Request sudo.
