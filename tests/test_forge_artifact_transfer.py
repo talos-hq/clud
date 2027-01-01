@@ -782,15 +782,15 @@ def test_clud_workflows_wire_forge_artifact_oidc_and_fail_open_fallback() -> Non
     upload_section = build_yml.split("- name: Upload bundle\n", 1)[1].split(
         "- name: Upload dist artifacts\n", 1
     )[0]
-    assert ".github/scripts/forge_artifact_transfer.py handoff" in upload_section
-    assert "--oidc" in upload_section
-    assert "--cache-url https://artifacts.forge-ci.com" in upload_section
-    assert (
-        'key="clud/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/bundle-${TARGET}.tar"' in upload_section
-    )
-    assert "--compress auto" in upload_section
-    assert "--ttl-secs 21600" in upload_section
-    assert "--fallback-direct" in upload_section
+    assert "bash .github/scripts/bundle_handoff.sh" in upload_section
+    handoff = (repo_root / ".github" / "scripts" / "bundle_handoff.sh").read_text(encoding="utf-8")
+    assert ".github/scripts/forge_artifact_transfer.py handoff" in handoff
+    assert "--oidc" in handoff
+    assert "--cache-url https://artifacts.forge-ci.com" in handoff
+    assert 'key="clud/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/bundle-${TARGET}.tar"' in handoff
+    assert "--compress auto" in handoff
+    assert "--ttl-secs 21600" in handoff
+    assert "--fallback-direct" in handoff
     assert "steps.forge-bundle-upload.outputs.uploaded != 'true'" in upload_section
     assert "uses: actions/upload-artifact@" in upload_section
 
