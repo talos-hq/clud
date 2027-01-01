@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from ci import bundle_handoff
 from ci.ci_types import JsonValue
 from ci.platforms import IS_WINDOWS
 
@@ -782,15 +783,20 @@ def test_clud_workflows_wire_forge_artifact_oidc_and_fail_open_fallback() -> Non
     upload_section = build_yml.split("- name: Upload bundle\n", 1)[1].split(
         "- name: Upload dist artifacts\n", 1
     )[0]
-    assert ".github/scripts/forge_artifact_transfer.py handoff" in upload_section
-    assert "--oidc" in upload_section
-    assert "--cache-url https://artifacts.forge-ci.com" in upload_section
-    assert (
-        'key="clud/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/bundle-${TARGET}.tar"' in upload_section
+    assert "-m ci.bundle_handoff finish" in upload_section
+    argv = bundle_handoff.transfer_argv(
+        {"GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1", "TARGET": "linux-x64"}, ["b.tar"]
     )
-    assert "--compress auto" in upload_section
-    assert "--ttl-secs 21600" in upload_section
-    assert "--fallback-direct" in upload_section
+    script, action, *options = argv[1:]
+    assert Path(script).as_posix() == ".github/scripts/forge_artifact_transfer.py"
+    assert action == "handoff"
+    assert "--oidc" in options
+    assert "--fallback-direct" in options
+    values = {flag: options[options.index(flag) + 1] for flag in options[:-1]}
+    assert values["--cache-url"] == "https://artifacts.forge-ci.com"
+    assert values["--key"] == "clud/7/1/bundle-linux-x64.tar"
+    assert values["--compress"] == "auto"
+    assert values["--ttl-secs"] == "21600"
     assert "steps.forge-bundle-upload.outputs.uploaded != 'true'" in upload_section
     assert "uses: actions/upload-artifact@" in upload_section
 

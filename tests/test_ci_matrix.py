@@ -1339,7 +1339,15 @@ def test_linux_x64_publishes_the_bundle_when_any_tests_need_it() -> None:
     assert '"$VENV_PY" -m ci.suite_check --suite unit --shard rust --logs-dir logs' in reusable
     assert 'CLUD_TEST_NO_SECRET_UI: "1"' in reusable
     assert 'CLUD_TEST_REQUIRE_SECRET_CONSUMER: "1"' in reusable
-    assert reusable.index("- name: Run unit suite") < reusable.index("- name: Pack bundle")
+    # The upload runs beside the unit suite and is collected after it.
+    order = [
+        "Pack bundle",
+        "Start bundle upload beside the unit suite",
+        "Run unit suite",
+        "Upload bundle",
+    ]
+    positions = [reusable.index(f"- name: {name}\n") for name in order]
+    assert positions == sorted(positions)
     publish_condition = "if: ${{ fromJSON(steps.plan.outputs.plan).publish_test_bundle }}"
     for step in ("Pack bundle", "Upload bundle"):
         assert f"- name: {step}\n        {publish_condition}" in reusable

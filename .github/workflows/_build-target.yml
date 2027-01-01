@@ -387,6 +387,26 @@ jobs:
             rm -rf target/debug
           fi
 
+      - name: Pack bundle
+        if: ${{ fromJSON(steps.plan.outputs.plan).publish_test_bundle }}
+        run: >
+          "$VENV_PY" -m ci.bundle pack
+          --target ${{ inputs.target }}
+          --profile ${{ inputs.profile }}
+          --dest bundle-archive
+          --prefer-zstd
+
+      # The unit suite and the upload are the two long tails of this job and
+      # do not depend on each other, so the upload starts first. `Upload bundle`
+      # below collects its result.
+      - name: Start bundle upload beside the unit suite
+        if: ${{ runner.os == 'Linux' && fromJSON(steps.plan.outputs.plan).publish_test_bundle && fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}
+        id: bundle-upload-start
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+        run: '"$VENV_PY" -m ci.bundle_handoff start'
+
       - name: Run unit suite
         if: ${{ fromJSON(steps.plan.outputs.plan).run_inline_unit_tests }}
         shell: bash
@@ -423,47 +443,14 @@ jobs:
         shell: bash
         run: '"$VENV_PY" -m ci.suite_check --suite unit --shard rust --logs-dir logs'
 
-      - name: Pack bundle
-        if: ${{ fromJSON(steps.plan.outputs.plan).publish_test_bundle }}
-        run: >
-          "$VENV_PY" -m ci.bundle pack
-          --target ${{ inputs.target }}
-          --profile ${{ inputs.profile }}
-          --dest bundle-archive
-          --prefer-zstd
-
       - name: Upload bundle
         if: ${{ fromJSON(steps.plan.outputs.plan).publish_test_bundle }}
         id: forge-bundle-upload
         shell: bash
         env:
           TARGET: ${{ inputs.target }}
-        run: |
-          set -euo pipefail
-          path_args=()
-          for f in bundle-archive/*; do
-            [ -e "$f" ] || continue
-            path_args+=(--path "$(basename "$f")")
-          done
-          if [ "${#path_args[@]}" -eq 0 ]; then
-            echo "::error::No bundle archive files found in bundle-archive/"
-            exit 1
-          fi
-          key="clud/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/bundle-${TARGET}.tar"
-          if "$VENV_PY" .github/scripts/forge_artifact_transfer.py handoff \
-            --oidc \
-            --cache-url https://artifacts.forge-ci.com \
-            --key "$key" \
-            --base-dir bundle-archive \
-            "${path_args[@]}" \
-            --compress auto \
-            --ttl-secs 21600 \
-            --fallback-direct; then
-            echo "uploaded=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Forge artifact cache upload failed for $key; falling back to actions/upload-artifact"
-            echo "uploaded=false" >> "$GITHUB_OUTPUT"
-          fi
+          STARTED_PID: ${{ steps.bundle-upload-start.outputs.pid }}
+        run: '"$VENV_PY" -m ci.bundle_handoff finish'
 
       - name: Upload bundle (GitHub Artifacts fallback)
         if: ${{ fromJSON(steps.plan.outputs.plan).publish_test_bundle && steps.forge-bundle-upload.outputs.uploaded != 'true' }}
