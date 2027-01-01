@@ -123,7 +123,8 @@ def test_ci_plan_mode_matrix(
     integ: bool,
     harness: bool,
 ) -> None:
-    plan = compute_ci_plan(_plan_input(mode=mode))
+    # A dispatch run: pull requests and merge groups never get native lanes.
+    plan = compute_ci_plan(_plan_input(mode=mode, event_name="workflow_dispatch"))
     assert plan.run_windows_x64 is win_x64
     assert plan.run_macos_arm_build is mac_arm
     assert plan.run_linux_arm is lin_arm
@@ -303,7 +304,12 @@ def test_static_preplan_gates_attestation_and_dylints(tmp_path: Path) -> None:
 
 def test_stage1_ci_gates_and_ci_ok_gate_plan() -> None:
     plan = compute_ci_plan(
-        _plan_input(mode=CiMode.FULL, run_hosted_macos_arm=True, dylints_changed=True)
+        _plan_input(
+            mode=CiMode.FULL,
+            event_name="workflow_dispatch",
+            run_hosted_macos_arm=True,
+            dylints_changed=True,
+        )
     )
     plan_json = serialize_typed_plan(plan)
 
@@ -742,12 +748,7 @@ def test_verified_queue_needs_both_unit_suites_without_packaging() -> None:
     [
         (_plan_input(run_linux_integration=True), "test-linux-x64-integration"),
         (_plan_input(run_linux_harness=True), "test-linux-x64-harness"),
-        (replace(_plan_input(), run_windows_x64=True), "test-windows-x64"),
         (replace(_plan_input(), run_linux_arm=True), "test-linux-arm"),
-        (replace(_plan_input(), run_windows_arm=True), "test-windows-arm"),
-        (replace(_plan_input(), run_macos_x64=True), "test-macos-x64"),
-        (replace(_plan_input(), run_macos_arm_build=True), "post-macos-arm-gate"),
-        (_plan_input(run_hosted_macos_arm=True, mode=CiMode.MACOS), "test-macos-arm"),
     ],
 )
 def test_verified_queue_keeps_selected_coverage_without_duplicate_units(
@@ -860,3 +861,77 @@ def test_changed_dylints_require_queue_ui_tests_without_product_build() -> None:
     assert plan.run_pre_build_gate
     assert ".run_pre_build_gate" in gate_job
     assert not compute_ci_plan(replace(inp, dylints_changed=False)).run_dylint_crates
+
+
+_NATIVE_FLAGS = (
+    "run_windows_x64",
+    "run_windows_arm",
+    "run_macos_arm_build",
+    "run_macos_x64",
+    "run_hosted_macos_arm",
+)
+
+
+def _every_native_request(event_name: str) -> CiPlanInput:
+    """Labels and path routing all asking for every native Windows and macOS lane."""
+    return replace(
+        _plan_input(
+            mode=CiMode.WINDOWS_MACOS,
+            event_name=event_name,
+            run_hosted_macos_arm=True,
+        ),
+        run_windows_x64=True,
+        run_windows_arm=True,
+        run_macos_arm_build=True,
+        run_macos_x64=True,
+        repository="org/repo",
+        pr_head_repo="org/repo",
+    )
+
+
+@pytest.mark.parametrize("event_name", ["pull_request", "merge_group"])
+@pytest.mark.parametrize("skip_lint", [False, True])
+def test_pr_and_queue_never_build_windows_or_macos(event_name: str, skip_lint: bool) -> None:
+    """GEN-047: no label, path rule or missing proof turns on a native lane."""
+    plan = compute_ci_plan(replace(_every_native_request(event_name), skip_lint=skip_lint))
+    assert {flag: getattr(plan, flag) for flag in _NATIVE_FLAGS} == dict.fromkeys(
+        _NATIVE_FLAGS, False
+    )
+
+
+def test_native_only_request_does_not_make_a_verified_queue_build() -> None:
+    plan = compute_ci_plan(replace(_every_native_request("merge_group"), skip_lint=True))
+    assert plan.run_queue_tests
+    assert not plan.run_build_linux_x64
+    static = {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}}
+    assert compute_ci_ok_gate_plan({"static": static})["required_jobs"] == [
+        "static",
+        "lint",
+        "queue-rust",
+        "queue-python",
+        "queue-policy",
+    ]
+
+
+def test_release_candidate_and_nightly_keep_every_native_lane() -> None:
+    """The release path and the nightly run are where the native suites live."""
+    for inp in (
+        replace(_every_native_request("schedule"), mode=CiMode.FULL, ref="refs/heads/main"),
+        replace(_every_native_request("workflow_dispatch"), candidate_sha="a" * 40),
+        replace(_every_native_request("push"), candidate_sha="a" * 40, ref="refs/heads/main"),
+    ):
+        plan = compute_ci_plan(inp)
+        assert all(getattr(plan, flag) for flag in _NATIVE_FLAGS), inp.event_name
+        static = {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}}
+        required = compute_ci_ok_gate_plan({"static": static})["required_jobs"]
+        assert isinstance(required, list)
+        assert {"build-windows-x64", "test-windows-x64", "test-windows-arm"} <= set(required)
+
+
+def test_ordinary_push_never_builds_windows_or_macos() -> None:
+    """Only a push that carries a release candidate SHA may run native lanes."""
+    inp = replace(_every_native_request("push"), ref="refs/heads/main")
+    plan = compute_ci_plan(inp)
+    assert {flag: getattr(plan, flag) for flag in _NATIVE_FLAGS} == dict.fromkeys(
+        _NATIVE_FLAGS, False
+    )

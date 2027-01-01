@@ -16,15 +16,15 @@ The final gate rechecks each queue job against GitHub.
 
 Without a trusted proof, PRs and queue entries retain hosted lint, builds,
 path-sensitive checks and label selection. The `ci-test` label adds Linux
-integration, the real harness and Windows x64. Manual full runs, nightly
+integration and the real harness. Manual full runs, nightly
 and release validation retain all six build targets. A manual run requires a reachable
 `candidate_sha`; its CI workflow and helper tree must match the selected
 branch's workflow revision, so the same candidate can be retried after
 unrelated `main` changes. Every checkout uses that SHA. The required `CI OK`
 check verifies every job selected by the mode. Adding or removing a label
-reruns selection on the PR head SHA. An unlabeled PR whose diff touches a
-path-sensitive area also runs the `windows` mode; see
-[Automatic Windows lanes](#automatic-windows-lanes-for-path-sensitive-changes-dd-224).
+reruns selection on the PR head SHA. No label and no changed path adds a
+Windows or macOS lane to a `pull_request` or `merge_group` run; see
+[No native lanes on PRs or in the queue](#no-native-lanes-on-prs-or-in-the-queue-dd-261).
 
 All linting runs in one `lint` job beside the builds, never inside
 `_build-target.yml`. Its static half (pyrighter, repo guards)
@@ -755,6 +755,23 @@ the macOS Dylint cross-target pass runs in every mode. Routine events use
 Linux x64 for fast feedback. Nothing runs the complete matrix before merge
 unless the PR carries `ci-full`; see below.
 
+### No native lanes on PRs or in the queue (DD-261)
+
+`compute_ci_plan` clears every Windows and macOS lane flag for
+`pull_request`, `merge_group` and ordinary `push` events (GEN-047,
+forge-ci/ci.yml#799); only a release run that carries a `candidate_sha`
+keeps them on a push.
+Cross-target `soldr lint` is their compile proof; native suites run in the
+nightly `schedule` run and in the release's exact-SHA full CI, which every
+publication gate requires. The `ci-windows` and `ci-macos` labels and the
+DD-224 path rules still resolve the `mode` output, but add no lane there. To
+run the native suites before merge, dispatch `ci.yml` with the branch
+head as `candidate_sha`. A nightly failure opens or updates the
+`ci-nightly-failure` issue.
+
+The label and path-rule text below describes mode resolution; on PRs and in
+the queue it no longer selects native jobs.
+
 ### When to add native CI labels
 
 **Default to no CI label (routine `minimal` CI) and avoid `ci-full` on casual
@@ -863,10 +880,9 @@ admins can bypass the queue. So:
 
 - PR CI tests the PR head SHA; the queue then tests the merged tree in a
   `merge_group` run before it lands.
-- The label picks the PR's lanes, and a path-sensitive diff adds the
-  Windows lanes ([DD-224](#automatic-windows-lanes-for-path-sensitive-changes-dd-224)). Every mode, `ci-windows` included, requires
-  the routine Linux x64 lanes on the head SHA before `CI OK` is green
-  (#1652); macOS runs only under `ci-full`.
+- Every mode requires the routine Linux x64 lanes on the head SHA before
+  `CI OK` is green (#1652). Neither PR nor queue runs carry a Windows or macOS
+  lane ([DD-261](#no-native-lanes-on-prs-or-in-the-queue-dd-261)).
 - A PR's superseded run (opened and labeled events firing together,
   #2273) is cancelled by the ref's concurrency group. `CI OK` keeps
   `always()`, because a skipped required check counts as success. When a

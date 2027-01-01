@@ -725,9 +725,9 @@ def test_ci_macos_label_selects_linux_x64_and_both_darwin_triples():
     plan = compute_ci_plan(
         CiPlanInput(
             mode=CiMode.MACOS,
-            event_name="pull_request",
-            ref="refs/pull/1/merge",
-            candidate_sha="",
+            event_name="workflow_dispatch",
+            ref="refs/heads/main",
+            candidate_sha="a" * 40,
             source_ref="a" * 40,
             pool_eligible=False,
             dell_pool=False,
@@ -784,9 +784,9 @@ def test_ci_windows_mode_runs_and_gates_on_the_routine_linux_lanes():
     plan = compute_ci_plan(
         CiPlanInput(
             mode=CiMode.WINDOWS,
-            event_name="pull_request",
-            ref="refs/pull/1/merge",
-            candidate_sha="",
+            event_name="workflow_dispatch",
+            ref="refs/heads/main",
+            candidate_sha="a" * 40,
             source_ref="a" * 40,
             pool_eligible=False,
             dell_pool=False,

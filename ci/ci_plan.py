@@ -353,6 +353,19 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         if inp.run_macos_x64 is not None
         else inp.mode in (CiMode.FULL, CiMode.MACOS, CiMode.WINDOWS_MACOS)
     )
+    # GEN-047: pull requests, merge groups and ordinary pushes never build or
+    # test Windows or macOS, whatever the label or changed paths say;
+    # cross-target `soldr lint` is their compile proof. The nightly run and the
+    # release's exact-SHA full CI (a candidate SHA) own the native lanes.
+    native_allowed = is_candidate or event not in (
+        WorkflowEvent.PULL_REQUEST,
+        WorkflowEvent.MERGE_GROUP,
+        WorkflowEvent.PUSH,
+    )
+    run_windows_x64 = native_allowed and run_windows_x64
+    run_windows_arm = native_allowed and run_windows_arm
+    run_macos_arm_build = native_allowed and run_macos_arm_build
+    run_macos_x64 = native_allowed and run_macos_x64
     is_pr = event is WorkflowEvent.PULL_REQUEST
     # CI OK independently checks the base policy and exact queue tree.
     # The proof covers cross compilation via Clippy, never test execution.
@@ -400,7 +413,7 @@ def compute_ci_plan(inp: CiPlanInput) -> CiPlan:
         run_test_linux_x64_harness=run_builds and run_harness,
         run_windows_x64=run_builds and run_windows_x64,
         run_macos_arm_build=run_builds and run_macos_arm_build,
-        run_hosted_macos_arm=run_builds and inp.run_hosted_macos_arm,
+        run_hosted_macos_arm=run_builds and native_allowed and inp.run_hosted_macos_arm,
         run_linux_arm=run_builds and run_linux_arm,
         run_windows_arm=run_builds and run_windows_arm,
         run_macos_x64=run_builds and run_macos_x64,
