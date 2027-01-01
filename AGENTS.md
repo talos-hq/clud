@@ -33,7 +33,7 @@ bash test --integration       # Adds integration tests with mock-agent
 | Subsystem architecture index | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 | Durable traps, post-mortems & enforced checks (OKF) | [`docs/knowledge/index.md`](docs/knowledge/index.md) |
 | Cross-cutting registries (subcommands, skills, tools, providers, selectors, settings) | [`docs/architecture/registries.md`](docs/architecture/registries.md) |
-| ADR-style design decisions (`DD-001` … `DD-263`) | [`docs/DESIGN_DECISIONS.md`](docs/DESIGN_DECISIONS.md) |
+| ADR-style design decisions (`DD-001` … `DD-264`) | [`docs/DESIGN_DECISIONS.md`](docs/DESIGN_DECISIONS.md) |
 | Which Rust file owns a subcommand/module | [`crates/clud-bin/src/README.md`](crates/clud-bin/src/README.md) |
 | CI architecture, `ci-attestations.yml`, label selection, `DD-256` | [`docs/architecture/ci.md`](docs/architecture/ci.md) |
 | Terminal / PTY path (load OS skill first: `terminal-pty-{linux,macos,windows}`) | [`docs/architecture/terminal-pty.md`](docs/architecture/terminal-pty.md) |
@@ -53,7 +53,7 @@ bash test --integration       # Adds integration tests with mock-agent
 - **Interpreter name:** Write `python` everywhere — never the version-suffixed name (`ci/banned_python3.py`; mark external distro/package exceptions with `python-name-lint: allow`).
 - **Complexity ratchet (`RUST-018` / `PY-004`):** Keep Rust functions under `too_many_lines` (100) and `cognitive_complexity` (25), and Python under Ruff `C901` (10). Existing waivers use `#[expect(..., reason = "...")]` or `# noqa: C901`; never add new waivers and delete fulfilled ones.
 - **Rust JSON (typed records at the boundary):** Deserialize known schemas eagerly into Serde structs/enums, including in log readers and tests; keep opaque provider payloads at the wire boundary. `ci/banned_untyped_json.py` ratchets explicit `serde_json::from_{str,slice,reader,value}` decodes into `Value` by file and function under `bash lint` — remove migrated entries and never raise the budget for new code.
-- **Python records and closed sets (zero baseline, DD-263):** Parse JSON and strings into frozen dataclasses, concrete `TypedDict`s or plain `Enum`s in a `parse_*` edge; `.github/scripts/lint_stringly.py` (its docstring lists the rules) and pyrighter fail on violations, with nothing baselined.
+- **Python records and closed sets (zero baseline, DD-264):** Parse JSON and strings into frozen dataclasses, concrete `TypedDict`s or plain `Enum`s in a `parse_*` edge; `.github/scripts/lint_stringly.py` (its docstring lists the rules) and pyrighter fail on violations, with nothing baselined.
 - **No hand-written polling loops:** Use session/background waits or bounded tools (`clud ci`, `bosn ci run --wait`, `pr_merge_watch`); `block_bad_cmd` refuses sleeping loops (DD-168, [`docs/architecture/hook-dispatch.md`](docs/architecture/hook-dispatch.md)).
 - **Version-gated ratchets (`GEN-046`):** Tighten `ci/py_lint_baseline.json` and retire flags in `ci/feature_flags.json` via `ci/version_ratchet.py` on SemVer milestones; never defer milestones silently.
 - **Atomic persistent state writes:** Daemon files route through `io_helpers::write_bytes_atomic` / `write_json_file`; Python state files use temp-file + `os.replace`. Integration test waits scale via `tests/_timeouts.py`.
