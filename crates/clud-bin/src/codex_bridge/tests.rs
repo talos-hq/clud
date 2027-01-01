@@ -17,6 +17,7 @@ fn a_response_survives_closing_with_an_unread_request_body() {
 
 mod exhausted_cooldown_http;
 mod failed_turn_http;
+mod fd_pressure;
 mod redaction_http;
 mod route_history_http;
 
