@@ -138,7 +138,44 @@ def clamp(line: str, limit: int) -> str:
     return f"{text[:limit]}… (+{len(text) - limit} chars)"
 
 
-def check_bounds(args: argparse.Namespace) -> str | None:
+@dataclass(frozen=True)
+class SliceArgs:
+    """The command line."""
+
+    file: Path
+    lines: tuple[str, ...]
+    grep: str | None
+    context: int
+    head: int | None
+    max_bytes: int
+    max_hits: int
+    max_line: int
+
+
+def parse_slice_args(argv: list[str]) -> SliceArgs:
+    parser = argparse.ArgumentParser(prog="slice.py", description=(__doc__ or "").split("\n")[0])
+    parser.add_argument("file", type=Path)
+    parser.add_argument("--lines", action="append", default=[], metavar="A-B")
+    parser.add_argument("--grep", metavar="PAT")
+    parser.add_argument("-C", "--context", type=int, default=0)
+    parser.add_argument("--head", type=int, default=None, metavar="N")
+    parser.add_argument("--max-bytes", type=int, default=DEFAULT_BYTES)
+    parser.add_argument("--max-hits", type=int, default=DEFAULT_HITS)
+    parser.add_argument("--max-line", type=int, default=DEFAULT_LINE)
+    args = parser.parse_args(argv)
+    return SliceArgs(
+        file=args.file,
+        lines=tuple(args.lines),
+        grep=args.grep,
+        context=args.context,
+        head=args.head,
+        max_bytes=args.max_bytes,
+        max_hits=args.max_hits,
+        max_line=args.max_line,
+    )
+
+
+def check_bounds(args: SliceArgs) -> str | None:
     """The first bound that is negative, or None."""
     for flag, value in (
         ("--max-bytes", args.max_bytes),
@@ -151,7 +188,7 @@ def check_bounds(args: argparse.Namespace) -> str | None:
     return None
 
 
-def select(args: argparse.Namespace, lines: list[str], total: int) -> list[LineRange]:
+def select(args: SliceArgs, lines: list[str], total: int) -> list[LineRange]:
     """The merged ranges to print: `--lines`, `--grep` windows, or a head window."""
     selected: list[LineRange] | None = None
     if args.lines:
@@ -177,17 +214,8 @@ def select(args: argparse.Namespace, lines: list[str], total: int) -> list[LineR
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="slice.py", description=(__doc__ or "").split("\n")[0])
-    parser.add_argument("file", type=Path)
-    parser.add_argument("--lines", action="append", default=[], metavar="A-B")
-    parser.add_argument("--grep", metavar="PAT")
-    parser.add_argument("-C", "--context", type=int, default=0)
-    parser.add_argument("--head", type=int, default=None, metavar="N")
-    parser.add_argument("--max-bytes", type=int, default=DEFAULT_BYTES)
-    parser.add_argument("--max-hits", type=int, default=DEFAULT_HITS)
-    parser.add_argument("--max-line", type=int, default=DEFAULT_LINE)
     try:
-        args = parser.parse_args(argv)
+        args = parse_slice_args(argv)
     except SystemExit as exc:
         return 1 if exc.code else 0
     invalid = check_bounds(args)

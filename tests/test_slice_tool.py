@@ -155,3 +155,31 @@ def test_binary_missing_and_usage_errors(tmp_path):
     assert run([str(tmp_path / "absent")]).code == 2
     assert run([str(make(tmp_path)), "--lines", "x"]).code == 1
     assert run([str(make(tmp_path)), "--max-bytes", "-1"]).code == 1
+
+
+def test_parse_slice_args_defaults() -> None:
+    assert slice_tool.parse_slice_args(["a.rs"]) == slice_tool.SliceArgs(
+        file=Path("a.rs"),
+        lines=(),
+        grep=None,
+        context=0,
+        head=None,
+        max_bytes=8192,
+        max_hits=20,
+        max_line=400,
+    )
+
+
+def test_parse_slice_args_every_option() -> None:
+    argv = ["a.rs", "--lines", "1-2", "--lines", "9-", "--grep", "fn", "-C", "3", "--head", "4"]
+    argv += ["--max-bytes", "5", "--max-hits", "6", "--max-line", "7"]
+    assert slice_tool.parse_slice_args(argv) == slice_tool.SliceArgs(
+        file=Path("a.rs"),
+        lines=("1-2", "9-"),
+        grep="fn",
+        context=3,
+        head=4,
+        max_bytes=5,
+        max_hits=6,
+        max_line=7,
+    )

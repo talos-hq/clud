@@ -445,11 +445,24 @@ def render(items: list[Item], depth: int = 1) -> list[str]:
     return out
 
 
-def main(argv: list[str]) -> int:
+@dataclass(frozen=True)
+class OutlineArgs:
+    """The command line."""
+
+    json: bool
+    files: tuple[Path, ...]
+
+
+def parse_outline_args(argv: list[str]) -> OutlineArgs:
     parser = argparse.ArgumentParser(prog="outline.py", description=(__doc__ or "").split("\n")[0])
     parser.add_argument("--json", action="store_true", help="print one JSON object per file")
     parser.add_argument("files", nargs="+", type=Path)
     args = parser.parse_args(argv)
+    return OutlineArgs(json=args.json, files=tuple(args.files))
+
+
+def main(argv: list[str]) -> int:
+    args = parse_outline_args(argv)
     status = 0
     for path in args.files:
         try:
