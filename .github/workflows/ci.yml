@@ -1462,6 +1462,8 @@ jobs:
           SHA: ${{ fromJSON(needs.static.outputs.plan).source_ref }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUN_ID: ${{ github.run_id }}
+          # An unassigned bot issue notifies nobody in particular (#3661).
+          NOTIFY_LOGIN: zackees
         run: |
           set -euo pipefail
           label=ci-nightly-failure
@@ -1478,8 +1480,10 @@ jobs:
             gh issue comment "$existing" --body "$body"
           else
             gh label create "$label" --color B60205 --description "Nightly full CI on main failed" 2>/dev/null || true
-            gh issue create --title "Nightly full CI failed on main" --label "$label" --body "$body"
+            url=$(gh issue create --title "Nightly full CI failed on main" --label "$label" --body "$body")
+            existing=${url##*/}
           fi
+          gh issue edit "$existing" --add-assignee "$NOTIFY_LOGIN"
 
   # --------------------------------------------------- release-drift-alarm --
   release-drift-alarm:

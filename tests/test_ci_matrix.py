@@ -1417,3 +1417,18 @@ def test_installer_matrix_tests_declare_yaml_in_clean_runner() -> None:
     setup, invocation = script.split("python -m pytest", 1)
     assert "tests/test_ci_matrix.py" in invocation
     assert re.search(r"(?im)^python -m pip install .*\bpyyaml\b", setup)
+
+
+def test_nightly_failure_issue_is_assigned_to_a_declared_owner() -> None:
+    """The native suites run nightly, so a red night must notify a person."""
+    import tomllib
+
+    config = tomllib.loads((CI_YML.parents[2] / "ci.toml").read_text(encoding="utf-8"))
+    owner = config["lint"]["trusted-owners"][0]
+    text = CI_YML.read_text(encoding="utf-8")
+    report = text.split("\n  nightly-report:\n", 1)[1].split("\n  release-drift-alarm:\n", 1)[0]
+    assert f"NOTIFY_LOGIN: {owner}\n" in report
+    assign = 'gh issue edit "$existing" --add-assignee "$NOTIFY_LOGIN"'
+    # Assigned after both branches: a new issue and an already-open one.
+    assert report.index(assign) > report.index("gh issue create")
+    assert report.index(assign) > report.index('gh issue comment "$existing"')
