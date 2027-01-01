@@ -47,7 +47,9 @@ Exit codes:
   9  CONFLICT: `mergeable=CONFLICTING` / `mergeStateStatus=DIRTY`, or
      `mergeable` stayed `UNKNOWN` for too many polls while checks were green
  10  GITHUB_UNREACHABLE: gh failed (auth, rate limit, network) for several
-     polls in a row, a required failure could not be judged for lack of
+     polls in a row (while following a merge, a timeout or network error is
+     retried with backoff for 30 minutes, within --timeout, and an auth or
+     not-found error exits at once), a required failure could not be judged for lack of
      check-run data for several polls, or no repository could be resolved;
      the final event carries gh's stderr
  11  QUEUED: a run waited longer than `--max-queued` to start (off by default)
