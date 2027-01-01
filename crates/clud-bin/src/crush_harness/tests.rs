@@ -105,7 +105,9 @@ fn wrong_digest_or_size_is_refused_and_publishes_nothing() {
     let digest_error =
         provision::install_with_fetch(home.path(), &artifact, |_| Ok(flipped.clone())).unwrap_err();
     assert!(
-        digest_error.starts_with("crush archive digest mismatch"),
+        digest_error
+            .to_string()
+            .starts_with("crush archive digest mismatch"),
         "{digest_error}"
     );
     assert!(!dir.exists());
@@ -113,7 +115,10 @@ fn wrong_digest_or_size_is_refused_and_publishes_nothing() {
     let size_error =
         provision::install_with_fetch(home.path(), &artifact, |_| Ok(vec![0; archive.len() + 1]))
             .unwrap_err();
-    assert!(size_error.starts_with("crush archive is"), "{size_error}");
+    assert!(
+        size_error.to_string().starts_with("crush archive is"),
+        "{size_error}"
+    );
     assert!(!dir.exists());
 }
 

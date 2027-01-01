@@ -1042,7 +1042,9 @@ fn run_backend_installer(spec: &BackendInstallSpec) -> Result<(), String> {
         InstallerPlan::ManagedCrush => {
             let home = crate::home::user_home()
                 .ok_or("home directory unavailable for managed Crush install")?;
-            crate::crush_harness::provision::install(&home).map(|_| ())
+            crate::crush_harness::provision::install(&home)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
         }
     }
 }

@@ -272,13 +272,13 @@ fn first_opencode_subcommand(args: &[String]) -> Option<&str> {
 /// their short forms). Crush's `-c` is `--cwd`, never continue.
 fn first_crush_subcommand(args: &[String]) -> Option<&str> {
     let mut skip_next = false;
-    for arg in args {
+    for arg in args.iter().map(String::as_str) {
         if skip_next {
             skip_next = false;
             continue;
         }
         if matches!(
-            arg.as_str(),
+            arg,
             "-m" | "--model" | "-c" | "--cwd" | "-s" | "--session" | "-D" | "--data-dir"
         ) {
             skip_next = true;
@@ -287,7 +287,7 @@ fn first_crush_subcommand(args: &[String]) -> Option<&str> {
         if arg.starts_with('-') {
             continue;
         }
-        return Some(arg.as_str());
+        return Some(arg);
     }
     None
 }
