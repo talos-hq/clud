@@ -22,7 +22,16 @@ ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT_SECONDS = 900
 PYTHON_VERSION = "3.13"
 # The queue's own command; ci-lint is not a linter `soldr lint` can run.
-PRECHECK = ("python", "-P", "-m", "ci_lint", "precheck", "--local", "--repo", ".")  # ci-lint: allow GEN-039 queue gate
+PRECHECK = (
+    "python",
+    "-P",
+    "-m",
+    "ci_lint",
+    "precheck",
+    "--local",
+    "--repo",
+    ".",
+)  # ci-lint: allow GEN-039 queue gate
 _SUMMARY = re.compile(r"^ci-lint precheck: (\d+) violation\(s\).*$", re.MULTILINE)
 _FINDING = re.compile(r"^\[[A-Z]+-[0-9A-Za-z]+\] VIOLATION ")
 
