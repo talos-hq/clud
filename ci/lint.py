@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -263,6 +264,31 @@ def _run_repo_guards() -> int:
     return 0
 
 
+def _run_python_checks() -> bool:
+    """Type check beside the ratchets and repo guards; neither needs the other.
+
+    Both always run to the end, so one run reports every failure.
+    """
+    type_check = [
+        sys.executable,
+        "-m",
+        "pyrighter",  # ci-lint: allow GEN-039 needs .venv
+        "--threads",
+        str(basedpyright_threads()),
+        "--baselinemode",
+        "lock",
+    ]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        types = pool.submit(run, type_check)
+        guards_ok = (
+            run([sys.executable, ".github/scripts/lint_stringly.py"]) == 0
+            and run_py_lint() == 0
+            and _run_repo_guards() == 0
+        )
+        types_ok = types.result() == 0
+    return types_ok and guards_ok
+
+
 def _run_lint_steps(
     argv: list[str],
     soldr: str | None,
@@ -278,26 +304,7 @@ def _run_lint_steps(
         fmt = "--attested-rustfmt" not in argv
         if run_soldr_lint(static_tools_argv(soldr, fmt=fmt)) != 0:
             return 1
-    if (
-        run(
-            [
-                sys.executable,
-                "-m",
-                "pyrighter",  # ci-lint: allow GEN-039 needs .venv
-                "--threads",
-                str(basedpyright_threads()),
-                "--baselinemode",
-                "lock",
-            ]
-        )
-        != 0
-    ):
-        return 1
-    if run([sys.executable, ".github/scripts/lint_stringly.py"]) != 0:
-        return 1
-    if run_py_lint() != 0:
-        return 1
-    if _run_repo_guards() != 0:
+    if not _run_python_checks():
         return 1
     if static_only or soldr is None:
         return 0
