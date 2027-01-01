@@ -64,6 +64,9 @@ class CiGateStage(Enum):
     POST_LINUX_BUILD = "post-linux-build"
     POST_MACOS_ARM = "post-macos-arm"
 
+    def to_wire(self) -> str:
+        return self.value
+
 
 class CiJob(Enum):
     """The `ci.yml` jobs the gates read or require."""
@@ -962,6 +965,11 @@ def _cmd_plan(out_path: str | None) -> int:
     return 0
 
 
+def parse_selected_runners(raw: str) -> Need:
+    """Read the selector steps' outputs as the `need` of a job that succeeded."""
+    return Need(result=NeedResult.SUCCESS, outputs=parse_object(json.loads(raw)))
+
+
 def with_selected_runners(stage: CiGateStage, needs: Needs, raw: str) -> Needs:
     """Present the runner selector steps of a gate job as its selector `need`.
 
@@ -975,15 +983,22 @@ def with_selected_runners(stage: CiGateStage, needs: Needs, raw: str) -> Needs:
     else:
         return needs
     if not raw.strip():
-        raise ValueError(f"--selected-runners is required for the {stage.value} gate")
-    selected = Need(result=NeedResult.SUCCESS, outputs=parse_object(json.loads(raw)))
-    return Needs({**needs.jobs, selector.to_wire(): selected})
+        raise ValueError(f"--selected-runners is required for the {stage.to_wire()} gate")
+    return Needs({**needs.jobs, selector.to_wire(): parse_selected_runners(raw)})
 
 
-def _cmd_gate(stage_raw: str, out_path: str | None, selected: str) -> int:
-    stage = parse_gate_stage(stage_raw)
+@dataclass(frozen=True)
+class GateArgs:
+    """Arguments of the `gate` command."""
+
+    stage: CiGateStage
+    selected_runners: str
+
+
+def _cmd_gate(gate: GateArgs, out_path: str | None) -> int:
+    stage = gate.stage
     needs = parse_needs_json(os.environ.get("NEEDS_JSON", "{}"))
-    needs = with_selected_runners(stage, needs, selected)
+    needs = with_selected_runners(stage, needs, gate.selected_runners)
     if stage is CiGateStage.PRE_LINT:
         res = evaluate_pre_lint_gate(needs)
         encoded = write_typed_plan(res, out_path)
@@ -1047,7 +1062,38 @@ def _cmd_ci_ok_plan(needs_path: Path, verified: bool, out_path: str | None) -> i
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+class PlanCommand(Enum):
+    """The commands that take no arguments."""
+
+    PREPLAN = "preplan"
+    PLAN = "plan"
+
+
+@dataclass(frozen=True)
+class GatePlanArgs:
+    """Arguments of the `gate-plan` command."""
+
+    needs: Path
+    reuse: Path | None
+    out: Path
+
+
+@dataclass(frozen=True)
+class CiOkPlanArgs:
+    """Arguments of the `ci-ok-plan` command."""
+
+    needs: Path
+    verified: bool
+
+
+@dataclass(frozen=True)
+class CiPlanArgs:
+    """The one command the caller named, with its arguments."""
+
+    command: PlanCommand | GateArgs | GatePlanArgs | CiOkPlanArgs
+
+
+def parse_ci_plan_args(argv: list[str] | None) -> CiPlanArgs:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("preplan", help="compute static pre-step flags")
@@ -1063,17 +1109,28 @@ def main(argv: list[str] | None = None) -> int:
     ok_cmd.add_argument("--needs", required=True, type=Path)
     ok_cmd.add_argument("--verified", action="store_true")
     args = parser.parse_args(argv)
-
-    out_path = os.environ.get("GITHUB_OUTPUT")
-    if args.command == "preplan":
-        return _cmd_preplan(out_path)
-    if args.command == "plan":
-        return _cmd_plan(out_path)
     if args.command == "gate":
-        return _cmd_gate(args.stage, out_path, args.selected_runners)
+        gate = GateArgs(parse_gate_stage(args.stage), args.selected_runners)
+        return CiPlanArgs(gate)
     if args.command == "gate-plan":
+        return CiPlanArgs(GatePlanArgs(args.needs, args.reuse, args.out))
+    if args.command == "ci-ok-plan":
+        return CiPlanArgs(CiOkPlanArgs(args.needs, args.verified))
+    return CiPlanArgs(PlanCommand(args.command))
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_ci_plan_args(argv).command
+    out_path = os.environ.get("GITHUB_OUTPUT")
+    if isinstance(args, GateArgs):
+        return _cmd_gate(args, out_path)
+    if isinstance(args, GatePlanArgs):
         return _cmd_gate_plan(args.needs, args.reuse, args.out)
-    return _cmd_ci_ok_plan(args.needs, args.verified, out_path)
+    if isinstance(args, CiOkPlanArgs):
+        return _cmd_ci_ok_plan(args.needs, args.verified, out_path)
+    if args is PlanCommand.PREPLAN:
+        return _cmd_preplan(out_path)
+    return _cmd_plan(out_path)
 
 
 if __name__ == "__main__":

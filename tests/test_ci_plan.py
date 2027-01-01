@@ -947,7 +947,7 @@ def test_native_only_request_does_not_make_a_verified_queue_build() -> None:
     assert plan.run_queue_tests
     assert not plan.run_build_linux_x64
     static = {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}}
-    assert compute_ci_ok_gate_plan({"static": static})["required_jobs"] == [
+    assert compute_ci_ok_gate_plan(parse_needs({"static": static}))["required_jobs"] == [
         "static",
         "lint",
         "queue-rust",
@@ -966,7 +966,7 @@ def test_release_candidate_and_nightly_keep_every_native_lane() -> None:
         plan = compute_ci_plan(inp)
         assert all(getattr(plan, flag) for flag in _NATIVE_FLAGS), inp.event_name
         static = {"result": "success", "outputs": {"plan": serialize_typed_plan(plan)}}
-        required = compute_ci_ok_gate_plan({"static": static})["required_jobs"]
+        required = compute_ci_ok_gate_plan(parse_needs({"static": static}))["required_jobs"]
         assert isinstance(required, list)
         assert {"build-windows-x64", "test-windows-x64", "test-windows-arm"} <= set(required)
 
