@@ -699,6 +699,8 @@ fn every_claude_launch_bounds_the_general_purpose_subagent() {
             "ToolSearch",
             "WebFetch",
             "WebSearch",
+            // `Bash` can start background tasks; this is what stops them (#3704).
+            "TaskStop",
         ] {
             assert!(tools.contains(&tool), "{raw:?} dropped {tool}: {tools:?}");
         }
