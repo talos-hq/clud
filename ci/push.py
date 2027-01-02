@@ -22,6 +22,10 @@ Set `SOLDR_PUSH_LOCAL=1` (or pass `--local`) to force local execution, or
 `auto`. `SOLDR_REMOTE_GATE=1` disables offload as a recursion guard inside
 remote gate units.
 
+Beside the lint, `python -m ci.precheck` runs the merge queue's policy precheck
+(ci-lint at `ci.toml`'s pin). A violation is printed with its rule and fix and
+stops the push.
+
 `python -m ci.attest` stamps HEAD with prooft `Ci-Attestation:` trailers for
 each lane that passes (DD-225), which amends the commit, so the push uses
 `--force-with-lease`. A failing lane stops the push: the gate is red, so fix
@@ -41,6 +45,7 @@ import statistics
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -349,6 +354,7 @@ def main(
     run: Callable[[Sequence[str]], int] | None = None,
     env: Mapping[str, str] | None = None,
     repo_root: Path | None = None,
+    precheck: Callable[[], int] | None = None,
 ) -> int:
     ns = _parse_args(argv)
     if ns.replace_remote_head is not None and not re.fullmatch(
@@ -377,7 +383,9 @@ def main(
         )
         if guard_rc != 0:
             return guard_rc
-    return _publish(ns, branch, root, environ, run)
+    if precheck is None and run is None:
+        precheck = _run_precheck
+    return _publish(ns, branch, root, environ, run, precheck)
 
 
 @dataclass(frozen=True)
@@ -424,6 +432,34 @@ def _publish(
     root: Path,
     environ: Mapping[str, str],
     run: Callable[[Sequence[str]], int] | None,
+    precheck: Callable[[], int] | None = None,
+) -> int:
+    """Attest and publish, with the queue's policy precheck running meanwhile.
+
+    Started first, so it overlaps the whole of the lint on every route; the
+    branch is pushed only once both have passed.
+    """
+    if precheck is None:
+        return _publish_attested(ns, branch, root, environ, run, None)
+    if ns.dry_run:
+        print("./push: would run precheck (ci-lint, as the merge queue does)")
+        return _publish_attested(ns, branch, root, environ, run, None)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        verdict = pool.submit(precheck)
+        return _publish_attested(ns, branch, root, environ, run, verdict)
+
+
+def _run_precheck() -> int:
+    return _step((sys.executable, "-m", "ci.precheck"))
+
+
+def _publish_attested(
+    ns: argparse.Namespace,
+    branch: str,
+    root: Path,
+    environ: Mapping[str, str],
+    run: Callable[[Sequence[str]], int] | None,
+    verdict: Future[int] | None,
 ) -> int:
     route = _select_route(ns, root, environ)
     timings = route.timings
@@ -469,7 +505,7 @@ def _publish(
             replace_remote_head=ns.replace_remote_head,
         ),
     )
-    return _execute_steps(steps, branch=branch, dry_run=ns.dry_run, run=timed)
+    return _execute_steps(steps, branch=branch, dry_run=ns.dry_run, run=timed, verdict=verdict)
 
 
 def _execute_steps(
@@ -478,8 +514,17 @@ def _execute_steps(
     branch: str,
     dry_run: bool,
     run: Callable[[Sequence[str]], int],
+    verdict: Future[int] | None = None,
 ) -> int:
+    def precheck_failed() -> bool:
+        if verdict is None or verdict.result() == 0:
+            return False
+        print("./push: precheck failed; the branch was not pushed", file=sys.stderr)
+        return True
+
     for step in steps:
+        if step.argv[:2] == ("git", "push") and precheck_failed():
+            return 1
         if dry_run:
             print(f"./push: would run {step.name}: {shlex.join(step.argv)}")
             continue
@@ -497,7 +542,8 @@ def _execute_steps(
                 file=sys.stderr,
             )
             return 1
-    return 0
+    # `--prove-only` has no push step to stop at.
+    return 1 if precheck_failed() else 0
 
 
 if __name__ == "__main__":
