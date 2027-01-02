@@ -120,3 +120,18 @@ fn checks_each_push_from_its_effective_checkout() {
         ["one", "two", "three"].map(|dir| base.path().join(dir))
     );
 }
+
+#[test]
+fn an_unknown_directory_is_not_judged_by_the_sessions_repository() {
+    let session = Path::new(".");
+    for command in [
+        "git -C \"$DIR\" push",
+        "cd \"$DIR\" && git push",
+        "cd \"$DIR\" && gh pr create",
+    ] {
+        assert!(
+            push_targets(command, session, ShellDialect::Posix).is_empty(),
+            "{command:?}"
+        );
+    }
+}

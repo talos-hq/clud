@@ -485,7 +485,8 @@ fn command_opts_out(command: &str) -> bool {
 
 /// Git-state gates on a shell call, as `(log tag, denial)`: a diff against a
 /// stale upstream (#1301), or a push before the repo's PR checks passed
-/// (#2720). A push allowed only by `CLUD_SKIP_PR_CHECKS=1` is logged here.
+/// (#2720), or a plain push where `./push` attests. A push allowed only by
+/// `CLUD_SKIP_PR_CHECKS=1` or `CLUD_PLAIN_PUSH` is logged here.
 fn push_gate_reason(
     command: &str,
     cwd: &Path,
@@ -494,16 +495,32 @@ fn push_gate_reason(
     if let Some(reason) = block_bad_cmd_stale_upstream::reason(command, cwd) {
         return Some(("STALE-UPSTREAM-BLOCKED", reason));
     }
-    match block_bad_cmd_pr_checks::evaluate(command, cwd, dialect)? {
-        block_bad_cmd_pr_checks::Decision::Deny(reason) => Some(("PR-CHECKS-BLOCKED", reason)),
-        block_bad_cmd_pr_checks::Decision::Skipped => {
+    // PR checks first: a push moved to `./push` must already have passed them.
+    match block_bad_cmd_pr_checks::evaluate(command, cwd, dialect) {
+        Some(block_bad_cmd_pr_checks::Decision::Deny(reason)) => {
+            return Some(("PR-CHECKS-BLOCKED", reason));
+        }
+        Some(block_bad_cmd_pr_checks::Decision::Skipped) => {
             append_log(&format!(
                 "PR-CHECKS-OVERRIDE: {}=1: PR-check gate bypassed for {command:?}",
                 crate::pr_checks::SKIP_ENV
             ));
+        }
+        Some(block_bad_cmd_pr_checks::Decision::Allow) | None => {}
+    }
+    let env_reason = crate::env::EnvKey::CludPlainPush
+        .get_os()
+        .and_then(|value| value.into_string().ok());
+    match block_bad_cmd_push_gate::evaluate(command, cwd, dialect, env_reason.as_deref()) {
+        block_bad_cmd_push_gate::Decision::Deny(reason) => Some(("PLAIN-PUSH-BLOCKED", reason)),
+        block_bad_cmd_push_gate::Decision::Skipped(reason) => {
+            append_log(&format!(
+                "PLAIN-PUSH-OVERRIDE: {}={reason:?}: pushed without ./push: {command:?}",
+                block_bad_cmd_push_gate::PLAIN_PUSH_ENV
+            ));
             None
         }
-        block_bad_cmd_pr_checks::Decision::Allow => None,
+        block_bad_cmd_push_gate::Decision::Allow => None,
     }
 }
 
@@ -4673,6 +4690,8 @@ mod block_bad_cmd_stale_upstream;
 
 #[path = "block_bad_cmd_pr_checks.rs"]
 mod block_bad_cmd_pr_checks;
+#[path = "block_bad_cmd_push_gate.rs"]
+mod block_bad_cmd_push_gate;
 
 #[path = "block_bad_cmd_dedup.rs"]
 mod block_bad_cmd_dedup;

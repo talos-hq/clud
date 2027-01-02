@@ -250,6 +250,7 @@ env_keys! {
     CludPayloadRules = "CLUD_PAYLOAD_RULES": String, owned, internal, CludSession, "Clud internal variable `CLUD_PAYLOAD_RULES`.";
     CludPersistedReadGuard = "CLUD_PERSISTED_READ_GUARD": Bool, owned, public, CludSession, "Clud configuration variable `CLUD_PERSISTED_READ_GUARD`.";
     CludPipelineGuardChecked = "CLUD_PIPELINE_GUARD_CHECKED": Bool, owned, internal, CludSession, "Clud internal variable `CLUD_PIPELINE_GUARD_CHECKED`.";
+    CludPlainPush = "CLUD_PLAIN_PUSH": String, owned, public, CludSession, "Reason for one plain `git push` past the ./push rule; logged.";
     CludPollCallLimit = "CLUD_POLL_CALL_LIMIT": Int, owned, public, CludSession, "Clud configuration variable `CLUD_POLL_CALL_LIMIT`.";
     CludPrevBashEnv = "CLUD_PREV_BASH_ENV": String, owned, internal, ShellStartup, "Shell startup or hook injection variable `CLUD_PREV_BASH_ENV`.";
     CludProbeDllSink = "CLUD_PROBE_DLL_SINK": String, owned, internal, CludSession, "Clud internal variable `CLUD_PROBE_DLL_SINK`.";
