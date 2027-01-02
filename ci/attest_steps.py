@@ -31,13 +31,28 @@ class _Tool(Enum):
     DYLINT = "dylint"
 
 
-_CLIPPY_SCOPE = ("clippy", "--workspace", "--all-targets")
+# The argument lists below are matched against Soldr's step report. Nothing here runs them.
+_CLIPPY_SCOPE = (
+    "clippy",
+    "--workspace",
+    "--all-targets",
+)  # ci-lint: allow GEN-039 evidence, not a call
 _DENY_WARNINGS = ("--", "-D", "warnings")
-_DYLINT_SCOPE = ("dylint", "--all", "--", "--workspace", "--all-targets")
+_DYLINT_SCOPE = (
+    "dylint",
+    "--all",
+    "--",
+    "--workspace",
+    "--all-targets",
+)  # ci-lint: allow GEN-039 evidence, not a call
 # One compiler pass for both lint families (forge-ci/soldr#6015). Soldr always
 # denies warnings in it, so its arguments have no `-D warnings`. The
 # `--with-clippy=lib,bins` form limits our lint libraries and is not accepted.
-_COMBINED_SCOPE = ("dylint", "--with-clippy", "--all", "--", "--workspace", "--all-targets")
+_COMBINED_SCOPE = (
+    "dylint",  # ci-lint: allow GEN-039 evidence, not a call
+    "--with-clippy",
+    *_DYLINT_SCOPE[1:],
+)
 
 
 @dataclass(frozen=True)
