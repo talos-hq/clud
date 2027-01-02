@@ -757,7 +757,7 @@ def test_setup_build_matches_soldr_queue_bootstrap() -> None:
     action_yml = (repo_root / ".github" / "actions" / "setup-build" / "action.yml").read_text(
         encoding="utf-8"
     )
-    assert "uses: forge-ci/setup-soldr@fefe6822a8832d7db550ea2baae70b17c0760dcd" in action_yml
+    assert "uses: forge-ci/setup-soldr@deab74d3eecc333621d6592fc187bd447b3db990" in action_yml
 
 
 def test_verified_queue_needs_both_unit_suites_without_packaging() -> None:

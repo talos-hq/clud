@@ -14,7 +14,7 @@ from pathlib import Path
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
-DYLINT_VERSION = "6.6.0"
+DYLINT_VERSION = "6.8.0"
 DYLINT_NIGHTLY = "nightly-2026-11-13"
 LINT_DIRS = sorted(p.parent for p in (ROOT / "dylints").glob("*/Cargo.toml"))
 CI_WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
@@ -53,8 +53,10 @@ def test_dylint_stack_versions_stay_in_lockstep() -> None:
     assert f"dylint-toolchain: {DYLINT_NIGHTLY}" in lint_job
     assert "SOLDR_DYLINT_TOOLCHAIN:" not in lint_job
     assert 'dylint: "true"' in lint_job
-    assert f'cargo-dylint-version: "{DYLINT_VERSION}"' in lint_job
-    assert f'dylint-link-version: "{DYLINT_VERSION}"' in lint_job
+    # Soldr ships the Dylint tools; a second pin here fails setup-soldr as soon
+    # as Soldr moves on.
+    assert "cargo-dylint-version:" not in lint_job + dylint_crates_job
+    assert "dylint-link-version:" not in lint_job + dylint_crates_job
     for triple in (
         "aarch64-unknown-linux-gnu",
         "x86_64-pc-windows-msvc",
