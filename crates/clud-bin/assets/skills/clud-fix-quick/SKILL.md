@@ -134,6 +134,22 @@ or infer from `git remote get-url origin` for bare-number inputs.
    otherwise run the project's default lint and accept the time cost.
    Lint failure blocks the push.
 
+   **Rust lint goes through `soldr lint`.** This holds for commands you run
+   and for any gate, hook, script or CI step you write. `soldr lint` runs the
+   repository's whole suite; `soldr lint rust` runs rustfmt, Clippy and Dylint.
+   Add `--check` in gates and CI to verify without rewriting files. Do not wire
+   `soldr cargo clippy`, `soldr cargo fmt`, `soldr dylint` or `--with-clippy`
+   yourself: since 0.9.72 `soldr lint` combines Clippy and Dylint into one
+   compiler pass where the pinned nightly allows it, with no flag or key, and `-D
+   warnings` is already applied.
+   - Narrow a run with `--only clippy` / `--only dylint`, `--host-only`,
+     `--target <triple>` or Cargo scope flags such as `-p <crate>`. Arguments
+     after `--` are rejected. `--cross-dylint` adds Dylint for cross targets.
+   - Keep permanent scope in `[workspace.metadata.soldr.lint]`, for example
+     `dylint_targets = ["lib", "bins"]`, which limits the repository's own
+     lints while Clippy still checks all targets.
+   - Check any other flag against `soldr lint --help`.
+
 4. **`/clud-review` runs on source-code changes only.** Skip for
    docs/config/SKILL.md/markdown. When it runs, use
    [[clud-review]]'s delegated-mode contract — it
