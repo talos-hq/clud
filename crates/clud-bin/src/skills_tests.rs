@@ -422,6 +422,7 @@ fn bundled_includes_all_known_skills() {
         "clud-docker-recover",
         "clud-bosn",
         "clud-preloop",
+        "clud-local-endpoint",
     ] {
         assert!(
             names.contains(&expected),
@@ -486,6 +487,26 @@ fn bundled_includes_dell_idrac_skill() {
     assert!(BUNDLED_SKILLS
         .iter()
         .any(|skill| skill.name == "clud-dell-idrac"));
+}
+
+/// An agent that skips one of these exposes the model to the LAN, sends a real
+/// credential to it, or calls a text-only endpoint ready for agent work.
+#[test]
+fn local_endpoint_skill_keeps_the_endpoint_private_and_probes_tool_calls() {
+    let skill = bundled_skill_md("clud-local-endpoint");
+    for required in [
+        "-p 127.0.0.1:8000:8080",
+        "env -u ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN=local",
+        "ENABLE_TOOL_SEARCH=false",
+        "CLAUDE_CODE_SUBAGENT_MODEL=local",
+        "`stop_reason` to be `tool_use`",
+    ] {
+        assert!(
+            skill.contains(required),
+            "clud-local-endpoint skill lacks required guidance: {required:?}"
+        );
+    }
 }
 
 #[test]
@@ -1525,7 +1546,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         spec.skills_dir(home.path()),
         home.path().join(".gemini/config/skills")
     );
-    assert_eq!(first.installed.len(), 29);
+    assert_eq!(first.installed.len(), 30);
     assert!(first.refreshed.is_empty());
     assert!(!home.path().join(".gemini/config/skills.json").exists());
 
@@ -1577,7 +1598,7 @@ fn antigravity_presence_gating_installs_supported_skills_without_skills_json_and
         .expect("antigravity target active");
     assert!(second.installed.is_empty());
     assert!(second.refreshed.is_empty());
-    assert_eq!(second.skipped_existing.len(), 29);
+    assert_eq!(second.skipped_existing.len(), 30);
 }
 
 #[test]
@@ -1681,7 +1702,7 @@ fn antigravity_preserves_user_owned_and_custom_skills_and_sweeps_retired() {
         .unwrap()
         .expect("antigravity active via .gemini/config");
 
-    assert_eq!(report.installed.len(), 28);
+    assert_eq!(report.installed.len(), 29);
     assert_eq!(report.skipped_existing, vec!["clud-git"]);
     assert_eq!(report.user_owned_diverged, vec!["clud-git"]);
     assert_eq!(
@@ -1714,9 +1735,9 @@ fn ensure_installed_at_populates_claude_codex_and_antigravity_with_capability_fi
             .installed
             .len()
     };
-    assert_eq!(count_for(SkillTarget::Claude), 40);
-    assert_eq!(count_for(SkillTarget::Codex), 31);
-    assert_eq!(count_for(SkillTarget::Antigravity), 29);
+    assert_eq!(count_for(SkillTarget::Claude), 41);
+    assert_eq!(count_for(SkillTarget::Codex), 32);
+    assert_eq!(count_for(SkillTarget::Antigravity), 30);
 
     assert!(home.path().join(".claude/skills/grind/SKILL.md").is_file());
     assert!(home.path().join(".claude/skills/do/SKILL.md").is_file());
