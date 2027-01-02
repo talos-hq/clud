@@ -257,9 +257,7 @@ class Row:
     name: Lang | str
 """
     hits = lint_stringly.scan_text(src)
-    assert [(h.line, h.rule) for h in hits] == [
-        (line, "STR002") for line in (5, 6, 9, 10, 11, 15)
-    ]
+    assert [(h.line, h.rule) for h in hits] == [(line, "STR002") for line in (5, 6, 9, 10, 11, 15)]
 
 
 def test_dict002_detects_dict_like_wrappers(lint_stringly: ModuleType) -> None:

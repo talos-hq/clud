@@ -220,6 +220,122 @@ def test_rust_report_accepts_batched_targets_with_formatting_last(tmp_path: Path
     assert attest.verified_gates(path, attest.POLICY)
 
 
+def _combined_args(target: str) -> list[str]:
+    """One Soldr pass for both lint families (forge-ci/soldr#6015)."""
+    dylint = _report_args("dylint", target)
+    return ["dylint", "--with-clippy", *dylint[1:]]
+
+
+def _combine(report: list[StepRow], *targets: str) -> list[StepRow]:
+    """Soldr reports a combined pass as a Dylint row, then a Clippy row."""
+    rows = [row for row in report if row.get("tool") == "fmt" or row.get("target") not in targets]
+    for target in targets:
+        for tool in ("dylint", "clippy"):
+            rows.append(
+                {
+                    "tool": tool,
+                    "target": target,
+                    "gate": f"rust/{target}/{tool}",
+                    "args": _combined_args(target),
+                    "status": "passed",
+                    "exit_code": 0,
+                }
+            )
+    return rows
+
+
+def _write_report(tmp_path: Path, report: list[StepRow]) -> Path:
+    path = tmp_path / "steps.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("combined", [SHIPPED_TARGETS, SHIPPED_TARGETS[:1], SHIPPED_TARGETS[1:2]])
+def test_a_combined_pass_proves_its_clippy_and_dylint_gates(
+    tmp_path: Path, combined: tuple[str, ...]
+) -> None:
+    path = _write_report(tmp_path, _combine(_step_report(), *combined))
+    gates = attest.verified_gates(path, attest.POLICY)
+    assert set(gates) == {"fmt", *RUST_GATES} - {LINT_GATE}
+
+
+@pytest.mark.parametrize("target", SHIPPED_TARGETS[:2])
+@pytest.mark.parametrize(
+    "args",
+    [
+        pytest.param(["dylint", "--with-clippy=lib,bins", "--all", "--"], id="libraries"),
+        pytest.param(["dylint", "--with-clippy", "--"], id="not-all-libraries"),
+        pytest.param(["dylint", "--all", "--with-clippy", "--"], id="order"),
+        pytest.param(["dylint", "--all", "--", "--with-clippy"], id="after-separator"),
+        pytest.param(["dylint", "--with-clippy", "--with-clippy", "--all", "--"], id="repeated"),
+    ],
+)
+def test_a_combined_pass_with_narrow_libraries_proves_neither_gate(
+    tmp_path: Path, target: str, args: list[str]
+) -> None:
+    _assert_combined_rejected(tmp_path, target, [*args, *_report_args("dylint", target)[3:]])
+
+
+@pytest.mark.parametrize("target", SHIPPED_TARGETS[:2])
+@pytest.mark.parametrize(
+    "scope",
+    [
+        ["--workspace"],
+        ["--workspace", "--lib"],
+        ["--package", "clud", "--all-targets"],
+        ["--workspace", "--all-targets", "--exclude", "clud"],
+        ["--workspace", "--all-targets", "--target", SHIPPED_TARGETS[2]],
+        ["--workspace", "--all-targets", "--", "-A", "warnings"],
+    ],
+)
+def test_a_combined_pass_with_a_narrow_scope_proves_neither_gate(
+    tmp_path: Path, target: str, scope: list[str]
+) -> None:
+    _assert_combined_rejected(tmp_path, target, ["dylint", "--with-clippy", "--all", "--", *scope])
+
+
+def _assert_combined_rejected(tmp_path: Path, target: str, args: list[str]) -> None:
+    """Each half is rejected by itself, with a good separate step beside it."""
+    for tools in (("clippy", "dylint"), ("clippy",), ("dylint",)):
+        report = _step_report()
+        for row in report:
+            if row.get("target") == target and row.get("tool") in tools:
+                row["args"] = args
+        with pytest.raises(ValueError, match=r"expected|target arguments|scope argument"):
+            attest.verified_gates(_write_report(tmp_path, report), attest.POLICY)
+
+
+@pytest.mark.parametrize("tool", ["clippy", "dylint"])
+def test_half_of_a_combined_pass_is_not_evidence(tmp_path: Path, tool: str) -> None:
+    target = SHIPPED_TARGETS[1]
+    report = _combine(_step_report(), target)
+    partner = next(row for row in report if row.get("target") == target and row.get("tool") == tool)
+    partner["args"] = _report_args(tool, target)
+    with pytest.raises(ValueError, match="only one gate"):
+        attest.verified_gates(_write_report(tmp_path, report), attest.POLICY)
+
+
+@pytest.mark.parametrize(("status", "code"), [("failed", 1), ("skipped", 0), ("passed", 1)])
+@pytest.mark.parametrize("tools", [("clippy", "dylint"), ("clippy",), ("dylint",)])
+def test_a_combined_pass_that_did_not_pass_proves_neither_gate(
+    tmp_path: Path, status: str, code: int, tools: tuple[str, ...]
+) -> None:
+    report = _combine(_step_report(), SHIPPED_TARGETS[1])
+    for row in report:
+        if row.get("target") == SHIPPED_TARGETS[1] and row.get("tool") in tools:
+            row["status"] = status
+            row["exit_code"] = code
+    with pytest.raises(ValueError, match="did not pass"):
+        attest.verified_gates(_write_report(tmp_path, report), attest.POLICY)
+
+
+def test_a_separate_step_beside_a_combined_pass_is_a_duplicate(tmp_path: Path) -> None:
+    report = _combine(_step_report(), SHIPPED_TARGETS[1])
+    report.append(_step_report()[3])
+    with pytest.raises(ValueError, match="duplicate step"):
+        attest.verified_gates(_write_report(tmp_path, report), attest.POLICY)
+
+
 @pytest.mark.parametrize(
     "problem",
     [
@@ -468,7 +584,22 @@ def test_guard_libraries_are_the_workspace_dylint_libraries() -> None:
     assert attest.dylint_libraries() == LIBS
 
 
-def _porcelain(root: Path, problem: str = "") -> attest.StepRun:
+def _section_header(i: int, problem: str, combined: bool) -> str:
+    """Soldr's log header for the Dylint pass of target `i`, which may be a wrong one."""
+    target = SHIPPED_TARGETS[i]
+    separate = "dylint" if i == 0 else f"dylint --target {target}"
+    label = f"clippy+{separate}" if combined else separate
+    args = _combined_args(target) if combined else _report_args("dylint", target)
+    if i == 1:
+        label = {"label": "dylint", "separate-label": separate}.get(problem, label)
+        if problem == "args":
+            args = _report_args("dylint", SHIPPED_TARGETS[0])
+        elif problem == "separate-args":
+            args = _report_args("dylint", target)
+    return f"# --- step {label}: /bin/soldr cargo {shlex.join(args)} ---"
+
+
+def _porcelain(root: Path, problem: str = "", combined: tuple[str, ...] = ()) -> attest.StepRun:
     directory = root / "logs" / "porcelain"
     directory.mkdir(parents=True, exist_ok=True)
     started = 0 if problem == "stale" else time.time_ns() // 1_000_000
@@ -479,13 +610,7 @@ def _porcelain(root: Path, problem: str = "") -> attest.StepRun:
         f"# started_at_ms: {started}",
     ]
     for i, target in enumerate(SHIPPED_TARGETS):
-        label = "dylint" if i == 0 else f"dylint --target {target}"
-        args = _report_args("dylint", target)
-        if i == 1 and problem == "label":
-            label = "dylint"
-        if i == 1 and problem == "args":
-            args = _report_args("dylint", SHIPPED_TARGETS[0])
-        header = f"# --- step {label}: /bin/soldr cargo {shlex.join(args)} ---"
+        header = _section_header(i, problem, target in combined)
         lines.append(header)
         if i == 1 and problem == "duplicate":
             lines.append(header)
@@ -546,6 +671,30 @@ def test_each_dylint_pass_requires_its_own_evidence(
     )
     assert result == (0 if problem in ("replay", "ok") else 1)
     assert calls == ([None, "off"] if problem == "replay" else [None])
+
+
+@pytest.mark.parametrize("combined", [SHIPPED_TARGETS, SHIPPED_TARGETS[1:2]])
+@pytest.mark.parametrize(
+    "problem",
+    ["library", "check", "duplicate", "args", "separate-label", "separate-args", "ok"],
+)
+def test_each_combined_pass_requires_its_own_evidence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, problem: str, combined: tuple[str, ...]
+) -> None:
+    def run(_step: attest.Step, env: dict[str, str]) -> attest.StepRun:
+        Path(env["SOLDR_LINT_STEP_REPORT_PATH"]).write_text(
+            json.dumps(_combine(_step_report(), *combined)), encoding="utf-8"
+        )
+        return _porcelain(tmp_path, problem, combined)
+
+    monkeypatch.setattr(attest, "_run_step", run)
+    result = attest.exec_lane(
+        "rust",
+        attest.lanes()["rust"][:1],
+        environ={"SOLDR_CACHE_DIR": str(tmp_path)},
+        libraries=LIBS,
+    )
+    assert result == (0 if problem == "ok" else 1)
 
 
 def test_a_hollow_dylint_pass_that_exits_zero_fails_its_lane() -> None:

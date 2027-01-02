@@ -196,9 +196,7 @@ def resolve(mode: str, tag: str, os_name: str, arch: str) -> PublicAssetDict:
     return resolve_asset(parsed, tag, os_name, arch)
 
 
-def resolve_asset(
-    mode: ReleaseEvidenceMode, tag: str, os_name: str, arch: str
-) -> PublicAssetDict:
+def resolve_asset(mode: ReleaseEvidenceMode, tag: str, os_name: str, arch: str) -> PublicAssetDict:
     """Resolve one native asset from the published catalog."""
     url = catalog_url(mode, tag)
     request = Request(url, headers={"User-Agent": "clud-public-installer-gate"})

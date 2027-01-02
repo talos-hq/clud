@@ -31,12 +31,41 @@ class _Tool(Enum):
     DYLINT = "dylint"
 
 
+# The argument lists below are matched against Soldr's step report. Nothing here runs them.
+_CLIPPY_SCOPE = (
+    "clippy",
+    "--workspace",
+    "--all-targets",
+)  # ci-lint: allow GEN-039 evidence, not a call
+_DENY_WARNINGS = ("--", "-D", "warnings")
+_DYLINT_SCOPE = (
+    "dylint",
+    "--all",
+    "--",
+    "--workspace",
+    "--all-targets",
+)  # ci-lint: allow GEN-039 evidence, not a call
+# One compiler pass for both lint families (forge-ci/soldr#6015). Soldr always
+# denies warnings in it, so its arguments have no `-D warnings`. The
+# `--with-clippy=lib,bins` form limits our lint libraries and is not accepted.
+_COMBINED_SCOPE = (
+    "dylint",  # ci-lint: allow GEN-039 evidence, not a call
+    "--with-clippy",
+    *_DYLINT_SCOPE[1:],
+)
+
+
 @dataclass(frozen=True)
 class _Step:
     tool: _Tool
     target: str
     gate: str
     args: tuple[str, ...]
+
+    @property
+    def combined(self) -> bool:
+        """Whether one full-scope pass ran both Clippy and every Dylint library."""
+        return self.args[: len(_COMBINED_SCOPE)] == _COMBINED_SCOPE
 
 
 def parse_step(raw: object) -> _Step:
@@ -71,16 +100,14 @@ def parse_step(raw: object) -> _Step:
 def _command_targets(step: _Step, host: str) -> set[str]:
     """Accept the full-workspace commands emitted by Soldr, including batched targets."""
     args = step.args
-    if step.tool is _Tool.CLIPPY:
-        if args[:3] != ("clippy", "--workspace", "--all-targets") or args[-3:] != (
-            "--",
-            "-D",
-            "warnings",
-        ):
+    if step.combined:
+        target_args = args[len(_COMBINED_SCOPE) :]
+    elif step.tool is _Tool.CLIPPY:
+        if args[:3] != _CLIPPY_SCOPE or args[-3:] != _DENY_WARNINGS:
             raise ValueError("expected workspace Clippy with warnings denied")
         target_args = args[3:-3]
     else:
-        if args[:5] != ("dylint", "--all", "--", "--workspace", "--all-targets"):
+        if args[:5] != _DYLINT_SCOPE:
             raise ValueError("expected workspace Dylint with all libraries")
         target_args = args[5:]
     if not target_args:
@@ -98,6 +125,17 @@ def _command_targets(step: _Step, host: str) -> set[str]:
             raise ValueError("missing or duplicate target argument")
         targets.add(target)
     return targets
+
+
+def _require_both_gates(observed: Mapping[str, _Step]) -> None:
+    """Soldr reports a combined pass as one row per gate, never as only one of them."""
+    halves: dict[str, set[_Tool]] = {}
+    for step in observed.values():
+        if step.combined:
+            halves.setdefault(step.target, set()).add(step.tool)
+    for target, tools in halves.items():
+        if tools != {_Tool.CLIPPY, _Tool.DYLINT}:
+            raise ValueError(f"combined pass reports only one gate for {target}")
 
 
 def parse_gates(report: Path) -> dict[str, _Step]:
@@ -123,6 +161,7 @@ def parse_gates(report: Path) -> dict[str, _Step]:
     for step in observed.values():
         if step.tool is not _Tool.FMT and _command_targets(step, host) != groups[step.args]:
             raise ValueError(f"target arguments do not match {step.gate}")
+    _require_both_gates(observed)
     return observed
 
 
@@ -208,8 +247,10 @@ def _dylint_sections(lines: Sequence[str]) -> dict[str, _DylintSection]:
     for line in lines:
         if line.startswith("# --- step "):
             current = None
-            if line.startswith("# --- step dylint"):
-                match = re.fullmatch(r"# --- step (dylint[^:]*): .+ cargo (dylint .+) ---", line)
+            if line.startswith(("# --- step dylint", "# --- step clippy+dylint")):
+                match = re.fullmatch(
+                    r"# --- step ((?:clippy\+)?dylint[^:]*): .+ cargo (dylint .+) ---", line
+                )
                 if not match or match[1] in sections:
                     raise ValueError("invalid or duplicate Dylint header")
                 current = []
@@ -226,7 +267,10 @@ def dylint_outputs(gates: Mapping[str, _Step], lines: Sequence[str]) -> list[Dyl
     for step in gates.values():
         if step.tool is not _Tool.DYLINT:
             continue
-        label = "dylint" if len(step.args) == 5 else f"dylint --target {step.target}"
+        scope = _COMBINED_SCOPE if step.combined else _DYLINT_SCOPE
+        label = "clippy+dylint" if step.combined else "dylint"
+        if len(step.args) != len(scope):
+            label = f"{label} --target {step.target}"
         section = sections.pop(label, None)
         if section is None or section.command != shlex.join(step.args):
             raise ValueError(f"missing or mismatched Dylint output for {step.target}")
