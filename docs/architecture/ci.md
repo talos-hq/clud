@@ -235,12 +235,23 @@ trailer. PRs and merge groups execute their selected hosted jobs.
 
 | Tier | Command | Runs | When |
 | --- | --- | --- | --- |
-| 0 | `bash test --host` | `soldr cargo test --workspace --lib -- --skip tier1_` plus pytest `-m "not integration and not daemon"` | Constantly, on the host |
-| 1 | `bash test` / `bash test --integration`, or `clud ci` | The `integration` test target, which spawns a built `clud`, plus every `daemon`-marked Python test | After Tier 0 passes, at most once per PR before push, preferably in bosn |
+| 0 | `bash test --host` | `soldr cargo test --workspace --lib -- --skip tier1_`, then `soldr cargo test --workspace --test integration -- guards::`, plus pytest `-m "not integration and not daemon"` | Constantly, on the host |
+| 1 | `bash test` / `bash test --integration`, or `clud ci` | The whole `integration` test target, which spawns a built `clud`, plus every `daemon`-marked Python test | After Tier 0 passes, at most once per PR before push, preferably in bosn |
 
-Tier 0 builds no workspace binary and starts no daemon, so it cannot touch
+Tier 0 runs no workspace binary and starts no daemon, so it cannot touch
 the installed `clud` or its daemon. It keeps the host's build cache warm
-across edits. A pilot on 2026-10-29 measured the full bosn PR plan at
+across edits. Cargo does link the `clud` package's binaries into `target/`,
+because selecting any integration target builds them; Tier 0 never executes
+them.
+
+The `guards::` filter selects the source ratchets in
+`crates/clud-bin/tests/integration/guards/` (#3714), so a stale or exceeded
+ceiling fails `clud pr-check` instead of a hosted run. They stay in the
+`integration` harness because `ci/harness_budget.py` allows no further test
+target, and they may only read source files. Hosted CI runs them again, as the
+`guards` category of `ci/run_bundle.py`.
+
+A pilot on 2026-10-29 measured the full bosn PR plan at
 26.7 min cold and 9.5 min warm, mostly test execution, which no cache removes.
 
 `tests/conftest.py` marks every test in a module that refers to a built
@@ -250,8 +261,8 @@ those variables at a path that does not exist. An unclassified test that
 runs a binary therefore fails loudly instead of quietly reaching the
 host's `clud`; the fix is to refer to the binary through one of those
 variables, or to mark the module `daemon` explicitly
-(`pytestmark = pytest.mark.daemon`). On the Rust side, the `integration`
-harness is Tier 1 because Tier 0 runs `--lib` only. A library test that needs
+(`pytestmark = pytest.mark.daemon`). On the Rust side, every
+`integration` category except `guards` is Tier 1. A library test that needs
 a built binary is named with a `tier1_` prefix, and Tier 0 passes
 `--skip tier1_` (the `daemon::http` turn tests that drive `mock-agent`
 are an example). GitHub Actions still runs both tiers and remains the CI of

@@ -14,7 +14,7 @@ CLI syntax: [`docs/cli-grammar.md`](docs/cli-grammar.md) (generated). Agent inde
 bash build                    # Dev wheel (Rust binary + Python package)
 bash lint                     # Basedpyright, repo guards, then `soldr lint` (Ruff, shellcheck, fmt, Clippy, Dylint) — MANDATORY after code edits
 bash lint --host-only         # Skip cross-target Clippy for fast local iteration
-bash test --host              # Tier 0: Rust lib tests + Python unit tests (no built binary/daemon)
+bash test --host              # Tier 0: Rust lib tests, source guards + Python unit tests (runs no built binary/daemon)
 bash test                     # Rust + Python unit tests
 bash test --integration       # Adds integration tests with mock-agent
 ./push                        # PIPE-001 Stop-the-Line check, prooft lint attestation, push, open/reuse PR

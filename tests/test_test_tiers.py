@@ -6,11 +6,13 @@ This module must stay Tier 0, so it names the binary variables only through
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from ci import test as ci_test
+from ci.ci_types import EnvDict
 from tests import conftest
 
 
@@ -45,6 +47,63 @@ def test_queue_python_runs_without_rust(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr("ci.env.suite_env", dict)
     assert ci_test.main(["--host-python", "-q"]) == 0
     assert seen == [["-q"]]
+
+
+@dataclass(frozen=True)
+class _Spawned:
+    cmd: list[str]
+    env: EnvDict
+
+
+@dataclass(frozen=True)
+class _HostTierRun:
+    returncode: int
+    spawned: list[_Spawned]
+
+
+def _host_tier_commands(
+    monkeypatch: pytest.MonkeyPatch, *, fail_on: str | None = None
+) -> _HostTierRun:
+    """Run the host tier with every command recorded instead of spawned."""
+    seen: list[_Spawned] = []
+
+    def fake_run(cmd: list[str], *, env: dict[str, str]) -> int:
+        seen.append(_Spawned(list(cmd), EnvDict(env)))
+        return 101 if fail_on is not None and fail_on in cmd else 0
+
+    monkeypatch.setattr(ci_test, "_cargo", lambda sub, env=None: ["cargo", *sub])
+    monkeypatch.setattr(ci_test.tracked_files, "snapshot", lambda root: None)
+    monkeypatch.setattr(ci_test, "run", fake_run)
+    return _HostTierRun(ci_test.run_host_tier({"PATH": "/bin"}, []), seen)
+
+
+def test_host_tier_runs_only_the_guards_of_the_integration_harness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3714: a stale ratchet ceiling fails before a push, not in hosted CI."""
+    tier = _host_tier_commands(monkeypatch)
+    assert tier.returncode == 0
+    harness = [step for step in tier.spawned if "integration" in step.cmd]
+    assert [step.cmd for step in harness] == [
+        ["cargo", "test", "--workspace", "--test", "integration", "--", "guards::"]
+    ]
+    # The guards read source files; one that runs a binary must fail loudly.
+    for name in ci_test._BINARY_ENV_VARS:
+        assert Path(harness[0].env[name]).name == ci_test.TIER0_ABSENT_BINARY
+
+
+def test_host_tier_fails_when_a_guard_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _host_tier_commands(monkeypatch, fail_on="guards::").returncode == 1
+
+
+def test_every_guard_module_is_compiled_under_the_host_tier_filter() -> None:
+    """A filter that matches no test passes, so a rename must fail here."""
+    harness = ci_test.ROOT / "crates" / "clud-bin" / "tests" / "integration"
+    assert "mod guards;" in (harness / "main.rs").read_text(encoding="utf-8").splitlines()
+    declared = (harness / "guards" / "mod.rs").read_text(encoding="utf-8")
+    modules = {path.stem for path in (harness / "guards").glob("*.rs")} - {"mod"}
+    assert modules
+    assert {name for name in modules if f"mod {name};" not in declared} == set()
 
 
 class _Item:
