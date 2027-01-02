@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2027-01-01T13:08:33Z",
+  "generated_at": "2027-01-02T11:43:29Z",
   "source": "https://openrouter.ai/api/v1/models",
   "pricing_estimate": {
     "label": "lowest-priced eligible models by weighted token-mix estimate; not a quality ranking",
@@ -2040,9 +2040,9 @@
       "name": "DeepSeek: DeepSeek V4.1 Flash",
       "provider": "deepseek",
       "context_length": 1048576,
-      "input_price_per_token": 5e-08,
-      "output_price_per_token": 2.4e-07,
-      "cached_input_price_per_token": 2.4e-08,
+      "input_price_per_token": 1.3e-07,
+      "output_price_per_token": 5.9e-07,
+      "cached_input_price_per_token": 2e-09,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -3554,9 +3554,9 @@
       "name": "Google: Gemma 4 31B",
       "provider": "google",
       "context_length": 262144,
-      "input_price_per_token": 5.9e-08,
-      "output_price_per_token": 9.8e-08,
-      "cached_input_price_per_token": 2.9e-08,
+      "input_price_per_token": 8.3e-08,
+      "output_price_per_token": 1.4e-07,
+      "cached_input_price_per_token": 4.2e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -4033,9 +4033,9 @@
       "name": "Meta: Llama 3.1 8B Instruct",
       "provider": "meta-llama",
       "context_length": 131072,
-      "input_price_per_token": 2e-08,
-      "output_price_per_token": 4e-08,
-      "cached_input_price_per_token": 2e-08,
+      "input_price_per_token": 5e-08,
+      "output_price_per_token": 8e-08,
+      "cached_input_price_per_token": 2.5e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -4735,9 +4735,9 @@
       "name": "Mistral: Mistral 5 Flash",
       "provider": "mistralai",
       "context_length": 1048576,
-      "input_price_per_token": 8.4e-08,
-      "output_price_per_token": 2.4e-07,
-      "cached_input_price_per_token": 1e-08,
+      "input_price_per_token": 1.68e-07,
+      "output_price_per_token": 4.8e-07,
+      "cached_input_price_per_token": 2e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -4762,9 +4762,9 @@
       "name": "Mistral: Mistral 5 Nano",
       "provider": "mistralai",
       "context_length": 1048576,
-      "input_price_per_token": 4.2e-08,
-      "output_price_per_token": 1.2e-07,
-      "cached_input_price_per_token": 5e-09,
+      "input_price_per_token": 8.4e-08,
+      "output_price_per_token": 2.4e-07,
+      "cached_input_price_per_token": 1e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -4791,7 +4791,7 @@
       "context_length": 262144,
       "input_price_per_token": 5e-07,
       "output_price_per_token": 1.5e-06,
-      "cached_input_price_per_token": 5e-07,
+      "cached_input_price_per_token": 5e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -4863,7 +4863,7 @@
       "context_length": 262144,
       "input_price_per_token": 1.5e-06,
       "output_price_per_token": 7.5e-06,
-      "cached_input_price_per_token": 1.5e-06,
+      "cached_input_price_per_token": 1.5e-07,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -4889,7 +4889,7 @@
       "context_length": 262144,
       "input_price_per_token": 7.5e-07,
       "output_price_per_token": 3.75e-06,
-      "cached_input_price_per_token": 7.5e-07,
+      "cached_input_price_per_token": 7.5e-08,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -9094,9 +9094,9 @@
       "name": "Qwen: Qwen3 Coder 30B A3B Instruct",
       "provider": "qwen",
       "context_length": 262144,
-      "input_price_per_token": 7e-08,
-      "output_price_per_token": 2.8e-07,
-      "cached_input_price_per_token": 7e-08,
+      "input_price_per_token": 1.5e-07,
+      "output_price_per_token": 6e-07,
+      "cached_input_price_per_token": 1.5e-07,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -10270,6 +10270,31 @@
       ]
     },
     {
+      "id": "river/river-1-base",
+      "name": "River: River-1 Base",
+      "provider": "river",
+      "context_length": 1048576,
+      "input_price_per_token": 5e-07,
+      "output_price_per_token": 2.5e-06,
+      "cached_input_price_per_token": 5e-08,
+      "supports_tools": false,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": false,
+      "supports_reasoning_effort": false,
+      "reasoning": {
+        "supported_efforts": null,
+        "default_effort": null,
+        "default_enabled": null,
+        "mandatory": null
+      },
+      "supports_vision": false,
+      "eligible_for_coding": false,
+      "ineligibility_reasons": [
+        "requires tools and tool_choice support"
+      ]
+    },
+    {
       "id": "sakana/fugu-max",
       "name": "Sakana: Fugu Max",
       "provider": "sakana",
@@ -11099,6 +11124,39 @@
       "ineligibility_reasons": []
     },
     {
+      "id": "upstage/solar-mini4",
+      "name": "Upstage: Solar Mini 4",
+      "provider": "upstage",
+      "context_length": 524288,
+      "input_price_per_token": 5e-08,
+      "output_price_per_token": 2e-07,
+      "cached_input_price_per_token": 5e-09,
+      "supports_tools": false,
+      "supports_text_input": true,
+      "supports_text_output": true,
+      "supports_reasoning": true,
+      "supports_reasoning_effort": true,
+      "reasoning": {
+        "supported_efforts": [
+          "max",
+          "xhigh",
+          "high",
+          "medium",
+          "low",
+          "minimal",
+          "none"
+        ],
+        "default_effort": "medium",
+        "default_enabled": false,
+        "mandatory": false
+      },
+      "supports_vision": false,
+      "eligible_for_coding": false,
+      "ineligibility_reasons": [
+        "requires tools and tool_choice support"
+      ]
+    },
+    {
       "id": "upstage/solar-pro-4-contributor",
       "name": "Upstage: Solar Pro 4 Contributor",
       "provider": "upstage",
@@ -11668,9 +11726,9 @@
       "name": "Z.ai: GLM 5.1",
       "provider": "z-ai",
       "context_length": 204800,
-      "input_price_per_token": 1.95e-06,
-      "output_price_per_token": 6.2e-06,
-      "cached_input_price_per_token": 3.12e-07,
+      "input_price_per_token": 1.19e-06,
+      "output_price_per_token": 3.74e-06,
+      "cached_input_price_per_token": 6e-07,
       "supports_tools": true,
       "supports_text_input": true,
       "supports_text_output": true,
@@ -12952,10 +13010,6 @@
       "weighted_usd_per_million_tokens": 0.0
     },
     {
-      "id": "meta-llama/llama-3.1-8b-instruct",
-      "weighted_usd_per_million_tokens": 0.024
-    },
-    {
       "id": "mistralai/mistral-nemo:tee",
       "weighted_usd_per_million_tokens": 0.0285
     },
@@ -12978,6 +13032,10 @@
     {
       "id": "openai/gpt-oss-20b:batch",
       "weighted_usd_per_million_tokens": 0.0404
+    },
+    {
+      "id": "upstage/solar-mini-4-5",
+      "weighted_usd_per_million_tokens": 0.0453
     }
   ]
 }
