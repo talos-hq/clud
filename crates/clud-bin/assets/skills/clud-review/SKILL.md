@@ -314,7 +314,9 @@ single prompt, in priority order:
    - **rust**: idiomatic borrow semantics; `Result` over panics;
      no `unwrap()` / `expect()` in non-test code; clippy `pedantic`
      guidance; `unsafe` blocks must be justified with a `// SAFETY:`
-     comment.
+     comment. In any bucket, flag a gate, hook, script or CI step that calls
+     Clippy, rustfmt or Dylint directly instead of `soldr lint` (rule in
+     [[clud-fix-quick]]).
    - **cpp**: RAII; no raw `new` / `delete`; smart pointer ownership;
      `const`-correctness; no implicit narrowing conversions.
    - **python**: type hints; explicit exception handling; no
