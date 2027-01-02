@@ -47,6 +47,10 @@ def test_settings_authorization_native_window(tmp_path: Path, action: str) -> No
     else:
         expected["web_term"] = {"enabled": False}
     env.pop("WAYLAND_DISPLAY", None)
+    # This Xvfb acceptance test intentionally opens the real native approval
+    # window on a private display; clear PYTEST_CURRENT_TEST so clud's
+    # real_ui_disabled() headless/test guard (#3545) does not suppress it.
+    env.pop("PYTEST_CURRENT_TEST", None)
     # The driver inherits only this test-owned HOME and talks to a fresh X server.
     result = process.run(
         [

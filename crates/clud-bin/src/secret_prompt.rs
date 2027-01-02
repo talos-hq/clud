@@ -270,7 +270,7 @@ fn fixture_prompt(cancel: bool, path: Option<&std::path::Path>) -> Result<Secret
         .map_err(|_| Failure::Unavailable)
 }
 
-fn real_ui_disabled() -> bool {
+pub(crate) fn real_ui_disabled() -> bool {
     cfg!(test)
         || crate::env::EnvKey::CludTestNoSecretUi.flag()
         || crate::env::EnvKey::CludIntegrationTests.flag()
