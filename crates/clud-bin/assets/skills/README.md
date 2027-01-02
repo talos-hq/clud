@@ -109,6 +109,9 @@ every backend's skills dir on launch. `clud-loop` was retired once
   local model endpoint (llama.cpp, vLLM, Ollama): serve a GGUF on a local GPU,
   probe `/v1/messages` with a real tool call, and launch with per-process
   variables so ordinary sessions keep their provider.
+- [clud-ghd/](clud-ghd/SKILL.md) - What to do when ghd or GitHub refuses a call
+  (cooldown, empty quota), and how to size a bulk GitHub read so it does not
+  spend the hourly quota that every session on the account shares.
 - [video-use/](video-use/SKILL.md) - Explicit-only `/video-use` bridge to the
   pinned browser-use/video-use checkout via `clud video --path`; no context
   cost until invoked. Contract:
