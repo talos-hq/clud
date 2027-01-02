@@ -86,16 +86,16 @@ A late lint only sees code compiled for the checked target, so `--cross-dylint` 
 a check-only pass per declared target. soldr installs each target's nightly
 `rust-std` first.
 
-Soldr's verified 6.6.0 Dylint lane supplies precompiled `cargo-dylint`,
+Soldr's verified 6.8.0 Dylint lane supplies precompiled `cargo-dylint`,
 `dylint-link`, and the matching nightly driver for each supported host. Keep `dylint_linting` at
-**6.6.0** with those tools, and keep the nightly above matched to
+**6.8.0** with those tools, and keep the nightly above matched to
 `clud_dylints/rust-toolchain.toml`. `tests/test_dylint_stack.py`
 asserts that lockstep.
 
 The library pins `nightly-2026-11-13` in `rust-toolchain.toml`, the file Soldr's
 Dylint preparer reads, so `soldr lint` selects the matching verified tool,
 linker and driver set with no extra environment. (The pre-6.0.4 bare `rust-toolchain` filename is gone:
-Dylint 6.6.0 reads `rust-toolchain.toml`.)
+Dylint 6.8.0 reads `rust-toolchain.toml`.)
 
 `.cargo/config.toml` in the lint crate is load-bearing, not boilerplate. It
 routes linking through `dylint-link`, the wrapper that names the cdylib
@@ -106,7 +106,7 @@ fails with "Could not find ... despite successful build".
 That was the real cause of the failure CI used to work around by copying the
 artifact to the suffixed name and re-running Dylint. It read as an upstream
 artifact-naming gap; it was a missing linker config here, absent because this
-crate was not created from Dylint's template. The linker config is required for the blessed 6.6.0 path.
+crate was not created from Dylint's template. The linker config is required for the blessed 6.8.0 path.
 
 If the missing-alias failure ever recurs, check `.cargo/config.toml` before
 suspecting Dylint.

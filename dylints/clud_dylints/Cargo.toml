@@ -12,10 +12,10 @@ crate-type = ["cdylib"]
 # `constituent` turns each lint macro's generated `register_lints` into a plain
 # function and drops its own `dylint_library!`, so `src/lib.rs` owns the one
 # exported entry point.
-dylint_linting = { version = "=6.6.0", features = ["constituent"] }
+dylint_linting = { version = "=6.8.0", features = ["constituent"] }
 
 [dev-dependencies]
-dylint_testing = "=6.6.0"
+dylint_testing = "=6.8.0"
 
 [package.metadata.rust-analyzer]
 rustc_private = true

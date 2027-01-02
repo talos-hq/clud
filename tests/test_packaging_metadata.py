@@ -489,7 +489,7 @@ def test_setup_soldr_cache_steps_wire_the_s3_remote_cache() -> None:
 
 def test_forge_ci_cache_budget_is_50_gib_and_uses_shared_cook_store_pin() -> None:
     """#3176/#3208/#3251/#3415/#3418/#3633: setup-soldr pin and 50 GiB cache caps."""
-    expected_sha = "fefe6822a8832d7db550ea2baae70b17c0760dcd"
+    expected_sha = "deab74d3eecc333621d6592fc187bd447b3db990"
     sources = _setup_soldr_sources()
     assert [p.relative_to(ROOT).as_posix() for p in sources] == [
         ".github/actions/setup-build/action.yml"
